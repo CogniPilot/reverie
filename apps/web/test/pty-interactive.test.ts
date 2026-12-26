@@ -2,14 +2,15 @@
  * @fileoverview Unit tests for Session state management
  *
  * Tests Session object lifecycle, state transitions, and buffer management.
- * SAFETY: No real Claude CLI processes are spawned. Tests verify in-memory
- * state transitions and API contracts only.
+ * Exercises in-memory state and one local shell. No provider CLI is spawned.
  *
  * Port: N/A (no server or real processes needed)
  */
 
+import { once } from 'node:events';
 import { describe, it, expect } from 'vitest';
 import { Session } from '../src/session.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 
 describe('Session State Management', () => {
   const testDir = '/tmp';
@@ -77,4 +78,28 @@ describe('Session State Management', () => {
     const shellSession = new Session({ workingDir: testDir, mode: 'shell' });
     expect(shellSession.mode).toBe('shell');
   });
+
+  it('uses the native stream filter for platform PTY chunks', () => {
+    const interactive = new (nativeOffice().OfficePtyFocus)(true);
+    const shell = new (nativeOffice().OfficePtyFocus)(false);
+    expect(interactive.feed('\x0c\x1b[?100')).toBe('');
+    expect(interactive.feed('4h\x1b[?1049h')).toBe('\x1b[?1049h');
+    expect(shell.feed('\x0c\x1b[')).toBe('\x0c');
+    expect(shell.feed('O\x1b')).toBe('');
+    expect(shell.finish()).toBe('\x1b');
+  });
+
+  it.skipIf(process.platform !== 'linux')('delivers the direct shell output before its exit', async () => {
+    const session = new Session({ workingDir: testDir, mode: 'shell' });
+    try {
+      await session.startShell();
+      const exited = once(session, 'exit', { signal: AbortSignal.timeout(12_000) })
+        .then(([code]) => ({ code, output: session.terminalBuffer }));
+      const written = session.write("printf '%s%s\\n' 'direct-pty-' 'tail'; exit 23\r");
+      expect(await exited).toMatchObject({ code: 23, output: expect.stringContaining('direct-pty-tail') });
+      expect(written).toBe(true);
+    } finally {
+      await session.stop();
+    }
+  }, 20_000);
 });

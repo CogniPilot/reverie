@@ -1,6 +1,6 @@
 //! Synchronous adapter for the one native pending delivery store.
 use napi_derive::napi;
-use reverie_store::chat_pending_delivery::{Error, Receipt, State, Store};
+use reverie_store::chat_pending_delivery::{Error, Receipt, State, Store, WakeClaim};
 use std::path::Path;
 
 #[napi(object)]
@@ -12,6 +12,27 @@ pub struct OfficePendingReceipt {
     pub passive: bool,
     pub at: f64,
     pub state: String,
+}
+
+#[napi(object)]
+pub struct OfficeWakeClaim {
+    pub prompt: Option<String>,
+    pub stale_ids: Option<Vec<String>>,
+}
+
+impl From<WakeClaim> for OfficeWakeClaim {
+    fn from(claim: WakeClaim) -> Self {
+        match claim {
+            WakeClaim::Ready(prompt) => Self {
+                prompt: Some(prompt),
+                stale_ids: None,
+            },
+            WakeClaim::Stale(ids) => Self {
+                prompt: None,
+                stale_ids: Some(ids),
+            },
+        }
+    }
 }
 
 #[napi]
@@ -55,13 +76,22 @@ impl OfficePendingDeliveries {
     }
 
     #[napi]
-    pub fn state(&mut self, ids: Vec<String>, state: String) -> napi::Result<()> {
-        if let Some(store) = &mut self.store {
-            store
-                .state(&ids, parse_state(&state)?)
-                .map_err(native_error)?;
-        }
-        Ok(())
+    pub fn claim(
+        &mut self,
+        session: String,
+        ids: Vec<String>,
+    ) -> napi::Result<Option<OfficeWakeClaim>> {
+        store_live(self.store.as_mut())?
+            .claim(&session, &ids)
+            .map(|claim| claim.map(OfficeWakeClaim::from))
+            .map_err(native_error)
+    }
+
+    #[napi]
+    pub fn requeue_unissued(&mut self, session: String, ids: Vec<String>) -> napi::Result<()> {
+        store_live(self.store.as_mut())?
+            .requeue_unissued(&session, &ids)
+            .map_err(native_error)
     }
 
     #[napi]

@@ -252,7 +252,7 @@ describe('codex sessions launch with full access in the container', () => {
 
   it('relaunch (audit requiredRegression 2-3): restart adds the flag and the argv check passes on the real CLI', async () => {
     const session = make({ muxSession: { sessionId: 'x', muxName: 'reverie-fullaccess', pid: 4242 } as never });
-    vi.spyOn(TmuxManager.prototype, 'muxSessionExists').mockReturnValue(true);
+    vi.spyOn(TmuxManager.prototype, 'observeStartupPane').mockResolvedValue('live');
     vi.spyOn(TmuxManager.prototype, 'respawnPane').mockImplementation(async (options) => {
       respawned.push(options);
       await acknowledgeMuxFixture(options);
@@ -270,7 +270,7 @@ describe('codex sessions launch with full access in the container', () => {
 
   it('relaunch whose CLI came up without the flag is reported as full_access_missing', async () => {
     const session = make({ muxSession: { sessionId: 'x', muxName: 'reverie-fullaccess', pid: 4242 } as never });
-    vi.spyOn(TmuxManager.prototype, 'muxSessionExists').mockReturnValue(true);
+    vi.spyOn(TmuxManager.prototype, 'observeStartupPane').mockResolvedValue('live');
     vi.spyOn(TmuxManager.prototype, 'respawnPane').mockImplementation(async options => { await acknowledgeMuxFixture(options); return 4343; });
     useTable(table([4343, 1, 'bash', '-c', `codex ${FLAG}`], [4344, 4343, 'codex']));
     const missing = vi.fn();
@@ -283,7 +283,7 @@ describe('codex sessions launch with full access in the container', () => {
   it('a pane whose CLI never starts is looked at again, then reported as no-cli and alerted', async () => {
     Session.fullAccessCheckRetries = 2;
     const session = make({ muxSession: { sessionId: 'x', muxName: 'reverie-fullaccess', pid: 4242 } as never });
-    vi.spyOn(TmuxManager.prototype, 'muxSessionExists').mockReturnValue(true);
+    vi.spyOn(TmuxManager.prototype, 'observeStartupPane').mockResolvedValue('live');
     vi.spyOn(TmuxManager.prototype, 'respawnPane').mockImplementation(async options => { await acknowledgeMuxFixture(options); return 4343; });
     useTable(table([4343, 1, 'bash']));
     const argv = vi.spyOn(procTable, 'argv');
@@ -298,7 +298,7 @@ describe('codex sessions launch with full access in the container', () => {
   it('a CLI that starts on a later look passes and raises nothing', async () => {
     Session.fullAccessCheckRetries = 2;
     const session = make({ muxSession: { sessionId: 'x', muxName: 'reverie-fullaccess', pid: 4242 } as never });
-    vi.spyOn(TmuxManager.prototype, 'muxSessionExists').mockReturnValue(true);
+    vi.spyOn(TmuxManager.prototype, 'observeStartupPane').mockResolvedValue('live');
     vi.spyOn(TmuxManager.prototype, 'respawnPane').mockImplementation(async options => { await acknowledgeMuxFixture(options); return 4343; });
     const early = table([4343, 1, 'bash']);
     const late = table([4343, 1, 'bash'], [4344, 4343, 'codex', FLAG]);
@@ -314,9 +314,26 @@ describe('codex sessions launch with full access in the container', () => {
     expect(alert).not.toHaveBeenCalled();
   });
 
+  it('stopping the original session cancels its delayed argv inspection', async () => {
+    Session.fullAccessCheckDelayMs = 60_000;
+    const session = make({ muxSession: { sessionId: 'x', muxName: 'reverie-fullaccess', pid: 4242 } as never });
+    vi.spyOn(TmuxManager.prototype, 'observeStartupPane').mockResolvedValue('live');
+    vi.spyOn(TmuxManager.prototype, 'respawnPane').mockImplementation(async options => { await acknowledgeMuxFixture(options); return 4343; });
+    useTable(table([4343, 1, 'bash']));
+    const argv = vi.spyOn(procTable, 'argv');
+    const missing = vi.fn();
+    session.on('fullAccessMissing', missing);
+    expect(await session.restartCli()).toBe(true);
+    const inspection = session.fullAccessCheck;
+    await session.stop(false);
+    expect(await inspection).toEqual([]);
+    expect(argv).not.toHaveBeenCalled();
+    expect(missing).not.toHaveBeenCalled();
+  });
+
   it('a missing flag reaches the owner/room alert dependency', async () => {
     const session = make({ muxSession: { sessionId: 'x', muxName: 'reverie-fullaccess', pid: 4242 } as never });
-    vi.spyOn(TmuxManager.prototype, 'muxSessionExists').mockReturnValue(true);
+    vi.spyOn(TmuxManager.prototype, 'observeStartupPane').mockResolvedValue('live');
     vi.spyOn(TmuxManager.prototype, 'respawnPane').mockImplementation(async options => { await acknowledgeMuxFixture(options); return 4343; });
     useTable(table([4343, 1, 'codex']));
     const alert = vi.fn();
@@ -330,7 +347,7 @@ describe('codex sessions launch with full access in the container', () => {
     useTable(table([700, 1, 'bash'], [701, 700, 'codex', FLAG], [800, 1, 'bash']));
     const bound = make({ name: 'Abe', muxSession: { sessionId: 'a', muxName: 'reverie-abe-a', pid: 1 } as never });
     const stale = make({ name: 'Abe', muxSession: { sessionId: 'b', muxName: 'reverie-abe-b', pid: 2 } as never });
-    vi.spyOn(TmuxManager.prototype, 'muxSessionExists').mockReturnValue(true);
+    vi.spyOn(TmuxManager.prototype, 'observeStartupPane').mockResolvedValue('live');
     const pids = [700, 800];
     vi.spyOn(TmuxManager.prototype, 'respawnPane').mockImplementation(async options => { await acknowledgeMuxFixture(options); return pids.shift() as number; });
     const events: string[] = [];
@@ -356,7 +373,7 @@ describe('codex sessions launch with full access in the container', () => {
     const session = make({ codexConfig: { dangerouslyBypassApprovals: false } });
     await session.startInteractive();
     expect(buildCodexCommand(created.at(-1)?.codexConfig)).not.toContain(FLAG);
-    vi.spyOn(TmuxManager.prototype, 'muxSessionExists').mockReturnValue(true);
+    vi.spyOn(TmuxManager.prototype, 'observeStartupPane').mockResolvedValue('live');
     vi.spyOn(TmuxManager.prototype, 'respawnPane').mockImplementation(async options => { await acknowledgeMuxFixture(options); return 900; });
     useTable(table([900, 1, 'codex']));
     const relaunched = make({
@@ -372,7 +389,7 @@ describe('codex sessions launch with full access in the container', () => {
     await session.startInteractive();
     expect(buildCodexCommand(created.at(-1)?.codexConfig)).not.toContain(FLAG);
     expect(session.toState().codexConfig?.dangerouslyBypassApprovals).toBeUndefined();
-    vi.spyOn(TmuxManager.prototype, 'muxSessionExists').mockReturnValue(true);
+    vi.spyOn(TmuxManager.prototype, 'observeStartupPane').mockResolvedValue('live');
     vi.spyOn(TmuxManager.prototype, 'respawnPane').mockImplementation(async options => { await acknowledgeMuxFixture(options); return 901; });
     useTable(table([901, 1, 'codex']));
     const relaunched = make({ owner: 'bob', muxSession: { sessionId: 'b', muxName: 'reverie-bob', pid: 1 } as never });

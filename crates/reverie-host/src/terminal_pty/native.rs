@@ -2,6 +2,7 @@
 //! no pathname, process ID or terminal request is accepted from the wire here.
 #![allow(unsafe_code)]
 use reverie_core::worker_launch::TerminalSize;
+use rustix::termios::{Winsize, tcsetwinsize};
 use std::{
     fs::File,
     io,
@@ -24,21 +25,14 @@ pub(super) fn peer(master: BorrowedFd<'_>) -> io::Result<File> {
     Ok(File::from(descriptor))
 }
 pub(super) fn resize(terminal: BorrowedFd<'_>, size: TerminalSize) -> io::Result<()> {
-    let window = libc::winsize {
+    let window = Winsize {
         ws_row: size.rows(),
         ws_col: size.cols(),
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
-    // SAFETY: the descriptor is borrowed live for the call; window is initialized
-    // ABI-sized storage and TIOCSWINSZ copies it synchronously without retaining
-    // the pointer. TerminalSize already bounds rows/columns to 1..=1000.
-    let result = unsafe { libc::ioctl(terminal.as_raw_fd(), libc::TIOCSWINSZ, &window) };
-    if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    tcsetwinsize(terminal, window)?;
+    Ok(())
 }
 
 #[cfg(test)]

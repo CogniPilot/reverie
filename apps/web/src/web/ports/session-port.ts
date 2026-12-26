@@ -8,16 +8,49 @@ import type { Session } from '../../session.js';
 import type { SessionState } from '../../types.js';
 import type { TabLayout } from '../../tab-layout.js';
 import type { SessionPlacementHint } from '../../tab-layout-service.js';
+import type { DetachedSessionRetirement, LiveSessionVacancy } from '../../rust-front/live-session-map.js';
+import type { SessionCapacityScope } from '../../session-capacity.js';
+import type { NativeRestoreTarget } from '../../owner-auth/native-module.js';
+
+export interface PersistedSessionRestore {
+  beforeSpawn(): Promise<void>;
+  afterSpawn(): void;
+}
+
+export interface SessionRestoreOptions {
+  /** Throw if the original session or its authority changed. */
+  assertCurrent?: () => void;
+  /** A surviving pane already owns its saved history and pending resume. */
+  target?: NativeRestoreTarget;
+}
+
+export interface PublishedSession {
+  layout: TabLayout;
+  /** Rust's proof of the registration that this publication installed. */
+  current(): boolean;
+}
+
+export type LiveSessionDeletion = (
+  killMux: boolean,
+  reason: 'user_delete' | 'user_bulk_delete' | 'employee_replaced',
+  admitted?: () => boolean,
+) => Promise<boolean>;
 
 export interface SessionPort {
   readonly terminalInput: TerminalInputService;
   readonly sessions: ReadonlyMap<string, Session>;
+  captureSessionRegistration(session: Session): () => boolean;
+  claimSessionVacancy(sessionId: string): LiveSessionVacancy | undefined;
   /**
    * Register a created session with the owner's tab layout. `placement.tabGroupId`
    * puts it at the end of that group in the same layout write (ignored when the
-   * group is not in the owner's layout). Resolves to the committed layout.
+   * group is not in the owner's layout). Returns the committed layout and
+   * the original registration's proof.
    */
-  addSession(session: Session, placement?: SessionPlacementHint, admitted?: () => boolean): Promise<TabLayout>;
+  addSession(
+    session: Session, placement?: SessionPlacementHint, admitted?: () => boolean, vacancy?: LiveSessionVacancy,
+    capacity?: SessionCapacityScope,
+  ): Promise<PublishedSession>;
   /** Expected candidate is process-local identity, never a wire cleanup grant. */
   cleanupSession(
     sessionId: string,
@@ -25,44 +58,28 @@ export interface SessionPort {
     reason?: string,
     expected?: { session: Session; owner: string | undefined }
   ): Promise<void>;
+  captureSessionDeletion(session: Session): LiveSessionDeletion;
+  retireDetachedSession(id: string, mayAccess: (owner: string | undefined) => boolean): DetachedSessionRetirement;
   setupSessionListeners(session: Session): Promise<void>;
   persistSessionState(session: Session): void;
   persistSessionStateNow(session: Session): void;
   /**
-   * Re-apply the persisted state a freshly CONSTRUCTED session does not carry.
-   *
-   * A `Session` built from a record holds only what its constructor takes, so
-   * persisting it would otherwise REPLACE the fuller record with the reduced one.
-   * Two phases: `before-spawn` shapes the pane (the custom-model environment and
-   * the nice priority) and must precede `startInteractive()`; `after-spawn` is
-   * the session's own history (the pin, token and cost totals, auto-compact,
-   * auto-clear, auto-resume, colour, image watcher, flicker filter) and must NOT
-   * land on a session whose pane failed to start.
+   * Apply one saved snapshot. Prepare process settings before listener setup
+   * and apply saved history after startup succeeds.
    */
-  reapplyPersistedSessionState(
+  preparePersistedSessionRestore(
     session: Session,
     saved: SessionState,
-    phase: 'before-spawn' | 'after-spawn',
-    options?: {
-      /**
-       * Re-arm a PENDING auto-resume schedule from the record's `autoResumeAt`.
-       * Default true, which is what a Reverie restart wants: the limit footer
-       * will not reprint on its own, so dropping the stamp there strands the
-       * pause. A reboot restore passes false: the stamp predates the reboot,
-       * the pane is new, and re-arming means every restored session types
-       * `continue` into itself about a minute after one click. Auto-resume
-       * stays ENABLED either way, so it re-arms on fresh evidence.
-       */
-      rearmAutoResumeSchedule?: boolean;
-    }
-  ): Promise<void>;
+    options?: SessionRestoreOptions
+  ): PersistedSessionRestore;
   /**
    * Undo a session that was registered but never got a working pane: the map
    * entry, its tab-layout slot, and any pane the launch created before throwing.
-   * Unlike {@link cleanupSession} it leaves the persisted record, the lifetime
-   * token totals, the Ralph state and the workspace's own files untouched.
+   * By default it keeps the saved record for retry. A requested snapshot is
+   * stored under the original cleanup claim. Lifetime token totals and
+   * workspace files stay intact.
    */
-  discardPartiallyBuiltSession(sessionId: string): Promise<void>;
+  discardPartiallyBuiltSession(sessionId: string, snapshot?: 'current' | 'stopped'): Promise<void>;
   /**
    * Forget the office-side viewer of a boxed laptop whose own container the
    * Engine positively reports absent (the owner's laptop rebuild). Tears down

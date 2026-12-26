@@ -1,12 +1,13 @@
+import { WAKE_LINE } from './helpers/wake-payload.js';
 /**
  * A Claude delivery the pane could not confirm is confirmed only by a new turn in the session's own transcript that carries
  * the whole delivered line. Nothing is ever typed again, and without that turn the line stays held.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ChatroomDelivery, WAKE_LINE, type DeliverySession } from '../src/chatroom-delivery.js';
+import { ChatroomDelivery, type DeliverySession } from '../src/chatroom-delivery.js';
 
 type Options = Parameters<DeliverySession['writeViaMux']>[1];
 type Outcome = 'submitted' | 'stranded' | 'unverified';
@@ -19,9 +20,9 @@ afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 const DELAYS = [5, 10, 20, 40];
 const settle = () => new Promise((resolve) => setTimeout(resolve, 250));
 
-function fixture(outcome: Outcome, options: { transcript?: boolean } = {}) {
-  mkdirSync(join(dir, 'p'), { recursive: true });
-  const file = join(dir, 'p', 'conversation.jsonl');
+function fixture(outcome: Outcome, options: { transcript?: boolean; delays?: readonly number[] } = {}) {
+  const project = mkdtempSync(join(dir, 'project-'));
+  const file = join(project, 'conversation.jsonl');
   writeFileSync(file, turn('an older turn'));
   const writes: string[] = [];
   const submitted: string[][] = [];
@@ -37,7 +38,7 @@ function fixture(outcome: Outcome, options: { transcript?: boolean } = {}) {
     },
   };
   const delivery = new ChatroomDelivery({
-    getSession: () => session, now: () => 1_000_000 + writes.length * 60_000, transcriptCheckDelaysMs: DELAYS,
+    getSession: () => session, now: () => 1_000_000 + writes.length * 60_000, transcriptCheckDelaysMs: options.delays ?? DELAYS,
     onSubmitted: (_id, messages) => submitted.push(messages.map((m) => m.messageId)),
     onUncertain: (_id, messages) => uncertain.push(messages.map((m) => m.messageId)),
   });
@@ -88,27 +89,48 @@ describe('transcript evidence for an unconfirmed Claude delivery', () => {
   });
 
   it('needs one turn per identical line', async () => {
-    const f = fixture('unverified');
-    await f.send('@Agent same words', 'm-1');
-    // Let a second identical line go out while the first still waits for its turn.
-    const holds = (f.delivery as unknown as { inspectionHolds: Map<string, unknown> }).inspectionHolds;
-    holds.clear();
-    await f.send('@Agent same words', 'm-2');
-    f.delivery.holdForInspection('s', [{ roomId: 'office', messageId: 'm-1' }]);
-    expect(f.writes[1]).toBe(f.writes[0]);
-    const line = f.writes[0].replace(/\r$/, '');
-    appendFileSync(f.file, turn(line));
-    await f.runChecks();
-    expect(f.submitted).toHaveLength(1);
-    const g = fixture('unverified');
-    await g.send('@Agent same words', 'm-1');
-    holds.clear();
-    (g.delivery as unknown as { inspectionHolds: Map<string, unknown> }).inspectionHolds.clear();
-    await g.send('@Agent same words', 'm-2');
-    g.delivery.holdForInspection('s', [{ roomId: 'office', messageId: 'm-1' }]);
-    appendFileSync(g.file, turn(line) + turn(line));
-    await g.runChecks();
-    expect(g.submitted.flat().sort()).toEqual(['m-1', 'm-2']);
+    const checkDelay = 12_345;
+    const due: Array<() => void> = [];
+    const set = globalThis.setTimeout;
+    const inert = set(() => {}, checkDelay);
+    clearTimeout(inert);
+    // Trigger just the transcript look deadlines, after both original deliveries have their marks.
+    const schedule = vi.spyOn(globalThis, 'setTimeout').mockImplementation((callback, delay, ...args) => {
+      if (delay !== checkDelay) return set(callback, delay, ...args);
+      due.push(() => callback(...args));
+      return inert;
+    });
+    const runChecks = () => { for (const check of due.splice(0)) check(); };
+    const sendPair = async () => {
+      const f = fixture('unverified', { delays: [checkDelay, checkDelay] });
+      await f.send('@Agent same words', 'm-1');
+      (f.delivery as unknown as { inspectionHolds: Map<string, unknown> }).inspectionHolds.clear();
+      await f.send('@Agent same words', 'm-2');
+      f.delivery.holdForInspection('s', [{ roomId: 'office', messageId: 'm-1' }]);
+      expect(f.writes[1]).toBe(f.writes[0]);
+      expect(due).toHaveLength(2);
+      return f;
+    };
+    try {
+      const one = await sendPair();
+      const line = one.writes[0].replace(/\r$/, '');
+      appendFileSync(one.file, turn(line));
+      runChecks();
+      await vi.waitFor(() => {
+        expect(one.submitted).toHaveLength(1);
+        expect(due).toHaveLength(1);
+      });
+      due.length = 0;
+
+      const two = await sendPair();
+      appendFileSync(two.file, turn(line) + turn(line));
+      await vi.waitFor(() => {
+        runChecks();
+        expect(two.submitted.flat().sort()).toEqual(['m-1', 'm-2']);
+      });
+    } finally {
+      schedule.mockRestore();
+    }
   });
 
   it('stays held with no transcript, and stops looking after the last check', async () => {

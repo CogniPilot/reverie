@@ -12,13 +12,13 @@ Every run mode Reverie can launch — Claude Code, Terminal/Shell, OpenCode, Cod
 | `argv.ts` | The argv engine: the only code that turns typed tokens into a command string. |
 | `patterns.ts` | The NAMED value patterns (`model`, `uuid`, `path-segment`, …) and the regex-compilation guard. |
 | `profiles.ts` | The names of behaviours that genuinely need code, kept import-free so `schema.ts` can validate one. |
-| `registry.ts` | Loading, merging `~/.reverie/clis.json`, and the accessors (`getCli`, `enabledClis`). |
+| `registry.ts` | Resolving checked overrides from the Rust store and providing accessors (`getCli`, `enabledClis`). |
 
 `src/session-cli-registry-bridge.ts` maps the legacy per-mode option bag onto the engine, and `src/utils/cli-resolver.ts` / `src/utils/cli-launcher.ts` do registry-driven binary resolution and launcher-profile dispatch.
 
 ## The override file
 
-`~/.reverie/clis.json` (instance-scoped through `dataPath()`) holds overrides and custom entries only, never a copy of the stock catalog: `{ "clis": { "<id>": { ...partial entry... } } }`. Objects merge key-wise onto the stock entry, arrays replace wholesale. **The file must be mode 0600**; the loader refuses any group/world permission bit, read bits included, so a file created with a normal umask (0644) is ignored until you `chmod 600` it. Every reason a file was ignored or an entry dropped is logged once, prefixed `[cli-registry]`, on the first load. A stock entry whose override fails validation falls back to the shipped definition; a custom entry that fails is dropped. The file is read once per process and re-read after a change made through CLI management (below).
+`~/.reverie/clis.json` (instance-scoped through `dataPath()`) holds CLI overrides and custom entries under the `clis` key. Objects merge key-wise onto the stock entry and arrays replace wholesale. Keep the file at mode `0600` in the instance directory. The Rust store reads an owner-controlled regular file up to 1 MiB and preserves malformed bytes in a separate file when it can safely quarantine them. Warnings appear once per load with the `[cli-registry]` prefix. A stock entry whose override fails validation uses the shipped definition. An invalid custom entry is dropped. The console reloads the file after a change made through CLI management.
 
 ## Managing CLIs from Settings
 

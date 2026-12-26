@@ -1,5 +1,6 @@
 //! Assignment availability is indexed once for each committed Board revision.
 use super::{Object, Snapshot, Units, Value, as_object, card_id, number, stringify, text};
+use reverie_core::assignment_goal::prompt::{self, Card, Prompt};
 use std::{cmp::Ordering, collections::HashMap};
 
 const NO_DUE: f64 = 9_007_199_254_740_991.0;
@@ -200,6 +201,26 @@ impl Snapshot {
         stringify(&Value::Array(cards))
     }
 
+    pub fn goal_prompt(&self, owner: &[u16]) -> Option<Prompt<'_>> {
+        let cards: Vec<_> = self
+            .assignment_index()
+            .available(owner, &self.cards)
+            .filter_map(as_object)
+            .filter_map(|card| {
+                Some(Card {
+                    id: text(card.get("id"))?,
+                    title: text(card.get("title"))?,
+                    status: match Status::of(card)? {
+                        Status::Doing => "doing",
+                        Status::Todo => "todo",
+                        _ => return None,
+                    },
+                })
+            })
+            .collect();
+        prompt::assemble(&cards)
+    }
+
     pub fn resume_assignment(&self, owner: &[u16]) -> String {
         let index = self.assignment_index();
         let active = index
@@ -241,4 +262,28 @@ fn resume_completion(card: &Object) -> Option<Value> {
             .clone(),
     );
     Some(Value::Object(data))
+}
+
+/// A card in progress, for a view of what its owner is doing.
+pub struct Doing<'a> {
+    pub id: &'a [u16],
+    pub title: &'a [u16],
+    pub owner: &'a [u16],
+    /// When the card is due to end, if it says.
+    pub end: Option<f64>,
+}
+
+impl Snapshot {
+    /// Every card in progress that has an owner, in Board order.
+    pub fn doing(&self) -> impl Iterator<Item = Doing<'_>> {
+        self.cards.iter().filter_map(as_object).filter_map(|card| {
+            (Status::of(card)? == Status::Doing).then_some(())?;
+            Some(Doing {
+                id: text(card.get("id"))?,
+                title: text(card.get("title"))?,
+                owner: text(card.get("owner")).filter(|owner| !owner.is_empty())?,
+                end: number(card.get("end")).filter(|end| end.is_finite()),
+            })
+        })
+    }
 }

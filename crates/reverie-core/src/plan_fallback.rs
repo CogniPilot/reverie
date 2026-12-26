@@ -1,6 +1,13 @@
 //! Choose a subscription destination from current office observations.
 use std::cmp::Ordering;
 
+mod money;
+mod screen;
+pub use money::{MoneyObservations, MoneyScreen, extra_usage_due};
+pub use screen::{Observation, bottom_rows, observe};
+
+pub const EXTRA_USAGE_HOLD_MS: f64 = 7.0 * 24.0 * 60.0 * 60_000.0;
+
 #[derive(Clone, Copy)]
 pub struct Candidate<'a> {
     pub id: &'a str,
@@ -155,7 +162,7 @@ fn refusal<'a>(
     plan.veto.map(Refusal::Veto)
 }
 
-fn recent(at: Option<f64>, now: f64, duration: f64) -> bool {
+pub(crate) fn recent(at: Option<f64>, now: f64, duration: f64) -> bool {
     at.is_some_and(|at| now - at < duration)
 }
 

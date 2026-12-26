@@ -1,15 +1,22 @@
 //! Descriptor-anchored publication of the Office Board's existing JSON document.
 mod cards;
+mod notes;
+mod seat;
 use crate::{
+    chat_database::office_rooms,
     error::{Result, StoreError, StoreFault, finalized, need},
+    owner_account::office_identity::primary_board_company,
     private_document::{Document, Snapshot},
     private_fs::{self, Directory},
 };
-pub use cards::{OwnerChange, structured_decision_writes, write_owner_change};
+pub use cards::{Change, Writer, structured_decision_writes, write_change};
+pub use notes::read_note;
 use reverie_contracts::{
     board_issues,
-    board_state::{Draft, State},
+    board_state::{Draft, State, entries::Collection},
+    board_view,
 };
+pub use seat::agent_author;
 use std::{
     ffi::OsStr,
     fmt,
@@ -57,12 +64,22 @@ fn read_state(raw: &[u8]) -> Result<State> {
 
 /// Read a committed snapshot from the same file as the Board writer.
 pub fn read_issues(root: &Path) -> Result<board_issues::Snapshot> {
-    let Some(state) = read_board(root)? else {
-        return Ok(board_issues::Snapshot::default());
-    };
-    state
-        .into_issues()
-        .map_err(|_| StoreError::Refused(StoreFault::PrivateFile))
+    Ok(read_existing_issues(root)?.unwrap_or_default())
+}
+
+pub(crate) fn read_existing_issues(root: &Path) -> Result<Option<board_issues::Snapshot>> {
+    read_board(root)?
+        .map(|state| {
+            state
+                .into_issues()
+                .map_err(|_| StoreError::Refused(StoreFault::PrivateFile))
+        })
+        .transpose()
+}
+
+pub(crate) fn agent_assignment(root: &Path, employee: &str) -> Result<String> {
+    let employee: Vec<_> = employee.encode_utf16().collect();
+    Ok(read_issues(root)?.resume_assignment(&employee))
 }
 
 pub fn read_decision(
@@ -72,6 +89,39 @@ pub fn read_decision(
 ) -> Result<std::result::Result<String, board_issues::BoardError>> {
     let state = read_board(root)?.unwrap_or_else(State::empty);
     Ok(state.exact_decision(id, owner))
+}
+
+pub fn read_entries(
+    root: &Path,
+    collection: Collection,
+) -> Result<std::result::Result<String, board_issues::BoardError>> {
+    let state = read_board(root)?.unwrap_or_else(State::empty);
+    Ok(state.read_entries(collection))
+}
+
+/// Project committed decisions and recent chat polls for the shared Office owner.
+pub fn read_waiting(
+    root: &Path,
+    now: f64,
+) -> Result<std::result::Result<String, board_issues::BoardError>> {
+    let state = read_board(root)?.unwrap_or_else(State::empty);
+    let rooms = office_rooms::board_rooms(root, false)
+        .map_err(|_| StoreError::Refused(StoreFault::PrivateFile))?;
+    Ok(state.waiting(&rooms, now))
+}
+
+/// Assemble the primary owner's Board over committed Board, company, and chat state.
+pub fn read_view(
+    root: &Path,
+    known: &board_view::Known,
+    now: f64,
+    structured: bool,
+) -> Result<std::result::Result<String, board_issues::BoardError>> {
+    let state = read_board(root)?.unwrap_or_else(State::empty);
+    let company = primary_board_company(root)?;
+    let rooms = office_rooms::board_rooms(root, true)
+        .map_err(|_| StoreError::Refused(StoreFault::PrivateFile))?;
+    Ok(state.primary_view(&company, &rooms, known, now, structured))
 }
 
 fn read_board(root: &Path) -> Result<Option<State>> {
@@ -147,6 +197,19 @@ impl Revision {
 
     pub fn next(&self, expected: Option<u64>) -> std::result::Result<u64, RevisionRefusal> {
         next_revision(self.rev, expected)
+    }
+
+    /// Whether `board.json` is still the file this revision observed. Every writer replaces
+    /// the file, so another stamp means some writer has published since, in this process or
+    /// another. A reader that kept this revision's view asks before it uses the view again.
+    pub fn current(&self) -> Result<bool> {
+        let dir = Directory::open_owner_writable(&self.actual_root)?;
+        let result = dir.stamp(FILE).map(|stamp| {
+            dir.identity() == self.root_identity
+                && stamp.as_ref() == self.previous.stamp()
+                && check_requested_root(&self.requested_root, &self.actual_root).is_ok()
+        });
+        finalized(result, dir.close())
     }
 
     /// Publish the audited, schema-checked draft only over the observed file.

@@ -2,6 +2,7 @@ import { acknowledgeMuxFixture } from './helpers/acknowledged-mux-fixture.js';
 // Review control (stop-recovery-5649a994-review-r7, recovery-stop-during-prepare.private.test.ts), unchanged below this line.
 // Review control (stop-recovery-7e7bb483-review-r6, recovery-dead-viewer-unfenced.private.test.ts), unchanged below this line.
 import Fastify from 'fastify';
+import { liveSessionFixture } from './helpers/live-session-fixture.js';
 import {afterEach,describe,expect,it,vi} from 'vitest';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -47,7 +48,7 @@ async function setup(stop?:LaptopAgentStop,waitMs?:number,bounds?:StopBounds,new
  const company=new CompanyService(store,{getSession:(id:string)=>id===session.id?session:undefined,
   chatrooms:{rooms:()=>[]},research:{}}as never);
  const employee=await company.hire({name:'Owned',icon:'🦉',position:'Engineer',expertise:['systems'],sessionId:session.id,researchEnabled:false}as never);
- const ctx={sessions:new Map([[session.id,session]]),persistSessionStateNow:vi.fn(),getSessionStateWithRespawn:(s:Session)=>s.toState(),broadcast:vi.fn()};
+ const ctx={...liveSessionFixture(session),persistSessionStateNow:vi.fn(),getSessionStateWithRespawn:(s:Session)=>s.toState(),broadcast:vi.fn()};
  const app=Fastify();registerSessionRuntimeRoutes(app,ctx as never,req=>req.headers.cookie==='fixture-owner=yes',undefined,company,undefined,stop,waitMs,bounds);
  await app.ready();cleanups.push(()=>app.close());
  return {app,session,mux,subject,registered,store,company,employee,ctx,url:`/api/company/employees/${employee.id}/restart`};
@@ -139,7 +140,13 @@ describe('an owner stop accepted during asynchronous pane preparation',()=>{
   cleanups.push(async()=>{runtimeSwitches.delete(f.session.id);useOwnerStopJournal();});
   recordOwnerStop(f.session.id,{fence:'3'.repeat(32),notAfter:Date.now()+25_000});
   f.mux.isPaneDead.mockReturnValue(false);
-  const attach=vi.spyOn(f.session as never,'_attachExistingMuxClient' as never).mockImplementation(()=>{});
+  const target=f.session as unknown as {
+   _attachExistingMuxClient:(label:string,admitted:()=>void,acknowledge:()=>void)=>Promise<void>;
+  };
+  const attach=vi.spyOn(target,'_attachExistingMuxClient').mockImplementation(async(_label,admitted,acknowledge)=>{
+   admitted();
+   acknowledge();
+  });
   const answer=await(f.session as unknown as {_setupOrAttachMuxSession:(o:unknown)=>Promise<{isRestored:boolean}>})._setupOrAttachMuxSession({
    respawnPaneOptions:{},createSessionOptions:{},spawnErrLabel:'inert live-only attach'});
   expect(answer.isRestored).toBe(true);expect(attach).toHaveBeenCalledOnce();

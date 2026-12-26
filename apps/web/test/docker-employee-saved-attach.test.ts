@@ -1,9 +1,8 @@
-import { nativeOffice } from '../src/owner-auth/native-module.js';
+import * as nativeBinding from '../src/owner-auth/native-module.js';
 import type { ClaudeMode } from '../src/types.js';
 /** Actual private Engine capture over controlled OS replies, real saved StateStore
  * and Session. No installed/native/provider acceptance; no view/receipt DTO grant. */
 import fs from 'node:fs';
-import * as childProcess from 'node:child_process';
 import {
   installRecordedDockerViewer,
   recordedDockerViewerSocketPath,
@@ -11,6 +10,7 @@ import {
   type RecordedDockerViewerClient,
 } from './helpers/recorded-docker-viewer.js';
 import { openDockerEmployeeRuntime } from '../src/docker-employee-runtime.js';
+import type { DockerAbsentReprovisionPlanMoves } from '../src/docker-absent-reprovision.js';
 import { laptopSeccompManifest, laptopSeccompProfile } from './helpers/laptop-seccomp-fixture.js';
 import { CompanyStore } from '../src/company-store.js';
 import { CompanyService } from '../src/company-service.js';
@@ -333,18 +333,6 @@ function installViewerCustody(beforeCapture?: (client: RecordedDockerViewerClien
   const recorder = installRecordedDockerViewer();
   recorder.recordCapture();
   recorder.recordLocalClients(beforeCapture);
-  vi.mocked(childProcess.execFile).mockImplementation(((
-    file: string,
-    args: string[],
-    _options: unknown,
-    callback: (error: Error | null, stdout: string, stderr: string) => void
-  ) => {
-    const at = args.indexOf('-L');
-    if (file !== '/bin/tmux' || at < 0 || args.at(-1) !== '#{pid}|#{socket_path}')
-      throw Error('Unexpected viewer custody subprocess');
-    queueMicrotask(() => callback(null, '500000|' + recordedDockerViewerSocketPath(args[at + 1]!) + '\n', ''));
-    return { pid: 2147483647, on: vi.fn(), kill: vi.fn() };
-  }) as unknown as typeof childProcess.execFile);
   return recorder;
 }
 afterEach(async () => {
@@ -406,7 +394,7 @@ it('admits a restored Hands session with the original local model before spawnin
         sessions.set(session.id, session);
         cleanup.push(() => session.stop(false));
       },
-      reapplyPersistedSessionState: vi.fn(),
+      preparePersistedSessionRestore: vi.fn(() => ({ beforeSpawn: async () => {}, afterSpawn: () => {} })),
       setupSessionListeners: vi.fn(),
       persistSessionStateNow: vi.fn(),
     } as unknown as SessionPort & ConfigPort & Pick<InfraPort, 'mux'>,
@@ -494,7 +482,7 @@ it('launches a rebuilt Hands laptop on its recipe model, and refuses beforehand 
         sessions.set(session.id, session);
         cleanup.push(() => session.stop(false));
       },
-      reapplyPersistedSessionState: vi.fn(),
+      preparePersistedSessionRestore: vi.fn(() => ({ beforeSpawn: async () => {}, afterSpawn: () => {} })),
       setupSessionListeners: vi.fn(),
       persistSessionStateNow: vi.fn(),
     } as unknown as SessionPort & ConfigPort & Pick<InfraPort, 'mux'>,
@@ -885,7 +873,7 @@ describe('actual saved Docker Session private attachment', () => {
     expect(snapshot.providerDispatchHeld).not.toBe(true);
     expect(snapshot).not.toHaveProperty('providerInputHeld');
     expect(snapshot).not.toHaveProperty('providerDispatchHoldKind');
-    f.loaded.setSessionFromOwner(f.session, snapshot, 'preserve');
+    f.loaded.setSessionFromOwner(f.session, snapshot);
     f.loaded.flush();
     const again = new StateStore(f.path);
     const saved = again.getSession(sid)!;
@@ -1016,7 +1004,7 @@ describe('actual saved Docker Session private attachment', () => {
           mux: f.mux,
           addSession: add,
           discardPartiallyBuiltSession: discard,
-          reapplyPersistedSessionState: vi.fn(),
+          preparePersistedSessionRestore: vi.fn(() => ({ beforeSpawn: async () => {}, afterSpawn: () => {} })),
           setupSessionListeners: vi.fn(),
           persistSessionStateNow: publish,
         } as unknown as SessionPort & ConfigPort & Pick<InfraPort, 'mux'>,
@@ -1077,6 +1065,8 @@ describe('actual saved Docker Session private attachment', () => {
     expect(f.session.providerDispatchHeld).toBe(true);
   });
 });
+
+const nativeOffice = nativeBinding.nativeOffice;
 
 describe('in-place Docker existing-view renewal', () => {
   async function running(livePermissions: { claudeMode?: ClaudeMode; allowedTools?: string } = {}) {
@@ -1160,18 +1150,20 @@ describe('in-place Docker existing-view renewal', () => {
       }),
       { mode: 0o600 }
     );
-    // The configuration filesystem port maps one fixed read to a real private fixture inode.
-    // Its real fstat/read/retained-FD currency and the real key remain enforced.
-    const open = vi.isMockFunction(fs.openSync) ? vi.mocked(fs.openSync).getMockImplementation()! : fs.openSync,
-      lstat = vi.isMockFunction(fs.lstatSync) ? vi.mocked(fs.lstatSync).getMockImplementation()! : fs.lstatSync;
+    // Redirect only the image config path. The original native custody and worker key still run.
+    const office = nativeOffice();
+    vi.spyOn(nativeBinding, 'nativeOffice').mockReturnValue({
+      ...office,
+      OfficeBoxedConfiguration: {
+        open(path, selectedUrl) {
+          expect(path).toBe('/etc/reverie/boxed-runtime.json');
+          return office.OfficeBoxedConfiguration.open(configPath, selectedUrl);
+        },
+      },
+    });
+    const open = vi.isMockFunction(fs.openSync) ? vi.mocked(fs.openSync).getMockImplementation()! : fs.openSync;
     vi.spyOn(fs, 'openSync').mockImplementation(((name: fs.PathLike, flags: number, mode?: number) =>
-      open(
-        name === '/etc/reverie/boxed-runtime.json' ? configPath : (imageFiles[String(name)] ?? name),
-        flags,
-        mode
-      )) as typeof fs.openSync);
-    vi.spyOn(fs, 'lstatSync').mockImplementation(((name: fs.PathLike, options?: unknown) =>
-      lstat(name === '/etc/reverie/boxed-runtime.json' ? configPath : name, options as never)) as typeof fs.lstatSync);
+      open(imageFiles[String(name)] ?? name, flags, mode)) as typeof fs.openSync);
     vi.stubEnv('REVERIE_RUNTIME_BACKEND', 'boxed-docker-v1');
     vi.stubEnv('REVERIE_WORKER_SOCKET', undefined);
     vi.stubEnv('REVERIE_WORKER_VIEWER_SOCKET', undefined);
@@ -1212,6 +1204,72 @@ describe('in-place Docker existing-view renewal', () => {
       return wire;
     };
   }
+  async function canaryFixture() {
+    const f = await runtimeFixture();
+    f.loaded.setSession(sid, { ...f.loaded.getSession(sid)!, status: 'idle' });
+    const openMoves = vi.fn<DockerAbsentReprovisionPlanMoves['openMoves']>(async () => []);
+    f.runtime.bindPlanMoves({ openMoves, abandonAbsentDockerMoves: vi.fn(async () => []) });
+    const pane = f.mux.getSession(sid)!;
+    const registration = vi.fn(() => true);
+    vi.spyOn(f.mux, 'capturePaneRegistration').mockReturnValue(registration);
+    const live = { state: 'live' as const, pid: pane.pid };
+    const observation = { before: live, after: live, screen: '──────────────────\n❯ \n──────────────────' };
+    const observe = vi.spyOn(f.mux, 'observeProviderPane').mockResolvedValue(observation);
+    return { ...f, openMoves, pane, observation, observe, registration };
+  }
+  it('verifies one current idle viewer without typing before releasing the normal terminal restore', async () => {
+    const f = await canaryFixture();
+    let release!: () => void;
+    const screenReady = new Promise<void>(resolve => { release = resolve; });
+    f.observe.mockImplementationOnce(async () => { await screenReady; return f.observation; });
+    const trial = f.runtime.verifyStartupEmployeeCanary();
+    const settled = vi.fn();
+    const later = f.runtime.restoreExistingViews({ settled });
+    await vi.waitFor(() => expect(f.observe).toHaveBeenCalledWith(f.pane, true));
+    expect(settled).not.toHaveBeenCalled();
+    expect(f.runtime.viewRestoring(eid)).toBe(true);
+    release();
+    await expect(trial).resolves.toMatchObject({ employeeId: eid, sessionId: sid, state: 'attached' });
+    await expect(later).resolves.toMatchObject([{ employeeId: eid, state: 'attached' }]);
+    expect(f.openMoves).toHaveBeenCalledTimes(2);
+    expect(f.openMoves).toHaveBeenNthCalledWith(1, eid, f.employee.owner, { includeHeldLegacy: true });
+    expect(f.openMoves).toHaveBeenNthCalledWith(2, eid, f.employee.owner, { includeHeldLegacy: true });
+    expect(f.observe).toHaveBeenCalledTimes(1);
+    expect(f.attach).not.toHaveBeenCalled();
+    expect(native.ptys).toHaveLength(f.before.ptys);
+    expect(native.writes).toHaveLength(f.before.writes);
+  });
+  it.each(['draft', 'replaced pane', 'changed registration'] as const)(
+    'holds all terminal restoration after the selected viewer loses its %s proof', async (reason) => {
+      const f = await canaryFixture();
+      f.observe.mockImplementationOnce(async () => {
+        if (reason === 'changed registration') f.registration.mockReturnValue(false);
+        return {
+          ...f.observation,
+          after: { ...f.observation.after, pid: f.pane.pid + Number(reason === 'replaced pane') },
+          screen: reason === 'draft' ? '❯ unsent draft' : f.observation.screen,
+        };
+      });
+      const trial = f.runtime.verifyStartupEmployeeCanary();
+      const settled = vi.fn();
+      const later = f.runtime.restoreExistingViews({ settled });
+      await expect(trial).rejects.toThrow('lost its idle pane or plan move proof');
+      await expect(later).rejects.toThrow('lost its idle pane or plan move proof');
+      expect(f.runtime.verifyStartupEmployeeCanary()).toBe(trial);
+      expect(settled).not.toHaveBeenCalled();
+      expect(f.observe).toHaveBeenCalledTimes(1);
+      expect(f.attach).not.toHaveBeenCalled();
+      expect(native.writes).toHaveLength(f.before.writes);
+    }
+  );
+  it('refuses a startup employee with an open move before contacting the viewer', async () => {
+    const f = await canaryFixture();
+    f.openMoves.mockResolvedValue([{ id: 'open', docker: true, busy: false }]);
+    await expect(f.runtime.verifyStartupEmployeeCanary()).rejects.toThrow('no open plan move');
+    expect(f.captured).not.toHaveBeenCalled();
+    expect(f.observe).not.toHaveBeenCalled();
+    expect(native.writes).toHaveLength(f.before.writes);
+  });
   it('composes the office with the laptop perf profile at the fixed paths of its image', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'boxed-laptop-seccomp-'));
     cleanup.push(async () => rmSync(directory, { recursive: true, force: true }));
@@ -1473,9 +1531,12 @@ describe('in-place Docker existing-view renewal', () => {
       .mockImplementation(async () =>
         pane.pid === originalPid ? { state: 'dead' } : { state: 'live', pid: pane.pid }
       );
-    const capture = DockerViewerPane.capture;
-    vi.spyOn(DockerViewerPane, 'capture').mockImplementation((...args) => {
-      capture(...args); // Earn the real factory proof from recorded native reads, then lose its retained receipt.
+    // The recorder's capture, not this spy: calling the spy again would only recurse.
+    const capture = vi.mocked(DockerViewerPane.capture).getMockImplementation()!;
+    let earned = 0;
+    vi.mocked(DockerViewerPane.capture).mockImplementation(async (...args) => {
+      // The owner takes the real proof from recorded reads; the console loses its handle.
+      if (await capture(...args)) earned++;
       return undefined;
     });
     const respawn = vi.spyOn(f.mux, 'respawnPane');
@@ -1485,6 +1546,7 @@ describe('in-place Docker existing-view renewal', () => {
       ).resolves.toBe('unconfirmed');
     expect(read).toHaveBeenCalledOnce();
     expect(respawn).toHaveBeenCalledOnce();
+    expect(earned).toBe(1);
     expect(recorder.issued.at(-1)!.command.argv).toContain('attach');
     expect(recorder.issued.at(-1)!.command.argv).not.toContain('sh');
     expect(native.ptys).toHaveLength(ptys);
@@ -1943,19 +2005,29 @@ describe('in-place Docker existing-view renewal', () => {
   it.each(['claudeMode', 'allowedTools'] as const)(
     'actual Runtime.wake refuses awaited %s permission drift',
     async (field) => {
+      const office = nativeOffice();
+      const runtimes: nativeBinding.NativeSessionRuntime[] = [];
+      vi.spyOn(nativeBinding, 'nativeOffice').mockReturnValue({
+        ...office,
+        OfficeSessionRuntime: new Proxy(office.OfficeSessionRuntime, {
+          construct(target, args) {
+            const runtime = Reflect.construct(target, args) as nativeBinding.NativeSessionRuntime;
+            runtimes.push(runtime);
+            return runtime;
+          },
+        }),
+      });
       const f = await runtimeFixture(),
         capture = f.captured.getMockImplementation()!;
+      const runtime = runtimes.at(-1)!;
+      const value = field === 'claudeMode' ? 'dangerously-skip-permissions' : 'Read,Write';
       f.captured.mockImplementation(async (row, current) => {
         const view = await capture(row, current);
-        // Simulate configuration drift on this controlled Session, never a proof/denial flag or a live worker.
-        Reflect.set(
-          f.session,
-          field === 'claudeMode' ? '_claudeMode' : '_allowedTools',
-          field === 'claudeMode' ? 'dangerously-skip-permissions' : 'Read,Write'
-        );
+        runtime.setLaunchText(field === 'claudeMode' ? 'claude-mode' : 'allowed-tools', value);
         return view;
       });
       await expect(f.runtime.wake(f.employee, () => true)).rejects.toThrow();
+      expect(f.session[field]).toBe(value);
       expect(f.attach).not.toHaveBeenCalled();
       expect(f.session.dockerContinuationViewCurrent).toBe(false);
       expect(native.ptys).toHaveLength(f.before.ptys);
@@ -2057,7 +2129,9 @@ describe('in-place Docker existing-view renewal', () => {
       expect(() =>
         f.session.renewDockerContinuationView(
           fresh,
-          () => kind !== 'revoked-grant' && f.session.subscriptionProfile === selected
+          () => kind !== 'revoked-grant' &&
+            f.session.subscriptionProfile?.id === selected?.id &&
+            f.session.subscriptionProfile?.provider === selected?.provider
         )
       ).toThrow();
       expect(f.session.dockerContinuationViewCurrent).toBe(false);

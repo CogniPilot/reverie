@@ -13,33 +13,51 @@
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { captureClaudeLaunch } from './helpers/capture-claude-launch.js';
-import { buildAdvisorSettings, buildInteractiveArgs } from '../src/session-cli-builder.js';
+import { buildAdvisorSettings, buildInteractiveArgs } from './helpers/direct-claude-launch.js';
 import { buildSpawnCommand } from '../src/tmux-manager.js';
 import { isAdvisorModel, ADVISOR_MODEL_ALIASES } from '../src/types.js';
 import { Session } from '../src/session.js';
 import {
   CreateSessionSchema,
   QuickStartSchema,
-  RalphLoopStartSchema,
   SettingsUpdateSchema,
 } from '../src/web/schemas.js';
 
 const EXPORTER_CMD = 'curl -sfk -X POST "$REVERIE_API_URL/api/status-telemetry" --data @- 2>/dev/null || true';
 
 /**
- * What the direct-PTY fallback hands `pty.spawn`. The file and argv are recorded, then a
- * harmless stand-in runs instead: the real `claude` must never start from a test, and the
- * stand-in is a real process so `Session.stop()` has a real pid to signal.
+ * The prepared command names the test's harmless executable. Capture its
+ * arguments and let the real PTY launch consume the same recipe.
  */
 const ptySpawns = vi.hoisted(() => [] as Array<{ file: string; args: string[] }>);
+const executable = vi.hoisted(() => ({ path: undefined as string | undefined }));
+vi.mock('../src/utils/claude-cli-resolver.js', async (importOriginal) => {
+  const native = await importOriginal<typeof import('../src/utils/claude-cli-resolver.js')>();
+  return { ...native, getClaudeBinaryPath: () => executable.path ?? native.getClaudeBinaryPath() };
+});
+vi.mock('../src/rust-front/direct-pty.js', async (importOriginal) => {
+  const native = await importOriginal<typeof import('../src/rust-front/direct-pty.js')>();
+  return {
+    ...native,
+    spawnDirectPty: (...launch: Parameters<typeof native.spawnDirectPty>) => {
+      const { command } = JSON.parse(launch[1]) as { command: string };
+      const [file, args] = JSON.parse(command) as [string, string[]];
+      ptySpawns.push({ file, args });
+      return native.spawnDirectPty(...launch);
+    },
+  };
+});
 vi.mock('node-pty', async (importOriginal) => {
   const real = await importOriginal<typeof import('node-pty')>();
   return {
     ...real,
     spawn: (file: string, args: string[] | string, options: import('node-pty').IPtyForkOptions) => {
       ptySpawns.push({ file, args: Array.isArray(args) ? args : [args] });
-      return real.spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], options);
+      return real.spawn(file, args, options);
     },
   };
 });
@@ -249,12 +267,22 @@ describe('a per-session model together with an advisor', () => {
 
   describe('a real Session on the direct-PTY fallback', () => {
     const live: Session[] = [];
+    let temporary: string | undefined;
     afterEach(async () => {
-      for (const s of live.splice(0)) await s.stop();
-      ptySpawns.length = 0;
+      try {
+        for (const s of live.splice(0)) await s.stop();
+      } finally {
+        if (temporary) await rm(temporary, { recursive: true, force: true });
+        temporary = undefined;
+        executable.path = undefined;
+        ptySpawns.length = 0;
+      }
     });
 
-    it.each(cases)('hands pty.spawn both, effort %s', async (effort, settings) => {
+    it.each(cases)('launches the direct provider with both models, effort %s', async (effort, settings) => {
+      temporary = await mkdtemp(join(tmpdir(), 'advisor-pty-'));
+      executable.path = join(temporary, 'claude');
+      await writeFile(executable.path, `#!${process.execPath}\nsetInterval(() => {}, 1000);\n`, { mode: 0o700 });
       const session = new Session({
         workingDir: '/tmp',
         mode: 'claude',
@@ -267,7 +295,8 @@ describe('a per-session model together with an advisor', () => {
       await session.startInteractive();
 
       expect(ptySpawns).toHaveLength(1);
-      const { args } = ptySpawns[0];
+      const { file, args } = ptySpawns[0];
+      expect(file).toBe(executable.path);
       expect(args[args.indexOf('--model') + 1]).toBe(MODEL);
       expect(args.filter((a) => a === '--settings')).toHaveLength(1);
       expect(JSON.parse(args[args.indexOf('--settings') + 1])).toEqual(settings);
@@ -291,7 +320,6 @@ describe('advisorModel request validation', () => {
   it.each([
     ['CreateSessionSchema', CreateSessionSchema, { workingDir: '/tmp' }],
     ['QuickStartSchema', QuickStartSchema, {}],
-    ['RalphLoopStartSchema', RalphLoopStartSchema, { taskDescription: 'x' }],
   ] as const)('%s accepts advisor models and rejects the rest', (_name, schema, base) => {
     expect(schema.safeParse({ ...base, advisorModel: 'opus' }).success).toBe(true);
     expect(schema.safeParse({ ...base, advisorModel: 'claude-fable-5-1' }).success).toBe(true);

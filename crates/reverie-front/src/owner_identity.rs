@@ -2,7 +2,7 @@
 use crate::owner_streams::OwnerStreams;
 use reverie_contracts::js_json::{self, Value};
 use reverie_core::office_access::{self, Route};
-use reverie_owner_sessions::{BrowserAccess, BrowserTicket, OfficeSessions};
+use reverie_owner_sessions::{BrowserAccess, BrowserTicket, MAX_OFFICE_FRAME, OfficeSessions};
 use reverie_store::owner_account::Policy;
 use reverie_store::owner_account::office_identity::{self, PrimaryProfile};
 use serde::{Deserialize, Serialize, Serializer};
@@ -21,7 +21,8 @@ mod setup;
 mod status;
 pub(crate) use setup::Gate;
 pub(crate) use status::{
-    CurrentStatus, ReadRefusal, account_status, current_status, devices, mutation_status,
+    CurrentStatus, ReadRefusal, account_status, browser_input_scope, current_status, devices,
+    mutation_status,
 };
 
 pub(super) struct Reader {
@@ -71,6 +72,11 @@ impl Reader {
         self.setup.close();
     }
 
+    /// The owner policy of an installation nobody has claimed.
+    pub(super) fn pristine_policy(&self) -> Policy {
+        self.pristine_policy
+    }
+
     pub(super) async fn read(
         &self,
         scope: String,
@@ -90,17 +96,20 @@ impl Reader {
         read: impl FnOnce(&Path) -> Result<T, ()> + Send + 'static,
     ) -> Result<T, ()> {
         let root = self.root.clone().ok_or(())?;
-        let permit = self.slot.clone().try_acquire_owned().map_err(|_| ())?;
-        let work = tokio::task::spawn_blocking(move || {
-            // A blocked filesystem read keeps its slot even if the HTTP caller times out.
-            let _permit = permit;
-            let root = root.canonicalize().map_err(|_| ())?;
-            read(&root)
-        });
-        tokio::time::timeout(READ_TIMEOUT, work)
+        tokio::time::timeout(READ_TIMEOUT, async {
+            // Use the same deadline for admission and work. Concurrent receipt
+            // reads must not turn a healthy authorization check into a refusal.
+            let permit = self.slot.clone().acquire_owned().await.map_err(|_| ())?;
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let root = root.canonicalize().map_err(|_| ())?;
+                read(&root)
+            })
             .await
             .map_err(|_| ())?
-            .map_err(|_| ())?
+        })
+        .await
+        .map_err(|_| ())?
     }
 }
 
@@ -108,11 +117,9 @@ impl Reader {
 #[serde(deny_unknown_fields)]
 pub(super) struct Frame {
     version: u8,
-    identity: Option<IdentityQuery>,
     browser: Option<BrowserQuery>,
     #[serde(rename = "accountRead")]
     account_read: Option<status::Query>,
-    logout: Option<BrowserLogout>,
     track: Option<StreamQuery>,
     release: Option<ReleaseQuery>,
     #[serde(rename = "accessChange")]
@@ -120,8 +127,16 @@ pub(super) struct Frame {
 }
 
 impl Frame {
+    fn reply_limit(&self) -> usize {
+        if self.account_read.is_some() {
+            status::MAX_READ_REPLY
+        } else {
+            MAX_OFFICE_FRAME
+        }
+    }
+
     pub(super) fn unavailable(&self) -> &'static str {
-        if self.identity.is_some() || self.account_read.is_some() {
+        if self.account_read.is_some() {
             r#"{"status":503,"error":"Office authentication is unavailable"}"#
         } else {
             crate::owner_sessions::SESSION_UNAVAILABLE
@@ -187,42 +202,6 @@ enum StreamReceipt {
     Released,
     Refused,
     Unavailable,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct BrowserLogout {
-    token: Box<RawValue>,
-    same_origin: bool,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "outcome", rename_all = "camelCase")]
-enum LogoutReceipt {
-    CrossOrigin,
-    Revoked { scopes: Vec<String> },
-}
-
-impl BrowserLogout {
-    fn apply(self, sessions: &mut OfficeSessions) -> LogoutReceipt {
-        if !self.same_origin {
-            return LogoutReceipt::CrossOrigin;
-        }
-        let scopes = browser_token(&self.token)
-            .map_or_else(Vec::new, |token| sessions.revoke_browser(&token));
-        LogoutReceipt::Revoked { scopes }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct IdentityQuery {
-    token: Option<Box<RawValue>>,
-    mixed_identity: bool,
-    cross_site: bool,
-    blocked_scopes: Vec<String>,
-    primary_name: Option<Box<RawValue>>,
-    primary_avatar: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -451,44 +430,37 @@ pub(super) async fn answer(
     streams: Option<&OwnerStreams>,
     frame: Frame,
 ) -> io::Result<String> {
-    match (
+    let limit = frame.reply_limit();
+    let unavailable = frame.unavailable();
+    let reply = match (
         frame.version,
-        frame.identity,
         frame.browser,
         frame.account_read,
-        frame.logout,
         frame.track,
         frame.release,
         frame.access_change,
     ) {
-        (1, Some(query), None, None, None, None, None, None) => {
-            serde_json::to_string(&identify(reader, sessions, query).await)
-                .map_err(io::Error::other)
-        }
-        (1, None, Some(query), None, None, None, None, None) => {
+        (1, Some(query), None, None, None, None) => {
             serde_json::to_string(&browser(reader, sessions, query).await).map_err(io::Error::other)
         }
-        (1, None, None, Some(query), None, None, None, None) => {
-            query.answer(reader, sessions).await
-        }
-        (1, None, None, None, Some(logout), None, None, None) => {
-            serde_json::to_string(&logout.apply(sessions)).map_err(io::Error::other)
-        }
-        (1, None, None, None, None, Some(query), None, None) => {
+        (1, None, Some(query), None, None, None) => query.answer(reader, sessions).await,
+        (1, None, None, Some(query), None, None) => {
             serde_json::to_string(&track(reader, sessions, streams, query).await)
                 .map_err(io::Error::other)
         }
-        (1, None, None, None, None, None, Some(query), None) => {
+        (1, None, None, None, Some(query), None) => {
             serde_json::to_string(&query.apply(streams)).map_err(io::Error::other)
         }
-        (1, None, None, None, None, None, None, Some(change)) => {
-            Ok(change.apply(sessions).to_owned())
-        }
+        (1, None, None, None, None, Some(change)) => Ok(change.apply(sessions).to_owned()),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Invalid Office browser frame",
         )),
+    }?;
+    if reply.len() > limit {
+        return Ok(unavailable.to_owned());
     }
+    Ok(reply)
 }
 
 async fn track(
@@ -625,43 +597,6 @@ fn admit(
         .map(|access| matches!(access, BrowserAccess::Restricted))
 }
 
-async fn identify(
-    reader: &Reader,
-    sessions: &mut OfficeSessions,
-    query: IdentityQuery,
-) -> Response {
-    let browser = match observe(
-        reader,
-        sessions,
-        query.token.as_deref().and_then(browser_token).as_deref(),
-        &query.blocked_scopes,
-        true,
-    )
-    .await
-    {
-        Ok(Some(browser)) => browser,
-        Ok(None) => return Response::missing(),
-        Err(()) => return Response::refuse(503, "Office identity is unavailable"),
-    };
-    if browser.restricted {
-        return Response::refuse(403, "Change the one-time password first");
-    }
-    if query.mixed_identity {
-        return Response::refuse(403, "Use your human login");
-    }
-    if query.cross_site {
-        return Response::refuse(403, "Requests must come from this console");
-    }
-    identified(
-        browser,
-        Profile {
-            name: query.primary_name,
-            avatar: query.primary_avatar,
-        }
-        .parsed(),
-    )
-}
-
 fn identified(browser: LiveBrowser, profile: PrimaryProfile) -> Response {
     Response {
         status: 200,
@@ -682,7 +617,6 @@ mod tests {
         let mut sessions = OfficeSessions::default();
         let reader = Reader::new(None);
         for (view, token, mixed, cross_site, status) in [
-            ("devices", None, false, false, 401),
             ("status", Some("other"), true, false, 403),
             ("status", None, false, true, 403),
             ("status", None, false, false, 503),

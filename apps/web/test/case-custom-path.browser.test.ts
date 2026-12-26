@@ -6,6 +6,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 declare const PathPicker: any; // evaluated inside the page, where it is a global
 
 describe('Create a case in a custom folder', () => {
@@ -17,7 +18,7 @@ describe('Create a case in a custom folder', () => {
   beforeAll(async () => {
     parent = mkdtempSync(join(homedir(), 'custom-case-'));
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     browser = await chromium.launch({ headless: true });
     page = await browser.newPage();
     await page.goto(`http://localhost:${server.boundPort}`, { waitUntil: 'domcontentloaded' });

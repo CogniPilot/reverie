@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { DOCKER_OWNER_STOP_NATIVE_PROGRAM, DOCKER_OWNER_STOP_NATIVE_ENV } from '../src/docker-owner-stop-native.js';
+import { DOCKER_OWNER_STOP_NATIVE_PROGRAM, dockerOwnerStopNativeEnvironment } from '../src/docker-owner-stop-native.js';
 const sid = '58b141f3-ae52-4fc9-9c32-0c4e0ccd0605',
   source = 'f'.repeat(64),
   fence = 'a'.repeat(32);
@@ -67,9 +67,9 @@ function existing(f: ReturnType<typeof fixture>, bytes: string) {
 }
 describe('fixed owner-stop protocol environment', () => {
   it('contains only Config.Env values and clears pre-JS code loading inputs', () => {
-    expect(DOCKER_OWNER_STOP_NATIVE_ENV).toContain('OPENSSL_CONF=');
-    expect(DOCKER_OWNER_STOP_NATIVE_ENV).toContain('NODE_OPTIONS=');
-    expect(DOCKER_OWNER_STOP_NATIVE_ENV.every((value) => value.includes('=') && !value.startsWith('--'))).toBe(true);
+    expect(dockerOwnerStopNativeEnvironment()).toContain('OPENSSL_CONF=');
+    expect(dockerOwnerStopNativeEnvironment()).toContain('NODE_OPTIONS=');
+    expect(dockerOwnerStopNativeEnvironment().every((value) => value.includes('=') && !value.startsWith('--'))).toBe(true);
   });
 });
 describe.runIf(process.platform === 'linux' && process.getuid!() > 0)(

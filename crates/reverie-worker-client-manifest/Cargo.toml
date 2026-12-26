@@ -1,0 +1,20 @@
+[package]
+name = "reverie-worker-client-manifest"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+observe = ["dep:nix", "dep:sha2"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["fs"], optional = true }
+sha2 = { workspace = true, optional = true }
+
+[lints]
+workspace = true

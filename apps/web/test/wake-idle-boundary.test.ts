@@ -1,4 +1,5 @@
 import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
+import { sessionTerminal, setPaneWorking } from './helpers/session-terminal.js';
 import Fastify from 'fastify';
 import fastifyCookie from '@fastify/cookie';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -8,10 +9,9 @@ import { registerSessionRoutes } from '../src/web/routes/session-routes.js';
 import { installRouteErrorHandler } from '../src/web/route-error-handler.js';
 import { createMockRouteContext } from './mocks/index.js';
 import { trustedFixtureOwner } from './helpers/trusted-owner-fixture.js';
+import { useFakeSubmitTimers, useRealSubmitTimers } from './helpers/submit-verifier-clock.js';
 
-// Idle-only wake (`agent wake`) decided at the write, not before an await (independent PR70 review, 2026-10-29): the route's
-// early look is only a pre-check, a turn can start inside the wake-target probe, and an empty composer alone does not prove
-// idle. Same harness as wake-idle-race-witness.test.ts: the real route and a real Session over a fake mux.
+// Idle-only agent wake requires a current idle and empty composer at the write.
 const CODEX_EMPTY = '›\n  gpt-6.1-sol high · /owned/fixture\n? for shortcuts';
 const CLAUDE_EMPTY = '● Done.\n────────────────────────────────\n❯ \n────────────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)';
 const CLAUDE_DRAFT = CLAUDE_EMPTY.replace('❯ ', '❯ a half-typed note to myself');
@@ -22,7 +22,7 @@ afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!();
 });
 
-async function harness(mode: 'claude' | 'codex' | 'opencode', screen: string, remoteWake: Record<string, unknown> = { hasWakeTarget: vi.fn(async () => false) }, sendInput = vi.fn(async () => true)) {
+async function harness(mode: 'claude' | 'codex' | 'opencode', screen: string, sendInput = vi.fn(async () => true)) {
   const app = Fastify({ logger: false });
   await app.register(fastifyCookie);
   const ctx = createMockRouteContext();
@@ -31,7 +31,7 @@ async function harness(mode: 'claude' | 'codex' | 'opencode', screen: string, re
   const session = new Session({ id: 'test-session-1', workingDir: '/tmp', mode: mode as never, useMux: true, mux: mux as never,
     muxSession: registry.subject });
   ctx.sessions.set(session.id, session as never);
-  registerSessionRoutes(app, ctx as never, { verifiedOwner: trustedFixtureOwner, remoteWake: remoteWake as never });
+  registerSessionRoutes(app, ctx as never, { verifiedOwner: trustedFixtureOwner });
   installRouteErrorHandler(app);
   await app.ready();
   cleanups.push(async () => {
@@ -54,16 +54,20 @@ describe('idle-only wake at the write boundary', () => {
 
   it('wakes an idle Claude Code session through a gate that is re-checked at the keys', async () => {
     const h = await harness('claude', CLAUDE_EMPTY);
+    h.mux.sendInput.mockImplementationOnce(async (_id, _input, options: {
+      requireEmptyComposer?: boolean; stillIdle?: () => boolean;
+    }) => {
+      expect(options.requireEmptyComposer).toBe(true);
+      expect(sessionTerminal(h.session).muxWriting).toBe(true);
+      expect(options.stillIdle!()).toBe(true);
+      setPaneWorking(h.session, true);
+      expect(options.stillIdle!()).toBe(false);
+      return true;
+    });
     const response = await h.wake();
     expect(response.json()).toEqual({ delivered: true });
     expect(h.mux.sendInput).toHaveBeenCalledOnce();
-    const options = h.mux.sendInput.mock.calls[0][2] as { requireEmptyComposer?: boolean; stillIdle?: () => boolean };
-    expect(options.requireEmptyComposer).toBe(true);
-    // While its own write is in flight the gate still reads idle; a turn starting makes it refuse the remaining keys.
-    (h.session as unknown as { _muxWritesInFlight: number })._muxWritesInFlight = 1;
-    expect(options.stillIdle!()).toBe(true);
-    Object.assign(h.session, { _isWorking: true });
-    expect(options.stillIdle!()).toBe(false);
+    expect(sessionTerminal(h.session).muxWriting).toBe(false);
   });
 
   it('refuses a harness whose composer it cannot read rather than guess', async () => {
@@ -74,29 +78,10 @@ describe('idle-only wake at the write boundary', () => {
     expect(response.json().recoveryRequired).toBeUndefined();
   });
 
-  it('never buffers an idle-only wake for a sleeping host, and refuses one that went busy while the host woke', async () => {
-    const remoteWake = {
-      hasWakeTarget: vi.fn(async () => true),
-      handleInput: vi.fn(async () => 'buffered'),
-      ensureAwake: vi.fn(async () => {
-        Object.assign(session, { _isWorking: true, _status: 'busy' });
-        return true;
-      }),
-    };
-    const h = await harness('codex', CODEX_EMPTY, remoteWake);
-    const session = h.session;
-    const response = await h.wake();
-    expect(remoteWake.handleInput).not.toHaveBeenCalled();
-    expect(remoteWake.ensureAwake).toHaveBeenCalledOnce();
-    expect(h.mux.sendInput).not.toHaveBeenCalled();
-    expect(response.json()).toMatchObject({success: false, errorCode: 'SESSION_BUSY', data: {delivered: false}});
-    expect(response.json().recoveryRequired).toBeUndefined();
-  });
-
   it('types one wake when two arrive together', async () => {
     let release!: (ok: boolean) => void;
     const sendInput = vi.fn(() => new Promise<boolean>((resolve) => { release = resolve; }));
-    const h = await harness('codex', CODEX_EMPTY, undefined, sendInput);
+    const h = await harness('codex', CODEX_EMPTY, sendInput);
     const first = h.wake(1);
     await vi.waitFor(() => expect(sendInput).toHaveBeenCalledOnce());
     const second = await h.wake(2);
@@ -155,12 +140,10 @@ describe('typeAndSubmit idle gate', () => {
 });
 
 describe('a pane right after an Enter', () => {
-  afterEach(() => {
-    vi.useRealTimers();
-  });
+  afterEach(useRealSubmitTimers);
 
   it('is not idle for another write until the turn has had time to show and the submit check has decided', async () => {
-    vi.useFakeTimers();
+    useFakeSubmitTimers();
     const h = await harness('claude', CLAUDE_EMPTY);
     // A chat wake is pressed: the pane does not look busy yet and the composer reads empty.
     expect(await h.session.writeViaMux('wake\r', { requireIdle: true, requireEmptyComposer: true })).toBe(true);
@@ -179,12 +162,10 @@ describe('a pane right after an Enter', () => {
 });
 
 describe('the moment after an Enter, when the wall clock steps', () => {
-  afterEach(() => {
-    vi.useRealTimers();
-  });
+  afterEach(useRealSubmitTimers);
 
   it('is measured on the monotonic clock: a clock set back does not hold every write for as long', async () => {
-    vi.useFakeTimers();
+    useFakeSubmitTimers();
     const h = await harness('claude', CLAUDE_EMPTY);
     expect(await h.session.writeViaMux('wake\r', { requireIdle: true, requireEmptyComposer: true })).toBe(true);
     await vi.advanceTimersByTimeAsync(6_000);

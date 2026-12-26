@@ -191,14 +191,14 @@ function probeClaudeCliVersion(): string | null {
  * resolution; failed probes retry with backoff (see `resolveClaudeCliVersion`).
  *
  * This is a deterministic alternative to scraping the interactive startup
- * banner (`parseClaudeCodeInfo` in session.ts): newer Claude Code builds don't
+ * banner: newer Claude Code builds don't
  * reliably print `Claude Code vX.Y.Z` at startup, and resumed sessions never
  * show it, which left `cliVersion` undefined and silently disabled features
  * gated on it (e.g. wheel-forwarding to Claude's transcript — issue #154).
  */
 export function getClaudeCliVersion(): string | null {
   // Keep the test suite hermetic — never spawn a real `claude` subprocess under
-  // vitest (matches IS_TEST_MODE in tmux-manager). Tests that need a version set
+  // vitest. Tests that need a version set
   // it on the session directly. Deliberately does NOT touch the cache state:
   // recording a phantom failure here would be the very poisoning this fixes.
   if (process.env.VITEST) return null;

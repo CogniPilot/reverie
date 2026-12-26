@@ -1,0 +1,147 @@
+{
+  "id": "synthetic-move",
+  "owner": "synthetic-owner",
+  "employeeId": "10000000-0000-4000-8000-000000000001",
+  "name": "Synthetic employee",
+  "oldSession": "20000000-0000-4000-8000-000000000002",
+  "newSession": "40000000-0000-4000-8000-000000000004",
+  "fromAccount": "anthropic-source",
+  "toAccount": "anthropic-target",
+  "phase": "waiting",
+  "at": 1,
+  "requestDigest": "7777777777777777777777777777777777777777777777777777777777777777",
+  "dockerReplacement": {
+    "version": 1,
+    "purpose": "docker-plan-replacement-v1",
+    "epoch": "80000000-0000-4000-8000-000000000008",
+    "seed": {
+      "version": 1,
+      "purpose": "docker-plan-replacement-seed-v1",
+      "moveId": "synthetic-move",
+      "forceBusy": false,
+      "handoff": "Continue with \ud800 and \tunaltered history.",
+      "source": {
+        "record": {
+          "version": 2,
+          "purpose": "docker-employee-continuation-v2",
+          "employeeId": "10000000-0000-4000-8000-000000000001",
+          "owner": "synthetic-owner",
+          "request": {
+            "operationId": "30000000-0000-4000-8000-000000000003",
+            "sessionId": "20000000-0000-4000-8000-000000000002",
+            "sessionGeneration": 1,
+            "containerId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "imageId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "expectedPolicyDigest": "2205861b6b72fd756968ac47e223afe6e5b37eaf24314a1fab3d1345be9e96e7",
+            "expectedDestinationImageId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "enterOffice": true
+          },
+          "sourceDigest": "2222222222222222222222222222222222222222222222222222222222222222",
+          "original": {
+            "containerId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "imageId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "deployment": "synthetic-office",
+            "employeeId": "10000000-0000-4000-8000-000000000001",
+            "sessionId": "20000000-0000-4000-8000-000000000002",
+            "home": {
+              "type": "bind",
+              "source": "/synthetic-private-home",
+              "destination": "/home/agent",
+              "readWrite": true
+            },
+            "mountDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "storageDigest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "configurationDigest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "workerImage": {
+            "imageId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sourceImageId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "clientManifestDigest": "1111111111111111111111111111111111111111111111111111111111111111"
+          },
+          "policy": {
+            "memoryMaxBytes": 51539607552,
+            "memoryHighBytes": 17179869184,
+            "swapMaxBytes": 0,
+            "pidsMax": 512,
+            "cpuWeight": 100,
+            "allowedCpus": [
+              0,
+              1
+            ],
+            "pool": {
+              "memoryMaxBytes": 51539607552,
+              "swapMaxBytes": 0,
+              "pidsMax": 8192,
+              "cpuWeight": 100,
+              "allowedCpus": [
+                0,
+                1
+              ]
+            }
+          },
+          "credentialId": "60000000-0000-4000-8000-000000000006",
+          "phase": "ready",
+          "destination": {
+            "containerId": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "imageId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "deployment": "synthetic-office",
+            "employeeId": "10000000-0000-4000-8000-000000000001",
+            "sessionId": "20000000-0000-4000-8000-000000000002",
+            "home": {
+              "type": "bind",
+              "source": "/synthetic-private-home",
+              "destination": "/home/agent",
+              "readWrite": true
+            },
+            "mountDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "storageDigest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "configurationDigest": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+          },
+          "providerSourceDigest": "3333333333333333333333333333333333333333333333333333333333333333"
+        },
+        "binding": {
+          "version": 1,
+          "operationId": "30000000-0000-4000-8000-000000000003",
+          "credentialId": "60000000-0000-4000-8000-000000000006",
+          "sessionId": "20000000-0000-4000-8000-000000000002",
+          "sessionGeneration": 1,
+          "containerId": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "imageId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "originalDigest": "d4ca89cf225491ae1a0f24c9e686e4c2a7026afd44075695671fc4f8cc531bb5",
+          "policyDigest": "2205861b6b72fd756968ac47e223afe6e5b37eaf24314a1fab3d1345be9e96e7"
+        },
+        "providerSourceDigest": "3333333333333333333333333333333333333333333333333333333333333333",
+        "observation": {
+          "kind": "running",
+          "init": {
+            "pid": 42,
+            "startTicks": "1234"
+          },
+          "provider": {
+            "kind": "observed",
+            "viewDigest": "4444444444444444444444444444444444444444444444444444444444444444"
+          }
+        }
+      },
+      "target": {
+        "sessionId": "40000000-0000-4000-8000-000000000004",
+        "sessionGeneration": 2,
+        "operationId": "50000000-0000-4000-8000-000000000005",
+        "credentialId": "70000000-0000-4000-8000-000000000007",
+        "accountId": "anthropic-target",
+        "provider": "anthropic",
+        "accountSnapshotDigest": "5555555555555555555555555555555555555555555555555555555555555555",
+        "accountSource": {
+          "kind": "canonical"
+        },
+        "templateDigest": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+        "workerImage": {
+          "imageId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "sourceImageId": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "clientManifestDigest": "1111111111111111111111111111111111111111111111111111111111111111"
+        }
+      },
+      "requestDigest": "7777777777777777777777777777777777777777777777777777777777777777"
+    }
+  }
+}

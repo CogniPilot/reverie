@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { WebServer } from '../src/web/server.js';
 import { Session } from '../src/session.js';
 
+import { startBehindFront } from './helpers/front.js';
 type Ref = { kind: string; id: string; placement?: string };
 type Layout = {
   version: number;
@@ -50,7 +51,7 @@ describe('grouped session creation through the server', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     base = `http://localhost:${server.boundPort}`;
   });
 
@@ -204,11 +205,12 @@ describe('server.ts addSession wiring', () => {
       await held;
       const accepted = await registration;
       expect(sessions.get(session.id)).toBe(session);
-      expect(accepted.groups.find((group) => group.id === 'g1')?.refs.map((ref) => ref.id)).toEqual([
+      expect(accepted.current()).toBe(true);
+      expect(accepted.layout.groups.find((group) => group.id === 'g1')?.refs.map((ref) => ref.id)).toEqual([
         bob.id,
         session.id,
       ]);
-      expect(await layouts.get('bob')).toEqual(accepted);
+      expect(await layouts.get('bob')).toEqual(accepted.layout);
       expect(await layouts.get('alice')).toEqual(aliceBefore);
 
       // A real failed tentative publication invokes the canonical rollback.

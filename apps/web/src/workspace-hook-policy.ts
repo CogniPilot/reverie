@@ -6,6 +6,7 @@ import {
   writeHooksConfig,
   type SettingsWriteOutcome,
 } from './hooks-config.js';
+import { nativeOffice, type NativeWorkspaceHookPreparation } from './owner-auth/native-module.js';
 
 const FILESYSTEM_FAILURE_CODES = new Set([
   'EACCES',
@@ -45,28 +46,18 @@ export function workspaceHookPolicy(mode: string, phase: WorkspaceHookPhase): Wo
 
 export type WorkspaceHookConfiguration = 'prepared' | 'opted-out' | 'unknown';
 
-// Created only after this module consumes an actual filesystem preparation
-// result. It is neither a JSON authority nor persisted session state.
-class ConfigurationReceipt {
-  #consumed = false;
-  #workspace: string;
-  #configuration: WorkspaceHookConfiguration;
-  constructor(workspace: string, configuration: WorkspaceHookConfiguration) {
-    this.#workspace = workspace; this.#configuration = configuration; Object.freeze(this);
-  }
-  consume(workspace: string): WorkspaceHookConfiguration {
-    if (this.#consumed || workspace !== this.#workspace) return 'unknown';
-    this.#consumed = true;
-    return this.#configuration;
-  }
-}
-export type WorkspaceHookPreparation = ConfigurationReceipt;
+export type WorkspaceHookPreparation = NativeWorkspaceHookPreparation;
 
 export function consumeWorkspaceHookPreparation(
-  preparation: WorkspaceHookPreparation | undefined,
+  preparation: WorkspaceHookPreparation | null | undefined,
   workspace: string
 ): WorkspaceHookConfiguration {
-  return preparation instanceof ConfigurationReceipt ? preparation.consume(workspace) : 'unknown';
+  return preparation && preparation instanceof nativeOffice().OfficeWorkspaceHookPreparation
+    ? preparation.consume(workspace) : 'unknown';
+}
+
+function withoutPublication(workspace: string, optedOut: boolean): WorkspaceHookPreparation {
+  return Object.freeze(nativeOffice().OfficeWorkspaceHookPreparation.withoutPublication(workspace, optedOut));
 }
 
 /** The caller supplies only an authorized local workspace and its creation phase. */
@@ -78,12 +69,12 @@ export async function prepareWorkspaceHooks(
   let outcome: SettingsWriteOutcome;
   switch (policy) {
     case 'none':
-      return new ConfigurationReceipt(workspace, 'opted-out');
+      return withoutPublication(workspace, true);
     case 'refresh-only':
       try {
         outcome = await refreshStaleReverieHooks(workspace);
       } catch {
-        return new ConfigurationReceipt(workspace, 'unknown');
+        return withoutPublication(workspace, false);
       }
       break;
     case 'install':
@@ -105,6 +96,10 @@ export async function prepareWorkspaceHooks(
       throw new Error('Unsupported workspace hook policy');
     }
   }
-  return new ConfigurationReceipt(workspace,
-    outcome.state === 'completed' ? 'prepared' : outcome.state === 'opted-out' ? 'opted-out' : 'unknown');
+  if ('preparation' in outcome && outcome.preparation) return Object.freeze(outcome.preparation);
+  if (policy === 'install' && outcome.state === 'completed')
+    throw new WorkspaceHookPreparationError(workspace, {
+      state: 'unconfirmed', reason: 'the native settings publication receipt is missing', cause: undefined,
+    });
+  return withoutPublication(workspace, outcome.state === 'opted-out');
 }

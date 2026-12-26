@@ -19,7 +19,6 @@ const PROJECT_ROOT = join(__dirname, '..');
 const EXPECTED_SCREENSHOTS = [
   { path: 'docs/images/claude-overview.png', minSize: 10_000 },
   { path: 'docs/images/subagent-spawn.png', minSize: 10_000 },
-  { path: 'docs/images/ralph-tracker-8tasks-44percent.png', minSize: 10_000 },
   { path: 'docs/screenshots/multi-session-dashboard.png', minSize: 10_000 },
   { path: 'docs/screenshots/multi-session-monitor.png', minSize: 10_000 },
 ];

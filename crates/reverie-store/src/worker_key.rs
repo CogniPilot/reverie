@@ -63,9 +63,22 @@ impl FileStamp {
 
 impl WorkerKey {
     pub fn open(root: &Path) -> Result<Self> {
+        Self::acquire(root, open_or_create, open_key)
+    }
+
+    /// Open an issued identity without provisioning either the key or its directory.
+    pub fn open_existing(root: &Path) -> Result<Self> {
+        Self::acquire(root, Directory::open_owner_only, existing_key)
+    }
+
+    fn acquire(
+        root: &Path,
+        directory: impl FnOnce(&Path) -> Result<Directory>,
+        key: impl FnOnce(&Directory) -> Result<File>,
+    ) -> Result<Self> {
         let root = absolute(root).map_err(StoreError::io)?;
-        let dir = open_or_create(&storage_root(&root)?)?;
-        let opened = matching_directory(&root, &dir).and_then(|()| open_key(&dir));
+        let dir = directory(&storage_root(&root)?)?;
+        let opened = matching_directory(&root, &dir).and_then(|()| key(&dir));
         let file = match opened {
             Ok(file) => file,
             Err(error) => return finalized(Err(error), dir.close()),

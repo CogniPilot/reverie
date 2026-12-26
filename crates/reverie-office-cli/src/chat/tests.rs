@@ -4,6 +4,52 @@ const DIRECTORY: &str = r#"{"success":true,"data":{"rooms":[{"id":"room","name":
 const MESSAGE: &str = r#"{"success":true,"data":{"message":{"id":"example","text":"hello\ud800"},"readToken":"sample-receipt"}}"#;
 
 #[test]
+fn pin_reads_use_the_selected_room_without_an_acknowledgement() {
+    for (shared_office, root) in [(true, "/api/office/rooms"), (false, "/api/v1/chatrooms")] {
+        let (mut flow, start) = ReadFlow::start(Options {
+            room: Some("Office".into()),
+            shared_office,
+            pins: true,
+            ..Options::default()
+        });
+        assert!(matches!(start, Event::Request(step) if step.path == root));
+        assert!(
+            matches!(flow.received(200, DIRECTORY), Event::Request(step) if step.suffix() == format!("{root}/room/pins") && step.body.is_none())
+        );
+        let Event::Display(view) = flow.received(200, r#"{"success":true,"data":{"pins":[
+            {"roomId":"room","id":"12345678-1234-4234-8234-123456789012","text":"Rule\n\u001b[2J","pinned":{"by":"Owner"}}
+        ]}}"#) else {
+            panic!("expected pinned message view");
+        };
+        let text = render(&view);
+        assert!(text.contains("12345678-1234-4234-8234-123456789012"));
+        assert!(text.contains("Rule"));
+        assert!(!text.contains(['\n', '\x1b']));
+        assert!(output_json(view, false).contains("\"pins\""));
+        assert!(matches!(
+            flow.displayed(),
+            Event::Done {
+                error: None,
+                acknowledged: false
+            }
+        ));
+    }
+}
+
+#[test]
+fn a_pin_from_another_room_is_rejected() {
+    let (mut flow, _) = ReadFlow::start(Options {
+        pins: true,
+        ..Options::default()
+    });
+    let _ = flow.received(200, DIRECTORY);
+    assert!(matches!(
+        flow.received(200, r#"{"success":true,"data":{"pins":[{"roomId":"elsewhere","id":"m","text":"rule","pinned":{}}]}}"#),
+        Event::Done { error: Some(_), .. }
+    ));
+}
+
+#[test]
 fn shared_office_history_matches_the_selected_room_and_honors_display_limit() {
     let (mut flow, first) = ReadFlow::start(Options {
         target: Some("Office".into()),

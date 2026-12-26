@@ -20,6 +20,10 @@
  *
  * Port: ephemeral
  */
+import { sessionTerminal } from './helpers/session-terminal.js';
+import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
+import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Session } from '../src/session.js';
 import { WebServer } from '../src/web/server.js';
@@ -27,10 +31,7 @@ import type { PaneExit, SessionRemote } from '../src/types.js';
 import type { MuxSession, TerminalMultiplexer } from '../src/mux-interface.js';
 import {
   CLEAN_EXIT_CLOSE_REASON,
-  CLEAN_EXIT_CONFIRMING_READS,
-  CLEAN_EXIT_MIN_PANE_LIFETIME_MS,
   isCleanPaneExit,
-  shouldCloseCleanlyExitedSession,
 } from '../src/pane-exit-sweep.js';
 
 const AT = 1_700_000_000_000;
@@ -59,29 +60,45 @@ describe('isCleanPaneExit', () => {
   });
 });
 
-describe('shouldCloseCleanlyExitedSession', () => {
+describe('native session close admission', () => {
   const clean = {
     paneExit: { status: 0, at: AT } as PaneExit,
-    confirmingReads: CLEAN_EXIT_CONFIRMING_READS,
+    confirmingReads: 2,
     paneLifecycleInFlight: false,
     closing: false,
     paneStartedAt: 0,
   };
 
+  function shouldCloseCleanlyExitedSession(candidate: typeof clean): boolean {
+    const terminal = new (nativeOffice().OfficeSessionTerminal)({
+      docker: false,
+      remote: false,
+      workerSocket: false,
+      discovered: false,
+      dockerContinuation: false,
+      restoredHold: false,
+    });
+    if (candidate.paneStartedAt) {
+      terminal.finishLifecycle(terminal.beginLifecycle()!, candidate.paneStartedAt);
+    }
+    if (candidate.paneLifecycleInFlight) terminal.beginLifecycle();
+    terminal.recordExit(true, candidate.paneExit);
+    return terminal.takeCleanClose(candidate.confirmingReads, candidate.closing);
+  }
+
   it('keeps a clean exit that lands within the startup window, as a startup failure', () => {
-    const justStarted = AT - CLEAN_EXIT_MIN_PANE_LIFETIME_MS + 1;
+    const justStarted = AT - 10_000 + 1;
     expect(shouldCloseCleanlyExitedSession({ ...clean, paneStartedAt: justStarted, confirmingReads: 9 })).toBe(false);
     // An exit read during the start itself is earlier than the stamp.
     expect(shouldCloseCleanlyExitedSession({ ...clean, paneStartedAt: AT + 500, confirmingReads: 9 })).toBe(false);
   });
 
   it('closes a clean exit once the pane has outlived the startup window', () => {
-    const settled = AT - CLEAN_EXIT_MIN_PANE_LIFETIME_MS;
+    const settled = AT - 10_000;
     expect(shouldCloseCleanlyExitedSession({ ...clean, paneStartedAt: settled })).toBe(true);
   });
 
   it('closes a clean exit that enough reads agreed on', () => {
-    expect(CLEAN_EXIT_CONFIRMING_READS).toBe(2);
     expect(shouldCloseCleanlyExitedSession(clean)).toBe(true);
     expect(shouldCloseCleanlyExitedSession({ ...clean, confirmingReads: 5 })).toBe(true);
   });
@@ -120,21 +137,22 @@ describe('the sweep on a real server', () => {
 
   const remote: SessionRemote = { hostId: 'h1', label: 'box', host: 'box', user: 'dev' } as SessionRemote;
 
-  /** The mux members `Session` needs to be a local mux-backed session that can be stopped. */
-  const sessionMux = () =>
-    ({
-      isAvailable: () => true,
-      killSession: async () => true,
-    }) as unknown as TerminalMultiplexer;
-
   const addSession = (web: WebServer, extra: Record<string, unknown> = {}) => {
-    const muxName = `reverie-${Math.random().toString(16).slice(2, 10)}`;
+    const id = randomUUID();
+    const muxName = `reverie-${id.slice(0, 8)}`;
+    const registry = registeredMuxFixture({ sessionId: id, muxName, pid: 4241, mode: 'claude', workingDir: '/tmp' });
+    const mux = {
+      ...registry,
+      isAvailable: () => true,
+      killSession: async (sessionId: string) => registry.sessions.delete(sessionId),
+    } as unknown as TerminalMultiplexer;
     const session = new Session({
+      id,
       workingDir: '/tmp',
       mode: 'claude',
       useMux: true,
-      mux: sessionMux(),
-      muxSession: { muxName, sessionId: 'x' } as unknown as MuxSession,
+      mux,
+      muxSession: registry.subject,
       ...extra,
     });
     (web as unknown as { sessions: Map<string, Session> }).sessions.set(session.id, session);
@@ -174,7 +192,8 @@ describe('the sweep on a real server', () => {
   it('keeps a session whose pane started moments before the clean exit', () => {
     const { web, tick, cleanup } = build({ status: 0, at: AT }, 2);
     const { session } = addSession(web);
-    (session as unknown as { _paneStartedAt: number })._paneStartedAt = AT - 2_000;
+    const terminal = sessionTerminal(session);
+    terminal.finishLifecycle(terminal.beginLifecycle()!, AT - 2_000);
 
     tick();
     expect(cleanup).not.toHaveBeenCalled();
@@ -228,9 +247,11 @@ describe('the sweep on a real server', () => {
   it('leaves a session alone while its pane is being revived', () => {
     const { web, tick, cleanup } = build({ status: 0, at: AT }, 5);
     const { session } = addSession(web);
-    vi.spyOn(session, 'paneLifecycleInFlight', 'get').mockReturnValue(true);
+    const terminal = sessionTerminal(session);
+    const operation = terminal.beginLifecycle()!;
     tick();
     expect(cleanup).not.toHaveBeenCalled();
+    terminal.finishLifecycle(operation, Date.now());
   });
 
   it('closes nothing when the mux cannot count its reads', () => {
@@ -263,7 +284,7 @@ describe('a session the server is closing', () => {
       workingDir: '/tmp',
       mode: 'shell',
       useMux: true,
-      mux: { isAvailable: () => true, createSession: vi.fn(), respawnPane: vi.fn() } as unknown as TerminalMultiplexer,
+      mux: { getSession: () => undefined, isAvailable: () => true, createSession: vi.fn(), respawnPane: vi.fn() } as unknown as TerminalMultiplexer,
       muxSession: { muxName: 'reverie-aaaa', sessionId: 'aaaa' } as unknown as MuxSession,
     });
 
@@ -271,7 +292,7 @@ describe('a session the server is closing', () => {
     const s = session();
     s.markClosing(true);
     await expect(s.startInteractive()).rejects.toThrow('Session launch authorization changed');
-    await expect(s.startShell()).rejects.toThrow('Session is being closed');
+    await expect(s.startShell()).rejects.toThrow('Session launch authorization changed');
     const mux = (s as unknown as {_mux: TerminalMultiplexer})._mux;
     expect(mux.createSession).not.toHaveBeenCalled();
     expect(mux.respawnPane).not.toHaveBeenCalled();
@@ -290,13 +311,13 @@ describe('a session the server is closing', () => {
       };
       let closingDuring = false;
       vi.spyOn(internals, '_doCleanupSession').mockImplementation(async () => {
-        closingDuring = (s as unknown as { _closing: boolean })._closing;
+        closingDuring = sessionTerminal(s).closing;
         throw new Error('layout prune unavailable');
       });
 
       await expect(internals.cleanupSession(s.id, true, 'test')).rejects.toThrow('layout prune unavailable');
       expect(closingDuring).toBe(true);
-      expect((s as unknown as { _closing: boolean })._closing).toBe(false);
+      expect(sessionTerminal(s).closing).toBe(false);
     } finally {
       vi.restoreAllMocks();
       await web.stop();
@@ -307,9 +328,13 @@ describe('a session the server is closing', () => {
 describe('the pane lifecycle mark on Session', () => {
   it('is raised for the whole of restartCli and lowered afterwards, even on failure', async () => {
     let seenDuring: boolean | null = null;
+    const registry = registeredMuxFixture({
+      sessionId: 'aaaa', muxName: 'reverie-aaaa', pid: 4241, mode: 'claude', workingDir: '/tmp',
+    });
     const mux = {
+      ...registry,
       isAvailable: () => true,
-      muxSessionExists: () => true,
+      observeStartupPane: async () => 'live',
       respawnPane: async () => {
         seenDuring = session.paneLifecycleInFlight;
         throw new Error('respawn failed');
@@ -317,11 +342,12 @@ describe('the pane lifecycle mark on Session', () => {
       clearPaneExit: () => {},
     } as unknown as TerminalMultiplexer;
     const session = new Session({
+      id: registry.subject.sessionId,
       workingDir: '/tmp',
       mode: 'claude',
       useMux: true,
       mux,
-      muxSession: { muxName: 'reverie-aaaa', sessionId: 'aaaa' } as unknown as MuxSession,
+      muxSession: registry.subject,
     });
 
     expect(session.paneLifecycleInFlight).toBe(false);

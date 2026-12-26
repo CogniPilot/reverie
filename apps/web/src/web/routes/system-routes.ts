@@ -57,7 +57,7 @@ import { getInstallInfo, checkForUpdate, startUpdate, getUpdateStatusForApi } fr
 
 import { getRepositoryStatus } from '../repo-status.js';
 import { spanDisplays, systemSpanHost } from '../../span-displays.js';
-import type { SessionPort, EventPort, ConfigPort, InfraPort, AuthPort, TabLayoutPort } from '../ports/index.js';
+import type { SessionPort, EventPort, ConfigPort, InfraPort, AuthPort } from '../ports/index.js';
 import { AUTH_COOKIE_NAME, browserAuthSession } from '../middleware/auth.js';
 import { QR_AUTH_FAILURE_MAX } from '../../config/tunnel-config.js';
 import { AUTH_SESSION_TTL_MS } from '../../config/auth-config.js';
@@ -148,7 +148,7 @@ export function resolveSpanUrl(hostHeader: string | undefined, fallbackPort = '3
 
 export function registerSystemRoutes(
   app: FastifyInstance,
-  ctx: SessionPort & EventPort & ConfigPort & InfraPort & AuthPort & TabLayoutPort,
+  ctx: SessionPort & EventPort & ConfigPort & InfraPort & AuthPort & { cleanupStaleSessions(): Promise<number> },
   verifiedOwner: OwnerVerifier = NO_OWNER,
   rustSettings?: RouteChannel,
   clientChurn?: () => ClientChurnSnapshot,
@@ -735,17 +735,7 @@ export function registerSystemRoutes(
 
   // ========== State & Lifecycle ==========
 
-  app.post('/api/cleanup-state', async () => {
-    const activeSessionIds = new Set(ctx.sessions.keys());
-    const result = await ctx.tabLayouts.runStaleSessionCleanup(activeSessionIds, (ids) =>
-      ctx.store.cleanupSessionsByIds(ids)
-    );
-    const lifecycleLog = getLifecycleLog();
-    for (const s of result.cleaned) {
-      lifecycleLog.log({ event: 'stale_cleaned', sessionId: s.id, name: s.name });
-    }
-    return { cleanedSessions: result.count };
-  });
+  app.post('/api/cleanup-state', async () => ({ cleanedSessions: await ctx.cleanupStaleSessions() }));
 
   app.get('/api/session-lifecycle', async (req) => {
     const query = req.query as {
@@ -913,7 +903,6 @@ export function registerSystemRoutes(
       sessions: ctx.sessions.size,
       runSummaryTrackers: ctx.runSummaryTrackers.size,
       scheduledRuns: ctx.scheduledRuns.size,
-      activePlanOrchestrators: ctx.activePlanOrchestrators.size,
     };
 
     const totalServerMapEntries = Object.values(serverMapSizes).reduce((a, b) => a + b, 0);
@@ -977,12 +966,18 @@ export function registerSystemRoutes(
   registerSettingsGet(app, { settingsPath: SETTINGS_PATH, verifiedOwner, rust: rustSettings });
 
   app.put('/api/settings', async (req, reply) => {
-    // `claudeVoiceEnabled` is a retired key (Claude voice dictation was removed). A tab
-    // left open from before the removal still sends it in its full-payload PUT, and the
-    // strict schema would 400 the whole save, so drop it before parsing. Never persisted.
+    // Retired keys: Claude voice dictation, the Ralph tracker and auto-respawn presets were
+    // removed. A tab left open from before a removal still sends its key in a PUT, and the
+    // strict schema would 400 the whole save, so drop them before parsing. They are never
+    // written, and a value already saved in settings.json stays there untouched.
     let body = req.body;
-    if (body && typeof body === 'object' && !Array.isArray(body) && 'claudeVoiceEnabled' in body) {
-      const { claudeVoiceEnabled: _retired, ...rest } = body as Record<string, unknown>;
+    if (body && typeof body === 'object' && !Array.isArray(body)) {
+      const {
+        claudeVoiceEnabled: _voice,
+        ralphTrackerEnabled: _ralph,
+        respawnPresets: _presets,
+        ...rest
+      } = body as Record<string, unknown>;
       body = rest;
     }
     const settings = parseBody(SettingsUpdateSchema, body, 'Invalid settings') as Record<string, unknown>;
@@ -1091,10 +1086,10 @@ export function registerSystemRoutes(
       // that directory, including outside Reverie, with no way to undo it).
       // Collection is now decided by TmuxManager.createSession/respawnPane reading
       // `showPlanUsageLimits` FRESH from settings.json at spawn time — no
-      // per-session field, no per-request threading through cron/Ralph-loop/
+      // per-session field, no per-request threading through cron/
       // quick-start/interactive-create (they all reach the same read), and no
       // (re)injection into an already-running session needed here: the NEXT
-      // respawn (a Ralph cycle, `/clear`, a PTY-exit restart) already picks up
+      // pane respawn (`/clear`, a PTY-exit restart) already picks up
       // whatever this PUT just persisted.
 
       // Handle tunnel toggle dynamically

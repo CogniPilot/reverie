@@ -40,8 +40,14 @@ describe('tab layout routes', () => {
   it('maps single-user requests to @single and never accepts an owner override', async () => {
     vi.stubEnv('REVERIE_MULTIUSER', '0');
     const { app, service } = await harness();
-    const response = await app.inject({ method: 'GET', url: '/api/tab-layout?owner=foreign' });
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/tab-layout?owner=foreign',
+      headers: { 'x-reverie-tab-layout': 'project' },
+    });
     expect(response.statusCode).toBe(200);
+    expect(response.headers['x-reverie-tab-layout']).toBeUndefined();
+    expect(response.json()).toEqual({ success: true, data: { layout: layout() } });
     expect(service.get).toHaveBeenCalledWith('@single');
     await app.close();
   });

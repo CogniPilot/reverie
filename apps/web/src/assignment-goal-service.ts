@@ -9,7 +9,7 @@
  *    without office hooks). After one, the office types one line, at the agent's next idle moment, telling it to reread
  *    the room named `rules` with the agents' own read command. Nothing is sent when there is no such room or it is
  *    empty. Several new contexts before the line is typed get one line, and at most one line per employee is typed per
- *    RULES_REMINDER_MIN_INTERVAL_MS, so a compaction loop cannot flood the agent.
+ *    30 minutes, so a compaction loop cannot flood the agent.
  * 2. Assignment goal (company setting `assignmentGoals`, absent means on; CLIs with `capabilities.nativeGoal`, today
  *    Claude Code). One goal line names every open (`todo`, `doing`) Board item the employee owns. The office types
  *    `/goal <line>` when no goal is set, replaces its own goal when the line changed, and types `/goal clear` when
@@ -24,7 +24,7 @@
  *    prompt: a turn was interrupted, a rebuilt laptop or a relaunch continued the conversation (the goal comes back,
  *    no turn starts), or the provider ended a loop that made no progress. Once the pane has been idle for GOAL_STALL_MS
  *    (GOAL_STALL_BACKGROUND_MS beside work the agent left running), with assignments open and whoever set the goal,
- *    the office types GOAL_RESUME_LINE. It sets, replaces and clears no goal. The next such line waits
+ *    the office types the fixed resume prompt. It sets, replaces and clears no goal. The next such line waits
  *    GOAL_RESUME_BACKOFF_MS, so an agent whose loop stops again at once is not typed to over and over. The money rule
  *    and the one-at-a-time rule of a goal hold for it too.
  *
@@ -42,13 +42,14 @@
  * @module assignment-goal-service
  */
 import { guardedCallback } from './utils/guarded-callback.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 import {
-  GOAL_RESUME_FORGET_MS,
-  GOAL_RESUME_LINE,
   assignmentGoalText,
   goalBillingRefusal,
   goalMoneyScreen,
   goalResumeDueAt,
+  goalResumeLine,
+  goalResumeSent,
   planAssignmentGoal,
   readGoalIndicator,
   readGoalLostToSignIn,
@@ -56,9 +57,9 @@ import {
   rulesRoom,
   type AssignmentGoal,
   type AssignmentGoalRecord,
-  type ContextResetCause,
   type GoalIndicator,
   type GoalBilling,
+  type GoalMoneyObservation,
   type GoalPlan,
   type GoalResumeRecord,
   type ShownGoal,
@@ -92,8 +93,6 @@ export const GOAL_OFFICE_SPACING_MS = 2 * 60_000;
  * the laptop's sign-in, made after the goal was lost, that found it usable; past this many the goal stays ended.
  */
 export const GOAL_SIGN_IN_RESETS = 3;
-/** The least time between two rules reminders to one employee. */
-export const RULES_REMINDER_MIN_INTERVAL_MS = 30 * 60_000;
 
 /** The session calls the service needs; `Session` satisfies it. */
 export interface GoalSession extends TypingSession {
@@ -177,13 +176,7 @@ interface Attempt {
 }
 
 export class AssignmentGoalService {
-  /** Per employee: the session and its context-reset count already accounted for. */
-  private readonly seen = new Map<string, { sessionId: string; count: number }>();
-  /** Per employee: a new context whose reminder is still to be typed. */
-  private readonly pendingReminder = new Map<string, { cause: ContextResetCause; at: number }>();
-  private readonly lastReminderAt = new Map<string, number>();
-  /** Per employee: when its agent last started a new conversation, which removes any goal. */
-  private readonly newConversationAt = new Map<string, number>();
+  private readonly reminders = new (nativeOffice().OfficeRulesReminders)();
   private readonly lastGoalAt = new Map<string, number>();
   private readonly attempts = new Map<string, Attempt>();
   private readonly waits = new Map<string, string>();
@@ -300,7 +293,7 @@ export class AssignmentGoalService {
     if (!session) return;
     this.busy.add(employee.id);
     try {
-      this.noteContextResets(employee, session);
+      this.reminders.observe(employee.id, session.id, session.contextReset);
       this.listen(employee, session);
       // Nothing is typed before the office has attached the terminal again and put back the chat owed from before.
       const restoring = this.deps.restoring?.(employee.sessionId);
@@ -318,32 +311,15 @@ export class AssignmentGoalService {
     }
   }
 
-  /** Take up the new contexts the session counted since the last look. A new session object counts from zero. */
-  private noteContextResets(employee: ModelEmployee, session: GoalSession): void {
-    const reset = session.contextReset;
-    const seen = this.seen.get(employee.id);
-    const before = seen && seen.sessionId === session.id && seen.count <= reset.count ? seen.count : 0;
-    this.seen.set(employee.id, { sessionId: session.id, count: reset.count });
-    if (reset.count <= before || reset.cause === 'none') return;
-    this.pendingReminder.set(employee.id, { cause: reset.cause, at: reset.at });
-    if (reset.conversationAt > (this.newConversationAt.get(employee.id) ?? 0))
-      this.newConversationAt.set(employee.id, reset.conversationAt);
-  }
-
   // ─── Rules reminder ──────────────────────────────────────────────────────────
 
   /** True when this look was spent on the reminder: it was typed, or it is due and the pane does not allow it yet. */
   private async remindRules(employee: ModelEmployee, session: GoalSession, enabled: boolean): Promise<boolean> {
-    const pending = this.pendingReminder.get(employee.id);
-    if (!pending) return false;
+    if (!this.reminders.pending(employee.id)) return false;
     const room =
       enabled && this.deps.takesTypedLine(session.mode) ? rulesRoom(this.deps.rooms(), employee.owner) : undefined;
-    if (!room) {
-      this.pendingReminder.delete(employee.id);
-      return false;
-    }
-    const last = this.lastReminderAt.get(employee.id);
-    if (last !== undefined && this.now() - last < RULES_REMINDER_MIN_INTERVAL_MS) return false;
+    const pending = this.reminders.due(employee.id, room !== undefined, this.now());
+    if (!room || !pending) return false;
     const line = rulesReminderLine(pending.cause, room);
     // A line whose write may have reached the pane counts as typed: it is never typed a second time.
     let unconfirmed = false;
@@ -354,8 +330,7 @@ export class AssignmentGoalService {
     }
     this.waits.delete(employee.id);
     if (unconfirmed) this.strand(employee, line);
-    this.pendingReminder.delete(employee.id);
-    this.lastReminderAt.set(employee.id, this.now());
+    this.reminders.sent(employee.id, pending.revision, this.now());
     this.log(
       `${employee.name}: ${unconfirmed ? 'unconfirmed: ' : ''}told to reread the rules room after ${pending.cause}`
     );
@@ -389,7 +364,8 @@ export class AssignmentGoalService {
     const screen = await session.readScreenAsync();
     const indicator = readGoalIndicator(screen);
     if (!indicator) return;
-    this.noteMoney(employee, session, screen);
+    const money = goalMoneyScreen(screen, this.now());
+    this.noteMoney(employee, money);
     const seenSetAt = this.noteSetAt(employee, indicator);
     // The resume lines are counted for the goal on screen: with it gone, the next goal starts from none.
     if (indicator.state !== 'set') this.resumed.delete(employee.id);
@@ -401,7 +377,7 @@ export class AssignmentGoalService {
       record,
       indicator,
       now: this.now(),
-      newConversationAt: this.newConversationAt.get(employee.id) ?? 0,
+      newConversationAt: this.reminders.conversationAt(employee.id),
       ...(seenSetAt === undefined ? {} : { seenSetAt }),
       ...(this.lostToSignIn(employee, screen, indicator.state === 'none' ? desired : null)
         ? { lostToSignIn: true }
@@ -418,13 +394,13 @@ export class AssignmentGoalService {
     // The office's own goal on screen where its turns could now cost money: it is cleared, and set again only once
     // the money facts allow it.
     if (ownGoalShown(plan, indicator, record)) {
-      const refused = await this.moneyRefusal(employee, session, screen, onExtraUsage);
+      const refused = await this.moneyRefusal(employee, money, onExtraUsage);
       if (refused) return this.clearGoal(employee, session, record!, waitMs, refused);
     }
-    await this.follow(employee, session, plan, record, screen, waitMs, onExtraUsage);
+    await this.follow(employee, session, plan, record, money, waitMs, onExtraUsage);
     // The goal on screen stays as it is. With assignments open and the agent idle, its loop may have stopped.
     if ((plan.kind === 'none' || plan.kind === 'leave') && indicator.state === 'set' && desired)
-      await this.resumeStopped(employee, session, screen, onExtraUsage);
+      await this.resumeStopped(employee, session, money, onExtraUsage);
   }
 
   /**
@@ -448,7 +424,7 @@ export class AssignmentGoalService {
   private async resumeStopped(
     employee: ModelEmployee,
     session: GoalSession,
-    screen: string | null,
+    money: GoalMoneyObservation | undefined,
     onExtraUsage: boolean
   ): Promise<void> {
     const now = this.now();
@@ -457,11 +433,12 @@ export class AssignmentGoalService {
     const before = this.resumed.get(employee.id);
     const due = goalResumeDueAt({ idleSince, background, now, ...(before ? { resumed: before } : {}) });
     if (due === undefined || now < due) return;
-    const costs = await this.moneyRefusal(employee, session, screen, onExtraUsage);
+    const costs = await this.moneyRefusal(employee, money, onExtraUsage);
     if (costs) {
       this.waits.set(employee.id, `no resume line is typed while ${costs}`);
       return;
     }
+    const line = goalResumeLine();
     const release = this.claimOfficeTurn(employee);
     if (!release) return;
     // A line whose write may have reached the pane counts as typed: it is never typed a second time.
@@ -469,7 +446,7 @@ export class AssignmentGoalService {
     const refused = await typeIntoIdlePane(
       session,
       this.deps.glyph(session.mode),
-      GOAL_RESUME_LINE,
+      line,
       () => (unconfirmed = true)
     );
     if (refused) {
@@ -478,9 +455,10 @@ export class AssignmentGoalService {
       return;
     }
     this.waits.delete(employee.id);
-    if (unconfirmed) this.strand(employee, GOAL_RESUME_LINE);
-    const count = before && now - before.lastAt < GOAL_RESUME_FORGET_MS ? before.count + 1 : 1;
-    this.resumed.set(employee.id, { count, lastAt: this.now() });
+    if (unconfirmed) this.strand(employee, line);
+    const resumed = goalResumeSent(now, this.now(), before);
+    this.resumed.set(employee.id, resumed);
+    const { count } = resumed;
     const idleMinutes = Math.round((now - idleSince) / 60_000);
     this.log(
       `${employee.name}: ${unconfirmed ? 'unconfirmed: ' : ''}idle for ${idleMinutes} min with its goal still set; ` +
@@ -490,25 +468,23 @@ export class AssignmentGoalService {
       idleMinutes,
       background,
       count,
-      line: GOAL_RESUME_LINE,
+      line,
     });
   }
 
   /** Why no goal may run for this employee now, from what its turns cost (`goalBillingRefusal`). */
   private async moneyRefusal(
     employee: ModelEmployee,
-    session: GoalSession,
-    screen: string | null,
+    money: GoalMoneyObservation | undefined,
     onExtraUsage: boolean
   ): Promise<string | undefined> {
     const billing = await this.deps.billing(employee);
-    return goalBillingRefusal(billing, screen, this.deps.glyph(session.mode), this.now(), onExtraUsage);
+    return goalBillingRefusal(billing, money, this.now(), onExtraUsage);
   }
 
   /** Tell the plan's money facts what this screen showed of money, working or not. */
-  private noteMoney(employee: ModelEmployee, session: GoalSession, screen: string | null): void {
-    const seen = goalMoneyScreen(screen, this.deps.glyph(session.mode), this.now());
-    if (!seen) return;
+  private noteMoney(employee: ModelEmployee, seen: GoalMoneyObservation | undefined): void {
+    if (seen === undefined) return;
     try {
       this.deps.noteMoney?.(employee, seen);
     } catch (error) {
@@ -522,19 +498,19 @@ export class AssignmentGoalService {
     session: GoalSession,
     plan: GoalPlan,
     record: AssignmentGoalRecord | undefined,
-    screen: string | null,
+    money: GoalMoneyObservation | undefined,
     waitMs: number,
     onExtraUsage: boolean
   ): Promise<void> {
     switch (plan.kind) {
       case 'none':
       case 'leave':
-        if (!this.pendingReminder.has(employee.id)) this.waits.delete(employee.id);
+        if (!this.reminders.pending(employee.id)) this.waits.delete(employee.id);
         return;
       case 'clear':
         return this.clearGoal(employee, session, record!, waitMs);
       case 'set': {
-        const refused = await this.moneyRefusal(employee, session, screen, onExtraUsage);
+        const refused = await this.moneyRefusal(employee, money, onExtraUsage);
         if (refused) {
           this.waits.set(employee.id, `no goal is set while ${refused}`);
           return;

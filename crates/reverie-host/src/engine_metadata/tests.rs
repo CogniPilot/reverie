@@ -45,11 +45,11 @@ pub(crate) fn program() -> &'static Path {
         binary
     })
 }
-struct Tree {
-    root: PathBuf,
+pub(super) struct Tree {
+    pub(super) root: PathBuf,
 }
 impl Tree {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let _ = program();
         let root = std::env::temp_dir().join(format!(
             "engine-metadata-{}-{}",
@@ -65,7 +65,7 @@ impl Tree {
         fs::hard_link(program(), &path).unwrap();
         EngineBootstrap::from_service(path.as_os_str(), BTreeMap::new(), self.root.clone()).unwrap()
     }
-    fn engine(&self, name: &str) -> ReadonlyEngine {
+    pub(super) fn engine(&self, name: &str) -> ReadonlyEngine {
         ReadonlyEngine::new(self.bootstrap(name))
     }
 }

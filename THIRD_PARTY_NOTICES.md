@@ -8,11 +8,24 @@ The front uses command-fds' single owned fd mapping to fd 3; its reviewed
 pre-exec syscall boundary stays in that dependency. The front's packaging gate
 must retain the upstream licenses and any notices alongside the executable.
 
+The Rust front uses Tokio Tungstenite 0.30.0 under MIT, and selects MIT from the
+MIT or Apache-2.0 grants for Tungstenite 0.30.0, futures-util and futures-sink
+0.3.34, rand 0.10.5, rand_core 0.10.1, getrandom 0.4.4, and chacha20 0.10.2.
+The distribution retains their upstream license texts in
+`share/licenses/reverie-front`. Cargo.lock pins the upstream source checksums.
+
 The release tooling's name gate (`crates/reverie-namegate`, run through `cargo namegate`)
 uses unicode-normalization 0.1.26 and unicode-properties 0.1.5 (MIT OR Apache-2.0;
 their Unicode data tables are under Unicode-3.0) and tinyvec 1.13.3 (Zlib OR
 Apache-2.0 OR MIT). It is a development tool and is not part of the runtime package.
 Cargo.lock pins the source checksums.
+
+The native Docker mount reader uses ICU4X collation and locale fallback data
+2.4.0 (Unicode-3.0, Copyright © 2020-2024 Unicode, Inc.). The UTF-16 helpers
+`utf16_iter` 1.1.0 and `write16` 1.0.0 are used under the MIT license,
+Copyright Mozilla Foundation. The native listener and add-on packages include
+the [ICU4X license](crates/reverie-contracts/licenses/ICU4X-LICENSE.txt) and
+[UTF-16 helper license](crates/reverie-contracts/licenses/ICU4X-UTF16-LICENSE-MIT.txt).
 
 Chat code highlighting includes highlight.js 11.12.0 (BSD-3-Clause), copyright
 2006 Ivan Sagalaev. Its license is retained at

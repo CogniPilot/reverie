@@ -129,5 +129,5 @@ the remote host, `grok login --device-auth` exists for exactly this.
 - **Cron jobs mis-detect readiness.** The readiness poll looks for `❯` or a token
   count, neither of which grok prints, so a grok cron job burns its poll budget and
   then sends the prompt anyway. It works; it is just slower to start.
-- **Ralph, respawn heuristics, token/CLI-info parsing and the `❯` readiness probe are
+- **Token/CLI-info parsing and the `❯` readiness probe are
   off** for grok, as for every external CLI.

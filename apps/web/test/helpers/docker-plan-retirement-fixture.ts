@@ -19,7 +19,7 @@ import type { PlanMoveRecord } from '../../src/plan-move.js';
 import { Session } from '../../src/session.js';
 import type { SessionDocker } from '../../src/types.js';
 import { DockerPlanSourceReader } from '../../src/docker-plan-source.js';
-import { dockerPlanSourceFixture } from './docker-plan-source-fixture.js';
+import { dockerPlanSourceFixture, PLAN_INIT_LABEL, PLAN_SOURCE_READ_LABEL } from './docker-plan-source-fixture.js';
 import { dockerPlanJournalFixture } from './docker-plan-move-fixture.js';
 const hex = (s: string) => s.repeat(64);
 export async function dockerPlanRetirementFixture(options?: {
@@ -203,7 +203,11 @@ export async function dockerPlanRetirementFixture(options?: {
               Entrypoint: src.raw.Config.Entrypoint,
               Cmd: null,
               Volumes: null,
-              Labels: { 'org.reverie.worker-client.manifest': row.workerImage.clientManifestDigest },
+              Labels: {
+                'org.reverie.worker-client.manifest': row.workerImage.clientManifestDigest,
+                [PLAN_INIT_LABEL]: 'v1',
+                [PLAN_SOURCE_READ_LABEL]: 'v1',
+              },
             },
           },
         ]);

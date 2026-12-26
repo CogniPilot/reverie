@@ -2,14 +2,14 @@
 //! The HTTP path adds the mode lists supplied by the CLI registry. Reading
 //! profiles only inspects credential metadata.
 use crate::node_path::{join, resolve};
+use reverie_contracts::plan_move_status::AccountSelection;
 use reverie_contracts::subscription_profiles_v1::{
-    self as v1, FILE_NAME, JsString, MAX_FILE_BYTES, Modes, PlanAccount, Platform, Profile,
-    Provider, Refusal, Request, Response,
+    self as v1, Environment, FILE_NAME, JsString, MAX_FILE_BYTES, Modes, PlanAccount,
+    PlanSelection, Platform, Profile, Provider, Refusal, Request, Response,
 };
-use std::collections::HashSet;
-use std::fs;
 use std::io::{ErrorKind, Read as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::{collections::HashSet, env, fs};
 
 mod binding;
 pub use binding::read_plan_bindings;
@@ -17,7 +17,7 @@ pub use binding::read_plan_bindings;
 #[cfg(target_os = "linux")]
 mod mutation;
 #[cfg(target_os = "linux")]
-pub use mutation::change_profile;
+pub use mutation::{apply_profile_change, change_profile, rename_installed_profile};
 
 const ACCOUNT_DIRS: [(Provider, &str); 2] = [
     (Provider::Anthropic, ".claude-accounts"),
@@ -75,15 +75,94 @@ pub fn read_catalogue(json: &[u8]) -> Result<Response, Refusal> {
 /// Build plan allocations from the same catalogue and the account directory aliases.
 pub fn read_plan_catalogue(json: &[u8]) -> Result<Response, Refusal> {
     let input = v1::decode_plan_request(json)?;
-    let Some(loaded) = load_profiles(&input.request)? else {
+    let Some(accounts) = observe_plan_accounts(&input.request, &input.accounts_home)? else {
         return Ok(v1::invalid_file());
     };
-    let accounts = plan_accounts(&input.request, &input.accounts_home, loaded);
-    let host = Host {
-        cwd: &input.request.cwd,
-    };
-    let bindings = binding::bindings(&host, accounts.iter(), &input.sessions);
+    let bindings = observe_plan_bindings(&input.request, &accounts, &input.sessions);
     v1::plan_catalogue_response(&accounts, &bindings)
+}
+
+/// Observe the same profile and alias inventory without JSON IPC.
+pub fn observe_plan_accounts(
+    request: &Request,
+    accounts_home: &str,
+) -> Result<Option<Vec<PlanAccount>>, Refusal> {
+    Ok(load_profiles(request)?.map(|loaded| plan_accounts(request, accounts_home, loaded)))
+}
+
+pub fn observe_plan_bindings(
+    request: &Request,
+    accounts: &[PlanAccount],
+    sessions: &[PlanSelection],
+) -> Vec<Option<usize>> {
+    let host = Host { cwd: &request.cwd };
+    binding::bindings(&host, accounts.iter(), sessions)
+}
+
+pub fn installed_plan_request(root: &Path) -> Option<Request> {
+    let optional = |name| {
+        env::var_os(name)
+            .map(|value| value.into_string())
+            .transpose()
+            .ok()
+    };
+    Some(Request {
+        env: Environment {
+            claude_config_dir: optional("CLAUDE_CONFIG_DIR")?,
+            codex_home: optional("CODEX_HOME")?,
+            xdg_data_home: optional("XDG_DATA_HOME")?,
+        },
+        home: env::home_dir()?.into_os_string().into_string().ok()?,
+        cwd: env::current_dir()
+            .ok()?
+            .into_os_string()
+            .into_string()
+            .ok()?,
+        platform: env::consts::OS.to_owned(),
+        data_dir: root.to_str()?.to_owned(),
+    })
+}
+
+pub fn observe_selected_plan(
+    request: &Request,
+    selection: &PlanSelection,
+) -> Result<Option<PlanAccount>, Refusal> {
+    let Some(accounts) = observe_plan_accounts(request, &request.home)? else {
+        return Ok(None);
+    };
+    let selected = observe_plan_bindings(request, &accounts, std::slice::from_ref(selection));
+    Ok(selected
+        .into_iter()
+        .next()
+        .flatten()
+        .and_then(|index| accounts.into_iter().nth(index)))
+}
+
+/// Resolve a single catalogue ID, including an account discovered through an alias.
+pub fn observe_plan_destination(
+    request: &Request,
+    id: &str,
+) -> Result<Option<AccountSelection>, Refusal> {
+    Ok(observe_plan_account(request, id)?
+        .as_ref()
+        .and_then(AccountSelection::from_catalogue))
+}
+
+pub fn observe_plan_account(request: &Request, id: &str) -> Result<Option<PlanAccount>, Refusal> {
+    let Some(accounts) = observe_plan_accounts(request, &request.home)? else {
+        return Ok(None);
+    };
+    let mut selected = accounts.into_iter().filter(|account| {
+        account
+            .profile
+            .id
+            .units()
+            .iter()
+            .copied()
+            .eq(id.encode_utf16())
+    });
+    let first = selected.next();
+    Ok(first.filter(|_| selected.next().is_none()))
 }
 
 fn plan_accounts(request: &Request, home: &str, loaded: Loaded) -> Vec<PlanAccount> {

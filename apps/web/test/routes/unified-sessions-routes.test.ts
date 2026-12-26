@@ -6,7 +6,7 @@ import { trustedFixtureOwner } from '../helpers/trusted-owner-fixture.js';
  * preSerialization wrap so bodies appear as { success: true, data }). The
  * default mock ctx has testMode=true (handler short-circuits to empty); tests
  * that exercise the real merge path flip testMode off and stub the extra
- * read-only methods the handler calls (store.getState, mux.getSessionsWithStats).
+ * read-only methods the handler calls (store.getState, mux.getSessions, terminals.statsRead).
  */
 
 import { describe, it, expect, afterEach, beforeAll, afterAll, vi } from 'vitest';
@@ -83,8 +83,6 @@ function makeLiveCtx(): MockRouteContext {
   (ctx as { testMode: boolean }).testMode = false;
   // store.getState().sessions — the handler reads persisted sessions here.
   (ctx.store as { getState?: () => unknown }).getState = vi.fn(() => ({ sessions: {} }));
-  // mux.getSessionsWithStats — optional; provide an empty list so the merge runs.
-  (ctx.mux as { getSessionsWithStats?: () => Promise<unknown[]> }).getSessionsWithStats = vi.fn(async () => []);
   return ctx;
 }
 
@@ -95,6 +93,7 @@ describe('GET /api/sessions/unified', () => {
     if (harness) await harness.app.close();
     // Drop any per-test transcript fixtures so other tests see an empty home.
     rmSync(join(tmpHome, '.claude'), { recursive: true, force: true });
+    rmSync(join(tmpHome, '.omp'), { recursive: true, force: true });
   });
 
   it('returns the {sessions,total} envelope with default (testMode) ctx', async () => {
@@ -116,6 +115,24 @@ describe('GET /api/sessions/unified', () => {
     const ids = body.data.sessions.map((s: { sessionId: string }) => s.sessionId);
     expect(ids).toContain('test-session-1');
     expect(body.data.total).toBeGreaterThanOrEqual(1);
+  });
+
+  it('surfaces archived OMP conversations through the native history reader', async () => {
+    const sessionId = 'archived-omp';
+    const workingDir = join(tmpHome, 'archived-case');
+    const project = join(tmpHome, '.omp', 'agent', 'sessions', '-archived-case');
+    mkdirSync(project, { recursive: true });
+    writeFileSync(join(project, `fixture_${sessionId}.jsonl`), [
+      { type: 'session', id: sessionId, cwd: workingDir },
+      { type: 'message', message: { role: 'user', content: [{ type: 'text', text: 'Archived prompt' }] } },
+    ].map((row) => JSON.stringify(row)).join('\n'));
+    harness = await createEnvelopeHarness(makeLiveCtx());
+
+    const res = await harness.app.inject({ method: 'GET', url: '/api/sessions/unified' });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().data.sessions).toContainEqual(expect.objectContaining({
+      sessionId, workingDir, mode: 'omp', firstPrompt: 'Archived prompt', sources: ['history'],
+    }));
   });
 
   it('filters with ?q=', async () => {

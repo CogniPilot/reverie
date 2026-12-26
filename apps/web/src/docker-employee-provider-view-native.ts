@@ -1,6 +1,7 @@
 /** Fixed read/attach-only native protocol. These bytes and returned descriptors
  * are DATA; the original Engine-minted view still owns application admission. */
 import { PROVIDER_EXIT_MAX_LINES } from './docker-provider-exit.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 export type DockerProviderRuntimeNamespace = 'session-v1';
 /** Placement DATA only. Callers retain their original private native authority. */
 export function dockerProviderSocketLabel(
@@ -32,42 +33,10 @@ export function dockerPlanProviderSelection(
     ...(plan.runtimeNamespace ? { runtimeNamespace: plan.runtimeNamespace } : {}),
   });
 }
-export const DOCKER_PROVIDER_VIEW_ENV = Object.freeze([
-  '--env',
-  'TMUX=',
-  '--env',
-  'TMUX_TMPDIR=/tmp',
-  '--env',
-  'TERMINFO=/opt/reverie-worker-tools/share/terminfo',
-  '--env',
-  'TERMINFO_DIRS=/opt/reverie-worker-tools/share/terminfo',
-  '--env',
-  'LOCALE_ARCHIVE=/opt/reverie-worker-tools/share/locale/locale-archive',
-  '--env',
-  'GCONV_PATH=',
-  '--env',
-  'LOCPATH=',
-  '--env',
-  'GLIBC_TUNABLES=',
-  '--env',
-  'OPENSSL_CONF=',
-  '--env',
-  'OPENSSL_MODULES=',
-  '--env',
-  'OPENSSL_ENGINES=',
-  '--env',
-  'LD_ORIGIN_PATH=',
-  '--env',
-  'NODE_OPTIONS=',
-  '--env',
-  'NODE_PATH=',
-  '--env',
-  'LD_PRELOAD=',
-  '--env',
-  'LD_AUDIT=',
-  '--env',
-  'LD_LIBRARY_PATH=',
-]);
+let providerEnvironment: readonly string[] | undefined;
+export function dockerProviderViewEnvironment(): readonly string[] {
+  return providerEnvironment ??= Object.freeze(nativeOffice().officeBoxedProviderEnvironment());
+}
 /**
  * Whether a tmux process of the laptop user is alive, read from the process table. It is what stands behind the
  * answer "no agent runs here" when the tmux socket FILE is missing: the laptop's /tmp is a bind on the scratch
@@ -115,6 +84,45 @@ export const DOCKER_PROVIDER_VIEW_TMUX = '/opt/reverie-worker-tools/bin/tmux';
  * is a finding about the laptop image, never "no agent runs here": every caller refuses on it.
  */
 export const DOCKER_PROVIDER_VIEW_NO_TOOLS = 'NO-TOOLS\n';
+export const DOCKER_PROVIDER_PROBE_LABEL = 'org.reverie.worker-provider-probe';
+export const DOCKER_NATIVE_PROVIDER_PROBE = '/opt/reverie-worker-tools/reverie-docker-resources';
+
+export function advertisesNativeProviderProbe(labels: Readonly<Record<string, string>> | null): boolean {
+  return labels?.[DOCKER_PROVIDER_PROBE_LABEL] === 'v1';
+}
+
+export function dockerProviderProbeArguments(
+  mode: 'presence' | 'observe' | 'work' | 'attach',
+  sessionId: string,
+  operationId: string,
+  hooks: 'none' | 'generation',
+  runtimeNamespace: DockerProviderRuntimeNamespace | undefined,
+  native: boolean
+): string[] {
+  if (native) return nativeOffice().officeBoxedProviderArguments(mode, sessionId, operationId, hooks, runtimeNamespace);
+  return [
+    '/opt/reverie-worker-client/bin/node', '--input-type=commonjs',
+    ...(mode === 'attach' ? ['--no-warnings'] : []),
+    '-e', DOCKER_PROVIDER_VIEW_PROGRAM, '--',
+    ...dockerProviderRuntimeArguments(runtimeNamespace), mode, sessionId, operationId, hooks,
+  ];
+}
+
+export function dockerProviderObservationArguments(
+  containerId: string,
+  mode: 'presence' | 'observe' | 'work',
+  sessionId: string,
+  operationId: string,
+  hooks: 'none' | 'generation',
+  runtimeNamespace?: DockerProviderRuntimeNamespace,
+  native = false
+): string[] {
+  return [
+    'exec', ...dockerProviderViewEnvironment(), containerId,
+    ...dockerProviderProbeArguments(mode, sessionId, operationId, hooks, runtimeNamespace, native),
+  ];
+}
+
 export const DOCKER_PROVIDER_VIEW_PROGRAM = String.raw`
 const fs = require('node:fs');
 const { spawnSync } = require('node:child_process');

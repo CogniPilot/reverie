@@ -4,32 +4,29 @@
  * test/fixtures/assignment-goal-fixtures.ts.
  */
 import { describe, expect, it } from 'vitest';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   AssignmentGoalService,
   GOAL_MIN_INTERVAL_MS,
   GOAL_OFFICE_SPACING_MS,
   GOAL_RETRY_BACKOFF_MS,
   GOAL_SIGN_IN_RESETS,
-  RULES_REMINDER_MIN_INTERVAL_MS,
   type AssignmentGoalAuditEntry,
   type AssignmentGoalDeps,
   type GoalSession,
 } from '../src/assignment-goal-service.js';
 import { AssignmentGoalStore } from '../src/assignment-goal-store.js';
-import {
-  GOAL_RESUME_BACKOFF_MS,
-  GOAL_RESUME_LINE,
-  GOAL_STALL_BACKGROUND_MS,
-  GOAL_STALL_MS,
-  GOAL_STOP_CLAUSE,
-  type GoalBilling,
-} from '../src/assignment-goal-policy.js';
+import type { GoalBilling } from '../src/assignment-goal-policy.js';
 import type { Issue } from '../src/board-types.js';
 import type { ChatRoom } from '../src/chatroom-store.js';
 import type { ModelEmployee } from '../src/employee-model-service.js';
 import type { SessionContextReset } from '../src/session.js';
 import {
   GOAL_LOST_TO_SIGN_IN,
+  GOAL_RESUME_LINE,
+  GOAL_STOP_CLAUSE,
   HOUR,
   NO_GOAL,
   goalCleared,
@@ -40,6 +37,30 @@ import {
   withGoal,
 } from './fixtures/assignment-goal-fixtures.js';
 import { DRAFT, IDLE, MENU, NOW, WORKING, frame } from './fixtures/claude-model-frames.js';
+
+const RULES_REMINDER_MIN_INTERVAL_MS = 30 * 60_000;
+
+it('reopens installed goal ownership after a restart without changing the format', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'reverie-goals-'));
+  try {
+    const file = join(root, 'assignment-goals.json');
+    const saved = { text: 'Set before restart \uD83D', items: ['i-before'], at: NOW, state: 'set' };
+    await writeFile(file, JSON.stringify({ version: 1, purpose: 'assignment-goals-v1', employees: { ada: saved } }));
+    const store = new AssignmentGoalStore(root);
+    expect(store.get('ada')).toEqual(saved);
+    await store.set('rex', { text: 'New goal', items: ['i-next'], at: NOW, state: 'typed' });
+    const restarted = new AssignmentGoalStore(root);
+    await restarted.delete('rex');
+    expect(restarted.get('ada')).toEqual(saved);
+    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({
+      version: 1,
+      purpose: 'assignment-goals-v1',
+      employees: { ada: saved },
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 class FakeSession implements GoalSession {
   constructor(readonly id = 'session-1') {}
@@ -420,6 +441,9 @@ describe('setting the goal of an employee with open assignments', () => {
 
 describe('a goal loop that stopped', () => {
   const MINUTE = 60_000;
+  const GOAL_STALL_MS = 10 * MINUTE;
+  const GOAL_STALL_BACKGROUND_MS = 150 * MINUTE;
+  const GOAL_RESUME_BACKOFF_MS = [30, 60, 120, 360].map((minutes) => minutes * MINUTE);
   const RESUME = GOAL_RESUME_LINE + '\r';
   /** The office's goal is set and its loop runs; `after` later the pane is found idle with the goal still shown. */
   async function stopped(after: number, age: string, options: Parameters<typeof harness>[0] = {}) {
@@ -602,6 +626,19 @@ describe('a goal loop that stopped', () => {
 describe('the rules reminder after a new context', () => {
   const REMINDER =
     'Reverie: your context was compacted. Reread the rules channel first with reverie agent chat read --room rules, then carry on.\r';
+
+  it('points compacted agents at live pins when present', async () => {
+    const message = room().messages[0];
+    const pinned = { ...message, pinned: { at: NOW, by: 'owner', kind: 'user' as const } };
+    const h = harness({ rooms: [room({ messages: [message, { ...pinned, id: 'pinned-rules' }] })] });
+    h.issues.length = 0;
+    h.session.reset('compaction', NOW);
+    await h.service.tick();
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([
+      'Reverie: your context was compacted. Reread the rules channel first with reverie agent chat pins --room rules, then carry on.\r',
+    ]);
+  });
 
   it('is typed once at the next idle moment, before the goal, which follows at the idle moment after', async () => {
     const h = harness();

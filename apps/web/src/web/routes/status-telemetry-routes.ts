@@ -18,8 +18,8 @@
 
 import { FastifyInstance } from 'fastify';
 import { dockerWorkerIdentityOf } from '../../docker-worker-identity.js';
-import { StatusTelemetrySchema } from '../schemas.js';
-import { parseBody } from '../route-helpers.js';
+import { nativeOffice } from '../../owner-auth/native-module.js';
+import { invalidBody } from '../route-helpers.js';
 import {
   parsePromptCache,
   parseStatusTelemetry,
@@ -36,6 +36,18 @@ import type { SessionPort, EventPort } from '../ports/index.js';
 import { getCli } from '../../config/cli-registry/index.js';
 
 type RelocatedAccount = { id: string; label: string; provider: 'anthropic' };
+
+function readStatusReport(body: unknown): { sessionId: string; data?: RawStatuslinePayload | null } {
+  // JSON.parse can produce Infinity from a valid number token. Keep it a
+  // number for the native validator, since stringify would turn it into null.
+  const json = JSON as JSON & { rawJSON(token: string): unknown };
+  const wire = JSON.stringify(body, (_key, value) =>
+    typeof value === 'number' && !Number.isFinite(value) ? json.rawJSON('1e400') : value
+  );
+  const report = nativeOffice().officeStatusTelemetryReport(wire ?? 'null');
+  if (report == null) invalidBody('Invalid status telemetry report');
+  return JSON.parse(report);
+}
 
 // planCatalogue reads the profile directory and resolves real paths; a statusline post can arrive on every message.
 const CATALOGUE_TTL_MS = 60_000;
@@ -80,7 +92,7 @@ export function registerStatusTelemetryRoutes(
   const warnedUnknown = new Set<string>();
 
   app.post('/api/status-telemetry', async (req, reply) => {
-    const { sessionId, data } = parseBody(StatusTelemetrySchema, req.body);
+    const { sessionId, data } = readStatusReport(req.body);
 
     reply.type('text/plain; charset=utf-8');
     const statusReply = (text: string) => {
@@ -96,7 +108,7 @@ export function registerStatusTelemetryRoutes(
       return statusReply('');
     }
 
-    const payload = data as RawStatuslinePayload | undefined;
+    const payload = data ?? undefined;
     // The session's cumulative cost rides every render; the tracker keeps at most one sample a minute.
     if (costs) await costs.record(sessionId, payload?.cost?.total_cost_usd).catch(() => {});
 

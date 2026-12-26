@@ -2,6 +2,7 @@
 import type { CompanyEmployee, CompanyState } from './company-types.js';
 import type { SessionState } from './types.js';
 import { planRebootRestore, type RebootRestoreEntry } from './reboot-restore.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 export type DockerWakeOutcome = 'attached' | 'stopped' | 'unconfirmed';
 
@@ -44,32 +45,22 @@ export interface CompanyWakeReport {
   skipped: Array<{ employeeId: string; reason: string }>;
 }
 
-/** Stable breadth-first organization order; invalid/cyclic/foreign reporting lines never launch. */
+function wakePlan(state: CompanyState) {
+  return nativeOffice().officeEmployeeWakePlan(
+    state.employees.map(({ id, owner, reportsTo }) => ({ id, owner, reportsTo })),
+    state.settings.map(({ owner, coordinatorEmployeeId, crashWakeEmployeeId, autoWakeEnabled }) =>
+      ({ owner, coordinatorEmployeeId, crashWakeEmployeeId, autoWakeEnabled })),
+  );
+}
+
+const wakeOrder = (a: CompanyEmployee, b: CompanyEmployee) => a.createdAt - b.createdAt || a.id.localeCompare(b.id);
+
+/** The roots available for implicit selection and the roster entries with unresolved reporting lines. */
 export function companyWakeOrder(state: CompanyState): { employees: CompanyEmployee[]; blocked: CompanyEmployee[] } {
-  const byId = new Map(state.employees.map((e) => [e.id, e]));
-  const depths = new Map<string, number | null>();
-  const depth = (employee: CompanyEmployee, seen = new Set<string>()): number | null => {
-    if (depths.has(employee.id)) return depths.get(employee.id)!;
-    if (seen.has(employee.id)) return null;
-    const next = new Set(seen);
-    next.add(employee.id);
-    const coordinator = state.settings.find((s) => s.owner === employee.owner)?.coordinatorEmployeeId;
-    const parentId = employee.reportsTo ?? (employee.id === coordinator ? 'owner' : coordinator);
-    let value: number | null = 0;
-    if (parentId && parentId !== 'owner') {
-      const parent = byId.get(parentId);
-      const parentDepth = parent && parent.owner === employee.owner ? depth(parent, next) : null;
-      value = parentDepth === null ? null : parentDepth + 1;
-    }
-    depths.set(employee.id, value);
-    return value;
-  };
-  for (const employee of state.employees) depth(employee);
+  const plan = wakePlan(state);
   return {
-    employees: state.employees
-      .filter((e) => depths.get(e.id) === 0)
-      .sort((a, b) => depths.get(a.id)! - depths.get(b.id)! || a.createdAt - b.createdAt || a.id.localeCompare(b.id)),
-    blocked: state.employees.filter((e) => depths.get(e.id) === null),
+    employees: plan.roots.map(index => state.employees[index]!).sort(wakeOrder),
+    blocked: plan.blocked.map(index => state.employees[index]!),
   };
 }
 
@@ -114,14 +105,6 @@ export class CompanyWake {
     return flight;
   }
 
-  private isSelected(id: string, owner: string | undefined): boolean {
-    const state = this.deps.company();
-    const settings = state.settings.find((s) => s.owner === owner);
-    if (settings?.crashWakeEmployeeId) return settings.crashWakeEmployeeId === id;
-    const roots = companyWakeOrder(state).employees.filter((e) => e.owner === owner);
-    return roots.length === 1 && roots[0].id === id;
-  }
-
   async wakeOne(employeeId: string, options: { explicitStart?: boolean; stillCurrent?: () => boolean } = {}): Promise<CompanyWakeReport> {
     // Owner starts queue behind an existing launch instead of dropping a click.
     // Eligibility is read again after the wait, so leaving/stopping still wins.
@@ -152,23 +135,10 @@ export class CompanyWake {
   ): Promise<CompanyWakeReport> {
     const report: CompanyWakeReport = { awakened: [], skipped: [] };
     const snapshot = this.deps.company();
-    const order = companyWakeOrder(snapshot);
-    const selected = new Set<string>();
-    const owners = new Set(snapshot.employees.map((e) => e.owner));
-    for (const owner of owners) {
-      const settings = snapshot.settings.find((s) => s.owner === owner);
-      if (settings?.autoWakeEnabled === false) continue;
-      if (settings?.crashWakeEmployeeId) {
-        const explicit = snapshot.employees.find((e) => e.id === settings.crashWakeEmployeeId && e.owner === owner);
-        if (explicit) selected.add(explicit.id);
-      } else {
-        const roots = order.employees.filter((e) => e.owner === owner);
-        if (roots.length === 1) selected.add(roots[0].id);
-      }
-    }
-    const targets = snapshot.employees
-      .filter((e) => (manualId ? e.id === manualId : selected.has(e.id)))
-      .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+    const targets = (manualId
+      ? snapshot.employees.filter(employee => employee.id === manualId)
+      : wakePlan(snapshot).automatic.map(index => snapshot.employees[index]!)
+    ).sort(wakeOrder);
     if (manualId && targets.length === 0) report.skipped.push({ employeeId: manualId, reason: 'changed-or-stopping' });
     for (const planned of targets) {
       progress.employeeId = planned.id;
@@ -178,21 +148,18 @@ export class CompanyWake {
         owner: planned.owner,
         generation: planned.sessionGeneration,
       };
-      const current = () =>
-        this.deps
-          .company()
-          .employees.find((e) => e.id === binding.id && e.sessionId === binding.sessionId && e.owner === binding.owner &&
+      const current = (state = this.deps.company()) =>
+        state.employees.find((e) => e.id === binding.id && e.sessionId === binding.sessionId && e.owner === binding.owner &&
             e.sessionGeneration === binding.generation && !e.bindingMigration);
       const baseAllowed = () => {
-        const employee = current();
+        const state = this.deps.company();
+        const employee = current(state);
         return (
           stillCurrent() && !!employee &&
           !employee.onVacation &&
           employee.desiredRunning !== false &&
           !this.deps.closing(employee.sessionId) &&
-          (!!manualId ||
-            this.deps.company().settings.find((s) => s.owner === employee.owner)?.autoWakeEnabled !== false) &&
-          (!!manualId || this.isSelected(employee.id, employee.owner))
+          (!!manualId || wakePlan(state).automatic.some(index => state.employees[index] === employee))
         );
       };
       const skip = (reason: string) => report.skipped.push({ employeeId: planned.id, reason });

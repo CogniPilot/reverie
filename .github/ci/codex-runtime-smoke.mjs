@@ -12,19 +12,31 @@ const consoleRoot = '/opt/reverie/console';
 // Check the published image itself: the smaller synthetic office must not hide
 // a missing runtime executable by supplying extra tools in its own contents.
 // These version commands never connect to an engine or start a tmux server.
-const { parseDockerViewerExecutables } = await import(pathToFileURL(join(consoleRoot, 'dist/docker-viewer-process.js')));
 const viewerManifestFile = join(consoleRoot, 'dist/docker-viewer-executables.json');
 const viewerManifestStat = statSync(viewerManifestFile);
-assert.ok(viewerManifestStat.isFile() && viewerManifestStat.uid === 0 && (viewerManifestStat.mode & 0o222) === 0,
+assert.ok(viewerManifestStat.isFile() && viewerManifestStat.uid === 0 && (viewerManifestStat.mode & 0o222) === 0 &&
+  viewerManifestStat.size <= 16384,
   'Viewer executable metadata must be immutable image content');
-const viewerExecutables = parseDockerViewerExecutables(readFileSync(viewerManifestFile, 'utf8'));
+const viewerExecutables = JSON.parse(readFileSync(viewerManifestFile, 'utf8'));
+assert.deepEqual(Object.keys(viewerExecutables).sort(), ['executables', 'purpose', 'version']);
+assert.equal(viewerExecutables.version, 1);
+assert.equal(viewerExecutables.purpose, 'reverie-docker-viewer-executables-v1');
+assert.deepEqual(Object.keys(viewerExecutables.executables).sort(), ['/bin/bash', '/bin/docker', '/bin/tmux']);
 for (const [logical, args, version] of [
   ['/bin/docker', ['--version'], /^Docker version /],
   ['/bin/bash', ['--version'], /^GNU bash, version /],
   ['/bin/tmux', ['-V'], /^tmux /],
 ]) {
   const pin = viewerExecutables.executables[logical];
+  assert.deepEqual(Object.keys(pin).sort(), ['argv0', 'entry', 'executable']);
   assert.equal(realpathSync(logical), pin.entry, 'Image executable differs from its viewer manifest');
+  assert.match(pin.entry, /^\/nix\/store\/[a-z0-9]{32}-[A-Za-z0-9+._?-]+\/bin\/(docker|bash|tmux)$/);
+  assert.ok(pin.entry.endsWith(logical));
+  const executable = logical === '/bin/docker'
+    ? pin.entry.slice(0, -logical.length) + '/libexec/docker/docker'
+    : pin.entry;
+  assert.equal(pin.executable, executable);
+  assert.equal(pin.argv0, logical === '/bin/docker' ? executable : logical);
   for (const file of [pin.entry, pin.executable]) {
     const stat = statSync(file);
     assert.ok(stat.isFile() && stat.uid === 0 && (stat.mode & 0o222) === 0 && (stat.mode & 0o111) !== 0,

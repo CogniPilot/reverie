@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { MAX_TMUX_ARGUMENT_BYTES, tmuxSourceCommands } from '../src/tmux-source-command.js';
+import { tmuxSourceCommands } from '../src/tmux-source-command.js';
+
+const MAX_TMUX_ARGUMENT_BYTES = 96 * 1024;
 describe('bounded tmux stdin program DATA', () => {
   it('rejects NUL and nonroundtripping UTF-8 before transport', () => {
     expect(() => tmuxSourceCommands([['display-message', 'bad\0argument']])).toThrow('exact UTF-8');

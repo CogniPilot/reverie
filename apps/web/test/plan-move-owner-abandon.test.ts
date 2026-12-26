@@ -15,7 +15,7 @@ import {
   type PlanMoveRecord,
 } from '../src/plan-move.js';
 import { DockerPlanMoveJournalState } from '../src/docker-plan-move-data.js';
-import { dockerPlanMaximumStates } from '../src/docker-plan-move-capacity.js';
+import { dockerPlanMaximumStates } from './helpers/docker-plan-capacity.js';
 import { dockerContinuationDigest } from '../src/docker-employee-continuation.js';
 import { registerPlanMoveRoutes } from '../src/web/routes/plan-move-routes.js';
 import { RECOVERY_HEADER } from '../src/worker-recovery-auth.js';
@@ -349,7 +349,9 @@ describe('owner abandonment of a held move', () => {
     const owner = fx.record.owner,
       employee = fx.record.employeeId;
     let outcome: 'fail' | 'lost' = 'fail';
+    const release = vi.fn(async () => 'stopped' as const);
     const flaky = new PlanMoves({
+      dockerReplacement: { releaseAbandonedCandidate: release },
       ...port,
       dockerJournal: {
         ...port.dockerJournal!,
@@ -372,6 +374,7 @@ describe('owner abandonment of a held move', () => {
       phase: 'failed',
       dockerAbandonment: { reason: 'owner-abandoned' },
     });
+    expect(release).toHaveBeenCalledTimes(2);
     await expect(flaky.assertAvailable(employee, owner)).resolves.toBeUndefined();
   });
 });
@@ -591,6 +594,10 @@ describe('the office closes a held move of the retired runtime', () => {
     const h = harness([retired()]);
     // A restart holds every unfinished move and locks its employee.
     expect(await h.moves.get('retired', 'owner')).toMatchObject({ phase: 'recovery-required' });
+    expect(await h.moves.openMoves('casey', 'owner')).toEqual([]);
+    expect(await h.moves.openMoves('casey', 'owner', { includeHeldLegacy: true })).toEqual([
+      { id: 'retired', docker: false, busy: false },
+    ]);
     await expect(h.moves.assertAvailable('casey', 'owner')).rejects.toBeInstanceOf(PlanMoveError);
     const guard = vi.fn();
     const closed = await h.moves.settleRetiredMove('retired', 'casey', 'owner', guard, note);
@@ -600,6 +607,7 @@ describe('the office closes a held move of the retired runtime', () => {
     expect(h.saved()).toEqual([expect.objectContaining({ id: 'retired', phase: 'failed', error: note })]);
     await expect(h.moves.assertAvailable('casey', 'owner')).resolves.toBeUndefined();
     expect(await h.moves.openMoves('casey', 'owner')).toEqual([]);
+    expect(await h.moves.openMoves('casey', 'owner', { includeHeldLegacy: true })).toEqual([]);
     // After a restart it stays closed and locks nothing.
     const restarted = new PlanMoves(h.port);
     expect(await restarted.get('retired', 'owner')).toMatchObject({ phase: 'failed', error: note });

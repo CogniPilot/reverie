@@ -10,7 +10,11 @@ unprivileged, read-only helper from the pinned target worker image. HOME and the
 optional source-account root are read-only, non-recursive binds. Image volume
 declarations are refused; inherited environment keys are cleared, known Node and
 loader inputs are cleared, container logs are disabled, and the full image labels
-and fixed helper shape are checked.
+and fixed helper shape are checked. Both the live source and the helper
+image must advertise the packaged Rust init probe. Standalone previews screen
+replacement images for both Rust roles. Move preparation checks the exact
+replacement image before it can stop the original laptop. Upgrade older
+laptops through the office before moving their plans.
 
 The one optional `sourceReader` cursor lives in the SAME PlanMoves journal:
 
@@ -44,21 +48,20 @@ config-directory inode. SDK auth-file replacement may change fresh auth bytes;
 it does not change the historical installed-auth digest. Both are returned only
 through the private exec pipe, never argv, journal data or container logs.
 
-The fixed Node program checks real no-new-privileges, zero effective/permitted/
-inheritable/ambient capabilities, HOME identity and ownership. Local FD walks
+The manifest-bound Rust reader checks real no-new-privileges, zero effective,
+permitted, inheritable and ambient capabilities, plus HOME identity and ownership. Local FD walks
 refuse symlinks, unsafe components, writable ancestry and mount crossings.
 Private auth files must remain private and singly linked. Files and directory
 names are checked around reads, every owned FD is consumed once, and output is
 issued only after successful closes. Errors do not include private input/output.
-An eight-second monotonic read bound complements the fixed Engine-command bound.
+The Rust file-read deadline complements the fixed Engine-command bound.
 
 An initially empty generation may later contain genuine SDK-created history.
 A fresh selected-thread observation can use that history under the original
 config-directory inode. It does not claim historical roles existed at install.
 
-Tests execute the fixed program in owned private directories with actual Linux
-FDs and no-new-privileges, including close-ACK loss and file-replacement faults.
-Separate injected Engine-port tests exercise publication ordering, restart and
-unknown outcomes through the genuine source-reader class. These tests do not
-claim Docker image, actual plan replacement, provider dispatch, or office CI
-acceptance; those remain the native actor/owned-office acceptance gates.
+Rust tests exercise the reader with real Linux file descriptors, including
+retained history links, writable ancestry, hardlinked transcripts and account
+root identity. Injected Engine-port tests cover publication ordering, restart
+and unknown outcomes through the source-reader class. Running a provider plan
+move in a disposable office is a separate acceptance check.

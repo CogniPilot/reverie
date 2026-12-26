@@ -2,6 +2,7 @@ import type { DockerWakeOutcome } from './company-wake.js';
 import type { LaptopOperationsInFlight } from './office-self-restart.js';
 import { employeeStartupOrder, heldFirstNotice } from './employee-startup-order.js';
 import { renewExistingDockerProviderView } from './docker-existing-view-renewal.js';
+import { boxedRecoveryOffer, type BoxedRecoveryOffer } from './boxed-recovery-adoption.js';
 import {dockerPlanWorkerContainerIds}from'./docker-plan-worker-inventory.js';
 import {DockerPlanMoveActor}from'./docker-plan-move-actor.js';
 import type{PlanService}from'./plan-accounts.js';
@@ -38,17 +39,15 @@ import { PlanMoveError, type PlanMoveRecord } from './plan-move.js';
 import { isMultiUserMode } from './config/multiuser.js';
 /** Explicit Docker-only application composition. Config and journal are DATA;
  * only actual Engine/helper observations and current Company actions permit effects. */
-import fs from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { DockerResourceRevisionStore, dockerRevisedPolicy } from './docker-resource-revisions.js';
 import { DockerResourceRevisionService } from './docker-resource-revision-service.js';
 import { registerDockerResourceRevisionRoutes } from './web/routes/docker-resource-revision-routes.js';
-import { z } from 'zod';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { CompanyService } from './company-service.js';
 import type { CompanyEmployee } from './company-types.js';
 import type { SessionPort, ConfigPort, InfraPort } from './web/ports/index.js';
-import { nativeOffice, type NativeWorkerKey } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeBoxedRuntimeValue, type NativeWorkerKey } from './owner-auth/native-module.js';
 import {
   DockerWorkerIdentityAuthentication,
   dockerWorkerIdentityOf,
@@ -62,12 +61,8 @@ import {
 } from './docker-employee-continuation.js';
 import { Session } from './session.js';
 import { CompanyDockerContinuationStore, dockerEmployeeProviderSourceDigest } from './docker-employee-store.js';
-import { DockerEmployeeEngine } from './docker-employee-engine.js';
-import { DockerWorkerGpu } from './docker-worker-gpu.js';
-import {
-  DOCKER_PREVIOUS_LEAF_WRITER_IMAGES,
-  DockerContainedResources,
-} from './docker-contained-resource-controller.js';
+import { DockerEmployeeEngine, type DockerEmployeeProviderView } from './docker-employee-engine.js';
+import { DockerContainedResources } from './docker-contained-resource-controller.js';
 import { DockerResourceRepairJournal } from './docker-resource-repair-journal.js';
 import { PackagedDockerEngineCommand } from './docker-engine-command.js';
 import { boxedGoalCustody } from './goal-boxed-custody.js';
@@ -81,56 +76,25 @@ import { DockerEmployeeSessionProvider } from './docker-employee-session-provide
 import { DockerFirstLaptop } from './docker-first-laptop.js';
 import { DockerFirstLaptopJournal } from './docker-first-laptop-journal.js';
 import { DockerLaptopImageRecord, DockerLaptopImageSelection } from './docker-laptop-image-selection.js';
-import { readLegacyDockerPolicyProposal, parseBoxedConfigurationJson } from './docker-employee-policy-import.js';
-import { describeUnknownKey, parseKeepingUnknownKeys } from './unknown-keys.js';
+import { readLegacyDockerPolicyProposal } from './docker-employee-policy-import.js';
 import { OfficeWorkerClient, registerWorkerClientRoutes } from './worker-client-office.js';
 import { WorkerClientFollowers } from './worker-client-followers.js';
 import {
   registerDockerEmployeeContinuationRoutes,
   type DockerContinuationRouteAuthentication,
 } from './web/routes/docker-employee-continuation-routes.js';
-const sha = z.string().regex(/^sha256:[a-f0-9]{64}$/),
-  digest = z.string().regex(/^[a-f0-9]{64}$/);
-export const DockerRuntimeConfiguration = z
-  .object({
-    version: z.literal(1),
-    purpose: z.literal('reverie-boxed-runtime-v1'),
-    deployment: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/),
-    workerImageId: sha,
-    clientManifestDigest: digest,
-    sourceImageIds: z.array(sha).min(1).max(32),
-    helperImageId: sha,
-    goalMountHelperImageId: sha.optional(),
-    memoryHighHelperImageId: sha.optional(),
-    poolRestoreHelperImageId: sha.optional(),
-    /** The writer of the pool's cpu.max only: the owner's group CPU ceiling. */
-    poolCpuHelperImageId: sha.optional(),
-    /** New `configure-high` leaf writers only. Never the anchor, storage or pool pin. */
-    leafWriterHelperImageId: sha.optional(),
-    /** The leaf writer pins of earlier releases: their writers are still read, never issued again. */
-    previousLeafWriterHelperImageIds: z
-      .array(sha)
-      .max(DOCKER_PREVIOUS_LEAF_WRITER_IMAGES)
-      .refine((images) => new Set(images).size === images.length, 'Each previous leaf writer image once')
-      .optional(),
-    recoveryHelperImageId: sha.optional(),
-    apiUrl: z.string().url().max(2048),
-    workerGpu: DockerWorkerGpu.optional(),
-  })
-  .strict();
-/** Where the image keeps its runtime configuration. */
+export type DockerRuntimeConfiguration = NativeBoxedRuntimeValue;
 export const BOXED_RUNTIME_CONFIGURATION = '/etc/reverie/boxed-runtime.json';
-/**
- * The image's runtime configuration. A key this build does not know (one a newer image builder added) is logged and
- * left out instead of stopping the office: the configuration is the image's own and is never written here.
- */
-export function parseRuntimeConfiguration(text: string): z.infer<typeof DockerRuntimeConfiguration> {
-  const { value, unknown } = parseKeepingUnknownKeys(DockerRuntimeConfiguration, parseBoxedConfigurationJson(text));
-  if (unknown.length > 0)
-    console.warn(
-      `[docker] the boxed runtime configuration has settings this version does not know (${unknown.map(describeUnknownKey).join(', ')}); they are ignored`
-    );
+
+function configuredRuntime(wire: string): DockerRuntimeConfiguration {
+  const { value, ignored } = JSON.parse(wire) as { value: DockerRuntimeConfiguration; ignored: string[] };
+  if (ignored.length > 0)
+    console.warn(`[docker] the boxed runtime configuration has settings this version does not know (${ignored.join(', ')}); they are ignored`);
   return value;
+}
+
+export function parseRuntimeConfiguration(text: string): DockerRuntimeConfiguration {
+  return configuredRuntime(nativeOffice().officeParseBoxedConfiguration(text));
 }
 type Context = SessionPort & ConfigPort & Pick<InfraPort, 'mux'>;
 interface Attached {
@@ -153,89 +117,20 @@ interface Attached {
   command: PackagedDockerEngineCommand;
   laptopImages: DockerLaptopImageSelection;
 }
-function config(): {
-  value: z.infer<typeof DockerRuntimeConfiguration>;
-  current: () => boolean;
-  /** Changes whenever the configuration file changes on disk. A name for a state, never an authority. */
-  stamp: () => string;
-  close: () => void;
-} {
-  const path = BOXED_RUNTIME_CONFIGURATION,
-    fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-  let closed = false;
-  let closeState: { kind: 'open' | 'closing' | 'closed' } | { kind: 'failed'; cause: unknown } = { kind: 'open' };
-  const stamp = (s: fs.Stats) => [s.dev, s.ino, s.uid, s.gid, s.mode, s.size, s.nlink, s.mtimeMs, s.ctimeMs].join(':');
+function config() {
+  const configuration = nativeOffice().OfficeBoxedConfiguration.open(BOXED_RUNTIME_CONFIGURATION, process.env.REVERIE_API_URL);
   try {
-    const before = fs.fstatSync(fd),
-      identity = stamp(before);
-    if (
-      !before.isFile() ||
-      before.size > 16384 ||
-      before.nlink !== 1 ||
-      (before.mode & 0o022) !== 0 ||
-      ![0, process.getuid?.()].includes(before.uid) ||
-      identity !== stamp(fs.lstatSync(path))
-    )
-      throw Error('Boxed runtime configuration custody refused');
-    const bytes = fs.readFileSync(fd),
-      text = bytes.toString('utf8'),
-      value = parseRuntimeConfiguration(text);
-    const selectedApiUrl = process.env.REVERIE_API_URL;
-    const apiUrl = z
-      .string()
-      .url()
-      .max(2048)
-      .parse(selectedApiUrl ?? value.apiUrl);
-    const url = new URL(apiUrl);
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
-      throw Error('Fixed boxed API URL required');
-    if (!Buffer.from(text).equals(bytes)) throw Error('Boxed runtime configuration encoding refused');
-    const current = () => {
-      if (closed) return false;
-      if (process.env.REVERIE_API_URL !== selectedApiUrl) {
-        closed = true;
-        return false;
-      }
-      try {
-        if (identity === stamp(fs.fstatSync(fd)) && identity === stamp(fs.lstatSync(path))) return true;
-      } catch {
-        closed = true;
-        return false;
-      }
-      closed = true;
-      return false;
-    };
-    if (!current()) throw Error('Boxed runtime configuration changed');
     return {
-      value: { ...value, apiUrl },
-      current,
-      stamp() {
-        try {
-          return stamp(fs.lstatSync(path));
-        } catch {
-          return 'unreadable';
-        }
-      },
-      close() {
-        if (closeState.kind === 'closed') return;
-        if (closeState.kind === 'failed') throw closeState.cause;
-        if (closeState.kind === 'closing') throw Error('Original boxed configuration close is in progress');
-        closeState = { kind: 'closing' };
-        closed = true;
-        try {
-          fs.closeSync(fd);
-          closeState = { kind: 'closed' };
-        } catch (cause) {
-          closeState = { kind: 'failed', cause };
-          throw cause;
-        }
-      },
+      value: configuredRuntime(configuration.projection()),
+      current: () => configuration.current(process.env.REVERIE_API_URL),
+      stamp: () => configuration.stamp(),
+      close: () => configuration.close(),
     };
   } catch (error) {
     try {
-      fs.closeSync(fd);
+      configuration.close();
     } catch (close) {
-      throw new AggregateError([error, close], 'Boxed configuration close failed');
+      throw new AggregateError([error, close], 'Boxed runtime acquisition failed');
     }
     throw error;
   }
@@ -294,6 +189,8 @@ const runtimeOrigin = Symbol('actual boxed runtime configuration');
  * until it returns, no second attach of that laptop is started.
  */
 export const VIEW_RESTORE_DEADLINE_MS = 3 * 60_000;
+/** Leave the protected cutover time for Office startup and recovery. */
+const STARTUP_CANARY_VIEW_DEADLINE_MS = 12_000;
 /** The most a laptop's set-up waits for its copy of the plan sign-in to be made current before it starts the agent. */
 export const LAUNCH_SIGN_IN_WAIT_MS = 20_000;
 const SIGN_IN_PHASES: readonly string[] = ['provider-issued', 'ready'];
@@ -307,6 +204,7 @@ function wantsView(
 export class DockerEmployeeRuntime {
   readonly authentication: DockerWorkerIdentityAuthentication;
   readonly #key: NativeWorkerKey;
+  readonly #initialViewerRestore = new (nativeOffice().OfficeStartupViewerRestore)();
   #attached?: Attached;
   readonly #planActors=new Set<DockerPlanMoveActor>();
   #planMoves?:PlanMoveStore;
@@ -318,6 +216,7 @@ export class DockerEmployeeRuntime {
   #restorationReports: readonly DockerExistingViewRestoration[] = [];
   readonly #restorationFailures = new Map<string, unknown>();
   #restoring?: Promise<readonly DockerExistingViewRestoration[]>;
+  #startupCanary?: Promise<DockerExistingViewRestoration & { state: 'attached' }>;
   /** Employees whose terminal the first restore after start has not reached yet. */
   readonly #viewPending = new Set<string>();
   /** Attaches of a restore that are still running, given up at their deadline or not, by employee. */
@@ -551,7 +450,7 @@ export class DockerEmployeeRuntime {
     const laptopImages = new DockerLaptopImageSelection({
       command,
       configured: { imageId: configuration.workerImageId, clientManifestDigest: configuration.clientManifestDigest },
-      record: new DockerLaptopImageRecord(join(dirname(company.store.file), 'docker-laptop-images.json')),
+      record: new DockerLaptopImageRecord(dirname(company.store.file)),
       used: () =>
         store
           .resourceInventory()
@@ -1335,8 +1234,19 @@ export class DockerEmployeeRuntime {
     catch { current(); } // A pending desired revision never replaces fresh original/view admission.
     current();
     const actual = a.ctx.sessions.get(employee.sessionId);
-    if (this.#currentViewer(actual, binding)) { publication = 'published'; return 'attached'; }
-    if (actual instanceof Session && actual.pid !== null && !actual.dockerContinuationViewCurrent) {
+    const offer = boxedRecoveryOffer(dirname(a.company.store.file), employee.sessionId);
+    const adopt = (session: Session, view: DockerEmployeeProviderView, admitted: () => void) => {
+      if (!offer) throw Error('Original boxed recovery offer is unavailable');
+      return a.ctx.store.commitBoxedRecoveryAdoption(session, offer,
+        () => Session.prototype.adoptBoxedRecoveryView.call(session, view, JSON.parse(offer) as BoxedRecoveryOffer),
+        () => {
+          admitted();
+          if (a.ctx.sessions.get(employee.sessionId) !== session || a.company.store.publicationUnconfirmed)
+            throw Error('Original boxed recovery Session changed');
+        });
+    };
+    if (!offer && this.#currentViewer(actual, binding)) { publication = 'published'; return 'attached'; }
+    if (actual instanceof Session && actual.pid !== null && (offer || !actual.dockerContinuationViewCurrent)) {
       await renewExistingDockerProviderView({
         company: a.company, store: a.store, engine: a.engine, sessions: a.ctx.sessions,
         saved: id => a.ctx.store.getSession(id),
@@ -1345,7 +1255,8 @@ export class DockerEmployeeRuntime {
         },
         observeRunningView: (observedRow, observedBinding, admitted) =>
           this.#observeRunningProviderView(a, observedRow, observedBinding, admitted),
-      }, row, actual, () => {current(); return true;}, () => {publication = 'published';});
+      }, row, actual, () => {current(); return true;}, () => {publication = 'published';},
+        offer ? (view, admitted) => adopt(actual, view, admitted) : undefined);
       publication = 'published';
       return 'attached';
     }
@@ -1354,6 +1265,8 @@ export class DockerEmployeeRuntime {
     if (!view || view === 'stopped') { publication = 'failed'; return view ?? 'unconfirmed'; }
     await a.provider.attach(row, binding, current, view);
     current();
+    const restored = a.ctx.sessions.get(employee.sessionId);
+    if (offer && restored instanceof Session) await adopt(restored, view, current);
     publication = 'published';
     return 'attached';
     } catch (cause) {
@@ -1409,6 +1322,7 @@ export class DockerEmployeeRuntime {
     for (const employee of a.company.store.view().employees) {
       const report = reports.get(employee.id);
       if (!employee.dockerBinding || !report || changed.has(employee.id)) continue;
+      if (boxedRecoveryOffer(dirname(a.company.store.file), employee.sessionId)) continue;
       if (report.state === 'attached') {
         if (this.#currentViewer(a.ctx.sessions.get(employee.sessionId), employee.dockerBinding))
           keep.set(employee.id, report);
@@ -1423,6 +1337,34 @@ export class DockerEmployeeRuntime {
     this.#quietSkips = converged && changed.size === 0 && results.every(result => result.status === 'fulfilled') &&
       after.every(report => report.state === 'attached') ? 2 : 0;
   }
+  restoreStartupViews(options: {
+    current: () => boolean;
+    settled: (sessionId: string) => void;
+    restored: () => void;
+    retrying: (error: unknown, delayMs: number) => void;
+  }): Promise<void> | null | undefined {
+    const current = () => options.current() && this.current();
+    const settled = (sessionId: string) => {
+      if (current()) options.settled(sessionId);
+    };
+    const completion = this.#initialViewerRestore.start(async (delayMs) => {
+      if (!current()) return 'retired';
+      try {
+        await this.restoreExistingViews({ settled });
+      } catch (error) {
+        if (!current()) return 'retired';
+        options.retrying(error, delayMs);
+        return 'retry';
+      }
+      if (!current()) return 'retired';
+      options.restored();
+      return 'settled';
+    });
+    // Reserve the initial viewers before Office chat delivery starts.
+    if (completion && current()) this.#markViewsPending();
+    return completion;
+  }
+
   /**
    * Attach the office's terminals to the laptops that run, one laptop after the other, each bounded by
    * `deadlineMs`. The office starts it in the background: until an employee's turn has come and gone,
@@ -1432,11 +1374,101 @@ export class DockerEmployeeRuntime {
   restoreExistingViews(
     options: { readonly settled?: (sessionId: string) => void; readonly deadlineMs?: number } = {}
   ): Promise<readonly DockerExistingViewRestoration[]> {
-    const a = this.#attached;
-    if (a && !this.#restoring)
-      for (const employee of a.company.store.view().employees) if (wantsView(employee)) this.#viewPending.add(employee.id);
+    if (this.#startupCanary) {
+      return this.#startupCanary.then(() => this.#restoreAllViews(options));
+    }
+    return this.#restoreAllViews(options);
+  }
+
+  #restoreAllViews(
+    options: { readonly settled?: (sessionId: string) => void; readonly deadlineMs?: number }
+  ): Promise<readonly DockerExistingViewRestoration[]> {
+    this.#markViewsPending();
     if (options.settled) this.#viewSettled = options.settled;
     return this.#restore(undefined, options.deadlineMs);
+  }
+
+  #markViewsPending(): void {
+    const a = this.#attached;
+    if (a && !this.#restoring)
+      for (const employee of a.company.store.view().employees)
+        if (wantsView(employee) && !a.company.employeeRuntimeOccupied(employee.sessionId))
+          this.#viewPending.add(employee.id);
+  }
+
+  verifyStartupEmployeeCanary(): Promise<DockerExistingViewRestoration & { state: 'attached' }> {
+    this.#startupCanary ??= this.#verifyStartupEmployeeCanary();
+    return this.#startupCanary;
+  }
+
+  async #verifyStartupEmployeeCanary(): Promise<DockerExistingViewRestoration & { state: 'attached' }> {
+    const attached = this.#attached;
+    const moves = this.#absentPlanMoves;
+    if (!attached || !moves || !this.current() || this.#restoring || this.#attaching.size ||
+        this.#restorationReports.length > 0) {
+      throw Error('Startup employee canary requires the original Office before terminal restoration');
+    }
+    const employees = employeeStartupOrder(attached.company.store.view().employees).filter(wantsView);
+    for (const employee of employees) this.#viewPending.add(employee.id);
+    // The saved row selects a candidate. The registered live pane supplies the proof.
+    for (const employee of employees) {
+      const saved = attached.ctx.store.getSession(employee.sessionId);
+      const row = attached.store.record(employee.id);
+      if (!saved || saved.owner !== employee.owner || saved.status !== 'idle' || saved.paneExit ||
+          saved.providerDispatchHeld || saved.terminalInputHeld || saved.viewerInputHeld ||
+          !row || !SIGN_IN_PHASES.includes(row.phase)) continue;
+      const hasOpenMove = async () =>
+        (await moves.openMoves(employee.id, employee.owner, { includeHeldLegacy: true })).length > 0;
+      if (await hasOpenMove()) continue;
+      const report = await this.#attachStartupCanary(attached, employee, hasOpenMove);
+      if (report.state !== 'attached') throw Error('Startup employee canary viewer unconfirmed');
+      this.#viewDone(employee);
+      return report;
+    }
+    throw Error('Startup employee canary requires an idle employee with no open plan move');
+  }
+
+  async #attachStartupCanary(
+    attached: Attached,
+    employee: CompanyEmployee & { dockerBinding: DockerEmployeeBinding },
+    hasOpenMove: () => Promise<boolean>
+  ): Promise<DockerExistingViewRestoration> {
+    const base = this.#restorationSubject(employee);
+    let expired = false;
+    return this.#boundedView(employee, async (current) => {
+      const allowed = () => current() && !expired && this.#restorationCurrent(attached, employee, base.bindingDigest);
+      const report = await this.#restoreView(attached, employee, base, allowed);
+      if (report.state === 'attached' &&
+          (!allowed() || await hasOpenMove() || !(await this.#readStartupCanary(attached, employee, allowed)))) {
+        throw Error('Startup employee canary lost its idle pane or plan move proof');
+      }
+      return report;
+    }, STARTUP_CANARY_VIEW_DEADLINE_MS, () => {
+      expired = true;
+      return { ...base, state: 'held', code: 'DOCKER_CONTINUATION_EXISTING_VIEW_UNCONFIRMED' };
+    });
+  }
+
+  async #readStartupCanary(
+    attached: Attached,
+    employee: CompanyEmployee & { dockerBinding: DockerEmployeeBinding },
+    allowed: () => boolean
+  ): Promise<boolean> {
+    const { mux, sessions } = attached.ctx;
+    const id = employee.sessionId;
+    const session = sessions.get(id);
+    const pane = mux.getSession(id);
+    if (!(session instanceof Session) || !pane || !mux.observeProviderPane) return false;
+    const samePane = mux.capturePaneRegistration?.(id, pane);
+    const pid = pane.pid;
+    const current = () => allowed() && samePane?.() === true && mux.getSession(id) === pane &&
+      pane.pid === pid && sessions.get(id) === session && session.owner === employee.owner &&
+      this.#currentViewer(session, employee.dockerBinding) && !session.paneLifecycleInFlight;
+    if (!current()) return false;
+    const frame = await mux.observeProviderPane(pane, true);
+    return current() && frame?.before.state === 'live' && frame.before.pid === pid &&
+      frame.after.state === 'live' && frame.after.pid === pid && typeof frame.screen === 'string' &&
+      session.composerProvablyIdle(frame.screen);
   }
   /**
    * The office's terminal of this employee's laptop is still being attached after the office started. An attach past
@@ -1475,6 +1507,24 @@ export class DockerEmployeeRuntime {
     }, (cause: unknown) => { this.#restoring = undefined; throw cause; });
     this.#restoring = work; return work;
   }
+  #restorationSubject(employee: CompanyEmployee & { dockerBinding: DockerEmployeeBinding }) {
+    return {
+      employeeId: employee.id,
+      sessionId: employee.sessionId,
+      sessionGeneration: employee.sessionGeneration,
+      operationId: employee.dockerBinding.operationId,
+      bindingDigest: dockerContinuationDigest(employee.dockerBinding),
+    };
+  }
+
+  #restorationCurrent(attached: Attached, employee: CompanyEmployee, bindingDigest: string): boolean {
+    const live = attached.company.store.view().employees.find((value) => value.id === employee.id);
+    return this.#attached === attached && this.current() && !!live && wantsView(live) &&
+      live.owner === employee.owner && live.sessionId === employee.sessionId &&
+      live.sessionGeneration === employee.sessionGeneration &&
+      dockerContinuationDigest(live.dockerBinding) === bindingDigest;
+  }
+
   async #restoreExistingViews(
     keep: ReadonlyMap<string, DockerExistingViewRestoration> | undefined,
     deadlineMs: number
@@ -1496,26 +1546,8 @@ export class DockerEmployeeRuntime {
         reports.push(retained);
         continue;
       }
-      const base = {
-        employeeId: employee.id,
-        sessionId: employee.sessionId,
-        sessionGeneration: employee.sessionGeneration,
-        operationId: employee.dockerBinding.operationId,
-        bindingDigest: dockerContinuationDigest(employee.dockerBinding),
-      };
-      const allowed = () => {
-        const live = a.company.store.view().employees.find((value) => value.id === employee.id);
-        return (
-          this.current() &&
-          !!live &&
-          live.owner === employee.owner &&
-          live.sessionId === employee.sessionId &&
-          live.sessionGeneration === employee.sessionGeneration &&
-          !live.onVacation &&
-          live.desiredRunning === true &&
-          dockerContinuationDigest(live.dockerBinding) === dockerContinuationDigest(employee.dockerBinding)
-        );
-      };
+      const base = this.#restorationSubject(employee);
+      const allowed = () => this.#restorationCurrent(a, employee, base.bindingDigest);
       // An attach given up at its deadline that has not returned: no second one is started beside it.
       const unreturned = this.#attaching.has(employee.id);
       let expired = false;
@@ -1525,7 +1557,7 @@ export class DockerEmployeeRuntime {
             ? Object.freeze({ ...base, state: 'held', code: 'DOCKER_CONTINUATION_EXISTING_VIEW_UNCONFIRMED' })
             : await this.#boundedView(
                 employee,
-                () => this.#restoreView(a, employee, base, () => !expired && allowed()),
+                (current) => this.#restoreView(a, employee, base, () => current() && !expired && allowed()),
                 deadlineMs,
                 () => {
                   expired = true;
@@ -1595,15 +1627,20 @@ export class DockerEmployeeRuntime {
    */
   async #boundedView(
     employee: Pick<CompanyEmployee, 'id' | 'sessionId'>,
-    attempt: () => Promise<DockerExistingViewRestoration>,
+    attempt: (current: () => boolean) => Promise<DockerExistingViewRestoration>,
     deadlineMs: number,
     expire: () => DockerExistingViewRestoration
   ): Promise<DockerExistingViewRestoration> {
     const employeeId = employee.id;
-    const running = attempt();
+    // An owner wake and a background restore need the same native session lease.
+    // Publishing a restore while a wake owns it would invalidate that wake.
+    const flight = this.#attached?.company.prepareWake(employeeId, employee.sessionId);
+    if (!flight) return expire();
+    const running = Promise.resolve().then(() => attempt(flight.current));
     this.#attaching.set(employeeId, running);
     void running
       .finally(() => {
+        flight.finish();
         if (this.#attaching.get(employeeId) !== running) return;
         this.#attaching.delete(employeeId);
         this.#overdue.delete(employeeId);
@@ -1629,6 +1666,7 @@ export class DockerEmployeeRuntime {
     }
   }
   close(): void {
+    this.#initialViewerRestore.close();
     if (this.#resourceTimer) clearInterval(this.#resourceTimer);
     this.#resourceTimer = undefined;
     const errors:unknown[]=[];

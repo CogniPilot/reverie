@@ -142,7 +142,7 @@ sitting in, along with its siblings.
 ## Where to go next
 
 **Make it run without you.** [Keeping Agents Running](Keeping-Agents-Running) covers idle
-detection, respawn cycling, and auto-resume when a subscription limit resets. That is the
+detection and auto-resume when a subscription limit resets. That is the
 feature Reverie exists for.
 
 **Get it on your phone.** [Remote Access](Remote-Access), then

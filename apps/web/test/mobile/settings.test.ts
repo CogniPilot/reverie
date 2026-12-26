@@ -60,7 +60,7 @@ describe('Settings Modal', () => {
       }
     });
 
-    it('mobile defaults: all panels hidden, subagent tracking OFF, ralph OFF', async () => {
+    it('mobile defaults: all panels hidden, subagent tracking OFF', async () => {
       const defaults = await page.evaluate(() => {
         const fn = (window as any).app?.getDefaultSettings;
         if (fn) return fn.call((window as any).app);
@@ -77,7 +77,7 @@ describe('Settings Modal', () => {
         expect(defaults.showFileBrowser).toBe(false);
         expect(defaults.showSubagents).toBe(false);
         expect(defaults.subagentTrackingEnabled).toBe(false);
-        expect(defaults.ralphTrackerEnabled).toBe(false);
+        expect(defaults).not.toHaveProperty('ralphTrackerEnabled');
       }
     });
 
@@ -261,14 +261,6 @@ describe('Settings Modal', () => {
       const settings = await getStoredSettings();
       if (settings) {
         expect(settings).toHaveProperty('subagentTrackingEnabled');
-      }
-    });
-
-    it('ralph tracker toggle changes and persists', async () => {
-      await openSettingsAndToggle('ralphTrackerEnabled');
-      const settings = await getStoredSettings();
-      if (settings) {
-        expect(settings).toHaveProperty('ralphTrackerEnabled');
       }
     });
 

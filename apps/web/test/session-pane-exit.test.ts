@@ -1,5 +1,6 @@
 import { acknowledgeMuxFixture } from './helpers/acknowledged-mux-fixture.js';
 import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
+import { sessionTerminal } from './helpers/session-terminal.js';
 import { randomUUID } from 'node:crypto';
 /**
  * @fileoverview `SessionState.paneExit` — Reverie noticing that a pane's agent
@@ -35,12 +36,55 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Session } from '../src/session.js';
 import { WebServer } from '../src/web/server.js';
+import { sessionWaits } from '../src/web/session-wait-registry.js';
 import { StateStore } from '../src/state-store.js';
 import type { PaneExit, SessionRemote, SessionDocker, SessionState } from '../src/types.js';
 import type { MuxSession, TerminalMultiplexer } from '../src/mux-interface.js';
-import { hasObservablePaneSession } from '../src/tmux-manager.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 
 const EXIT: PaneExit = { status: 0, at: 1_700_000_000_000 };
+
+it.each(['lifecycle', 'close', 'pane name'] as const)('requires a new ended-pane probe after a change in %s', async (change) => {
+  let reportDead!: (result: { state: 'dead' }) => void;
+  const oldReport = new Promise<{ state: 'dead' }>(resolve => { reportDead = resolve; });
+  const mux = { readPaneLiveness: () => oldReport } as unknown as TerminalMultiplexer;
+  const muxSession = { muxName: 'reverie-fixture', pid: 42 } as MuxSession;
+  const session = new Session({
+    workingDir: '/tmp',
+    useMux: true,
+    mux,
+    muxSession,
+  });
+
+  const pending = session.terminalPaneEnded();
+  switch (change) {
+    case 'lifecycle': {
+      const terminal = sessionTerminal(session);
+      terminal.finishLifecycle(terminal.beginLifecycle()!, Date.now());
+      break;
+    }
+    case 'close':
+      session.markClosing(true);
+      session.markClosing(false);
+      break;
+    case 'pane name':
+      muxSession.muxName = 'reverie-replacement';
+      break;
+  }
+  reportDead({ state: 'dead' });
+  expect(await pending).toBe(false);
+  expect(await session.terminalPaneEnded()).toBe(true);
+});
+
+it('a stopped session cannot start another process on the retired object', async () => {
+  const session = new Session({ workingDir: '/tmp', mode: 'shell' });
+  await session.stop(false);
+  expect(session.toState().providerInputHeld).toBe(false);
+  await expect(session.startShell()).rejects.toThrow('Session is stopped');
+  await expect(session.startInteractive()).rejects.toThrow('Session is stopped');
+  await expect(session.runPrompt('never sent')).rejects.toThrow('Session is stopped');
+  expect(session.pid).toBeNull();
+});
 
 /** The two mux members `Session` reads when it decides whether the field applies. */
 const stubMux = () => ({ isAvailable: () => true }) as unknown as TerminalMultiplexer;
@@ -121,7 +165,7 @@ describe('Session.setPaneExit scoping', () => {
 });
 
 describe("the watcher's read gate agrees with the session's scoping", () => {
-  // `hasObservablePaneSession()` decides whether a watcher tick execs tmux at
+  // The terminal owner's `terminal_pane::can_observe_exit` decides whether a watcher tick reads tmux at
   // all, and `Session.paneExitApplies` decides whether the answer is kept. They
   // are two copies of one rule, and drift between them is silent: too narrow
   // and a session that could report an exit never gets read, too wide and every
@@ -152,7 +196,8 @@ describe("the watcher's read gate agrees with the session's scoping", () => {
   for (const { shape, mux, session } of cases) {
     it(`agrees for a ${shape} session`, () => {
       const sessionKeepsIt = session().setPaneExit(EXIT);
-      expect(hasObservablePaneSession([mux])).toBe(sessionKeepsIt);
+      const read = nativeOffice().officeCanObservePaneExit(true, mux.discovered === true, !!mux.remote, !!mux.docker);
+      expect(read).toBe(sessionKeepsIt);
     });
   }
 });
@@ -202,7 +247,7 @@ describe('a relaunch in the same pane forgetting the old exit', () => {
     const mux = {
       ...registry,
       isAvailable: () => true,
-      muxSessionExists: () => true,
+      observeStartupPane: async () => 'live' as const,
       respawnPane: async (options: import('../src/mux-interface.js').RespawnPaneOptions) => {
         if (options.admitted && !options.admitted()) return null;
         await acknowledgeMuxFixture(options);
@@ -316,14 +361,18 @@ describe('a pane read reaching the session record', () => {
     return { web, mux, session };
   };
 
-  it('publishes an exit the mux reports for a local pane', () => {
+  it('publishes a local pane exit and settles the session waits', async () => {
     const { web, mux, session } = build();
     server = web;
+    const observed = sessionWaits.waitForSignal(session.id, { until: ['exit'], timeoutMs: 5000 });
+    const output = sessionWaits.waitForOutput(session.id, { match: 'later', timeoutMs: 5000 });
     mux.getPaneExit = () => EXIT;
     (mux as unknown as { emit: (e: string) => void }).emit('paneExitsUpdated');
 
     expect(session.paneExit).toEqual(EXIT);
     expect(session.toState().paneExit).toEqual(EXIT);
+    expect(await observed).toMatchObject({ signal: 'exit', ended: false, timedOut: false });
+    expect(await output).toMatchObject({ matched: false, ended: true, timedOut: false });
   });
 
   it('leaves status and pid alone while doing it', () => {

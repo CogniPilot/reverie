@@ -5,7 +5,7 @@ use nix::unistd::geteuid;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 /// The selected conversation is hashed in place, never copied. A long-lived seat's transcript passes 512 MiB, so this
-/// matches the office's source reader (`DOCKER_PLAN_SOURCE_READ_PROGRAM`, 2 GiB); both hashes fit the 30 s file deadline.
+/// matches the native plan source reader (2 GiB). Both hashes fit the 30 s file deadline.
 const HISTORY_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

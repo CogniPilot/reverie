@@ -6,7 +6,7 @@ use crate::{
 };
 use indexmap::IndexMap;
 use reverie_contracts::js_json;
-use rusqlite::OpenFlags;
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::{collections::HashMap, io};
@@ -44,7 +44,40 @@ impl Store {
         batch: &Batch,
         plan: &JournalPlan,
     ) -> Result<JournalOutcome, Error> {
+        self.commit_journaled_checked(archive, batch, plan, || Ok(()), |_, ()| Ok(()))
+    }
+
+    pub(super) fn commit_journaled_checked<G>(
+        &mut self,
+        archive: &Archive,
+        batch: &Batch,
+        plan: &JournalPlan,
+        admit: impl FnOnce() -> Result<G, Error>,
+        check: impl FnOnce(&Connection, &G) -> Result<(), Error>,
+    ) -> Result<JournalOutcome, Error> {
         let txn = random_uuid().map_err(io::Error::other)?;
+        self.commit_with_receipt(archive, batch, plan, txn, admit, check)
+    }
+
+    pub(super) fn commit_named(
+        &mut self,
+        archive: &Archive,
+        batch: &Batch,
+        plan: &JournalPlan,
+        txn: String,
+    ) -> Result<JournalOutcome, Error> {
+        self.commit_with_receipt(archive, batch, plan, txn, || Ok(()), |_, ()| Ok(()))
+    }
+
+    fn commit_with_receipt<G>(
+        &mut self,
+        archive: &Archive,
+        batch: &Batch,
+        plan: &JournalPlan,
+        txn: String,
+        admit: impl FnOnce() -> Result<G, Error>,
+        check: impl FnOnce(&Connection, &G) -> Result<(), Error>,
+    ) -> Result<JournalOutcome, Error> {
         let journal = JournalWrite::new(batch, plan, &txn)?;
         if journal.entries.is_empty() {
             return Ok(JournalOutcome::Committed);
@@ -58,6 +91,7 @@ impl Store {
                 reason: "The chat archive has an unresolved transaction".to_owned(),
             });
         }
+        let guard = admit()?;
 
         if let Err(error) = journal.append(&mut writer) {
             let reason = format!("chat archive append failed: {error}");
@@ -67,19 +101,23 @@ impl Store {
                 rejected(reason)
             });
         }
-        let Err(error) = self.write(batch, super::WriteMode::Live, std::slice::from_ref(&txn))
-        else {
+        let Err(error) = self.write_checked(
+            batch,
+            super::WriteMode::Live,
+            std::slice::from_ref(&txn),
+            |db| check(db, &guard),
+        ) else {
             return Ok(JournalOutcome::Committed);
         };
         let reason = format!("chat database commit failed: {error}");
-        match self.receipt_after_failure(&txn) {
+        match self.committed_receipt(&txn) {
             Ok(true) => Ok(JournalOutcome::Committed),
             Ok(false) => Ok(journal.void(&mut writer, reason)),
             Err(error) => Ok(journal.hold(&writer, reason, error)),
         }
     }
 
-    fn receipt_after_failure(&self, id: &str) -> Result<bool, Error> {
+    pub(super) fn committed_receipt(&self, id: &str) -> Result<bool, Error> {
         if !self.db.is_autocommit() {
             return Err(Error::Limit(
                 "SQLite has not confirmed the failed transaction is closed",

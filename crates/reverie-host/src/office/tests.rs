@@ -129,14 +129,25 @@ impl Fixture {
         body: &[u8],
         headers: &str,
     ) -> Vec<u8> {
+        self.request_with_length(name, method, target, body, headers, body.len())
+    }
+
+    fn request_with_length(
+        &self,
+        name: &str,
+        method: &str,
+        target: &str,
+        body: &[u8],
+        headers: &str,
+        length: usize,
+    ) -> Vec<u8> {
         let mut stream = UnixStream::connect(self.root.join(name).join("office.sock")).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         write!(
             stream,
-            "{method} {target} HTTP/1.1\r\nHost: forged\r\nContent-Length: {}\r\n{headers}\r\n",
-            body.len()
+            "{method} {target} HTTP/1.1\r\nHost: forged\r\nContent-Length: {length}\r\n{headers}\r\n",
         )
         .unwrap();
         stream.write_all(body).unwrap();
@@ -321,7 +332,15 @@ fn restricted_office_refuses_goal_routes_before_reading_credentials() {
     ] {
         for headers in ["", "X-Reverie-Goal-Assertion: synthetic\r\n"] {
             assert_eq!(
-                status(&fixture.request("phone", method, target, body, headers)),
+                // These routes must refuse before reading the advertised body.
+                status(&fixture.request_with_length(
+                    "phone",
+                    method,
+                    target,
+                    b"",
+                    headers,
+                    body.len()
+                )),
                 403,
                 "{method} {target}"
             );

@@ -3,7 +3,7 @@
 import type { FastifyRequest } from 'fastify';
 import type { CompanyService } from './company-service.js';
 import type { CompanyEmployee, CompanyState, GoalGrant, GoalRecord } from './company-types.js';
-import type { SessionManager } from './session-manager.js';
+import type { SessionRegistryReader } from './rest-canonical-metadata.js';
 import type { ChatroomService } from './chatroom-service.js';
 import type { OwnerAuthService } from './owner-auth/service.js';
 import { GoalAccessError, type GoalAuthentication, type GoalPrincipal } from './goal-access.js';
@@ -34,7 +34,7 @@ export interface CanonicalGoalBinding {
 export interface GoalCanonicalAuthorityOptions {
   /** The SAME CompanyService used by WebServer, never a second store/status service. */
   readonly company: Pick<CompanyService, 'store'>;
-  readonly sessions: Pick<SessionManager, 'getSession'>;
+  readonly sessions: Pick<SessionRegistryReader, 'getSession'>;
   readonly retirement: Pick<ChatroomService, 'isRetired'>;
   readonly owner: Pick<OwnerAuthService, 'session'>;
   /** Existing mandatory custody port. This class does not establish deployment isolation. */

@@ -18,16 +18,16 @@ const roots: string[] = [];
 afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
-function fixture(capacity = 4) {
+function fixture(capacity = 4, nativeWorkerRecoveryLock?: true) {
   const root = fs.mkdtempSync(join(tmpdir(), 'goal-nonce-fixture-'));
   roots.push(root);
-  const file = join(root, 'nonces.json');
+  const file = join(root, nativeWorkerRecoveryLock ? 'recovery-nonces.json' : 'nonces.json');
   // Explicit synthetic fixture preparation only, not a production initializer.
   fs.writeFileSync(
     file,
     JSON.stringify({ version: 1, storeId: STORE_ID, capacity, revision: 0, clockFloor: 100_000, entries: [] })
   );
-  fs.writeFileSync(file + '.lock', '');
+  fs.writeFileSync(file + '.lock', '', { mode: 0o600 });
   let now = 100_000;
   let custody = true;
   let checked = 0;
@@ -37,6 +37,7 @@ function fixture(capacity = 4) {
     storeId: STORE_ID,
     capacity,
     flockExecutable: FLOCK,
+    nativeWorkerRecoveryLock,
     authorityNamespace: root + '/authority',
     now: () => now,
     assertPrivateCustody: (scope) => {
@@ -212,8 +213,8 @@ describe('private durable Goal nonce store', () => {
     expect(result.audited).toBeGreaterThan(15);
   });
 
-  it('held cross-process lock refuses boundedly, and process death releases it for later work', async () => {
-    const f = fixture();
+  it.each([undefined, true] as const)('held cross-process lock refuses boundedly and releases on death (native: %s)', async (nativeLock) => {
+    const f = fixture(4, nativeLock);
     const handle = (await f.store.claim(key()))!;
     const held = spawn('node', ['--import', 'tsx', 'test/fixtures/goal-nonce-child.ts'], {
       cwd: resolve(import.meta.dirname, '..'),

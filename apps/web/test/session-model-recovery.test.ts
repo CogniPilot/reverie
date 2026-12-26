@@ -8,11 +8,8 @@ import { acknowledgeMuxFixture } from './helpers/acknowledged-mux-fixture.js';
  * both recovery constructors hand it back. Without that, a recovered session silently
  * relaunches on the account default.
  *
- * `restoreMuxSessions()` (server.ts) cannot be reached under vitest, where
- * `reconcileSessions()` reports every pane alive, and the reboot-restore route rejects every
- * workspace before building a Session in its route tests. The two constructors are therefore
- * pinned by a source check, the same way `test/remote-wake.test.ts` pins its wiring, and the
- * round trip itself is driven through a real `Session` against the in-memory tmux layer.
+ * Both paths use the same native projections as the server. The round trips
+ * drive a real `Session` against the in-memory tmux layer and check the launch options.
  */
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -27,31 +24,17 @@ import { StateStore } from '../src/state-store.js';
 import { captureDockerEmployeeProviderLaunch } from '../src/docker-employee-provider-launch.js';
 import { bindInitialLaunchAdmission } from '../src/initial-launch-admission.js';
 import { shellescape } from '../src/docker-hosts.js';
-import { installRecordedDockerViewer, recordedDockerViewerSocketPath } from './helpers/recorded-docker-viewer.js';
+import { installRecordedDockerViewer } from './helpers/recorded-docker-viewer.js';
 import { TmuxManager, buildSpawnCommand } from '../src/tmux-manager.js';
+import { bootSessionConfig, rebootSessionConfig } from '../src/rust-front/session-restore.js';
 import type { MuxSession, RespawnPaneOptions, TerminalMultiplexer } from '../src/mux-interface.js';
 import type { EffortLevel, SessionDocker } from '../src/types.js';
 
-// Replace only the fixed readonly server query with a bounded Node child. The
-// original renderer and native proof factories still run; no tmux/Docker starts.
+// The original renderer runs; the recorded fake owner answers the server and viewer proof. No tmux/Docker starts.
 vi.mock('node:child_process', async (original) => {
   const actual = await original<typeof import('node:child_process')>();
-  const execFile = (...args: Parameters<typeof actual.execFile>) => {
-    const [file, argv] = args;
-    if (
-      file !== '/bin/tmux' ||
-      !Array.isArray(argv) ||
-      argv.length !== 8 ||
-      argv.slice(0, 4).join('|') !== '-N|-f|/dev/null|-L' ||
-      typeof argv[4] !== 'string' ||
-      argv.slice(5).join('|') !== 'display-message|-p|#{pid}|#{socket_path}'
-    )
-      throw Error('Unexpected fixture process');
-    return Reflect.apply(actual.execFile, actual, [
-      process.execPath,
-      ['-e', 'process.stdout.write(process.argv[1])', '500000|' + recordedDockerViewerSocketPath(argv[4]) + '\n'],
-      ...args.slice(2),
-    ]);
+  const execFile = () => {
+    throw Error('Unexpected fixture process');
   };
   return { ...actual, execFile };
 });
@@ -73,34 +56,45 @@ describe('the launch model survives recovery', () => {
     expect(session.toState().model).toBe('claude-fable-5-1');
   });
 
+  it('keeps saved Claude permissions and an intrinsic hold while stripping live observations', () => {
+    const session = new Session({
+      workingDir: '/tmp', mode: 'claude', claudeMode: 'allowedTools', allowedTools: 'Read,Edit',
+      providerDispatchHeld: true,
+    });
+    sessions.push(session);
+    expect(session.toPersistedState()).not.toHaveProperty('claudeMode');
+    session.retainPermissionRecipe();
+
+    const saved = session.toPersistedState();
+    expect(saved).toMatchObject({
+      claudeMode: 'allowedTools', allowedTools: 'Read,Edit', providerDispatchHeld: true,
+    });
+    expect(saved).not.toHaveProperty('providerDispatchHoldKind');
+    expect(saved).not.toHaveProperty('providerInputHeld');
+    expect(saved).not.toHaveProperty('providerPresence');
+    expect(Object.hasOwn(saved, '__customModel')).toBe(true);
+    expect(JSON.stringify(saved)).not.toContain('__customModel');
+    expect(session.toState()).toMatchObject({providerDispatchHoldKind: 'intrinsic', providerInputHeld: true});
+    expect(session.toState()).not.toHaveProperty('__customModel');
+  });
+
   it('relaunches a session rebuilt from that state on the same model', async () => {
     mkdirSync(workingDir, { recursive: true });
     const original = new Session({ workingDir, mode: 'claude', model: 'claude-fable-5-1' });
     sessions.push(original);
-    const state = original.toState();
+    const state = original.toPersistedState();
 
-    // Rebuilt the way both recovery paths build one, from the persisted record.
     const mux = new TmuxManager();
     const createSession = vi.spyOn(mux, 'createSession');
     const rebuilt = new Session({
-      id: state.id,
-      workingDir,
-      mode: state.mode,
+      ...rebootSessionConfig(state),
       mux,
       useMux: true,
-      model: state.model,
     });
     sessions.push(rebuilt);
     await rebuilt.startInteractive();
 
     expect(createSession).toHaveBeenCalledWith(expect.objectContaining({ model: 'claude-fable-5-1' }));
-  });
-
-  it('is handed back by both recovery constructors', () => {
-    const server = readFileSync(join(SRC, 'web', 'server.ts'), 'utf-8');
-    const reboot = readFileSync(join(SRC, 'web', 'routes', 'reboot-restore-routes.ts'), 'utf-8');
-    expect(server).toMatch(/model:\s*savedState\?\.model,/);
-    expect(reboot).toMatch(/model:\s*saved\.model,/);
   });
 
   it('is neither published nor persisted for a CLI that keeps its model in its own config', () => {
@@ -165,7 +159,7 @@ describe('a launch model and an advisor survive recovery together', () => {
   function persistedRecord(effort: EffortLevel | undefined) {
     const original = new Session({ workingDir: '/tmp', mode: 'claude', model: MODEL, advisorModel: ADVISOR, effort });
     sessions.push(original);
-    const state = original.toState();
+    const state = original.toPersistedState();
     expect(state.model).toBe(MODEL);
     expect(state.advisorModel).toBe(ADVISOR);
     return state;
@@ -179,21 +173,17 @@ describe('a launch model and an advisor survive recovery together', () => {
       const mux = new TmuxManager();
       const createSession = vi.spyOn(mux, 'createSession');
       const rebuilt = new Session({
-        id: state.id,
-        workingDir: '/tmp',
-        mode: state.mode,
+        ...rebootSessionConfig(state),
         mux,
         useMux: true,
-        effort: state.effort,
-        model: state.model,
-        advisorModel: state.advisorModel,
       });
       sessions.push(rebuilt);
       await rebuilt.startInteractive();
 
       expect(createSession).toHaveBeenCalledTimes(1);
       const options = createSession.mock.calls[0][0];
-      expect(options).toEqual(expect.objectContaining({ model: MODEL, advisorModel: ADVISOR, effort }));
+      expect(options).toEqual(expect.objectContaining({ model: MODEL, advisorModel: ADVISOR }));
+      expect(options.effort).toBe(effort);
       expectBoth(launchLine(options), effort);
     }
   );
@@ -216,6 +206,7 @@ describe('a launch model and an advisor survive recovery together', () => {
       const registered = new Map([[subject.sessionId, subject]]);
       const mux = {
         getSession: (id: string) => registered.get(id),
+        killSession: async (id: string) => registered.delete(id),
         isAvailable: () => true,
         muxSessionExists: () => true,
         isPaneDead: () => true,
@@ -229,34 +220,23 @@ describe('a launch model and an advisor survive recovery together', () => {
       } as unknown as TerminalMultiplexer;
       // The restoreMuxSessions() constructor: an existing muxSession, whose pane is dead, so
       // startInteractive() takes the dead-pane respawn.
+      const config = bootSessionConfig(subject, state);
+      if (!config) throw new Error('The boot restore must retain the selected pane');
       const rebuilt = new Session({
-        id: state.id,
-        workingDir: '/tmp',
-        mode: state.mode,
+        ...config,
         mux,
         useMux: true,
         muxSession: subject,
-        effort: state.effort,
-        model: state.model,
-        advisorModel: state.advisorModel,
       });
       sessions.push(rebuilt);
       await rebuilt.startInteractive();
 
       expect(respawns).toHaveLength(1);
-      expect(respawns[0]).toEqual(expect.objectContaining({ model: MODEL, advisorModel: ADVISOR, effort }));
+      expect(respawns[0]).toEqual(expect.objectContaining({ model: MODEL, advisorModel: ADVISOR }));
+      expect(respawns[0]?.effort).toBe(effort);
       expectBoth(launchLine(respawns[0]), effort);
     }
   );
-
-  it('both recovery constructors hand back model, advisorModel and effort', () => {
-    const server = readFileSync(join(SRC, 'web', 'server.ts'), 'utf-8');
-    const reboot = readFileSync(join(SRC, 'web', 'routes', 'reboot-restore-routes.ts'), 'utf-8');
-    for (const field of ['effort', 'model', 'advisorModel']) {
-      expect(server).toMatch(new RegExp(`\\b${field}:\\s*savedState\\?\\.${field},`));
-      expect(reboot).toMatch(new RegExp(`\\b${field}:\\s*saved\\.${field},`));
-    }
-  });
 
   it.each(['_createSession', 'respawnPane'] as const)(
     'the production legacy %s branch forwards its original model, effort and advisor',

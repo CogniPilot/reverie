@@ -28,17 +28,14 @@ import { createMockRouteContext, type MockRouteContext } from '../mocks/index.js
 import { installRouteErrorHandler } from '../../src/web/route-error-handler.js';
 import { ApiErrorCode, httpStatusForErrorCode } from '../../src/types.js';
 import { Session } from '../../src/session.js';
+import { LiveSessionMap } from '../../src/rust-front/live-session-map.js';
+import { nativeOffice } from '../../src/owner-auth/native-module.js';
+import { PAIRED_SESSION_READ } from '../../src/rust-front/session-reads.js';
 
-// Mock execFile so the send-key route's `tmux` invocation is observable (not run for real).
-const { execFile } = vi.hoisted(() => ({ execFile: vi.fn() }));
 // The real converter spawns a worker thread (TS worker file — not loadable
 // under vitest); the conversion pipeline itself is covered by
 // test/heic-jpeg-core.test.ts against the real heic-decode WASM.
 const heicConvert = vi.hoisted(() => vi.fn(async () => Buffer.from('ffd8ffe000104a4649460001', 'hex')));
-vi.mock('node:child_process', async (orig) => {
-  const actual = await orig<typeof import('node:child_process')>();
-  return { ...actual, execFile };
-});
 vi.mock('../../src/web/heic-jpeg-converter.js', () => ({ convertHeicToJpeg: heicConvert }));
 // A tiny video cap so the streamed path's truncation branch is reachable in-process.
 vi.mock('../../src/config/buffer-limits.js', async (orig) => ({
@@ -63,10 +60,6 @@ vi.mock('../../src/remote-hosts.js', async (orig) => {
   };
 });
 
-// The remote scrollback read is an ssh round trip; the route only decides when to
-// ask and what to do with the answer.
-const remoteScrollback = vi.hoisted(() => vi.fn(async (): Promise<string | null> => null));
-vi.mock('../../src/remote-pane-history.js', () => ({ fetchRemoteScrollback: remoteScrollback }));
 
 // Bounded path probe: a live session's workspace can sit on a network mount that
 // stopped answering, and the paste-image route probes it before the first disk
@@ -87,7 +80,6 @@ vi.mock('../../src/utils/bounded-path-probe.js', async (orig) => {
 });
 
 import { registerSessionRoutes, _resetPasteRateBuckets } from '../../src/web/routes/session-routes.js';
-import { RemoteWakeRegistry, REMOTE_WAKE_REQUEST_READY_TIMEOUT_MS } from '../../src/remote-wake.js';
 import { resolveTerminalHistoryConfig } from '../../src/config/terminal-history.js';
 import { describeUnknownPath, probePathKind } from '../../src/utils/bounded-path-probe.js';
 
@@ -96,15 +88,6 @@ interface LocalHarness {
   ctx: MockRouteContext;
 }
 
-// Wake-on-LAN seam: the production registry opens a real TCP connection to the host
-// and can run a real wake command, so every route registered here gets a fake one
-// (the same seam `test/routes/session-remote-wake.test.ts` uses). Default: the host
-// answers, so nothing ever wakes.
-const wakeProbe = vi.fn(async () => true);
-const wakeCommandRun = vi.fn(async () => true);
-const wakeWaitUntilReady = vi.fn(async () => true);
-let wakeRegistry: RemoteWakeRegistry;
-
 /**
  * Build a Fastify instance that mirrors production's uniform-envelope behavior
  * (server.ts preSerialization hook) so the test wire format matches the contract:
@@ -112,7 +95,8 @@ let wakeRegistry: RemoteWakeRegistry;
  * envelopes get the conventional HTTP status from their errorCode.
  */
 async function createEnvelopeHarness(
-  registerFn: (app: FastifyInstance, ctx: MockRouteContext) => void
+  registerFn: (app: FastifyInstance, ctx: MockRouteContext) => void,
+  sessions?: LiveSessionMap,
 ): Promise<LocalHarness> {
   const app = Fastify({ logger: false });
   await app.register(fastifyCookie);
@@ -120,7 +104,7 @@ async function createEnvelopeHarness(
     limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 4, parts: 5 },
   });
 
-  const ctx = createMockRouteContext();
+  const ctx = createMockRouteContext(undefined, sessions);
   registerFn(app, ctx);
 
   // Mirror production uniform response envelope (server.ts).
@@ -151,17 +135,7 @@ describe('session-routes', () => {
   let harness: LocalHarness;
 
   beforeEach(async () => {
-    wakeProbe.mockReset().mockResolvedValue(true);
-    wakeCommandRun.mockReset().mockResolvedValue(true);
-    wakeWaitUntilReady.mockReset().mockResolvedValue(true);
-    wakeRegistry = new RemoteWakeRegistry({
-      probe: wakeProbe,
-      wake: wakeCommandRun,
-      waitUntilReady: wakeWaitUntilReady,
-      delay: async () => {},
-      log: () => {},
-    });
-    harness = await createEnvelopeHarness((app, ctx) => registerSessionRoutes(app, ctx, { ...({ remoteWake: wakeRegistry }), verifiedOwner: trustedFixtureOwner }));
+    harness = await createEnvelopeHarness((app, ctx) => registerSessionRoutes(app, ctx, { verifiedOwner: trustedFixtureOwner }));
     // Reset remote store so tests start with empty hosts/cases and a passing tmux probe
     remoteStore.hosts = [];
     remoteStore.cases = [];
@@ -189,14 +163,8 @@ describe('session-routes', () => {
   // ========== POST /api/sessions/:id/send-key ==========
 
   describe('POST /api/sessions/:id/send-key', () => {
-    it('routes tmux send-keys through the dedicated Reverie socket (-L)', async () => {
-      // Regression guard: bare `tmux` would hit the user's default server and never
-      // find a session that lives only on the Reverie socket (#80 regression class).
-      execFile.mockReset();
-      execFile.mockImplementation((_bin: string, _argv: string[], _opts: unknown, cb: (e: Error | null) => void) =>
-        cb(null)
-      );
-
+    it('asks the terminal owner to write into the admitted session', async () => {
+      const tracked = vi.spyOn(harness.ctx._session, 'trackUserInput');
       const res = await harness.app.inject({
         method: 'POST',
         url: '/api/sessions/test-session-1/send-key',
@@ -204,20 +172,13 @@ describe('session-routes', () => {
       });
 
       expect(res.statusCode).toBe(200);
-      expect(execFile).toHaveBeenCalledTimes(1);
-      const [bin, argv] = execFile.mock.calls[0];
-      expect(bin).toBe('tmux');
-      expect((argv as string[]).slice(0, 2)).toEqual(['-L', 'reverie']);
-      expect(argv).toContain('send-keys');
-      expect(argv).toContain('-H');
+      expect(harness.ctx.mux.sendNewline).toHaveBeenCalledExactlyOnceWith('test-session-1', 'line-feed', expect.any(Function));
+      expect(tracked).toHaveBeenCalledExactlyOnceWith('\n');
     });
 
     describe('newline chord comes from the CLI registry (capabilities.newline)', () => {
-      const sentHex = async (mode: string, key: string): Promise<string[]> => {
-        execFile.mockReset();
-        execFile.mockImplementation((_bin: string, _argv: string[], _opts: unknown, cb: (e: Error | null) => void) =>
-          cb(null)
-        );
+      const sentChord = async (mode: string, key: string): Promise<string | undefined> => {
+        harness.ctx.mux.sendNewline.mockClear();
         const session = harness.ctx._session as unknown as { mode: string };
         const before = session.mode;
         session.mode = mode;
@@ -231,17 +192,16 @@ describe('session-routes', () => {
         } finally {
           session.mode = before;
         }
-        const argv = execFile.mock.calls[0][1] as string[];
-        return argv.slice(argv.indexOf('-H') + 3); // after "-H -t <pane>"
+        return harness.ctx.mux.sendNewline.mock.calls[0]?.[1];
       };
 
       it('sends a line feed for Shift+Enter to a CLI that declares nothing', async () => {
-        expect(await sentHex('claude', 'S-Enter')).toEqual(['0a']);
-        expect(await sentHex('opencode', 'S-Enter')).toEqual(['0a']);
+        expect(await sentChord('claude', 'S-Enter')).toBe('line-feed');
+        expect(await sentChord('opencode', 'S-Enter')).toBe('line-feed');
       });
 
       it('sends a line feed to Codex too: no stock CLI declares a chord', async () => {
-        expect(await sentHex('codex', 'S-Enter')).toEqual(['0a']);
+        expect(await sentChord('codex', 'S-Enter')).toBe('line-feed');
       });
 
       describe('a CLI that declares esc-enter (here via a user clis.json override of codex)', () => {
@@ -261,34 +221,50 @@ describe('session-routes', () => {
         });
 
         it('sends Esc+Enter for Shift+Enter, and only to that CLI', async () => {
-          expect(await sentHex('codex', 'S-Enter')).toEqual(['1b', '0d']);
-          expect(await sentHex('claude', 'S-Enter')).toEqual(['0a']);
+          expect(await sentChord('codex', 'S-Enter')).toBe('esc-enter');
+          expect(await sentChord('claude', 'S-Enter')).toBe('line-feed');
         });
 
         it('still sends a line feed for Ctrl+Enter', async () => {
-          expect(await sentHex('codex', 'C-Enter')).toEqual(['0a']);
+          expect(await sentChord('codex', 'C-Enter')).toBe('line-feed');
         });
       });
 
       it('always sends a line feed for Ctrl+Enter', async () => {
-        expect(await sentHex('codex', 'C-Enter')).toEqual(['0a']);
-        expect(await sentHex('claude', 'C-Enter')).toEqual(['0a']);
+        expect(await sentChord('codex', 'C-Enter')).toBe('line-feed');
+        expect(await sentChord('claude', 'C-Enter')).toBe('line-feed');
       });
 
       it('falls back to a line feed for a mode the registry does not know', async () => {
-        expect(await sentHex('no-such-cli', 'S-Enter')).toEqual(['0a']);
+        expect(await sentChord('no-such-cli', 'S-Enter')).toBe('line-feed');
       });
     });
 
     it('rejects keys outside the hex allowlist without invoking tmux', async () => {
-      execFile.mockReset();
       const res = await harness.app.inject({
         method: 'POST',
         url: '/api/sessions/test-session-1/send-key',
         payload: { key: 'rm -rf' },
       });
       expect(JSON.parse(res.body).success).toBe(false);
-      expect(execFile).not.toHaveBeenCalled();
+      expect(harness.ctx.mux.sendNewline).not.toHaveBeenCalled();
+    });
+
+    it('holds input when the terminal owner cannot confirm the newline', async () => {
+      const dispatch = harness.ctx.mux.sendNewline;
+      dispatch.mockImplementationOnce(async () => 'unconfirmed');
+      const tracked = vi.spyOn(harness.ctx._session, 'trackUserInput');
+      const request = () => harness.app.inject({
+        method: 'POST',
+        url: '/api/sessions/test-session-1/send-key',
+        payload: { key: 'S-Enter' },
+      });
+      const first = await request();
+      expect(first.json()).toMatchObject({ success: false, recoveryRequired: true });
+      expect(harness.ctx._session.terminalInputHeld).toBe(true);
+      expect((await request()).json()).toMatchObject({ success: false });
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(tracked).not.toHaveBeenCalled();
     });
   });
 
@@ -792,6 +768,49 @@ describe('session-routes', () => {
       expect(res.statusCode).toBe(200);
       expect(JSON.parse(res.body).data).toEqual([]);
     });
+
+    it('scopes the native session list and paired detail to the caller', async () => {
+      const visible = new Session({ workingDir: process.cwd(), owner: 'alice', mode: 'shell' });
+      const hidden = new Session({ workingDir: process.cwd(), owner: 'bob', mode: 'shell' });
+      const one = vi.fn((session: Session) => ({
+        ...session.lightReadSnapshot(), viewerHealth: 'unknown' as const,
+      }));
+      const scoped = await createEnvelopeHarness((app, ctx) => {
+        app.addHook('onRequest', async (req) => {
+          req.authUser = { username: 'alice', role: 'user' };
+        });
+        const sessions = ctx.sessions as unknown as Map<string, Session>;
+        sessions.clear();
+        for (const session of [visible, hidden]) sessions.set(session.id, session);
+        const list = new (nativeOffice().OfficeSessionListCache)();
+        list.replace(JSON.stringify([visible, hidden].map(session => ({
+          ...session.lightReadSnapshot(), viewerHealth: 'unknown' as const,
+        }))));
+        registerSessionRoutes(app, ctx, {
+          pairedReads: { one },
+          nativeSessionList: (user) => {
+            const rows = list.read({ owner: user.username, liveIds: [visible.id, hidden.id] });
+            if (rows == null) throw new Error('Native session list fixture expired');
+            return rows;
+          },
+        });
+      });
+      try {
+        vi.stubEnv('REVERIE_MULTIUSER', '1');
+        const headers = { [PAIRED_SESSION_READ]: '1' };
+        const list = await scoped.app.inject({ url: '/api/sessions', headers });
+        expect(list.statusCode).toBe(200);
+        expect(list.json().data.map(({ id }: { id: string }) => id)).toEqual([visible.id]);
+        const detail = await scoped.app.inject({ url: `/api/sessions/${hidden.id}`, headers });
+        expect(detail.statusCode).toBe(404);
+        expect(detail.headers[PAIRED_SESSION_READ]).toBeUndefined();
+        expect(one).not.toHaveBeenCalled();
+      } finally {
+        await scoped.app.close();
+        await Promise.all([visible.stop(), hidden.stop()]);
+        vi.unstubAllEnvs();
+      }
+    });
   });
 
   // ========== GET /api/sessions/:id ==========
@@ -817,6 +836,7 @@ describe('session-routes', () => {
       expect(body.success).toBe(false);
       expect(body.error).toBeDefined();
     });
+
   });
 
   // ========== DELETE /api/sessions/:id ==========
@@ -833,6 +853,16 @@ describe('session-routes', () => {
       expect(harness.ctx.cleanupSession).toHaveBeenCalledWith(harness.ctx._sessionId, true, 'user_delete');
     });
 
+    it('returns a conflict when the selected live registration cannot be claimed', async () => {
+      harness.ctx.captureSessionDeletion.mockReturnValueOnce(async () => false);
+      const res = await harness.app.inject({
+        method: 'DELETE',
+        url: `/api/sessions/${harness.ctx._sessionId}`,
+      });
+      expect(res.statusCode).toBe(409);
+      expect(harness.ctx.cleanupSession).not.toHaveBeenCalled();
+    });
+
     it('returns error for unknown session', async () => {
       const res = await harness.app.inject({
         method: 'DELETE',
@@ -843,11 +873,8 @@ describe('session-routes', () => {
       expect(body.success).toBe(false);
     });
 
-    it('removes a persisted-only session (not live) via the state store, without touching cleanupSession', async () => {
-      vi.mocked(harness.ctx.store.getSession).mockReturnValueOnce({
-        id: 'ghost-session',
-        owner: undefined,
-      } as never);
+    it('retires a detached session through the guarded saved-row operation', async () => {
+      harness.ctx.retireDetachedSession.mockReturnValueOnce('removed');
       const res = await harness.app.inject({
         method: 'DELETE',
         url: '/api/sessions/ghost-session',
@@ -855,7 +882,7 @@ describe('session-routes', () => {
       expect(res.statusCode).toBe(200);
       const body = JSON.parse(res.body);
       expect(body.success).toBe(true);
-      expect(harness.ctx.store.demoteOrRemoveSession).toHaveBeenCalledWith('ghost-session');
+      expect(harness.ctx.retireDetachedSession).toHaveBeenCalledWith('ghost-session', expect.any(Function));
       expect(harness.ctx.cleanupSession).not.toHaveBeenCalled();
       // Ark0N/Codeman#353 review: the persisted-only branch used to demote/remove
       // with no broadcast, so other open tabs kept showing the retired row until
@@ -864,13 +891,23 @@ describe('session-routes', () => {
     });
 
     it('404s a persisted-only session id the state store does not recognize either', async () => {
-      vi.mocked(harness.ctx.store.getSession).mockReturnValueOnce(null);
       const res = await harness.app.inject({
         method: 'DELETE',
         url: '/api/sessions/truly-nonexistent',
       });
       expect(res.statusCode).toBe(404);
-      expect(harness.ctx.store.demoteOrRemoveSession).not.toHaveBeenCalled();
+      expect(harness.ctx.broadcast).not.toHaveBeenCalledWith('session:deleted', expect.anything());
+    });
+
+    it('returns a conflict while a detached session has a restore claim', async () => {
+      harness.ctx.retireDetachedSession.mockReturnValueOnce('held');
+      const res = await harness.app.inject({
+        method: 'DELETE',
+        url: '/api/sessions/restore-active',
+      });
+      expect(res.statusCode).toBe(409);
+      expect(harness.ctx.cleanupSession).not.toHaveBeenCalled();
+      expect(harness.ctx.broadcast).not.toHaveBeenCalledWith('session:deleted', expect.anything());
     });
   });
 
@@ -888,23 +925,95 @@ describe('session-routes', () => {
       expect(body.data.killed).toBe(1);
       expect(harness.ctx.cleanupSession).toHaveBeenCalled();
     });
+
+    it('skips a registration replaced while an earlier session is being removed', async () => {
+      const first = harness.ctx.sessions.get(harness.ctx._sessionId)!;
+      const later = { ...first, id: 'later-cleanup' };
+      harness.ctx.sessions.set(later.id, later);
+      harness.ctx.cleanupSession.mockImplementationOnce(async () => {
+        harness.ctx.sessions.set(later.id, { ...later });
+      });
+
+      const response = await harness.app.inject({ method: 'DELETE', url: '/api/sessions' });
+      expect(response.json().data.killed).toBe(1);
+      expect(harness.ctx.cleanupSession).toHaveBeenCalledExactlyOnceWith(first.id, true, 'user_bulk_delete');
+    });
+
+    it('skips a new registration even when it projects the same session object', async () => {
+      const nativeSessions = new LiveSessionMap();
+      const guarded = await createEnvelopeHarness(
+        (app, ctx) => registerSessionRoutes(app, ctx, { verifiedOwner: trustedFixtureOwner }),
+        nativeSessions
+      );
+      const first = guarded.ctx.sessions.get(guarded.ctx._sessionId)!;
+      const later = { ...first, id: 'reinserted-cleanup' };
+      guarded.ctx.sessions.set(later.id, later);
+      guarded.ctx.cleanupSession.mockImplementationOnce(async () => {
+        guarded.ctx.sessions.delete(later.id);
+        guarded.ctx.sessions.set(later.id, later);
+      });
+      try {
+        const response = await guarded.app.inject({ method: 'DELETE', url: '/api/sessions' });
+        expect(response.json().data.killed).toBe(1);
+        expect(guarded.ctx.cleanupSession).toHaveBeenCalledExactlyOnceWith(first.id, true, 'user_bulk_delete');
+        expect(guarded.ctx.sessions.get(later.id)).toBe(later);
+      } finally {
+        await guarded.app.close();
+      }
+    });
   });
 
   // ========== PUT /api/sessions/:id/name ==========
 
   describe('PUT /api/sessions/:id/name', () => {
     it('renames session', async () => {
+      const { selection, project } = nativeOffice().officeSessionSettingsHttp();
       const res = await harness.app.inject({
         method: 'PUT',
         url: `/api/sessions/${harness.ctx._sessionId}/name`,
+        headers: { [selection]: project },
         payload: { name: 'new-name' },
       });
       expect(res.statusCode).toBe(200);
+      expect(res.headers[selection]).toBeUndefined();
       const body = JSON.parse(res.body);
       expect(body.success).toBe(true);
       expect(body.data.name).toBe('new-name');
       expect(harness.ctx.persistSessionState).toHaveBeenCalled();
       expect(harness.ctx.broadcast).toHaveBeenCalledWith('session:updated', expect.anything());
+    });
+
+    it('gives the paired front the admitted name and leaves lookup refusals public', async () => {
+      const { selection, project } = nativeOffice().officeSessionSettingsHttp();
+      const paired = await createEnvelopeHarness((app, ctx) => registerSessionRoutes(app, ctx, { pairedSettings: true }));
+      try {
+        const rename = (id: string) => paired.app.inject({
+          method: 'PUT',
+          url: `/api/sessions/${id}/name`,
+          headers: { [selection]: project },
+          payload: { name: 'new-name' },
+        });
+        const applied = await rename(paired.ctx._sessionId);
+        expect(applied.headers[selection]).toBe('applied');
+        expect(applied.json()).toEqual({ name: 'new-name' });
+        const refused = await rename('missing-session');
+        expect(refused.statusCode).toBe(404);
+        expect(refused.headers[selection]).toBeUndefined();
+      } finally {
+        await paired.app.close();
+      }
+    });
+
+    it('leaves a same-name options submission untouched', async () => {
+      const name = harness.ctx._session.name;
+      const res = await harness.app.inject({
+        method: 'PUT',
+        url: `/api/sessions/${harness.ctx._sessionId}/name`,
+        payload: { name },
+      });
+      expect(res.json()).toEqual({ success: true, data: { name } });
+      expect(harness.ctx.persistSessionState).not.toHaveBeenCalled();
+      expect(harness.ctx.broadcast).not.toHaveBeenCalled();
     });
 
     it('returns error for unknown session', async () => {
@@ -1210,6 +1319,40 @@ describe('session-routes', () => {
       }
     });
 
+    it('discards a pane response if the pane changes during native response preparation', async () => {
+      harness.ctx.mux.captureActivePaneBuffer = vi.fn(async () => 'Expired pane frame');
+      const prototype = nativeOffice().OfficeTerminalReplay.prototype;
+      const compose = prototype.compose;
+      const replaced = vi.spyOn(prototype, 'compose').mockImplementationOnce(function (
+        this: typeof prototype, input: Parameters<typeof compose>[0]
+      ) {
+        harness.ctx._session.pid = (harness.ctx._session.pid ?? 0) + 1;
+        harness.ctx._session.terminalBuffer = 'Replacement pane output';
+        return compose.call(this, input);
+      });
+      try {
+        const res = await harness.app.inject({
+          method: 'GET', url: `/api/sessions/${harness.ctx._sessionId}/terminal?full=1`,
+        });
+        expect(res.statusCode).toBe(200);
+        expect(res.json().data).toMatchObject({ source: 'history', terminalBuffer: 'Replacement pane output' });
+        expect(replaced).toHaveBeenCalledTimes(2);
+      } finally {
+        replaced.mockRestore();
+      }
+    });
+
+    it('preserves UTF-16 tail accounting at the HTTP boundary', async () => {
+      harness.ctx._session.terminalBuffer = 'A🙂';
+      const res = await harness.app.inject({
+        method: 'GET', url: `/api/sessions/${harness.ctx._sessionId}/terminal?tail=1`,
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().data).toMatchObject({
+        terminalBuffer: '\ude42', fullSize: 3, retainedBytes: 1, truncationReason: 'tail',
+      });
+    });
+
     it('returns terminal buffer', async () => {
       harness.ctx._session.terminalBuffer = 'hello world';
       const res = await harness.app.inject({
@@ -1335,7 +1478,8 @@ describe('session-routes', () => {
       // No ?full=1 → visible-frame capture (no fullHistory opts).
       expect(harness.ctx.mux.captureActivePaneBuffer).toHaveBeenCalledWith(
         harness.ctx._session.muxName,
-        expect.not.objectContaining({ fullHistory: true })
+        expect.not.objectContaining({ fullHistory: true }),
+        undefined,
       );
     });
 
@@ -1350,6 +1494,16 @@ describe('session-routes', () => {
 
     it('reports the geometry the capture was really taken at', async () => {
       harness.ctx._session.terminalBuffer = '';
+      const pane = {
+        sessionId: harness.ctx._sessionId,
+        muxName: harness.ctx._session.muxName!,
+        pid: 1234,
+        createdAt: 1,
+        workingDir: harness.ctx._session.workingDir,
+        mode: 'shell' as const,
+        attached: true,
+      };
+      vi.mocked(harness.ctx.mux.getSession).mockReturnValue(pane);
       (harness.ctx.mux as { captureActivePaneBuffer?: unknown }).captureActivePaneBuffer = vi.fn(
         (_name: string, opts?: { capturedGeometry?: { cols: number; rows: number } }) => {
           // Stand in for TmuxManager, which fills this from the pane itself.
@@ -1364,6 +1518,7 @@ describe('session-routes', () => {
       });
 
       const body = JSON.parse(res.body);
+      expect(harness.ctx.mux.captureActivePaneBuffer).toHaveBeenCalledWith(pane.muxName, expect.any(Object), pane);
       expect(body.data.source).toBe('mux-visible');
       expect(body.data.captureCols).toBe(100);
       expect(body.data.captureRows).toBe(50);
@@ -1520,7 +1675,8 @@ describe('session-routes', () => {
           fullHistory: true,
           historyLimitLines: expect.any(Number),
           maxCaptureBytes: expect.any(Number),
-        })
+        }),
+        undefined,
       );
       // Both boundary markers survived the capture → route pipeline.
       expect(body.data.terminalBuffer).toContain(firstLine);
@@ -1542,7 +1698,7 @@ describe('session-routes', () => {
       const rows: string[] = [oldestMarker];
       for (let i = 2; i < 40_000; i++) rows.push(`shell history line ${String(i).padStart(5, '0')} lorem ipsum`);
       rows.push(newestMarker);
-      // What formatCursorRestore appends: up from the last row, then the column.
+      // The replay restores the cursor up from the last row, then across to its column.
       const cursorRestore = '\x1b[3A\r\x1b[2C';
       const fullHistoryCapture = `${rows.join('\r\n')}${cursorRestore}`;
       expect(fullHistoryCapture.length).toBeGreaterThan(tail);
@@ -1564,7 +1720,8 @@ describe('session-routes', () => {
       // Still the scrollback, not the visible frame a plain `?tail=` gets.
       expect(captureSpy).toHaveBeenCalledWith(
         harness.ctx._session.muxName,
-        expect.objectContaining({ fullHistory: true })
+        expect.objectContaining({ fullHistory: true }),
+        undefined,
       );
       expect(body.data.source).toBe('mux-full-history');
       // Recoverable, not 'capped': Load full history can still bring the rest back.
@@ -1600,46 +1757,15 @@ describe('session-routes', () => {
       }
     });
 
-    it("a remote session's full capture takes its scrollback from the remote tmux", async () => {
-      const remote = { hostId: 'h1', label: 'workerfour', host: 'workerfour.lan', username: 'operator', remotePath: '/home/operator' };
-      (harness.ctx._session as unknown as { remote?: unknown }).remote = remote;
-      harness.ctx._session.mode = 'shell';
-      const captureSpy = vi.fn((_name: string, _opts?: { scrollbackOverride?: string }) => 'captured frame');
-      (harness.ctx.mux as { captureActivePaneBuffer?: unknown }).captureActivePaneBuffer = captureSpy;
-      const load = async (query: string) => {
-        captureSpy.mockClear();
-        remoteScrollback.mockClear();
-        await harness.app.inject({ method: 'GET', url: `/api/sessions/${harness.ctx._sessionId}/terminal?${query}` });
-        return captureSpy.mock.calls[0]?.[1];
-      };
-
-      remoteScrollback.mockResolvedValueOnce({
-        scrollback: 'remote line 1\nremote line 2\n',
-        screen: 'remote screen\n',
+    it('reads archived SSH history from the Office terminal recording', async () => {
+      Object.assign(harness.ctx._session, { remote: { hostId: 'archived-host' }, mode: 'shell' });
+      harness.ctx._session.terminalBuffer = 'archived Office recording';
+      const response = await harness.app.inject({
+        method: 'GET',
+        url: '/api/sessions/' + harness.ctx._sessionId + '/terminal?full=1',
       });
-      const opts = await load('full=1&lines=500');
-      expect(remoteScrollback).toHaveBeenCalledWith(remote, harness.ctx._sessionId, 500, expect.any(Number));
-      expect(opts).toEqual(
-        expect.objectContaining({
-          fullHistory: true,
-          historyLimitLines: 500,
-          scrollbackOverride: 'remote line 1\nremote line 2\n',
-          scrollbackOverrideScreen: 'remote screen\n',
-        })
-      );
-
-      // Unreachable host / back-off: the local capture, unchanged.
-      remoteScrollback.mockResolvedValueOnce(null);
-      expect(await load('full=1&lines=500')).not.toHaveProperty('scrollbackOverride');
-
-      // A visible-frame load reads no history, so it never asks the remote.
-      await load(`tail=${1024 * 1024}`);
-      expect(remoteScrollback).not.toHaveBeenCalled();
-
-      // A local session never asks either.
-      (harness.ctx._session as unknown as { remote?: unknown }).remote = undefined;
-      await load('full=1');
-      expect(remoteScrollback).not.toHaveBeenCalled();
+      expect(response.statusCode).toBe(200);
+      expect(response.json().data.terminalBuffer).toContain('archived Office recording');
     });
 
     it('`lines=` leaves a visible-frame capture (no full=1) exactly as it was', async () => {
@@ -1650,7 +1776,7 @@ describe('session-routes', () => {
         method: 'GET',
         url: `/api/sessions/${harness.ctx._sessionId}/terminal?tail=${1024 * 1024}&lines=500`,
       });
-      expect(captureSpy).toHaveBeenCalledWith(harness.ctx._session.muxName, {});
+      expect(captureSpy).toHaveBeenCalledWith(harness.ctx._session.muxName, {}, undefined);
     });
 
     // A shell's tab-select load reads a `lines=` window SMALLER than xterm's
@@ -1755,28 +1881,6 @@ describe('session-routes', () => {
           expect(spy, String(alternateOn)).toHaveBeenCalledTimes(1);
           expect(data.source).toBe('mux-full-history');
           expect(data.terminalBuffer).toContain('one screen of full capture');
-        }
-      });
-
-      it("keeps a remote session's spliced remote scrollback, and falls back only when that read failed", async () => {
-        // The remote session's local pane hosts the remote tmux client, so it is
-        // always in the alternate screen; the history comes from the remote tmux.
-        const spy = install(true);
-        const session = harness.ctx._session as unknown as { remote?: unknown };
-        session.remote = { hostId: 'h1', label: 'workerfour', host: 'workerfour.lan', username: 'operator', remotePath: '/home/operator' };
-        try {
-          remoteScrollback.mockResolvedValueOnce({ scrollback: 'remote line 1\n', screen: '' } as never);
-          const spliced = await load(`full=1&tail=${1024 * 1024}&alt=recording&lines=10000`);
-          expect(spy).toHaveBeenCalledTimes(1);
-          expect(spliced.source).toBe('mux-full-history');
-
-          spy.mockClear();
-          remoteScrollback.mockResolvedValueOnce(null);
-          const fallback = await load(`full=1&tail=${1024 * 1024}&alt=recording&lines=10000`);
-          expect(spy).toHaveBeenCalledTimes(2);
-          expect(fallback.source).toBe('mux-visible');
-        } finally {
-          session.remote = undefined;
         }
       });
 
@@ -1889,7 +1993,7 @@ describe('session-routes', () => {
       // unavailable the reply IS the byte stream — successive Ink frames, no row
       // alignment to protect — so keying the skips on the query parameter rather
       // than on the capture returned it unstripped, which is the whole reason
-      // stripInkRedrawBloat exists. A session with no mux takes this path on
+      // redraw collapse exists. A session with no mux takes this path on
       // every first selection, not just during an outage.
       harness.ctx._session.mode = 'claude';
       // A VPA cluster the stripper will collapse: >= 10 sequences, spanning the
@@ -1917,8 +2021,7 @@ describe('session-routes', () => {
       // returns '' for an all-blank pane precisely to reach this branch, since
       // retaining trailing blank rows and appending a cursor move would
       // otherwise make a blank screen non-empty and replace the history with it.
-      // (The blank-pane decision itself is unit-tested on hasVisibleContent —
-      // capturePaneBuffer short-circuits under IS_TEST_MODE and cannot run here.)
+      // The Rust replay tests cover blank and styled blank captures.
       harness.ctx._session.mode = 'claude';
       harness.ctx._session.terminalBuffer = 'a real conversation worth keeping';
       (harness.ctx.mux as { captureActivePaneBuffer?: unknown }).captureActivePaneBuffer = vi.fn(
@@ -1972,7 +2075,7 @@ describe('session-routes', () => {
         fullHistory: true,
         historyLimitLines: 123_456,
         maxCaptureBytes: 5 * 1024 * 1024,
-      });
+      }, undefined);
     });
 
     it('tab switch (with tail) uses the visible frame, not full history', async () => {
@@ -1993,7 +2096,8 @@ describe('session-routes', () => {
       // Tail/tab-switch must NOT request fullHistory (undefined opts).
       expect(captureSpy).toHaveBeenCalledWith(
         harness.ctx._session.muxName,
-        expect.not.objectContaining({ fullHistory: true })
+        expect.not.objectContaining({ fullHistory: true }),
+        undefined,
       );
       expect(body.data.terminalBuffer).toContain('visible frame only');
       expect(body.data.terminalBuffer).not.toContain('FULL_HISTORY_SHOULD_NOT_APPEAR');
@@ -2033,6 +2137,30 @@ describe('session-routes', () => {
       expect(body.data.terminalBuffer).not.toContain(oldestMarker);
     });
 
+    it('keeps oversized captures on the local replay path even when paired', async () => {
+      harness.ctx._session.mode = 'shell';
+      const snapshot = vi.fn(() => 'empty');
+      Object.assign(harness.ctx._session, { frontTerminalReplaySnapshot: snapshot });
+      const row = 'a terminal history row\n';
+      const full = row.repeat(Math.ceil(21 * 1024 * 1024 / row.length)) + 'FINAL_REPLAY_ROW';
+      (harness.ctx.mux as { captureActivePaneBuffer?: unknown }).captureActivePaneBuffer = vi.fn(() => full);
+
+      const res = await harness.app.inject({
+        method: 'GET',
+        url: `/api/sessions/${harness.ctx._sessionId}/terminal?full=1&tail=1024`,
+        headers: { 'x-reverie-terminal-replay': '1' },
+      });
+
+      expect(res.statusCode).toBe(200);
+      expect(res.headers['x-reverie-recorded-replay']).toBeUndefined();
+      expect(snapshot).not.toHaveBeenCalled();
+      expect(JSON.parse(res.body).data).toMatchObject({
+        terminalBuffer: expect.stringContaining('FINAL_REPLAY_ROW'),
+        source: 'mux-full-history',
+        truncationReason: 'tail',
+      });
+    });
+
     it('treats stale Codex scrollback config as TUI replay', async () => {
       harness.ctx._session.terminalBuffer = 'hello world\nlater accumulated history';
       harness.ctx._session.mode = 'codex';
@@ -2056,7 +2184,8 @@ describe('session-routes', () => {
       );
       expect(harness.ctx.mux.captureActivePaneBuffer).toHaveBeenCalledWith(
         harness.ctx._session.muxName,
-        expect.not.objectContaining({ fullHistory: true })
+        expect.not.objectContaining({ fullHistory: true }),
+        undefined,
       );
     });
 
@@ -2133,7 +2262,8 @@ describe('session-routes', () => {
       );
       expect(harness.ctx.mux.captureActivePaneBuffer).toHaveBeenCalledWith(
         harness.ctx._session.muxName,
-        expect.not.objectContaining({ fullHistory: true })
+        expect.not.objectContaining({ fullHistory: true }),
+        undefined,
       );
     });
 
@@ -2155,7 +2285,8 @@ describe('session-routes', () => {
       expect(body.data.terminalBuffer).toContain('› current prompt');
       expect(harness.ctx.mux.captureActivePaneBuffer).toHaveBeenCalledWith(
         harness.ctx._session.muxName,
-        expect.not.objectContaining({ fullHistory: true })
+        expect.not.objectContaining({ fullHistory: true }),
+        undefined,
       );
     });
 
@@ -2186,7 +2317,8 @@ describe('session-routes', () => {
       expect(buf.indexOf('history-bytes')).toBeLessThan(buf.indexOf('LIVE-PANE-FRAME'));
       expect(harness.ctx.mux.captureActivePaneBuffer).toHaveBeenCalledWith(
         harness.ctx._session.muxName,
-        expect.not.objectContaining({ fullHistory: true })
+        expect.not.objectContaining({ fullHistory: true }),
+        undefined,
       );
     });
 
@@ -2218,6 +2350,7 @@ describe('session-routes', () => {
       expect(res.statusCode).toBe(200);
       const body = JSON.parse(res.body);
       expect(body.success).toBe(true);
+      expect(harness.ctx._session.runPrompt).toHaveBeenCalledWith('do something', { admitted: expect.any(Function) });
     });
 
     it('rejects empty prompt', async () => {
@@ -2252,6 +2385,42 @@ describe('session-routes', () => {
       expect(res.statusCode).toBe(409);
       const body = JSON.parse(res.body);
       expect(body.success).toBe(false);
+    });
+  });
+
+  describe('POST /api/run', () => {
+    it.each([false, true])('keeps cleanup scoped to the original prompt session when replaced is %s', async (replaced) => {
+      const run = vi.spyOn(Session.prototype, 'runPrompt').mockImplementationOnce(async function (this: Session, _, options) {
+        expect(options?.admitted?.()).toBe(true);
+        await Promise.resolve();
+        if (replaced) {
+          const original = harness.ctx.sessions.get(this.id)!;
+          harness.ctx.sessions.set(this.id, { ...original });
+          expect(options?.admitted?.()).toBe(false);
+        }
+        return { result: 'synthetic response', cost: 0 };
+      });
+      try {
+        const res = await harness.app.inject({
+          method: 'POST',
+          url: '/api/run',
+          payload: { prompt: 'synthetic prompt', workingDir: tmpdir() },
+        });
+        const original = harness.ctx.addSession.mock.calls[0][0];
+        if (replaced) {
+          expect(res.statusCode).toBe(409);
+          expect(res.json()).toMatchObject({ recoveryRequired: true, sessionId: original.id });
+          expect(harness.ctx.cleanupSession).not.toHaveBeenCalled();
+        } else {
+          expect(res.statusCode).toBe(200);
+          expect(res.json().data).toEqual({ sessionId: original.id, result: 'synthetic response', cost: 0 });
+          expect(harness.ctx.cleanupSession).toHaveBeenCalledExactlyOnceWith(
+            original.id, true, 'run_prompt_complete', { session: original, owner: original.owner }
+          );
+        }
+      } finally {
+        run.mockRestore();
+      }
     });
   });
 
@@ -2390,6 +2559,56 @@ describe('session-routes', () => {
     });
   });
 
+  it.each(['interactive', 'shell'] as const)('refuses %s after listener setup loses the original session', async (mode) => {
+    harness.ctx.setupSessionListeners.mockImplementationOnce(async () => {
+      harness.ctx.sessions.delete(harness.ctx._sessionId);
+    });
+    const response = await harness.app.inject({ method: 'POST', url: `/api/sessions/${harness.ctx._sessionId}/${mode}` });
+    expect(response.statusCode).toBe(409);
+    expect(harness.ctx._session.startInteractive).not.toHaveBeenCalled();
+    expect(harness.ctx._session.startShell).not.toHaveBeenCalled();
+    expect(harness.ctx.persistSessionState).not.toHaveBeenCalled();
+  });
+
+  it('prevents a competing shell start while an interactive start is preparing', async () => {
+    let listenerReady!: () => void;
+    let releaseListener!: () => void;
+    const entered = new Promise<void>((resolve) => { listenerReady = resolve; });
+    const held = new Promise<void>((resolve) => { releaseListener = resolve; });
+    harness.ctx.setupSessionListeners.mockImplementationOnce(async () => {
+      listenerReady();
+      await held;
+    });
+    const base = `/api/sessions/${harness.ctx._sessionId}`;
+    const interactive = harness.app.inject({ method: 'POST', url: `${base}/interactive` }).then((response) => response);
+    try {
+      await entered;
+      const competing = await harness.app.inject({ method: 'POST', url: `${base}/shell` });
+      expect(competing.statusCode).toBe(409);
+      expect(harness.ctx._session.startShell).not.toHaveBeenCalled();
+    } finally {
+      releaseListener();
+      await interactive;
+    }
+    expect((await interactive).statusCode).toBe(200);
+    expect((await harness.app.inject({ method: 'POST', url: `${base}/shell` })).statusCode).toBe(200);
+  });
+
+  it('refuses a newly busy session without resetting its breaker after listener setup', async () => {
+    harness.ctx.setupSessionListeners.mockImplementationOnce(async () => {
+      harness.ctx._session.isBusy.mockReturnValue(true);
+    });
+    const response = await harness.app.inject({
+      method: 'POST',
+      url: `/api/sessions/${harness.ctx._sessionId}/interactive`,
+      payload: { clearBreaker: true },
+    });
+    expect(response.statusCode).toBe(409);
+    expect(response.json().errorCode).toBe(ApiErrorCode.SESSION_BUSY);
+    expect(harness.ctx._session.resetRespawnBreaker).not.toHaveBeenCalled();
+    expect(harness.ctx._session.startInteractive).not.toHaveBeenCalled();
+  });
+
   // ========== GET /api/sessions/:id/output ==========
 
   describe('GET /api/sessions/:id/output', () => {
@@ -2414,23 +2633,6 @@ describe('session-routes', () => {
       expect(res.statusCode).toBe(404);
       const body = JSON.parse(res.body);
       expect(body.success).toBe(false);
-    });
-  });
-
-  // ========== GET /api/sessions/:id/ralph-state ==========
-
-  describe('GET /api/sessions/:id/ralph-state', () => {
-    it('returns ralph state data', async () => {
-      const res = await harness.app.inject({
-        method: 'GET',
-        url: `/api/sessions/${harness.ctx._sessionId}/ralph-state`,
-      });
-      expect(res.statusCode).toBe(200);
-      const body = JSON.parse(res.body);
-      expect(body.success).toBe(true);
-      expect(body.data).toHaveProperty('loop');
-      expect(body.data).toHaveProperty('todos');
-      expect(body.data).toHaveProperty('todoStats');
     });
   });
 
@@ -2474,6 +2676,34 @@ describe('session-routes', () => {
       await writeFile(join(projDir, `${sessionId}.jsonl`), line + '#'.repeat(4200 - line.length));
       return projectKey;
     }
+
+    it('shows the archived worktree and last visible prompt with private labels filtered', async () => {
+      const sessionId = '0000000a-000c-4000-8000-000000000028';
+      const projectKey = 'proj-native-worktree-preview';
+      const project = join(process.env.HOME!, '.claude', 'projects', projectKey);
+      const repository = join(process.env.HOME!, 'already-removed');
+      const workingDir = join(repository, '.claude', 'worktrees', 'review');
+      const prompt = (content: string) => ({ type: 'user', message: { content } });
+      const records = [
+        { type: 'worktree-state', worktreeSession: { worktreePath: workingDir, worktreeName: 'review', originalCwd: repository } },
+        prompt('/resume'),
+        prompt('<injected>Opening \ud800 question'),
+        { type: 'assistant', gitBranch: 'review-branch', message: { content: 'x'.repeat(4500) } },
+        prompt('Last visible follow-up'),
+        prompt('SECRET synthetic label'),
+      ].map(record => JSON.stringify(record)).join('\n');
+      await mkdir(project, { recursive: true });
+      await writeFile(join(project, `${sessionId}.jsonl`), records);
+      try {
+        const res = await harness.app.inject({ method: 'GET', url: `/api/history/sessions?projectKey=${projectKey}` });
+        expect(res.json().data.sessions).toEqual([expect.objectContaining({
+          sessionId, workingDir, workingDirExact: true, worktreeName: 'review', worktreeRepo: repository,
+          gitBranch: 'review-branch', firstPrompt: 'Opening \ud800 question', lastPrompt: 'Last visible follow-up',
+        })]);
+      } finally {
+        await rm(project, { recursive: true, force: true });
+      }
+    });
 
     it.each(['nix-shell.fixture', 'cache.v1_build-2'].flatMap(ancestor =>
       ['.dotcase', 'cache.repo'].map(leaf => ({ ancestor, leaf }))
@@ -2528,7 +2758,7 @@ describe('session-routes', () => {
       const escapedKey = await historyFixture(escapedDir, '0000000a-000c-4000-8000-000000000023');
       const scoped = await createEnvelopeHarness((app, ctx) => {
         app.addHook('onRequest', async req => { req.authUser = { username: 'alice', role: 'user' }; });
-        registerSessionRoutes(app, ctx, { remoteWake: wakeRegistry, verifiedOwner: trustedFixtureOwner });
+        registerSessionRoutes(app, ctx, { verifiedOwner: trustedFixtureOwner });
       });
       try {
         const own = await scoped.app.inject({ method: 'GET', url: `/api/history/sessions?projectKey=${ownKey}` });
@@ -2912,273 +3142,37 @@ describe('session-routes', () => {
   // ========== POST /api/sessions (with resumeSessionId) ==========
 
   describe('POST /api/sessions with resumeSessionId', () => {
-    it('creates session from a remote case without local stat validation', async () => {
-      // Remote cases go through /api/quick-start which skips local stat() of the workingDir.
-      // /api/sessions always requires workingDir to exist on the local filesystem.
-      const startShell = vi.spyOn(Session.prototype, 'startShell').mockResolvedValue(undefined);
-      try {
-        remoteStore.hosts = [
-          {
-            id: 'gpu-box',
-            label: 'GPU Box',
-            host: '10.0.0.42',
-            username: 'ubuntu',
-            commands: { codex: 'exec codx personal' },
-          },
-        ];
-        remoteStore.cases = [{ name: 'gpu-work', type: 'remote', hostId: 'gpu-box', remotePath: '/home/ubuntu/work' }];
-
-        const res = await harness.app.inject({
-          method: 'POST',
-          url: '/api/quick-start',
-          payload: { caseName: 'gpu-work', mode: 'shell', name: 'Remote Shell' },
-        });
-
-        expect(res.statusCode).toBe(200);
-        const body = JSON.parse(res.body);
-        expect(body.success).toBe(true);
-        expect(body.data.casePath).toBe('/home/ubuntu/work');
-        const session = [...harness.ctx.sessions.values()].find((item) => item.id === body.data.sessionId);
-        expect(session?.toState()).toMatchObject({
-          workingDir: '/home/ubuntu/work',
-          remote: expect.objectContaining({
-            hostId: 'gpu-box',
-            host: '10.0.0.42',
-            username: 'ubuntu',
-            remotePath: '/home/ubuntu/work',
-            commands: { codex: 'exec codx personal' },
-          }),
-        });
-      } finally {
-        startShell.mockRestore();
-      }
-    });
-
-    it('quick-start creates remote case sessions through ssh metadata', async () => {
-      const startShell = vi.spyOn(Session.prototype, 'startShell').mockResolvedValue(undefined);
-      try {
-        remoteStore.hosts = [
-          {
-            id: 'gpu-box',
-            label: 'GPU Box',
-            host: '10.0.0.42',
-            username: 'ubuntu',
-            commands: { codex: 'exec codx personal' },
-          },
-        ];
-        remoteStore.cases = [{ name: 'gpu-work', type: 'remote', hostId: 'gpu-box', remotePath: '/home/ubuntu/work' }];
-
-        const res = await harness.app.inject({
-          method: 'POST',
-          url: '/api/quick-start',
-          payload: { caseName: 'gpu-work', mode: 'shell' },
-        });
-
-        expect(res.statusCode).toBe(200);
-        const body = JSON.parse(res.body);
-        expect(body.success).toBe(true);
-        expect(body.data.casePath).toBe('/home/ubuntu/work');
-        const session = [...harness.ctx.sessions.values()].find((item) => item.id === body.data.sessionId);
-        expect(session?.toState()).toMatchObject({
-          workingDir: '/home/ubuntu/work',
-          remote: expect.objectContaining({
-            hostId: 'gpu-box',
-            host: '10.0.0.42',
-            username: 'ubuntu',
-            remotePath: '/home/ubuntu/work',
-          }),
-        });
-      } finally {
-        startShell.mockRestore();
-      }
-    });
-
-    it('rejects a remote quick-start that carries envOverrides (inert over ssh)', async () => {
-      remoteStore.hosts = [{ id: 'gpu-box', label: 'GPU Box', host: '10.0.0.42', username: 'ubuntu' }];
-      remoteStore.cases = [{ name: 'gpu-work', type: 'remote', hostId: 'gpu-box', remotePath: '/home/ubuntu/work' }];
-
-      const res = await harness.app.inject({
+    it('refuses archived SSH launches and attachments without waking a host', async () => {
+      remoteStore.hosts = [{ id: 'old-host', label: 'Archived host', host: 'old.example.invalid', username: 'fixture' }];
+      remoteStore.cases = [{ name: 'archived-work', type: 'remote', hostId: 'old-host', remotePath: '/srv/archive' }];
+      const before = harness.ctx.sessions.size;
+      const launch = await harness.app.inject({
         method: 'POST',
         url: '/api/quick-start',
-        payload: { caseName: 'gpu-work', mode: 'claude', envOverrides: { CLAUDE_CODE_FOO: 'bar' } },
+        payload: { caseName: 'archived-work', mode: 'shell' },
       });
-
-      expect(res.statusCode).toBe(httpStatusForErrorCode(ApiErrorCode.INVALID_INPUT));
-      expect(JSON.parse(res.body)).toMatchObject({ success: false, errorCode: ApiErrorCode.INVALID_INPUT });
-    });
-
-    it('rejects a remote quick-start when the remote host lacks tmux', async () => {
-      remoteStore.hosts = [{ id: 'gpu-box', label: 'GPU Box', host: '10.0.0.42', username: 'ubuntu' }];
-      remoteStore.cases = [{ name: 'gpu-work', type: 'remote', hostId: 'gpu-box', remotePath: '/home/ubuntu/work' }];
-      remoteStore.tmuxCheck = {
-        ok: false,
-        error: 'remote host 10.0.0.42 needs tmux installed for durable remote sessions',
-      };
-
-      const res = await harness.app.inject({
+      const attach = await harness.app.inject({
         method: 'POST',
-        url: '/api/quick-start',
-        payload: { caseName: 'gpu-work', mode: 'shell' },
+        url: '/api/sessions',
+        payload: { mode: 'shell', attachRemoteSession: { hostId: 'old-host', remoteSessionName: 'reverie-abc12345' } },
       });
+      expect([launch.statusCode, attach.statusCode]).toEqual([410, 410]);
+      expect(harness.ctx.sessions.size).toBe(before);
 
-      expect(res.statusCode).toBe(httpStatusForErrorCode(ApiErrorCode.OPERATION_FAILED));
-      expect(JSON.parse(res.body)).toMatchObject({ success: false, errorCode: ApiErrorCode.OPERATION_FAILED });
-    });
-
-    describe('remote create/attach wakes a sleeping host (Wake-on-LAN)', () => {
-      const host = (extra: Record<string, unknown> = {}) => ({
-        id: 'hufflepuff',
-        label: 'Hufflepuff',
-        host: '192.168.50.137',
-        username: 'j',
-        wakeMac: '04:d9:f5:80:c6:58',
-        ...extra,
-      });
-      const remoteCase = { name: 'hufflepuff-work', type: 'remote', hostId: 'hufflepuff', remotePath: '/home/j/work' };
-      const quickStart = () =>
-        harness.app.inject({
-          method: 'POST',
-          url: '/api/quick-start',
-          payload: { caseName: 'hufflepuff-work', mode: 'shell' },
-        });
-
-      it('wakes the host before the tmux probe when the user runs a remote case', async () => {
-        const startShell = vi.spyOn(Session.prototype, 'startShell').mockResolvedValue(undefined);
-        try {
-          remoteStore.hosts = [host()];
-          remoteStore.cases = [remoteCase];
-          wakeProbe.mockResolvedValue(false); // asleep
-
-          const res = await quickStart();
-
-          expect(res.statusCode).toBe(200);
-          expect(JSON.parse(res.body).success).toBe(true);
-          expect(wakeCommandRun).toHaveBeenCalledWith({ kind: 'mac', macs: [[4, 217, 245, 128, 198, 88]] });
-          // The request budget, not the 90 s session default: the reverse proxy would
-          // cut the request at 60 s while the session was still being built.
-          expect(wakeWaitUntilReady).toHaveBeenCalledWith(expect.objectContaining({ hostId: 'hufflepuff' }), {
-            timeoutMs: expect.any(Number),
-            // The shutdown signal rides along so `WebServer.stop()` can end the poll.
-            signal: expect.any(AbortSignal),
-          });
-          // Not asserted to the millisecond: the wake's own elapsed time is subtracted,
-          // so a slow runner lands a few ms under the budget.
-          const [, readyOpts] = wakeWaitUntilReady.mock.calls[0] as unknown as [unknown, { timeoutMs: number }];
-          expect(readyOpts.timeoutMs).toBeLessThanOrEqual(REMOTE_WAKE_REQUEST_READY_TIMEOUT_MS);
-          expect(readyOpts.timeoutMs).toBeGreaterThan(REMOTE_WAKE_REQUEST_READY_TIMEOUT_MS - 1_000);
-        } finally {
-          startShell.mockRestore();
-        }
-      });
-
-      it('does not wake a host that answers, and never probes a host without a wake target', async () => {
-        const startShell = vi.spyOn(Session.prototype, 'startShell').mockResolvedValue(undefined);
-        try {
-          remoteStore.hosts = [host()];
-          remoteStore.cases = [remoteCase];
-          // The fake probe answers `true` by default — a reachable host.
-          expect((await quickStart()).statusCode).toBe(200);
-          expect(wakeCommandRun).not.toHaveBeenCalled();
-
-          // No wake target at all: not even a probe, so hosts without WoL keep the
-          // exact behavior (and latency) they had before this feature.
-          wakeProbe.mockClear();
-          remoteStore.hosts = [host({ wakeMac: undefined })];
-          expect((await quickStart()).statusCode).toBe(200);
-          expect(wakeProbe).not.toHaveBeenCalled();
-          expect(wakeCommandRun).not.toHaveBeenCalled();
-        } finally {
-          startShell.mockRestore();
-        }
-      });
-
-      it('refuses the run when the host never comes back, and starts no session', async () => {
-        remoteStore.hosts = [host()];
-        remoteStore.cases = [remoteCase];
-        wakeProbe.mockResolvedValue(false);
-        wakeWaitUntilReady.mockResolvedValue(false);
-        const sessionsBefore = harness.ctx.sessions.size;
-
-        const res = await quickStart();
-
-        expect(res.statusCode).toBe(httpStatusForErrorCode(ApiErrorCode.OPERATION_FAILED));
-        expect(JSON.parse(res.body).error).toMatch(/did not come back after a wake-on-LAN request/);
-        // No half-created session: the failure is the answer, not a dead tab.
-        expect(harness.ctx.sessions.size).toBe(sessionsBefore);
-      });
-
-      it('blames the sleeping host, not tmux, when the host has no wake target', async () => {
-        remoteStore.hosts = [host({ wakeMac: undefined })];
-        remoteStore.cases = [remoteCase];
-        remoteStore.tmuxCheck = {
-          ok: false,
-          error: 'remote host 192.168.50.137 needs tmux installed for durable remote sessions',
-        };
-        wakeProbe.mockResolvedValue(false);
-
-        const res = await quickStart();
-
-        expect(res.statusCode).toBe(httpStatusForErrorCode(ApiErrorCode.OPERATION_FAILED));
-        expect(JSON.parse(res.body).error).toMatch(/has no wake-on-LAN target/);
-      });
-
-      it('keeps the tmux error when the host is up but tmux is really missing', async () => {
-        remoteStore.hosts = [host()];
-        remoteStore.cases = [remoteCase];
-        remoteStore.tmuxCheck = {
-          ok: false,
-          error: 'remote host 192.168.50.137 needs tmux installed for durable remote sessions',
-        };
-        // Probe answers `true`: the ssh failure is genuinely about tmux.
-
-        const res = await quickStart();
-
-        expect(JSON.parse(res.body).error).toMatch(/needs tmux installed/);
-      });
-
-      it('wakes the host when attaching to a discovered remote session', async () => {
-        const startInteractive = vi.spyOn(Session.prototype, 'startInteractive').mockResolvedValue(undefined);
-        const startShell = vi.spyOn(Session.prototype, 'startShell').mockResolvedValue(undefined);
-        try {
-          remoteStore.hosts = [host()];
-          wakeProbe.mockResolvedValue(false);
-
-          const res = await harness.app.inject({
-            method: 'POST',
-            url: '/api/sessions',
-            payload: { attachRemoteSession: { hostId: 'hufflepuff', remoteSessionName: 'reverie-abc12345' } },
-          });
-
-          expect(res.statusCode).toBe(200);
-          expect(wakeCommandRun).toHaveBeenCalledTimes(1);
-        } finally {
-          startInteractive.mockRestore();
-          startShell.mockRestore();
-        }
-      });
-    });
-
-    it('does not run local codex availability check for a remote codex case', async () => {
-      // A remote codex case must NOT be blocked by the LOCAL codex availability gate
-      // (the CLI runs on the remote host). Probe is stubbed ok in remoteStore.tmuxCheck.
-      const startInteractive = vi.spyOn(Session.prototype, 'startInteractive').mockResolvedValue(undefined);
-      try {
-        remoteStore.hosts = [
-          { id: 'gpu-box', label: 'GPU Box', host: '10.0.0.42', username: 'ubuntu', commands: { codex: 'exec codx' } },
-        ];
-        remoteStore.cases = [{ name: 'gpu-work', type: 'remote', hostId: 'gpu-box', remotePath: '/home/ubuntu/work' }];
-
-        const res = await harness.app.inject({
-          method: 'POST',
-          url: '/api/quick-start',
-          payload: { caseName: 'gpu-work', mode: 'codex' },
-        });
-
-        expect(res.statusCode).toBe(200);
-        expect(JSON.parse(res.body).success).toBe(true);
-      } finally {
-        startInteractive.mockRestore();
+      Object.assign(harness.ctx._session, { remote: { hostId: 'old-host' } });
+      const sessionUrl = `/api/sessions/${harness.ctx._sessionId}`;
+      for (const [route, payload] of [
+        ['input', { input: 'archived input' }],
+        ['interactive', {}],
+        ['shell', {}],
+        ['run', { prompt: 'archived prompt' }],
+        ['send-key', { key: 'C-Enter' }],
+      ] as const) {
+        const response = await harness.app.inject({ method: 'POST', url: `${sessionUrl}/${route}`, payload });
+        expect(response.statusCode, route).toBe(410);
       }
+      expect((await harness.app.inject({ method: 'POST', url: `${sessionUrl}/wake` })).statusCode).toBe(404);
+      expect((await harness.app.inject({ method: 'GET', url: `${sessionUrl}/reachability` })).statusCode).toBe(404);
     });
 
     it('creates session with valid resumeSessionId', async () => {

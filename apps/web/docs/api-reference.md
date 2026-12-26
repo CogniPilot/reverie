@@ -205,7 +205,7 @@ drafts. These mutation checks do not establish continuous stream authorization.
 ## Core configuration publication
 
 `PUT /api/config` preserves its strict allowed fields and existing authorization,
-including partial respawn updates that preserve unrelated fields. It acknowledges
+and updates preserve unrelated saved fields. It acknowledges
 success only after the canonical main-state writer has completed
 file sync, consuming close, rename and directory sync/close. Its returned config
 is the committed snapshot, separate from later in-memory changes. An already held
@@ -693,29 +693,7 @@ fenced until the employee is recovered, and no saved launch intent is retired. T
 confirmation is bound to the observed pane and lapses with it, with the mode, or with a
 new dispatch.
 
-**Wake-on-LAN hosts** (`docs/remote-sessions.md` §Wake-on-LAN): when the session's
-remote host has a wake target and is asleep, the non-wait form answers `200` with
-`{"buffered": true}` — the bytes are held and flushed after the host is back — or
-`{"buffered": true, "dropped": true}` for a chunk over the 4 KB wake buffer, which
-is gone (never delivered as a fragment). Both fields are additive to the historical
-bare `{}`. With `wait`, the route blocks on the wake instead and answers
-`422 OPERATION_FAILED` ("did not come back after a wake-on-LAN request — nothing was
-sent") when the host never returns, rather than writing into the stalled pane and
-reporting `delivered:true` plus a timeout.
-
-Two endpoints back that flow directly, both scoped to one session's remote host and
-both refusing a session that is not remote (`400 INVALID_INPUT`):
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `GET` | `/api/sessions/:id/reachability` | Whether the session's remote host answers SSH right now, plus whether a wake target is configured. Read-only: it never wakes. `{"reachable": true\|false\|null, "wakeConfigured": "mac"\|"command"\|"none"}`, where `null` means the answer is unknown (a proxied host, where a TCP probe proves nothing). |
-| `POST` | `/api/sessions/:id/wake` | Wake the host and wait for it to accept SSH again, bounded by the request budget. `422 OPERATION_FAILED` when it does not come back; `400 INVALID_INPUT` with "No wake-on-LAN target configured for this host" when nothing is set. |
-
-⚠️ Waking is deliberately reachable only from an explicit user action (this route, a
-session create/attach, or typing into a sleeping session). No watcher, dropped-session
-handler or boot-recovery path may wake a host, or a suspended machine would be woken
-again seconds after every suspend; `test/remote-wake.test.ts` pins that as an import
-fence around `src/remote-wake.ts`.
+Saved SSH sessions remain readable. Terminal launch, attach and input for an archived SSH session return `410`. Wake and reachability endpoints have been removed.
 
 ### Response
 
@@ -986,7 +964,7 @@ The whole object is absent until the first report, and restored after a server r
 (so the readout is not blank until the pane's next render) rather than recomputed; a value
 whose `expiresAt` has passed reads as cold. The statusline re-runs when a warm cache hits
 `expiresAt`, so the cold flip arrives on its own. A post-`/clear` conversation switch drops
-it. Shown in Session Options → Respawn and, for sessions without a statusline of their own,
+it. Shown in Session Options → Limits and, for sessions without a statusline of their own,
 as a `cache:until HH:MM` / `cache:cold` group in the terminal footer.
 
 Beside it, `statusLineExporter` says whether this launch carries the statusline exporter
@@ -1082,8 +1060,7 @@ Resume list. A plan nobody spends expires after 24 hours.
   removed from the plan before any pane is built, so a double-click cannot put
   two panes on one conversation; anything that never became a pane goes back on
   offer, except `already-live`, which cannot stop being true. A restored session
-  comes back attached, idle and disarmed: respawn controllers and Ralph loops
-  are never re-armed automatically.
+  comes back attached, idle and disarmed.
 - `POST /api/v1/reboot-restore/dismiss` → `{ dismissed: n }`. Drops the offer
   for everything the caller can see.
 

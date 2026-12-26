@@ -21,18 +21,18 @@ import { registerRebootRestoreRoutes } from '../../src/web/routes/reboot-restore
 import { rebootRestoreRegistry } from '../../src/web/reboot-restore-registry.js';
 import { installRouteErrorHandler } from '../../src/web/route-error-handler.js';
 import { httpStatusForErrorCode, type ApiErrorCode } from '../../src/types.js';
-import { createMockRouteContext } from '../mocks/index.js';
+import { createMockRebootRestoreContext } from '../mocks/index.js';
 import type { RebootRestoreEntry } from '../../src/reboot-restore.js';
 import { CompanyStore } from '../../src/company-store.js';
 import { EmployeeSchema } from '../../src/company-types.js';
 import type { SessionState } from '../../src/types.js';
 
 async function createHarness(authUser?: { username: string; role: 'admin' | 'user' }): Promise<FastifyInstance> {
-  return createHarnessWithCtx(createMockRouteContext(), authUser);
+  return createHarnessWithCtx(createMockRebootRestoreContext(), authUser);
 }
 
 async function createHarnessWithCtx(
-  ctx: ReturnType<typeof createMockRouteContext>,
+  ctx: ReturnType<typeof createMockRebootRestoreContext>,
   authUser?: { username: string; role: 'admin' | 'user' },
   isPersonalSession: (id: string) => boolean = () => true
 ): Promise<FastifyInstance> {
@@ -93,7 +93,7 @@ afterEach(() => {
 describe('held reboot recovery', () => {
   it('preserves both offers and releases the restore lock when the company lookup fails', async () => {
     let available = false;
-    const app = await createHarnessWithCtx(createMockRouteContext(), undefined, id => {
+    const app = await createHarnessWithCtx(createMockRebootRestoreContext(), undefined, id => {
       if (!available && id === 'second') throw new Error('company unavailable');
       return true;
     });
@@ -108,7 +108,7 @@ describe('held reboot recovery', () => {
     } finally { await app.close(); }
   });
   it('keeps an employee out of ordinary restore, including a direct request with the session ID', async () => {
-    const ctx = createMockRouteContext();
+    const ctx = createMockRebootRestoreContext();
     const directory = mkdtempSync(join(tmpdir(), 'restore-company-'));
     const store = new CompanyStore(join(directory, 'company.json'));
     await store.init();
@@ -135,7 +135,7 @@ describe('held reboot recovery', () => {
     const directory = mkdtempSync(join(tmpdir(), 'reboot-held-'));
     entry.workingDir = directory; entry.state.workingDir = directory; entry.state[marker] = true;
     rebootRestoreRegistry.set([entry]);
-    const ctx = createMockRouteContext(); const create = vi.spyOn(ctx, 'addSession');
+    const ctx = createMockRebootRestoreContext(); const create = vi.spyOn(ctx, 'addSession');
     const prepare = vi.spyOn(ctx, 'getClaudeModeConfig'); const listeners = vi.spyOn(ctx, 'setupSessionListeners');
     const app = await createHarnessWithCtx(ctx);
     try {
@@ -198,7 +198,7 @@ describe('POST /api/reboot-restore/restore', () => {
     const entry = offerEntry('a');
     rebootRestoreRegistry.set([entry]);
     const app = await createHarness();
-    const ctx = createMockRouteContext({ sessionId: entry.sessionId });
+    const ctx = createMockRebootRestoreContext({ sessionId: entry.sessionId });
     // A session with that id is live, which is what the Resume list would produce.
     const liveApp = await createHarnessWithCtx(ctx);
 
@@ -244,11 +244,12 @@ describe('POST /api/reboot-restore/restore', () => {
     rebootRestoreRegistry.set([offerEntry('a')]);
     // Claimed by a restore already in flight for this same owner (undefined in
     // single-user mode, which is what the harness runs as).
-    expect(rebootRestoreRegistry.beginSpending(undefined)).toBe(true);
+    const flight = rebootRestoreRegistry.begin();
+    expect(flight).toBeDefined();
     const app = await createHarness();
     const res = await app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} });
     expect(res.statusCode).toBe(409);
-    rebootRestoreRegistry.endSpending(undefined);
+    flight!.finish();
     await app.close();
   });
 });

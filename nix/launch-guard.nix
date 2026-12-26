@@ -20,7 +20,7 @@ in pkgs.rustPlatform.buildRustPackage {
   '';
   meta = {
     description = "Evaluate metadata-only launch guard fixtures without live effects";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     mainProgram = "reverie-launch-guard";
   };
 }

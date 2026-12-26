@@ -1,9 +1,7 @@
 /**
  * Image Input Mixin - Clipboard paste and drag-and-drop image support
  *
- * For paste: intercepts Ctrl+V at the xterm keyboard level, creates a temporary
- * hidden contenteditable div ("paste trap"), lets the browser's native paste fill
- * it, then checks for image data. This works on HTTP (no secure context needed).
+ * For paste: uploads clipboard media from the terminal's native paste event.
  *
  * For drag-and-drop: listens on the terminal container for file drops.
  *
@@ -195,75 +193,31 @@ Object.assign(ReverieApp.prototype, {
     }
   },
 
-  // Called from customKeyEventHandler in terminal-ui.js on Ctrl+V keydown.
-  // Creates a hidden paste trap, lets the browser paste into it, then inspects
-  // the result for images. Works on plain HTTP (no Clipboard API needed).
-  // `target` names the terminal the Ctrl+V came from and its session; both
-  // default to the primary pane. A second terminal (the split pane) passes its
-  // own, so text pastes into THAT xterm and images upload to THAT session.
-  _handleImagePaste(target = {}) {
-    const self = this;
-    const terminal = target.terminal || this.terminal;
-    const sessionId = target.sessionId || this.activeSessionId;
+  // Catch native paste before xterm's text handler. The browser supplies files
+  // for keyboard, menu, and touch pastes, including on plain HTTP.
+  _bindTerminalClipboard(terminal, getSessionId) {
+    terminal.element?.addEventListener(
+      'paste',
+      (event) => {
+        const clipboard = event.clipboardData;
+        if (!clipboard) return;
+        // The same clipboard file can appear in both lists.
+        const files = clipboard.files?.length
+          ? Array.from(clipboard.files)
+          : Array.from(clipboard.items || [], (item) => item.kind === 'file' ? item.getAsFile() : null);
+        const media = files.filter((file) => file && this._promptAttachKind(file));
+        if (media.length === 0) return;
 
-    // Create a hidden contenteditable div to receive the paste
-    const trap = document.createElement('div');
-    trap.contentEditable = 'true';
-    trap.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;overflow:hidden';
-    document.body.appendChild(trap);
-    trap.focus();
-
-    // One Ctrl+V can deliver TWO paste events to this trap. The
-    // execCommand('paste') below fires one wherever the browser honours that
-    // command, and the key's own default action fires another, because xterm's
-    // custom key handler returns false without cancelling the keydown. Handling
-    // both sends the clipboard text to the PTY twice, which is the "Ctrl+V
-    // pastes twice, right-click Paste does not" report: the context-menu paste
-    // has no keydown, so it only ever produces one event. The trap therefore
-    // accepts the first paste and drops every later one.
-    var pasteConsumed = false;
-
-    // Listen for the paste event on our trap
-    trap.addEventListener('paste', function(e) {
-      e.stopPropagation();
-      e.preventDefault();
-      if (pasteConsumed) return;
-      pasteConsumed = true;
-
-      // Check for images or videos in clipboard items
-      var imageFiles = [];
-      var items = e.clipboardData && e.clipboardData.items;
-      if (items) {
-        for (var i = 0; i < items.length; i++) {
-          var blob = items[i].getAsFile();
-          if (blob && self._promptAttachKind(blob)) imageFiles.push(blob);
-        }
-      }
-
-      // Clean up the trap
-      setTimeout(function() {
-        if (trap.parentNode) trap.parentNode.removeChild(trap);
-        // Refocus the terminal
-        if (terminal) terminal.focus();
-      }, 0);
-
-      if (imageFiles.length > 0) {
-        self._uploadAndInsertImages(imageFiles, { sessionId: sessionId });
-      } else {
-        // No image -- route text through xterm's paste() so bracketed-paste
-        // markers (CSI 200~ ... CSI 201~) survive when the inner application
-        // has enabled bracketed-paste mode (Claude Code does). Sending text
-        // via raw sendInput() strips those markers and makes pasted input
-        // indistinguishable from typed input, weakening the CLI's
-        // prompt-injection defenses.
-        var text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
-        if (text && terminal) terminal.paste(text);
-      }
-    });
-
-    // Trigger the browser's native paste via execCommand
-    // (this fires the paste event on our focused trap element)
-    document.execCommand('paste');
+        event.preventDefault();
+        event.stopPropagation();
+        const sessionId = getSessionId();
+        if (!sessionId || this._rawInputBlocked?.(sessionId)) return;
+        void this._uploadAndInsertImages(media, { sessionId }).catch(() => {
+          this.showToast('Could not insert the pasted attachments', 'error');
+        });
+      },
+      true
+    );
   },
 
   /** What a pick or a paste may upload: 'image', or 'video' for the camera

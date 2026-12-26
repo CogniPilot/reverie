@@ -1,5 +1,5 @@
-//! V8 `JSON.stringify` with no replacer or indent. Recursion follows the value's depth, which every
-//! parsed value has already had bounded by `parse`.
+//! V8 `JSON.stringify` with no replacer, written compactly or indented by two spaces. Recursion
+//! follows the value's depth, which every parsed value has already had bounded by `parse`.
 use super::{Object, Value};
 use std::fmt::Write;
 
@@ -33,8 +33,52 @@ fn write_value(value: &Value, output: &mut String, sorted: bool) {
     }
 }
 
+/// V8 `JSON.stringify(value, null, 2)`: two spaces a level, `": "` after a key, and an empty array
+/// or object on one line.
+pub fn stringify_indented(value: &Value, output: &mut String) {
+    write_indented(value, output, 0);
+}
+
+fn write_indented(value: &Value, output: &mut String, depth: usize) {
+    match value {
+        Value::Array(items) if !items.is_empty() => {
+            output.push('[');
+            for (position, item) in items.iter().enumerate() {
+                open_line(output, position, depth + 1);
+                write_indented(item, output, depth + 1);
+            }
+            close_line(output, depth);
+            output.push(']');
+        }
+        Value::Object(object) if !object.is_empty() => {
+            output.push('{');
+            for (position, (key, value)) in ordered(object, false).into_iter().enumerate() {
+                open_line(output, position, depth + 1);
+                quote(output, key);
+                output.push_str(": ");
+                write_indented(value, output, depth + 1);
+            }
+            close_line(output, depth);
+            output.push('}');
+        }
+        other => write_value(other, output, false),
+    }
+}
+
+fn open_line(output: &mut String, position: usize, depth: usize) {
+    if position > 0 {
+        output.push(',');
+    }
+    close_line(output, depth);
+}
+
+fn close_line(output: &mut String, depth: usize) {
+    output.push('\n');
+    output.extend(std::iter::repeat_n("  ", depth));
+}
+
 /// Own keys in ECMAScript order: array indices ascending, then every other key in creation order.
-fn stringify_object(object: &Object, output: &mut String, sorted: bool) {
+fn ordered(object: &Object, sorted: bool) -> Vec<(&Vec<u16>, &Value)> {
     let mut indexed: Vec<(u32, &Vec<u16>, &Value)> = Vec::new();
     let mut named: Vec<(&Vec<u16>, &Value)> = Vec::new();
     for (key, value) in object.entries() {
@@ -47,12 +91,16 @@ fn stringify_object(object: &Object, output: &mut String, sorted: bool) {
     if sorted {
         named.sort_unstable_by_key(|(key, _)| *key);
     }
-    output.push('{');
-    let ordered = indexed
+    indexed
         .into_iter()
         .map(|(_, key, value)| (key, value))
-        .chain(named);
-    for (position, (key, value)) in ordered.enumerate() {
+        .chain(named)
+        .collect()
+}
+
+pub(crate) fn stringify_object(object: &Object, output: &mut String, sorted: bool) {
+    output.push('{');
+    for (position, (key, value)) in ordered(object, sorted).into_iter().enumerate() {
         if position > 0 {
             output.push(',');
         }

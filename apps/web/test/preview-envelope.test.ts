@@ -9,6 +9,7 @@ import { dataPath } from '../src/config/instance.js';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OwnerAuthService } from '../src/owner-auth/service.js';
 
+import { startBehindFront, throughFront } from './helpers/front.js';
 let server: WebServer, directory: string, cookie: string, proxy: Server | undefined;
 const headers = { host: 'localhost', origin: 'http://localhost' }, password = 'fixture-amber-harbor-lantern-37-Q';
 const previous = process.env.REVERIE_PREVIEW_SOCKET;
@@ -21,8 +22,8 @@ beforeAll(async () => {
     auditFile: dataPath('owner-auth-audit.jsonl'), setupEnabled: true });
   await auth.setup('fixture-owner', password, password, '127.0.0.1');
   server = new WebServer(0, false, true, '127.0.0.1');
-  await server.start();
-  const login = await server.app.inject({ method: 'POST', url: '/api/owner/login', headers, payload: { username: 'fixture-owner', password } });
+  await startBehindFront(server);
+  const login = await throughFront(server, { method: 'POST', url: '/api/owner/login', headers, payload: { username: 'fixture-owner', password } });
   cookie = 'reverie_owner=' + login.cookies.find((item: { name: string }) => item.name === 'reverie_owner')!.value;
 }, 30000);
 afterAll(async () => {

@@ -3,6 +3,7 @@
  * (the composer emptied), and Codex's folded paste no longer hides a stranded line from the composer check.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useFakeSubmitTimers, useRealSubmitTimers } from './helpers/submit-verifier-clock.js';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -48,11 +49,11 @@ describe('SubmitVerifier outcomes', () => {
       delaysMs,
     });
   beforeEach(() => {
-    vi.useFakeTimers();
+    useFakeSubmitTimers();
     sends = 0;
     outcomes.length = 0;
   });
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => useRealSubmitTimers());
 
   it('reports submitted once the composer empties, after pressing Enter through a folded paste', async () => {
     screen = `› [Pasted Content ${LINE.length} chars]`;

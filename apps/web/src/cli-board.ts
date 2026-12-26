@@ -7,7 +7,6 @@
  *
  * @module cli-board
  */
-import { readFile } from 'node:fs/promises';
 import type { Command } from 'commander';
 import { EXIT, describeFailure, runAgentVerb, type AgentDeps, type RequestOptions } from './cli-agent.js';
 import { GLYPH, palette } from './cli-style.js';
@@ -236,19 +235,10 @@ export async function boardShow(deps: AgentDeps, options: BoardShowOptions = {})
 
 /** Import schedule-data.json (and optionally content.json); `--dry-run` reports counts and unmatched names only. */
 export async function boardScheduleSet(deps: AgentDeps, options: { file: string; content?: string; dryRun?: boolean }): Promise<number> {
-  let schedule: unknown;
-  let content: unknown;
-  try {
-    schedule = JSON.parse(await readFile(options.file, 'utf8'));
-    if (options.content) content = JSON.parse(await readFile(options.content, 'utf8'));
-  } catch (err) {
-    return fail(deps, `cannot read the import file: ${(err as Error).message}`);
-  }
-  const body: Record<string, unknown> = { schedule };
-  if (content !== undefined) body.content = content;
-  if (options.dryRun) body.dryRun = true;
-  const result = await call(deps, { method: 'POST', path: '/api/board/import', body, timeoutMs: 60_000 });
-  return done(deps, result, (s) => `${options.dryRun ? 'would import' : 'imported'} ${JSON.stringify(s)}`);
+  const args = ['set'];
+  if (options.content) args.push('--content', options.content);
+  if (options.dryRun) args.push('--dry-run');
+  return runBoardCardWrite(deps, [...args, '--', options.file], 'schedule');
 }
 
 const collect = (value: string, previous: string[] = []) => [...previous, value];

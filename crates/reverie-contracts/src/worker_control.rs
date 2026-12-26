@@ -1,4 +1,8 @@
 //! Closed legacy C subset. Decoding is DATA, never a stop permit.
+mod stop_replies;
+
+pub use stop_replies::{OwnerStopReply, owner_stop_settlement};
+
 pub enum WorkerControlRequest {
     StopLaptops,
     QuiesceForDeployment,

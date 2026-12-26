@@ -6,6 +6,11 @@ use super::{
 use crate::{chat_archive::Archive, chat_journal::audit_json};
 use std::{collections::HashSet, env, fs, path::PathBuf};
 
+mod attachments;
+mod message_edit;
+mod room_management;
+mod room_retirement;
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -21,6 +26,211 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
     }
+}
+
+#[test]
+fn a_native_post_voids_its_archive_entry_if_the_room_changed_before_commit() {
+    use super::office_rooms::{Author, LiveChat, Post};
+    use crate::chat_archive::read_files;
+    use crate::chat_journal::unvoided_transactions;
+
+    let fixture = Fixture::new();
+    let store = Store::open(&fixture.0.join("chat.db")).unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO rooms VALUES (?1, ?2)",
+            ["room", r#"{"id":"room","name":"Office","createdAt":1}"#],
+        )
+        .unwrap();
+    let result = LiveChat::new(fixture.0.clone())
+        .append(
+            "room",
+            serde_json::from_str(r#"{"text":"Held during archive"}"#).unwrap(),
+            Author {
+                id: "owner",
+                name: &"Owner".encode_utf16().collect::<Vec<_>>(),
+                owner: true,
+            },
+            1_767_578_800_000,
+            |_| {
+                store
+                    .db
+                    .execute(
+                        "UPDATE rooms SET data = ?1 WHERE id = 'room'",
+                        [r#"{"id":"room","name":"Office","createdAt":1,"archivedAt":2}"#],
+                    )
+                    .unwrap();
+                Some(())
+            },
+            |_, ()| true,
+        )
+        .unwrap();
+    assert!(matches!(result, Post::Refused));
+    assert_eq!(store.counts().unwrap().messages, 0);
+    let journal = read_files(&fixture.0.join("chat-archive"), true).unwrap();
+    assert!(unvoided_transactions(journal).unwrap().is_empty());
+}
+
+#[test]
+fn a_native_dm_reply_is_voided_if_its_target_is_cleared_during_admission() {
+    use super::office_rooms::{Author, LiveChat, Post};
+    use crate::chat_archive::read_files;
+    use crate::chat_journal::unvoided_transactions;
+
+    let fixture = Fixture::new();
+    let store = Store::open(&fixture.0.join("chat.db")).unwrap();
+    let room = serde_json::json!({
+        "id":"dm", "name":"", "createdAt":1, "kind":"dm", "dm":["user","employee"],
+        "members":[{"sessionId":"employee","lastName":"Peer"}],
+    });
+    store
+        .db
+        .execute("INSERT INTO rooms VALUES ('dm', ?1)", [room.to_string()])
+        .unwrap();
+    store.db.execute(
+        "INSERT INTO messages VALUES ('dm', 'first', 2, ?1)",
+        [r#"{"id":"first","roomId":"dm","at":2,"text":"Keep the agent's view","from":{"kind":"agent","name":"Peer","sessionId":"employee"}}"#],
+    ).unwrap();
+    let mut cleared = room;
+    cleared["ownerHistoryAfter"] = serde_json::json!({"owner":2});
+    let result = LiveChat::new(fixture.0.clone())
+        .append(
+            "dm",
+            serde_json::from_str(r#"{"text":"Reply","replyTo":"first"}"#).unwrap(),
+            Author {
+                id: "owner",
+                name: &"Owner".encode_utf16().collect::<Vec<_>>(),
+                owner: true,
+            },
+            1_767_578_800_000,
+            |_| {
+                store
+                    .db
+                    .execute(
+                        "UPDATE rooms SET data = ?1 WHERE id = 'dm'",
+                        [cleared.to_string()],
+                    )
+                    .unwrap();
+                Some(())
+            },
+            |_, ()| true,
+        )
+        .unwrap();
+    assert!(matches!(result, Post::Refused));
+    assert_eq!(store.counts().unwrap().messages, 1);
+    let journal = read_files(&fixture.0.join("chat-archive"), true).unwrap();
+    assert!(unvoided_transactions(journal).unwrap().is_empty());
+}
+
+#[test]
+fn a_clear_refuses_to_hide_a_message_committed_during_admission() {
+    use super::office_rooms::{Audience, ClearHistory, LiveChat, history};
+    use crate::chat_archive::read_files;
+    use crate::chat_journal::unvoided_transactions;
+
+    let fixture = Fixture::new();
+    let store = Store::open(&fixture.0.join("chat.db")).unwrap();
+    let room = serde_json::json!({
+        "id":"dm", "name":"", "createdAt":1, "kind":"dm", "dm":["user","employee"],
+        "members":[{"sessionId":"employee","lastName":"Peer"}], "ownerHistoryAfter":{"owner":0,"viewer":42},
+    });
+    store
+        .db
+        .execute("INSERT INTO rooms VALUES ('dm', ?1)", [room.to_string()])
+        .unwrap();
+    let insert = |id: &str, at: i64| {
+        let message = serde_json::json!({
+            "id":id, "roomId":"dm", "at":at, "text":"Keep visible",
+            "from":{"kind":"agent","name":"Peer","sessionId":"employee"},
+        });
+        store
+            .db
+            .execute(
+                "INSERT INTO messages VALUES ('dm', ?1, ?2, ?3)",
+                rusqlite::params![id, at, message.to_string()],
+            )
+            .unwrap();
+    };
+    insert("first", 1);
+    let outcome = LiveChat::new(fixture.0.clone())
+        .clear_primary_history(
+            "dm",
+            1_767_578_800_000,
+            |_| {
+                insert("later", 2);
+                Some(())
+            },
+            |_, ()| true,
+        )
+        .unwrap();
+    assert!(matches!(outcome, ClearHistory::Refused));
+    let record: String = store
+        .db
+        .query_row("SELECT data FROM rooms WHERE id = 'dm'", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&record).unwrap(),
+        room
+    );
+    let view = history(&fixture.0, "dm", Audience::PrimaryOwner)
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.history_after, Some(0));
+    assert_eq!(view.messages.len(), 2);
+    let journal = read_files(&fixture.0.join("chat-archive"), true).unwrap();
+    assert!(unvoided_transactions(journal).unwrap().is_empty());
+}
+
+#[test]
+fn opening_a_direct_conversation_voids_its_record_if_seat_authority_changes() {
+    use super::office_rooms::{DirectOpened, LiveChat};
+    use crate::chat_archive::read_files;
+    use crate::chat_journal::unvoided_transactions;
+
+    let fixture = Fixture::new();
+    let mut chat = LiveChat::new(fixture.0.clone());
+    let name = "Peer".encode_utf16().collect::<Vec<_>>();
+    let rejected = chat
+        .open_primary_direct(
+            "peer",
+            &name,
+            1_767_578_800_000,
+            |_| Some(()),
+            |_, ()| false,
+        )
+        .unwrap();
+    assert!(matches!(rejected, DirectOpened::Changed));
+    assert_eq!(
+        Store::open(&fixture.0.join("chat.db"))
+            .unwrap()
+            .counts()
+            .unwrap()
+            .rooms,
+        0
+    );
+    let journal = read_files(&fixture.0.join("chat-archive"), true).unwrap();
+    assert!(unvoided_transactions(journal).unwrap().is_empty());
+}
+
+#[test]
+fn opening_a_direct_conversation_preserves_an_archive_awaiting_restoration() {
+    use super::office_rooms::LiveChat;
+
+    let fixture = Fixture::new();
+    let archive = fixture.0.join("chat-archive");
+    fs::create_dir(&archive).unwrap();
+    let sentinel = archive.join("kept");
+    fs::write(&sentinel, "restore me").unwrap();
+    assert!(
+        LiveChat::new(fixture.0.clone())
+            .open_primary_direct("peer", &[], 1_767_578_800_000, |_| Some(()), |_, ()| true)
+            .is_err()
+    );
+    assert!(!fixture.0.join("chat.db").exists());
+    assert_eq!(fs::read_to_string(sentinel).unwrap(), "restore me");
 }
 
 #[test]
@@ -122,9 +332,10 @@ fn office_history_reads_the_latest_two_hundred_and_preserves_javascript_text() {
             )
             .unwrap();
     }
-    let page = super::office_rooms::history(&fixture.0, "room")
-        .unwrap()
-        .unwrap();
+    let page =
+        super::office_rooms::history(&fixture.0, "room", super::office_rooms::Audience::Shared)
+            .unwrap()
+            .unwrap();
     let wire = serde_json::to_string(&page.messages).unwrap();
     assert_eq!(page.messages.len(), 200);
     assert!(wire.starts_with(r#"[{"id":"m003","at":3"#));

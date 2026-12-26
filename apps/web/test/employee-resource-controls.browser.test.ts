@@ -292,7 +292,9 @@ for (const width of [320, 1280]) {
     await panel.getByRole('button', { name: `Refresh resource status for ${employee.name}`, exact: true }).click();
     await expect.poll(() => panel.locator(':scope > [role="alert"]').textContent()).toBe('');
     await preserved(panel, '16384', '240');
-    expect(await panel.getByRole('button', { name: 'Apply RAM and CPU limits', exact: true }).isEnabled()).toBe(true);
+    await expect
+      .poll(() => panel.getByRole('button', { name: 'Apply RAM and CPU limits', exact: true }).isEnabled())
+      .toBe(true);
     expect(editOperations()).toHaveLength(1); // Readback never replays the lost original edit.
   });
 }

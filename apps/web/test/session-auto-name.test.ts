@@ -12,12 +12,19 @@ import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
 
 import { describe, it, expect, vi } from 'vitest';
 import { Session } from '../src/session.js';
-import {
-  SubmittedPromptTracker,
-  deriveAutoSessionName,
-  composeAutoSessionName,
-  isGeneratedSessionName,
-} from '../src/session-auto-name.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
+
+const { OfficeSubmittedPromptTracker: SubmittedPromptTracker } = nativeOffice();
+
+function deriveAutoSessionName(prompt: string): string | null {
+  return nativeOffice().officeDeriveSessionTitle(prompt) ?? null;
+}
+
+function composeAutoSessionName(prefix: string, title: string, limit = nativeOffice().officeSessionNameLimit()): string {
+  const tab = new (nativeOffice().OfficeSessionTab)(prefix, 'placeholder');
+  tab.autoNameTitle(title, limit);
+  return tab.name;
+}
 
 describe('SubmittedPromptTracker', () => {
   it('reports the draft on Enter across arbitrary chunks, honouring backspace', () => {
@@ -166,10 +173,11 @@ describe('composeAutoSessionName', () => {
   });
 
   it('recognises only the generated w/s + number + case form', () => {
-    expect(isGeneratedSessionName('w12-my_case-2')).toBe(true);
-    expect(isGeneratedSessionName('s1-shell')).toBe(true);
-    expect(isGeneratedSessionName('w1-case: fix it')).toBe(false);
-    expect(isGeneratedSessionName('alpha')).toBe(false);
+    const SessionTab = nativeOffice().OfficeSessionTab;
+    expect(new SessionTab('w12-my_case-2').nameSource).toBe('placeholder');
+    expect(new SessionTab('s1-shell').nameSource).toBe('placeholder');
+    expect(new SessionTab('w1-case: fix it').nameSource).toBe('manual');
+    expect(new SessionTab('alpha').nameSource).toBe('manual');
   });
 });
 
@@ -184,15 +192,15 @@ describe('Session name ownership', () => {
     // The boot restore passes the persisted source, which outranks the inference.
     const recovered = new Session({ workingDir: '/tmp', name: 'w1-demo: fix it', nameSource: 'auto' });
     expect(recovered.nameSource).toBe('auto');
-    expect(recovered.applyAutoName('w1-demo: other')).toBe(false);
+    expect(recovered.applyAutoName('other')).toBe(false);
   });
 
   it('names once: the first prompt takes it, later prompts and renames do not', () => {
     const session = new Session({ workingDir: '/tmp', name: 'w1-demo' });
-    expect(session.applyAutoName('w1-demo: fix the login bug')).toBe(true);
+    expect(session.applyAutoName('fix the login bug')).toBe(true);
     expect(session.name).toBe('w1-demo: fix the login bug');
     expect(session.nameSource).toBe('auto');
-    expect(session.applyAutoName('w1-demo: 1')).toBe(false);
+    expect(session.applyAutoName('1')).toBe(false);
     expect(session.name).toBe('w1-demo: fix the login bug');
 
     session.name = 'mine';
@@ -202,8 +210,10 @@ describe('Session name ownership', () => {
   });
 
   it('consumes the first prompt even when the composed name is unchanged', () => {
-    const session = new Session({ workingDir: '/tmp', name: 'w1-demo' });
-    expect(session.applyAutoName('w1-demo')).toBe(false);
+    const name = `w1-${'x'.repeat(nativeOffice().officeSessionNameLimit() - 3)}`;
+    const session = new Session({ workingDir: '/tmp', name });
+    expect(session.applyAutoName('fix it')).toBe(false);
+    expect(session.name).toBe(name);
     expect(session.nameSource).toBe('auto');
   });
 });

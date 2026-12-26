@@ -1,6 +1,9 @@
 /** Actual styled office, original StateStore fault and real authenticated SSE. No workers. */
-import { randomBytes } from 'node:crypto';
-import * as fs from 'node:fs';
+import { execFile } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import * as stateFile from '../src/state-file-publication.js';
+import { StateFileWriteError } from '../src/state-file-publication.js';
+import type { MuxMetadataPublicationStatus } from '../src/rust-front/mux-publication.js';
 import * as asyncFs from 'node:fs/promises';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -11,6 +14,7 @@ import {
   contextFor,
   observeOffice,
   claimOwner,
+  json,
   requireOfficeReady,
   paint,
   closeCoveredPage,
@@ -18,21 +22,88 @@ import {
   closeCoveredBrowser,
 } from './helpers/office-browser.js';
 
-vi.mock('node:fs', async (original) => {
-  const actual = await original<typeof import('node:fs')>();
-  return { ...actual, renameSync: vi.fn(actual.renameSync) };
+vi.mock('../src/state-file-publication.js', async (original) => {
+  const actual = await original<typeof import('../src/state-file-publication.js')>();
+  return { ...actual, publishStateFile: vi.fn(actual.publishStateFile), saveStateFile: vi.fn(actual.saveStateFile) };
 });
-vi.mock('node:fs/promises', async (original) => {
-  const actual = await original<typeof import('node:fs/promises')>();
-  return { ...actual, rename: vi.fn(actual.rename) };
-});
+const writer = await vi.importActual<typeof import('../src/state-file-publication.js')>('../src/state-file-publication.js');
 const artifacts = process.env.TEST_STATE_PUBLICATION_SCREENSHOT_DIR;
 const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+const officeCli = process.env.NIX_REVERIE_TEST_OWNER_STORE;
 type App = {
   eventSource: EventSource;
   connectSSE(): void;
   _updateSseSubscription(sessionId: string | null): Promise<void>;
 };
+
+async function nativeTerminalStatus(backend: string, origin: string, sessionId: string, ownerSession: string) {
+  return new Promise<string>((resolve, reject) => {
+    const command = execFile(backend, ['--office', 'terminal', 'status', sessionId, '--session-stdin', '--json'], {
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, REVERIE_API_URL: origin },
+      timeout: 10_000,
+    }, (error, stdout) => {
+      if (error) reject(error);
+      else resolve(stdout);
+    });
+    command.stdin?.end(ownerSession + '\n');
+  });
+}
+
+it('uses the paired terminal stream when WebSockets are unavailable and follows the selected tab', async () => {
+  const office = await createIsolatedOffice({ ownerSetup: true });
+  const browser = await chromium.launch({ headless: true, executablePath, chromiumSandbox: true });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await contextFor(context, office.origin(), []);
+    const page = await context.newPage();
+    await observeOffice(page, 'paired-terminal-fallback');
+    const password = 'Synthetic-' + randomBytes(18).toString('hex');
+    await claimOwner(page, office.origin(), 'fixture-owner', password);
+    const rows = await office.seedUnstartedSessions();
+    if (officeCli) {
+      const ownerSession = (await context.cookies(office.origin())).find(cookie => cookie.name === 'reverie_owner');
+      if (!ownerSession) throw new Error('The isolated Office did not issue an owner session');
+      const id = rows[0].id;
+      const api = await json<unknown>(page, `/api/sessions/${id}/provider-hold`);
+      const cli = await nativeTerminalStatus(officeCli, office.origin(), id, ownerSession.value);
+      expect(JSON.parse(cli)).toEqual({ version: 1, success: true, data: api });
+    }
+    await page.goto(office.origin() + '/?legacy=1', { waitUntil: 'domcontentloaded' });
+    const select = async (id: string) => {
+      await page.locator(`.session-tab[data-id="${id}"]`).click({ timeout: 10_000 });
+      await page.waitForFunction((id) => {
+        const { app } = window as unknown as {
+          app: { _wsReady: boolean; _terminalView?: { sessionId: string; source: EventSource } };
+        };
+        return !app._wsReady && app._terminalView?.sessionId === id &&
+          app._terminalView.source.readyState === EventSource.OPEN;
+      }, id, { timeout: 10_000 });
+    };
+    const emit = (id: string, text: string) =>
+      office.currentServer()['sessions'].get(id)!['_handleTerminalOutput'](text);
+    const terminalText = () => page.evaluate(() => {
+      const { app } = window as unknown as {
+        app: { terminal: { buffer: { active: { length: number; getLine(i: number): { translateToString(): string } | undefined } } } };
+      };
+      const buffer = app.terminal.buffer.active;
+      return Array.from({ length: buffer.length }, (_, i) => buffer.getLine(i)?.translateToString()).join('\n');
+    });
+    await select(rows[0].id);
+    emit(rows[0].id, 'native-first-tab\r\n');
+    await expect.poll(terminalText).toContain('native-first-tab');
+    await select(rows[1].id);
+    emit(rows[0].id, 'inactive-tab-must-stay-hidden\r\n');
+    emit(rows[1].id, 'native-second-tab\r\n');
+    await expect.poll(terminalText).toContain('native-second-tab');
+    expect(await terminalText()).not.toContain('inactive-tab-must-stay-hidden');
+    await office.assertNoRunningIntent();
+  } finally {
+    await closeCoveredContext(context);
+    await closeCoveredBrowser(browser);
+    await office.close();
+  }
+}, 90_000);
 
 for (const authentication of ['unacknowledged-public', 'rotated-owner-login', 'lost-update-reply'] as const) {
   it(`reconnects read-only to the selected terminal after ${authentication} refuses the old subscription`, async () => {
@@ -121,6 +192,13 @@ for (const authentication of ['unacknowledged-public', 'rotated-owner-login', 'l
           mutations.push(request.method() + ' ' + new URL(request.url()).pathname);
       });
       await page.goto(office.origin() + '/?legacy=1');
+      await requireOfficeReady(page);
+      // Exercise the existing subscription API as an older browser without
+      // the dedicated terminal stream would. The paired stream has its own test.
+      await page.evaluate(() => {
+        const { app } = window as unknown as { app: App };
+        Object.defineProperty(app, '_terminalViewEnabled', { get: () => false, set: () => {} });
+      });
       await page.locator(`.session-tab[data-id="${rows[0].id}"]`).click();
       await page.waitForFunction(
         (id) => (window as unknown as { app: { activeSessionId: string } }).app.activeSessionId === id,
@@ -270,8 +348,6 @@ it('shows a known subscription authentication refusal without navigating or spen
   const office = await createIsolatedOffice();
   const browser = await chromium.launch({ headless: true, executablePath, chromiumSandbox: true });
   let context: BrowserContext | undefined, page: Page | undefined;
-  let release = () => {};
-  let pending: Promise<unknown> | undefined;
   const blocked: string[] = [],
     errors: string[] = [];
   try {
@@ -281,37 +357,53 @@ it('shows a known subscription authentication refusal without navigating or spen
     page.on('pageerror', (error) => errors.push(error.stack || error.message));
     await observeOffice(page, 'state-publication-auth-refusal');
     await claimOwner(page, office.origin(), 'fixture-owner', 'Synthetic-' + randomBytes(18).toString('hex'));
-    await page.evaluate(() => (window as unknown as { app: { openChatroom(): void } }).app.openChatroom());
-    // The empty office's real room-creation form is editable, but remains
-    // unsubmitted: no room, member briefing or initial message is published.
-    const draft = page.getByLabel('Room name', { exact: true });
-    await draft.fill('Unsubmitted original draft Ω');
-    let entered!: () => void;
-    const reached = new Promise<void>((resolve) => {
-      entered = resolve;
+    const created = await context.request.post(office.origin() + '/api/chatrooms', {
+      headers: { origin: office.origin() },
+      data: { name: 'Draft fixture' },
     });
-    const released = new Promise<void>((resolve) => {
-      release = resolve;
+    expect(created.status()).toBe(200);
+    const roomId = (await created.json()).data.id as string;
+    await page.evaluate(
+      (id) => (window as unknown as { reverieChat: { selectRoom(id: string): Promise<void> } }).reverieChat.selectRoom(id),
+      roomId
+    );
+    const draftPage = page.url();
+    const draft = page.locator('.ca-root textarea.chatroom-input:visible');
+    await draft.fill('Unsubmitted original draft Ω');
+    await page.evaluate(() => {
+      const { app } = window as unknown as { app: App };
+      // This case covers clients that still receive terminal output on the general event stream.
+      Object.defineProperty(app, '_terminalViewEnabled', { get: () => false, set: () => {} });
     });
     const statuses: number[] = [];
     page.on('response', (response) => {
       if (new URL(response.url()).pathname === '/api/events/subscribe') statuses.push(response.status());
     });
-    await context.route('**/api/events/subscribe', async (route) => {
-      entered();
-      await released; // Original browser request has not reached the actual authentication hook yet.
-      await route.continue();
-    });
-    pending = page.evaluate(() =>
-      (window as unknown as { app: App }).app._updateSseSubscription('readonly-auth-fixture')
-    );
-    await reached;
-    const logout = await context.request.post(office.origin() + '/api/owner/logout', {
-      headers: { origin: office.origin() },
-    });
-    expect(logout.status()).toBe(200);
-    release();
-    await pending;
+    const anonymous = await browser.newContext();
+    try {
+      await context.route(
+        '**/api/events/subscribe',
+        async (route) => {
+          // Test the real Office refusal for a request without a cookie while the other
+          // browser transports retain their authority.
+          const response = await anonymous.request.post(route.request().url(), {
+            headers: { origin: office.origin() },
+            data: route.request().postDataJSON(),
+          });
+          try {
+            await route.fulfill({ response });
+          } finally {
+            await response.dispose();
+          }
+        },
+        { times: 1 }
+      );
+      await page.evaluate(() =>
+        (window as unknown as { app: App }).app._updateSseSubscription('readonly-auth-fixture')
+      );
+    } finally {
+      await anonymous.close();
+    }
     expect(statuses).toEqual([401]);
     if (artifacts) {
       await mkdir(artifacts, { recursive: true });
@@ -332,39 +424,32 @@ it('shows a known subscription authentication refusal without navigating or spen
         )
       );
     }
-    const message = page.getByText('Sign in again to refresh terminal output. Unsaved drafts are kept.', {
-      exact: true,
-    });
-    await expect.poll(() => message.isVisible()).toBe(true);
+    const message = 'Sign in again to refresh terminal output. Unsaved drafts are kept.';
     await expect
       .poll(() =>
-        message.evaluate((element) => {
-          const toast = element.closest('.toast')!;
+        page!.evaluate((text) => {
+          const element = [...document.querySelectorAll('.toast-message')].find((item) => item.textContent === text);
+          const toast = element?.closest('.toast');
+          if (!toast) return null;
           const rect = toast.getBoundingClientRect();
           const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
-          return (
-            getComputedStyle(toast).opacity === '1' &&
-            rect.left >= 0 &&
-            rect.right <= innerWidth &&
-            rect.top >= 0 &&
-            rect.bottom <= innerHeight &&
-            !!hit &&
-            toast.contains(hit)
-          );
-        })
+          return {
+            opaque: getComputedStyle(toast).opacity === '1',
+            fits: rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight,
+            unobstructed: !!hit && toast.contains(hit),
+          };
+        }, message)
       )
-      .toBe(true);
-    await paint(page);
-    if (artifacts) await page.screenshot({ path: join(artifacts, 'auth-refusal-result.png') });
-    expect(page.url()).toBe(office.origin() + '/');
+      .toEqual({ opaque: true, fits: true, unobstructed: true });
+    if (artifacts) await page.screenshot({ path: join(artifacts, 'auth-refusal-result.png'), timeout: 5_000 });
+    expect(page.url()).toBe(draftPage);
     expect(await draft.inputValue()).toBe('Unsubmitted original draft Ω');
     expect(await draft.isVisible()).toBe(true);
+    expect(office.currentServer()['chatroomService'].room(roomId)?.messages).toEqual([]);
     expect(errors).toEqual([]);
     expect(blocked).toEqual([]);
     await office.assertNoRunningIntent();
   } finally {
-    release();
-    await pending?.catch(() => {});
     if (page) await closeCoveredPage(page);
     if (context) await closeCoveredContext(context);
     await closeCoveredBrowser(browser);
@@ -374,7 +459,7 @@ it('shows a known subscription authentication refusal without navigating or spen
 async function visible(page: Page) {
   const banner = page.getByRole('alert').filter({ hasText: 'App state saving is blocked' });
   await expect(banner.isVisible()).resolves.toBe(true);
-  const geometry = await banner.evaluate((element) => {
+  const takeGeometry = () => banner.evaluate((element) => {
     const rect = element.getBoundingClientRect();
     const center = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
     return {
@@ -388,11 +473,12 @@ async function visible(page: Page) {
       overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
     };
   });
+  await expect.poll(async () => (await takeGeometry()).unobscured).toBe(true);
+  const geometry = await takeGeometry();
   expect(geometry.top).toBeGreaterThanOrEqual(0);
   expect(geometry.left).toBeGreaterThanOrEqual(0);
   expect(geometry.right).toBeLessThanOrEqual(geometry.width);
   expect(geometry.bottom).toBeLessThanOrEqual(geometry.height);
-  expect(geometry.unobscured).toBe(true);
   expect(geometry.overflow).toBe(false);
   expect(await banner.textContent()).toContain('Recent changes may already be saved');
   return banner;
@@ -407,7 +493,6 @@ it('keeps an actual publication warning visible in phone and desktop chat/Compan
     blocked: string[] = [],
     errors: string[] = [];
   const writes: string[] = [];
-  const original = (await vi.importActual<typeof import('node:fs')>('node:fs')).renameSync;
   try {
     const employees = await office.seedStoppedEmployees();
     const owner = await browser.newContext({ viewport: { width: 320, height: 640 } });
@@ -477,9 +562,9 @@ it('keeps an actual publication warning visible in phone and desktop chat/Compan
     const oldSnapshot = snapshotBody.data ?? snapshotBody;
     const { getStore } = await import('../src/state-store.js');
     const store = getStore();
-    vi.mocked(fs.renameSync).mockImplementationOnce((from, to) => {
-      original(from, to);
-      throw new Error('PRIVATE_STATE_PUBLICATION_BROWSER_EVIDENCE');
+    vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+      writer.publishStateFile(...args);
+      throw new StateFileWriteError(true, new Error('PRIVATE_STATE_PUBLICATION_BROWSER_EVIDENCE'));
     });
     await expect(store.commitCronWatch(() => {})).rejects.toMatchObject({ code: 'STATE_PUBLICATION_UNCONFIRMED' });
     for (const page of pages) await page.locator('#statePublicationBanner:not([hidden])').waitFor({ timeout: 5_000 });
@@ -514,8 +599,9 @@ it('keeps an actual publication warning visible in phone and desktop chat/Compan
       if (artifacts) await page.screenshot({ path: join(artifacts, label + '-company-' + width + '.png') });
       await page.getByRole('button', { name: 'Company settings', exact: true }).click();
       const settings = page.getByRole('dialog', { name: 'Company settings', exact: true });
-      await settings.getByRole('tab', { name: 'Company', exact: true }).click();
       const ownerDraft = settings.getByLabel('Owner display name', { exact: true });
+      await ownerDraft.waitFor({ state: 'attached' });
+      await settings.getByRole('tab', { name: 'Company', exact: true }).click();
       await ownerDraft.fill('Unsubmitted owner draft');
       await ownerDraft.focus();
       await visible(page);
@@ -666,10 +752,13 @@ it('keeps an actual publication warning visible in phone and desktop chat/Compan
       await visible(page);
     }
     expect(Object.keys(store.getSessions())).toEqual([]);
-    // Existing authenticated presence metadata may settle independently; no notice or provider/input write is replayed.
-    expect(
-      writes.filter((write) => write !== 'POST /api/office/presence' && write !== 'PUT /api/subagent-window-states')
-    ).toEqual([]); // The initial GET already establishes this exact filter; no redundant update/retry.
+    // Presence, subscriptions and window state can refresh. No application write is replayed.
+    const streamMetadata = new Set([
+      'POST /api/office/presence',
+      'POST /api/events/subscribe',
+      'PUT /api/subagent-window-states',
+    ]);
+    expect(writes.filter((write) => !streamMetadata.has(write))).toEqual([]);
     expect(errors).toEqual([]);
     expect(blocked).toEqual([]);
     await office.assertNoRunningIntent();
@@ -728,7 +817,7 @@ it('keeps an actual publication warning visible in phone and desktop chat/Compan
     }
     throw error;
   } finally {
-    vi.mocked(fs.renameSync).mockImplementation(original);
+    vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
     for (const page of pages) await closeCoveredPage(page);
     for (const context of contexts) await closeCoveredContext(context);
     await closeCoveredBrowser(browser);
@@ -744,7 +833,6 @@ it('keeps the genuine Config publication failure visible above Terminal settings
     pages: Page[] = [],
     blocked: string[] = [],
     errors: string[] = [];
-  const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
   try {
     const phoneContext = await browser.newContext({ viewport: { width: 320, height: 640 } });
     contexts.push(phoneContext);
@@ -777,11 +865,11 @@ it('keeps the genuine Config publication failure visible above Terminal settings
     const store = office.currentServer()['store'];
     const before = store.getConfig().maxConcurrentSessions;
     let lost = false;
-    vi.mocked(fs.renameSync).mockImplementation((from, to) => {
-      actual.renameSync(from, to);
-      if (!lost && String(to) === store['filePath']) {
+    vi.mocked(stateFile.publishStateFile).mockImplementation((...args) => {
+      writer.publishStateFile(...args);
+      if (!lost && args[0] === store['filePath']) {
         lost = true;
-        throw Error('Synthetic Config commit answer lost');
+        throw new StateFileWriteError(true, new Error('Synthetic Config commit answer lost'));
       }
     });
     const result = await phone.request.put(office.origin() + '/api/config', {
@@ -821,7 +909,7 @@ it('keeps the genuine Config publication failure visible above Terminal settings
     expect(blocked).toEqual([]);
     expect(errors).toEqual([]);
   } finally {
-    vi.mocked(fs.renameSync).mockImplementation(actual.renameSync);
+    vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
     for (const page of pages) await closeCoveredPage(page);
     for (const context of contexts) await closeCoveredContext(context);
     await closeCoveredBrowser(browser);
@@ -829,15 +917,47 @@ it('keeps the genuine Config publication failure visible above Terminal settings
   }
 }, 60_000);
 
-it('reconciles actual mux metadata independently after a lost reply and ignores an older repair acknowledgement', async () => {
+it('reconciles a Rust owner mux incident after a lost HTTP reply and ignores an older acknowledgement', async () => {
   vi.resetModules();
+  // The Rust publisher tests exercise actual file writes, held incidents and repair admission. This browser
+  // test supplies the owner's terminal-lane observations so it can control the arrival of each real HTTP reply.
+  const { LaneRegistry } = await import('../src/rust-front/mux-registry.js');
+  const { TerminalLane } = await import('../src/rust-front/terminals.js');
+  const readMetadata = LaneRegistry.prototype.metadata;
+  const listeners = new Set<(status: Record<string, unknown>) => void>();
+  let observed: MuxMetadataPublicationStatus | undefined;
+  let ordinal = 0;
+  const publishStatus = (status: MuxMetadataPublicationStatus) => {
+    observed = status;
+    for (const listener of listeners) listener({ ...status });
+  };
+  const metadata = vi.spyOn(LaneRegistry.prototype, 'metadata').mockImplementation(function (this: LaneRegistry) {
+    const actual = readMetadata.call(this);
+    return observed ? { ...actual, status: observed } : actual;
+  });
+  const subscription = vi.spyOn(TerminalLane.prototype, 'onMuxMetadata').mockImplementation((listener) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  });
+  const repair = vi.spyOn(TerminalLane.prototype, 'muxRepair').mockImplementation(async (writerId, incidentId) => {
+    if (observed?.kind !== 'unconfirmed' || observed.writerId !== writerId || observed.incidentId !== incidentId)
+      return { kind: 'changed' };
+    const receipt = {
+      version: 1,
+      writerId,
+      kind: 'reconciled',
+      repairedIncidentId: incidentId,
+      repairedThrough: observed.incidentOrdinal,
+    } as const;
+    publishStatus(receipt);
+    return { kind: 'reconciled', receipt: { ...receipt } };
+  });
   const office = await createIsolatedOffice();
   const browser = await chromium.launch({ headless: true, executablePath, chromiumSandbox: true });
   const contexts: BrowserContext[] = [],
     pages: Page[] = [],
     blocked: string[] = [],
     errors: string[] = [];
-  const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
   const { TmuxManager } = await import('../src/tmux-manager.js');
   let releaseOldReply = () => {};
   try {
@@ -867,19 +987,12 @@ it('reconciles actual mux metadata independently after a lost reply and ignores 
     await requireOfficeReady(desktop);
     const dataDirectory = (await import('../src/config/instance.js')).getDataDir();
     const before = await asyncFs.readFile(join(dataDirectory, 'company.json'), 'utf8');
-    const failOriginal = async () => {
-      let armed = true;
-      vi.mocked(asyncFs.rename).mockImplementation(async (...args) => {
-        await actual.rename(...args);
-        if (armed && args[1] === join(dataDirectory, 'mux-sessions.json')) {
-          armed = false;
-          throw Error('Synthetic answer lost after actual metadata rename');
-        }
-      });
-      await expect(manager.publishCurrentSessionMetadata()).rejects.toThrow('Mux metadata publication is unconfirmed');
-      expect(armed).toBe(false);
+    const writerId = manager.getMuxMetadataPublicationStatus().writerId;
+    const announceIncident = () => {
+      const incidentOrdinal = String(++ordinal);
+      publishStatus({ version: 1, writerId, kind: 'unconfirmed', incidentId: randomUUID(), incidentOrdinal });
     };
-    await failOriginal();
+    announceIncident();
     const first = manager.getMuxMetadataPublicationStatus();
     if (first.kind !== 'unconfirmed') throw Error('Expected the actual original incident');
     const status = await phone.request.get(office.origin() + '/api/status');
@@ -887,10 +1000,6 @@ it('reconciles actual mux metadata independently after a lost reply and ignores 
     const body = await status.json();
     expect(body.data.muxMetadataPublication).toEqual(first);
     expect(body.data.statePublication).toEqual({ version: 1, kind: 'no-hold-observed' });
-    const metadataRenames = () =>
-      vi.mocked(asyncFs.rename).mock.calls.filter((args) => args[1] === join(dataDirectory, 'mux-sessions.json'))
-        .length;
-    const beforeRefusals = metadataRenames();
     const outsider = await browser.newContext();
     contexts.push(outsider);
     const denied = await outsider.request.post(office.origin() + '/api/mux/metadata/reconcile', {
@@ -898,16 +1007,17 @@ it('reconciles actual mux metadata independently after a lost reply and ignores 
       data: { writerId: first.writerId, expectedIncidentId: first.incidentId },
     });
     expect(denied.status()).toBe(401);
+    expect(repair).not.toHaveBeenCalled();
     expect(
       (
         await phone.request.post(office.origin() + '/api/mux/metadata/reconcile', {
           headers: { Origin: office.origin() },
-          data: { writerId: (await import('node:crypto')).randomUUID(), expectedIncidentId: first.incidentId },
+          data: { writerId: randomUUID(), expectedIncidentId: first.incidentId },
         })
       ).status()
     ).toBe(409);
-    expect(metadataRenames()).toBe(beforeRefusals);
     expect(manager.getMuxMetadataPublicationStatus()).toEqual(first);
+    const repairCallsBeforeRetry = repair.mock.calls.length;
     for (const page of pages) {
       const notice = page.locator('#muxMetadataPublicationNotice');
       await notice.waitFor({ state: 'visible' });
@@ -933,8 +1043,9 @@ it('reconciles actual mux metadata independently after a lost reply and ignores 
       );
       await page.getByRole('button', { name: 'Company settings', exact: true }).click();
       const settings = page.getByRole('dialog', { name: 'Company settings', exact: true });
-      await settings.getByRole('tab', { name: 'Company', exact: true }).click();
       const draft = settings.getByLabel('Owner display name', { exact: true });
+      await draft.waitFor({ state: 'attached' });
+      await settings.getByRole('tab', { name: 'Company', exact: true }).click();
       await draft.fill('Unsubmitted metadata-warning draft');
       await draft.focus();
       await paint(page);
@@ -983,6 +1094,7 @@ it('reconciles actual mux metadata independently after a lost reply and ignores 
     await phone.getByRole('button', { name: 'Refresh metadata status', exact: true }).click();
     await expect.poll(() => phone.locator('#statePublicationBanner').isVisible()).toBe(false);
     expect(writes).toBe(1); // Readback never republishes the lost original request.
+    expect(repair).toHaveBeenCalledTimes(repairCallsBeforeRetry + 1);
     expect(
       await phone
         .getByRole('dialog', { name: 'Company settings', exact: true })
@@ -993,7 +1105,7 @@ it('reconciles actual mux metadata independently after a lost reply and ignores 
     await phone.unroute(repairPath);
     await phone.reload();
     await requireOfficeReady(phone);
-    await failOriginal();
+    announceIncident();
     await phone.locator('#muxMetadataPublicationNotice').waitFor({ state: 'visible' });
     let replyReady!: () => void;
     const ready = new Promise<void>((resolve) => {
@@ -1013,7 +1125,7 @@ it('reconciles actual mux metadata independently after a lost reply and ignores 
     });
     await phone.getByRole('button', { name: 'Reconcile current metadata', exact: true }).click();
     await ready;
-    await failOriginal(); // New incident on the SAME writer after the earlier known repair.
+    announceIncident(); // New incident on the same writer after the earlier known repair.
     const latest = manager.getMuxMetadataPublicationStatus();
     if (latest.kind !== 'unconfirmed') throw Error('Expected the new original incident');
     await expect
@@ -1046,10 +1158,9 @@ it('reconciles actual mux metadata independently after a lost reply and ignores 
     expect(writes).toBe(2);
     // A successful metadata repair cannot clear the independent original main-state fence.
     const { getStore } = await import('../src/state-store.js');
-    const originalMainRename = (await vi.importActual<typeof import('node:fs')>('node:fs')).renameSync;
-    vi.mocked(fs.renameSync).mockImplementationOnce((from, to) => {
-      originalMainRename(from, to);
-      throw Error('Synthetic original main-state answer lost');
+    vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+      writer.publishStateFile(...args);
+      throw new StateFileWriteError(true, new Error('Synthetic original main-state answer lost'));
     });
     await expect(getStore().commitCronWatch(() => {})).rejects.toMatchObject({ code: 'STATE_PUBLICATION_UNCONFIRMED' });
     await phone.locator('#mainStatePublicationNotice').waitFor({ state: 'visible' });
@@ -1068,10 +1179,10 @@ it('reconciles actual mux metadata independently after a lost reply and ignores 
     expect(blocked).toEqual([]);
   } finally {
     releaseOldReply();
-    vi.mocked(fs.renameSync).mockImplementation(
-      (await vi.importActual<typeof import('node:fs')>('node:fs')).renameSync
-    );
-    vi.mocked(asyncFs.rename).mockImplementation(actual.rename);
+    vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
+    repair.mockRestore();
+    subscription.mockRestore();
+    metadata.mockRestore();
     for (const page of pages) await closeCoveredPage(page);
     for (const context of contexts) await closeCoveredContext(context);
     await closeCoveredBrowser(browser);

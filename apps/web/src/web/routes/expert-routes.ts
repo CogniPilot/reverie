@@ -2,9 +2,10 @@ import { NO_OWNER, type OwnerVerifier } from '../../owner-auth/marks.js';
 /**
  * @fileoverview Experts API: templates the owner keeps, and hiring/retiring them as employees.
  *
- * - Reading (`GET /api/experts`, `GET /api/experts/:id`) is open to any caller.
- * - Changing a template or the settings is the owner's alone: a request carrying an
- *   `X-Reverie-Parent-Session` header, with any value (empty too), is refused and changes nothing.
+ * - Templates, the hiring settings and the per-employee hiring permission are read and changed through the
+ *   Rust Office (`crates/reverie-front/src/office_http/experts.rs`), which answers those routes for every
+ *   caller. This file keeps hiring, hire requests, retiring and the budget stop, over the same
+ *   `experts.json` through `ExpertStore`, which reads the file again for every decision.
  * - Hiring and retiring: the owner, or an agent session the owner listed in `settings.hireDelegates`.
  *   Caps (`maxHiresPerDay` over a rolling 24 hours, `maxActive`) are refused at the limit with 409;
  *   nothing is retired or trimmed to make room.
@@ -24,7 +25,7 @@ import { NO_OWNER, type OwnerVerifier } from '../../owner-auth/marks.js';
  *   during the grace resumes the countdown. A missing or stale reading never stops a session and
  *   never passes silently: it posts a "cannot be checked" notice, at most once a day per hire.
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { sep } from 'node:path';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
@@ -38,16 +39,14 @@ import {
   DAY_MS,
   EffortSchema,
   ExpertError,
-  MAX_EXPERT_TEMPLATES,
   MAX_HIRE_RECORDS,
   ModelIdSchema,
   findCredential,
   expertHireUsage,
-  parseExpertSettings,
-  parseExpertTemplate,
   templateDigest,
   type ExpertHire,
   type ExpertHireRequest,
+  type ExpertSettings,
   type ExpertStore,
   type HireRequestFields,
   HireRequestFieldsSchema,
@@ -185,7 +184,6 @@ const statusCode = (status: number): ApiErrorCode =>
           ? ApiErrorCode.OPERATION_FAILED
           : ApiErrorCode.INVALID_INPUT;
 
-const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
 const flat = (text: string): string => text.replace(/[\p{Cc}\u2028\u2029]+/gu, ' ').trim();
 
 const isInside = (root: string, path: string): boolean =>
@@ -203,7 +201,7 @@ export function registerExpertRoutes(app: FastifyInstance, deps: ExpertRouteDeps
     if (!agentCall(req) || req.headers['x-reverie-service-token'] !== undefined || !deps.callerSession(req))
       throw new ExpertError('Verified owner or listed agent delegate required', 403);
   };
-  const canHireSession = (req: FastifyRequest, settings: ReturnType<typeof parseExpertSettings>, session: string): boolean =>
+  const canHireSession = (req: FastifyRequest, settings: ExpertSettings, session: string): boolean =>
     settings.hireDelegates.includes(session) || settings.hireEmployeeDelegates.some(
       (employeeId) => deps.employeeSession?.(employeeId, ownerFor(req)) === session
     );
@@ -236,186 +234,6 @@ export function registerExpertRoutes(app: FastifyInstance, deps: ExpertRouteDeps
     return next;
   };
   const noticeRoom = (): string | undefined => deps.store.snapshot().settings.noticeRoomId ?? deps.noticeRoomFallback;
-
-  app.get('/api/experts', async (req, reply) =>
-    run(reply, async () => {
-      await deps.store.load();
-      const state = deps.store.snapshot();
-      const usage = expertHireUsage(state, now());
-      return {
-        experts: state.templates,
-        // An active hire whose session no longer exists still counts against maxActive until it is retired.
-        hires: state.hires.filter(hire => hire.owner === ownerFor(req))
-          .map((h) => (h.status === 'active' ? { ...h, sessionLive: deps.sessionExists(h.sessionId) } : h)),
-        // The whole settings object: PUT /api/experts-settings replaces it, so a caller reads, changes and writes it back.
-        settings: state.settings,
-        storageUncertain: deps.store.storageUncertain,
-        limits: {
-          hiresLast24h: usage.recent,
-          maxHiresPerDay: state.settings.maxHiresPerDay,
-          active: usage.active,
-          maxActive: state.settings.maxActive,
-        },
-      };
-    })
-  );
-
-  app.get('/api/experts/:id', async (req, reply) =>
-    run(reply, async () => {
-      await deps.store.load();
-      const { id } = req.params as { id: string };
-      const state = deps.store.snapshot();
-      const expert = state.templates.find((t) => t.id === id);
-      if (!expert) throw new ExpertError('No such expert template', 404);
-      return { expert, hires: state.hires.filter((h) => h.templateId === id && h.owner === ownerFor(req)) };
-    })
-  );
-
-  app.put('/api/experts/:id', async (req, reply) =>
-    run(reply, async () => {
-      ownerOnly(req, 'creates or changes an expert template');
-      const { id } = req.params as { id: string };
-      const { expert, created } = await deps.store.update((state) => {
-        const index = state.templates.findIndex((t) => t.id === id);
-        const next = parseExpertTemplate(id, req.body, now(), index >= 0 ? state.templates[index] : undefined);
-        const missing = deps.roomExists ? next.rooms.find((roomId) => !deps.roomExists!(roomId)) : undefined;
-        if (missing !== undefined) throw new ExpertError(`rooms: no room with id "${flat(missing).slice(0, 100)}"`);
-        if (index < 0 && state.templates.length >= MAX_EXPERT_TEMPLATES)
-          throw new ExpertError(`At most ${MAX_EXPERT_TEMPLATES} expert templates`, 409);
-        if (index < 0) state.templates.push(next);
-        else state.templates[index] = next;
-        return { expert: next, created: index < 0 };
-      });
-      await deps.audit({
-        admin: getAuthUser(req).username,
-        action: 'expert_template_set',
-        target: id,
-        ip: req.ip,
-        detail: { created, personaSha256: sha256(expert.persona) },
-      });
-      return { expert };
-    })
-  );
-
-  app.delete('/api/experts/:id', async (req, reply) =>
-    run(reply, async () => {
-      ownerOnly(req, 'removes an expert template');
-      const { id } = req.params as { id: string };
-      await deps.store.update((state) => {
-        const index = state.templates.findIndex((t) => t.id === id);
-        if (index < 0) throw new ExpertError('No such expert template', 404);
-        if (state.hires.some((h) => h.templateId === id && h.status === 'active'))
-          throw new ExpertError('Retire the active hires of this template first', 409);
-        state.templates.splice(index, 1);
-      });
-      await deps.audit({ admin: getAuthUser(req).username, action: 'expert_template_delete', target: id, ip: req.ip });
-      return {};
-    })
-  );
-
-  app.put('/api/experts-settings', async (req, reply) =>
-    run(reply, async () => {
-      ownerOnly(req, 'changes the experts settings');
-      const settings = parseExpertSettings(req.body);
-      const hit = findCredential(settings);
-      if (hit) throw new ExpertError(`${hit}: looks like a credential`);
-      const saved = await deps.store.update((state) => {
-        state.settings = settings;
-        return settings;
-      });
-      await deps.audit({
-        admin: getAuthUser(req).username,
-        action: 'expert_settings',
-        target: 'experts-settings',
-        ip: req.ip,
-        detail: { ...saved },
-      });
-      return { settings: saved };
-    })
-  );
-
-  const employeeSession = (req: FastifyRequest): { employeeId: string; sessionId: string } => {
-    ownerOnly(req, 'changes employee hiring permissions');
-    if (!deps.employeeSession) throw new ExpertError('Employee hiring permissions are unavailable', 503);
-    const { id: employeeId } = req.params as { id: string };
-    const sessionId = deps.employeeSession(employeeId, ownerFor(req));
-    if (!sessionId) throw new ExpertError('Current employee session is unavailable', 409);
-    return { employeeId, sessionId };
-  };
-  app.patch('/api/experts-settings/hiring-limits', async (req, reply) =>
-    run(reply, async () => {
-      ownerOnly(req, 'changes company hiring limits');
-      const caps = z
-        .object({ maxHiresPerDay: z.number().int().min(0).max(20), maxActive: z.number().int().min(0).max(50) })
-        .strict();
-      const selected = parseBody(z.object({ expected: caps, limits: caps }).strict(), req.body);
-      const settings = await deps.store.update((state) => {
-        if (
-          state.settings.maxHiresPerDay !== selected.expected.maxHiresPerDay ||
-          state.settings.maxActive !== selected.expected.maxActive
-        )
-          throw new ExpertError('Hiring limits changed; refresh before saving', 409);
-        state.settings = parseExpertSettings({ ...state.settings, ...selected.limits });
-        return state.settings;
-      });
-      await deps.audit({
-        admin: getAuthUser(req).username,
-        action: 'expert_hiring_limits',
-        ip: req.ip,
-        detail: selected.limits,
-      });
-      return { settings };
-    })
-  );
-  app.get('/api/company/employees/:id/hiring-permission', async (req, reply) =>
-    run(reply, async () => {
-      const current = employeeSession(req);
-      await deps.store.load();
-      const after = employeeSession(req);
-      if (after.sessionId !== current.sessionId)
-        throw new ExpertError('Employee session changed; refresh permission', 409);
-      const settings = deps.store.snapshot().settings;
-      const stable = settings.hireEmployeeDelegates.includes(current.employeeId);
-      const legacy = settings.hireDelegates.includes(current.sessionId);
-      return { ...current, enabled: stable || legacy, source: stable ? 'employee' : legacy ? 'legacy-session' : 'none' };
-    })
-  );
-  app.put('/api/company/employees/:id/hiring-permission', async (req, reply) =>
-    run(reply, async () => {
-      const current = employeeSession(req);
-      const selected = parseBody(
-        z.object({ expectedSessionId: z.string().min(1).max(100), expected: z.boolean(), enabled: z.boolean() }).strict(),
-        req.body
-      );
-      if (current.sessionId !== selected.expectedSessionId)
-        throw new ExpertError('Employee session changed; refresh permission', 409);
-      const result = await deps.store.update((state) => {
-        if (
-          employeeSession(req).sessionId !== current.sessionId ||
-          (state.settings.hireEmployeeDelegates.includes(current.employeeId) || state.settings.hireDelegates.includes(current.sessionId)) !== selected.expected
-        )
-          throw new ExpertError('Hiring permission changed; refresh before saving', 409);
-        const delegates = new Set(state.settings.hireDelegates);
-        const employees = new Set(state.settings.hireEmployeeDelegates);
-        // Explicit profile edits migrate only this current legacy SID grant.
-        // New grants remain bound to the employee across session moves.
-        delegates.delete(current.sessionId);
-        if (selected.enabled) employees.add(current.employeeId); else employees.delete(current.employeeId);
-        state.settings = parseExpertSettings({ ...state.settings, hireDelegates: [...delegates], hireEmployeeDelegates: [...employees] });
-        return { ...current, enabled: selected.enabled, source: selected.enabled ? 'employee' : 'none' };
-      });
-      await deps.audit({
-        admin: getAuthUser(req).username,
-        action: 'employee_hiring_permission',
-        target: current.employeeId,
-        ip: req.ip,
-        detail: { sessionId: current.sessionId, enabled: result.enabled },
-      });
-      if (employeeSession(req).sessionId !== current.sessionId)
-        throw new ExpertError('Employee moved while the permission was saved. Refresh to inspect the saved employee permission.', 409);
-      return result;
-    })
-  );
 
   /**
    * One hire, inside the hire gate. `overrides` (name, position, reporting line, rooms) come only from a delegate's
@@ -491,7 +309,13 @@ export function registerExpertRoutes(app: FastifyInstance, deps: ExpertRouteDeps
         const pendingHireId = randomUUID();
         const authorized = () => {
           if (deps.store.storageUncertain) return false;
-          const latest = deps.store.snapshot();
+          // The file is read again here: a state that cannot be read grants nothing.
+          let latest: ReturnType<ExpertStore['snapshot']>;
+          try {
+            latest = deps.store.snapshot();
+          } catch {
+            return false;
+          }
           const usage = expertHireUsage(latest, now(), pendingHireId, requested?.requestId);
           if (usage.recent >= latest.settings.maxHiresPerDay || usage.active >= latest.settings.maxActive ||
               JSON.stringify(latest.templates.find(row => row.id === id)) !== JSON.stringify(template)) return false;

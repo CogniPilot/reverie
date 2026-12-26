@@ -2,23 +2,25 @@
  * @fileoverview Tests for StateStore
  *
  * Tests the persistent JSON state storage including
- * debounced saves, state CRUD operations, and Ralph state management.
+ * debounced saves and state CRUD operations.
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { existsSync, unlinkSync, mkdirSync, rmSync, readFileSync, chmodSync } from 'node:fs';
+import { existsSync, unlinkSync, mkdirSync, rmSync, readFileSync, chmodSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 // Import types before mocking
-import type { AppState, SessionState, TaskState, RalphSessionState } from '../src/types.js';
+import type { AppState, SessionState } from '../src/types.js';
+import type { MuxSession } from '../src/mux-interface.js';
+import { bootSessionConfig } from '../src/rust-front/session-restore.js';
+import { LiveSessionMap } from '../src/rust-front/live-session-map.js';
 
 // We need to import without mocking to test the actual implementation
 import { StateStore, getStore } from '../src/state-store.js';
 import { Session } from '../src/session.js';
 import {
   dockerPlanSourceRetirementMatches,
-  dockerPlanSourceViewRetired,
   type DockerPlanSourceRetirementScope,
 } from '../src/docker-plan-source-retirement.js';
 
@@ -53,6 +55,23 @@ describe('StateStore', () => {
     } catch (e) {
       // Ignore cleanup errors
     }
+  });
+
+  it('preserves the current disk revision when an older store attempts a regular or acknowledged save', async () => {
+    const original = new StateStore(testFilePath);
+    original.setConfig({ maxConcurrentSessions: 3 });
+    original.saveNow();
+    const stale = new StateStore(testFilePath);
+    original.setConfig({ maxConcurrentSessions: 4 });
+    await original.saveNowAsync();
+    const saved = readFileSync(testFilePath, 'utf8');
+    stale.setConfig({ maxConcurrentSessions: 5 });
+    await stale.saveNowAsync();
+    expect(readFileSync(testFilePath, 'utf8')).toBe(saved);
+    await expect(stale.commitCronWatch(() => {})).rejects.toThrow('delivery held');
+    expect(stale.statePublicationHeld).toBe(false);
+    expect(readFileSync(testFilePath, 'utf8')).toBe(saved);
+    expect(JSON.parse(readFileSync(testFilePath + '.bak', 'utf8')).config.maxConcurrentSessions).toBe(3);
   });
 
   describe('constructor', () => {
@@ -141,7 +160,11 @@ describe('StateStore', () => {
         terminalInputHeld: true,
         nativePlanRetiredBy: 'move',
       };
-      expect(dockerPlanSourceViewRetired(retired)).toBe(true);
+      const mux: MuxSession = {
+        sessionId: retired.id, muxName: 'reverie-original', pid: 42, createdAt: retired.createdAt,
+        workingDir: retired.workingDir, mode: retired.mode, attached: false,
+      };
+      expect(bootSessionConfig(mux, retired)).toBeUndefined();
       for (const patch of [
         { status: 'idle' as const },
         { pid: 42 },
@@ -150,7 +173,7 @@ describe('StateStore', () => {
         { nativePlanRetiredBy: undefined },
         { docker: undefined },
       ])
-        expect(dockerPlanSourceViewRetired({ ...retired, ...patch })).toBe(false);
+        expect(bootSessionConfig(mux, { ...retired, ...patch })).toBeDefined();
     });
 
     it('should create initial state when no file exists', () => {
@@ -222,6 +245,21 @@ describe('StateStore', () => {
       expect(store.getSession('non-existent')).toBeNull();
     });
 
+    it('publishes the native saved record even if its input or a prior read is later mutated', () => {
+      const store = new StateStore(testFilePath);
+      const sessionState = createMockSessionState('original');
+      sessionState.name = 'Saved name';
+      store.setSession(sessionState.id, sessionState);
+
+      sessionState.name = 'Late input mutation';
+      const read = store.getSessions()[sessionState.id]!;
+      read.name = 'Late read mutation';
+      store.saveNow();
+
+      expect(store.getSession(sessionState.id)?.name).toBe('Saved name');
+      expect(JSON.parse(readFileSync(testFilePath, 'utf-8')).sessions.original.name).toBe('Saved name');
+    });
+
     it('should remove sessions', () => {
       const store = new StateStore(testFilePath);
       store.setSession('session-1', createMockSessionState('session-1'));
@@ -244,7 +282,7 @@ describe('StateStore', () => {
     });
   });
 
-  describe('demoteOrRemoveSession and pinned cleanup (COD-142)', () => {
+  describe('detached session retirement and pinned cleanup (COD-142)', () => {
     it('should preserve a pinned session as a stopped record on kill', () => {
       const store = new StateStore(testFilePath);
       const pinnedAt = Date.now();
@@ -256,7 +294,7 @@ describe('StateStore', () => {
         pinnedAt,
       });
 
-      const result = store.demoteOrRemoveSession('pinned-1');
+      const result = store.retireDetachedSession(new LiveSessionMap(), 'pinned-1', () => true);
 
       expect(result).toBe('preserved');
       const preserved = store.getSession('pinned-1');
@@ -273,7 +311,7 @@ describe('StateStore', () => {
       const store = new StateStore(testFilePath);
       store.setSession('plain-1', createMockSessionState('plain-1'));
 
-      const result = store.demoteOrRemoveSession('plain-1');
+      const result = store.retireDetachedSession(new LiveSessionMap(), 'plain-1', () => true);
 
       expect(result).toBe('removed');
       expect(store.getSession('plain-1')).toBeNull();
@@ -282,7 +320,73 @@ describe('StateStore', () => {
     it('should report absent for an unknown session id', () => {
       const store = new StateStore(testFilePath);
 
-      expect(store.demoteOrRemoveSession('does-not-exist')).toBe('absent');
+      expect(store.retireDetachedSession(new LiveSessionMap(), 'does-not-exist', () => true)).toBe('absent');
+    });
+
+    it('keeps the saved row while its restore vacancy or live registration exists', () => {
+      const store = new StateStore(testFilePath);
+      const id = 'restore-active';
+      const live = new LiveSessionMap();
+      const row = createMockSessionState(id);
+      const session = { id } as Session;
+      store.setSession(id, row);
+      const vacancy = live.claimVacancy(id)!;
+
+      expect(store.retireDetachedSession(live, id, () => true)).toBe('held');
+      expect(store.getSession(id)).toEqual(row);
+      expect(vacancy.current()).toBe(true);
+      expect(vacancy.publish(session)).toBe(true);
+      expect(vacancy.release()).toBe(true);
+      expect(store.retireDetachedSession(live, id, () => true)).toBe('held');
+      expect(live.get(id)).toBe(session);
+      expect(live.delete(id)).toBe(true);
+      expect(store.retireDetachedSession(live, id, () => true)).toBe('removed');
+    });
+
+    it('refuses to adopt a surviving pane after resetting the original saved store', async () => {
+      const store = new StateStore(testFilePath);
+      const id = 'restore-while-reset';
+      const live = new LiveSessionMap();
+      const mux: MuxSession = {
+        sessionId: id, muxName: 'reverie-original', pid: 42, attached: false, createdAt: 1,
+        workingDir: '/tmp', mode: 'shell', name: 'Surviving pane',
+      };
+      const adoption = store.planSurvivingPane(mux)?.claim(live);
+      if (!adoption) throw new Error('The fixture failed to claim the surviving pane');
+      const publish = vi.fn(() => {
+        store.reset();
+        expect(adoption.unregistered(true)).toBe(false);
+        expect(adoption.publish({ id } as Session, true)).toBe(false);
+      });
+      const listen = vi.fn();
+      expect(await adoption.run(() => true, () => true, {
+        'restore-saved': vi.fn(),
+        publish,
+        listen,
+        attach: vi.fn(),
+        'record-recovery': vi.fn(),
+      })).toBe(false);
+      expect(publish).toHaveBeenCalledOnce();
+      expect(listen).not.toHaveBeenCalled();
+      expect(live.has(id)).toBe(false);
+      expect(adoption.release()).toBe(true);
+    });
+
+    it('refuses a replacement saved row after checking the original owner', () => {
+      const store = new StateStore(testFilePath);
+      const id = 'changed-saved';
+      const live = new LiveSessionMap();
+      const row = createMockSessionState(id);
+      store.setSession(id, { ...row, owner: 'first' });
+      const result = store.retireDetachedSession(live, id, (owner) => {
+        expect(owner).toBe('first');
+        store.setSession(id, { ...row, owner: 'second' });
+        return true;
+      });
+      expect(result).toBe('changed');
+      expect(store.getSession(id)?.owner).toBe('second');
+      expect(store.retireDetachedSession(live, id, () => false)).toBe('absent');
+      expect(store.getSession(id)?.owner).toBe('second');
     });
 
     it('should keep pinned records during cleanupStaleSessions but reap unpinned ones', () => {
@@ -294,22 +398,24 @@ describe('StateStore', () => {
       });
       store.setSession('plain-1', createMockSessionState('plain-1'));
 
-      const result = store.cleanupStaleSessions(new Set<string>());
+      const excluded = new Set<string>();
+      const result = store.commitStaleSessionCleanup(store.planStaleSessionCleanup(excluded), excluded);
 
-      expect(result.count).toBe(1);
+      expect(result.cleaned).toHaveLength(1);
       expect(result.cleaned.map((c) => c.id)).toEqual(['plain-1']);
       expect(result.cleaned.some((c) => c.id === 'pinned-1')).toBe(false);
       expect(store.getSession('pinned-1')).not.toBeNull();
       expect(store.getSession('plain-1')).toBeNull();
     });
 
-    it('cleans only requested unpinned session ids', () => {
+    it('cleans only unpinned rows outside the protected set', () => {
       const store = new StateStore(testFilePath);
       store.setSession('requested', createMockSessionState('requested'));
       store.setSession('pinned', { ...createMockSessionState('pinned'), pinned: true, pinnedAt: Date.now() });
       store.setSession('unrequested', createMockSessionState('unrequested'));
 
-      const result = store.cleanupSessionsByIds(new Set(['requested', 'pinned', 'missing']));
+      const excluded = new Set(['unrequested']);
+      const result = store.commitStaleSessionCleanup(store.planStaleSessionCleanup(excluded), excluded);
 
       expect(result.cleaned.map((session) => session.id)).toEqual(['requested']);
       expect(store.getSession('requested')).toBeNull();
@@ -330,69 +436,32 @@ describe('StateStore', () => {
       };
       store.setSession(saved.id, saved);
       store.flush();
-      expect(store.cleanupStaleSessions(new Set()).count).toBe(0);
-      expect(store.cleanupSessionsByIds(new Set([saved.id])).count).toBe(0);
+      expect(store.planStaleSessionCleanup(new Set()).summaries()).toEqual([]);
       store.flush();
       expect(new StateStore(testFilePath).getSession(saved.id)).toEqual(saved);
     });
-  });
 
-  describe('task operations', () => {
-    it('should set and get tasks', () => {
+    it('retains archived SSH records when the stale-session sweep names them', () => {
       const store = new StateStore(testFilePath);
-      const taskState = createMockTaskState('task-1');
-
-      store.setTask('task-1', taskState);
-
-      expect(store.getTask('task-1')).toEqual(taskState);
-    });
-
-    it('should return null for non-existent task', () => {
-      const store = new StateStore(testFilePath);
-
-      expect(store.getTask('non-existent')).toBeNull();
-    });
-
-    it('should remove tasks', () => {
-      const store = new StateStore(testFilePath);
-      store.setTask('task-1', createMockTaskState('task-1'));
-
-      store.removeTask('task-1');
-
-      expect(store.getTask('task-1')).toBeNull();
-    });
-
-    it('should get all tasks', () => {
-      const store = new StateStore(testFilePath);
-      store.setTask('task-1', createMockTaskState('task-1'));
-      store.setTask('task-2', createMockTaskState('task-2'));
-
-      const tasks = store.getTasks();
-
-      expect(Object.keys(tasks)).toHaveLength(2);
-    });
-  });
-
-  describe('Ralph Loop state', () => {
-    it('should get and set Ralph Loop state', () => {
-      const store = new StateStore(testFilePath);
-
-      store.setRalphLoopState({ status: 'running', startedAt: 12345 });
-
-      const state = store.getRalphLoopState();
-      expect(state.status).toBe('running');
-      expect(state.startedAt).toBe(12345);
-    });
-
-    it('should merge partial updates', () => {
-      const store = new StateStore(testFilePath);
-
-      store.setRalphLoopState({ status: 'running' });
-      store.setRalphLoopState({ tasksCompleted: 5 });
-
-      const state = store.getRalphLoopState();
-      expect(state.status).toBe('running');
-      expect(state.tasksCompleted).toBe(5);
+      const saved = {
+        ...createMockSessionState('archived-ssh'),
+        remote: {
+          hostId: 'archive',
+          label: 'Archived SSH case',
+          host: 'historical.example.invalid',
+          username: 'fixture',
+          remotePath: '/owned/fixture',
+          owned: false,
+          remoteSessionName: 'reverie-legacy',
+        },
+      };
+      store.setSession(saved.id, saved);
+      store.setSession('scratch', createMockSessionState('scratch'));
+      const excluded = new Set<string>();
+      const { cleaned } = store.commitStaleSessionCleanup(store.planStaleSessionCleanup(excluded), excluded);
+      expect(cleaned.map(({ id }) => id)).toEqual(['scratch']);
+      store.flush();
+      expect(new StateStore(testFilePath).getSession(saved.id)).toEqual(saved);
     });
   });
 
@@ -439,13 +508,10 @@ describe('StateStore', () => {
       const store = new StateStore(testFilePath);
 
       store.setSession('session-1', createMockSessionState('session-1'));
-      store.setTask('task-1', createMockTaskState('task-1'));
 
       store.reset();
 
       expect(store.getSession('session-1')).toBeNull();
-      expect(store.getTask('task-1')).toBeNull();
-      expect(store.getAllRalphStates().size).toBe(0);
     });
 
     it('should preserve state file path in config', () => {
@@ -457,74 +523,16 @@ describe('StateStore', () => {
     });
   });
 
-  describe('ralph state operations', () => {
-    it('should get and set ralph state', () => {
-      const store = new StateStore(testFilePath);
-      const ralphState = createMockRalphState('session-1');
-
-      store.setRalphState('session-1', ralphState);
-
-      expect(store.getRalphState('session-1')).toEqual(ralphState);
-    });
-
-    it('should return null for non-existent ralph state', () => {
-      const store = new StateStore(testFilePath);
-
-      expect(store.getRalphState('non-existent')).toBeNull();
-    });
-
-    it('should update ralph state with partial merge', () => {
-      const store = new StateStore(testFilePath);
-
-      store.setRalphState('session-1', createMockRalphState('session-1'));
-      const updated = store.updateRalphState('session-1', { totalTodos: 10 });
-
-      expect(updated.totalTodos).toBe(10);
-      expect(updated.sessionId).toBe('session-1');
-    });
-
-    it('should create initial state on update if none exists', () => {
-      const store = new StateStore(testFilePath);
-
-      const state = store.updateRalphState('new-session', { totalTodos: 5 });
-
-      expect(state.sessionId).toBe('new-session');
-      expect(state.totalTodos).toBe(5);
-    });
-
-    it('should remove ralph state', () => {
-      const store = new StateStore(testFilePath);
-      store.setRalphState('session-1', createMockRalphState('session-1'));
-
-      store.removeRalphState('session-1');
-
-      expect(store.getRalphState('session-1')).toBeNull();
-    });
-
-    it('should get all ralph states', () => {
-      const store = new StateStore(testFilePath);
-      store.setRalphState('session-1', createMockRalphState('session-1'));
-      store.setRalphState('session-2', createMockRalphState('session-2'));
-
-      const allStates = store.getAllRalphStates();
-
-      expect(allStates.size).toBe(2);
-      expect(allStates.has('session-1')).toBe(true);
-      expect(allStates.has('session-2')).toBe(true);
-    });
-  });
-
   describe('flushAll', () => {
-    it('should flush both main and ralph state', () => {
+    it('should flush the main state and create no inner state file', () => {
       const store = new StateStore(testFilePath);
 
       store.setSession('session-1', createMockSessionState('session-1'));
-      store.setRalphState('session-1', createMockRalphState('session-1'));
 
       store.flushAll();
 
       expect(existsSync(testFilePath)).toBe(true);
-      expect(existsSync(testInnerPath)).toBe(true);
+      expect(existsSync(testInnerPath)).toBe(false);
     });
   });
 
@@ -533,16 +541,12 @@ describe('StateStore', () => {
       // Create and save state
       const store1 = new StateStore(testFilePath);
       store1.setSession('session-1', createMockSessionState('session-1'));
-      store1.setTask('task-1', createMockTaskState('task-1'));
-      store1.setRalphState('session-1', createMockRalphState('session-1'));
       store1.flushAll();
 
       // Create new instance and verify state is loaded
       const store2 = new StateStore(testFilePath);
 
       expect(store2.getSession('session-1')).toBeDefined();
-      expect(store2.getTask('task-1')).toBeDefined();
-      expect(store2.getRalphState('session-1')).toBeDefined();
     });
   });
 
@@ -692,10 +696,9 @@ describe('StateStore', () => {
     it('should produce output identical to JSON.stringify(state)', () => {
       const store = new StateStore(testFilePath);
 
-      // Add sessions, tasks, config changes
+      // Add sessions and config changes
       store.setSession('s1', createMockSessionState('s1'));
       store.setSession('s2', createMockSessionState('s2'));
-      store.setTask('t1', createMockTaskState('t1'));
       store.setConfig({ maxConcurrentSessions: 5 });
       store.addToGlobalStats(1000, 500, 0.05);
 
@@ -711,6 +714,38 @@ describe('StateStore', () => {
         __providerLaunchIntentsV1: { version: 1, kind: 'observed', rows: {} },
       });
       expect(Object.hasOwn(store.getState(), '__providerLaunchIntentsV1')).toBe(false);
+    });
+
+    it('keeps retained legacy fields when publishing the Rust session table', () => {
+      const original = new StateStore(testFilePath);
+      original.setSession('legacy', createMockSessionState('legacy'));
+      original.saveNow();
+      const previous = JSON.parse(readFileSync(testFilePath, 'utf8'));
+      previous.legacyWorkspaceHints = { tab: 'legacy', entries: ['old workspace'] };
+      writeFileSync(testFilePath, JSON.stringify(previous));
+
+      const store = new StateStore(testFilePath);
+      store.setSession('current', createMockSessionState('current'));
+      store.saveNow();
+
+      const saved = JSON.parse(readFileSync(testFilePath, 'utf8'));
+      expect(Object.keys(saved.sessions)).toEqual(['legacy', 'current']);
+      expect(saved.legacyWorkspaceHints).toEqual(previous.legacyWorkspaceHints);
+    });
+
+    it('keeps the verified disk revision if native main-state assembly fails', () => {
+      const store = new StateStore(testFilePath);
+      store.setSession('before', createMockSessionState('before'));
+      store.saveNow();
+      const previous = readFileSync(testFilePath, 'utf8');
+      const assembly = vi.spyOn(store as unknown as { assembleStateJson(): string }, 'assembleStateJson');
+      assembly.mockImplementationOnce(() => { throw new Error('synthetic assembly failure'); });
+      store.setSession('after', createMockSessionState('after'));
+
+      store.saveNow();
+      expect(readFileSync(testFilePath, 'utf8')).toBe(previous);
+      store.saveNow();
+      expect(Object.keys(JSON.parse(readFileSync(testFilePath, 'utf8')).sessions)).toEqual(['before', 'after']);
     });
 
     it('should correctly persist all sessions after partial update', () => {
@@ -802,37 +837,5 @@ function createMockSessionState(id: string): SessionState {
     createdAt: Date.now(),
     caseName: 'test-case',
     mode: 'claude',
-  };
-}
-
-function createMockTaskState(id: string): TaskState {
-  return {
-    id,
-    prompt: 'Test prompt',
-    workingDir: '/tmp/test',
-    priority: 0,
-    dependencies: [],
-    status: 'pending',
-    assignedSessionId: null,
-    createdAt: Date.now(),
-    startedAt: null,
-    completedAt: null,
-    output: '',
-    error: null,
-  };
-}
-
-function createMockRalphState(sessionId: string): RalphSessionState {
-  return {
-    sessionId,
-    enabled: true,
-    loopActive: false,
-    totalTodos: 0,
-    completedTodos: 0,
-    completionPhrase: null,
-    expectedPhrase: null,
-    todoItems: [],
-    lastUpdated: Date.now(),
-    messageId: null,
   };
 }

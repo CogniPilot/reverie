@@ -50,6 +50,7 @@ import {
   writeHooksConfig,
 } from '../src/hooks-config.js';
 
+import { startBehindFront } from './helpers/front.js';
 describe('generateHooksConfig', () => {
   it('should return an object with hooks key', () => {
     const config = generateHooksConfig();
@@ -589,6 +590,22 @@ describe('writeHooksConfig', () => {
     expect(readFileSync(join(claudeDir, 'settings.local.json'), 'utf-8')).toBe('not valid json{{{');
   });
 
+  it('serializes concurrent edits reached through different paths to the same case', async () => {
+    const alias = join(testDir, 'alternate-path');
+    symlinkSync(testDir, alias);
+    await Promise.all([
+      writeHooksConfig(testDir),
+      updateCaseModel(alias, 'opus'),
+      updateCaseEnvVars(testDir, { REVERIE_TEST_KEEP: 'kept' }),
+      applyStatusLineConfig(alias, true),
+    ]);
+    const settings = JSON.parse(readFileSync(join(testDir, '.claude', 'settings.local.json'), 'utf-8'));
+    expect(settings.model).toBe('opus');
+    expect(settings.env).toEqual({ REVERIE_TEST_KEEP: 'kept' });
+    expect(settings.hooks.Stop).toHaveLength(1);
+    expect(settings.statusLine.command).toContain('/api/status-telemetry');
+  });
+
   it('should end file with newline', async () => {
     await writeHooksConfig(testDir);
     const content = readFileSync(join(testDir, '.claude', 'settings.local.json'), 'utf-8');
@@ -888,7 +905,7 @@ describe('Hook Event API', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
 
     // Create a test session
@@ -1070,7 +1087,7 @@ describe('Hook Data Sanitization', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
 
     // Create a test session

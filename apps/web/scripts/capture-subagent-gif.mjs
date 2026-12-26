@@ -73,10 +73,9 @@ async function capture() {
     const filesToCopy = [
       ['src/types.ts', 'src/types.ts'],
       ['src/session.ts', 'src/session.ts'],
-      ['src/respawn-controller.ts', 'src/respawn-controller.ts'],
       ['src/web/server.ts', 'src/server.ts'],
       ['src/subagent-watcher.ts', 'src/subagent-watcher.ts'],
-      ['src/ralph-tracker.ts', 'src/ralph-tracker.ts'],
+      ['src/task-tracker.ts', 'src/task-tracker.ts'],
       ['CLAUDE.md', 'CLAUDE.md'],
       ['tsconfig.json', 'tsconfig.json'],
       ['package.json', 'package.json'],

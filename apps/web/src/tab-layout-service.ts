@@ -5,24 +5,24 @@
  * state, live sessions, saved webviews, and SSE. Lifecycle callers describe one
  * completed server action; this service performs at most one versioned write.
  */
-import type { StateStore } from './state-store.js';
-import { mergeSessionOrder, normalizeSessionOrder } from './session-order.js';
-import { applyLegacySessionRank, recomposeGlobalSessionOrder } from './tab-layout-legacy-order.js';
+import type { AppliedTabLayout, StaleSession, StateStore } from './state-store.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 import {
-  flattenOwnerSessionOrder,
   materializeOrphans,
-  moveRef,
+  placeCreatedTab,
   normalizeTabLayout,
-  setManualPlacement,
+  reviewTabLayoutEdit,
+  stageTabLayoutVersion,
   TabLayoutValidationError,
-  validateTabLayout,
   type TabLayout,
-  type TabRef,
   type TabRefMetadata,
 } from './tab-layout.js';
 import {
   normalizeOrMigrateOwnerTabLayout,
+  previewTabLayoutOrder,
+  type OwnerTabLayoutPublication,
   SINGLE_USER_LAYOUT_OWNER,
+  type TabLayoutMigrationInput,
   type TabLayoutSessionRecord,
   type TabLayoutWebviewRecord,
 } from './tab-layout-persistence.js';
@@ -39,8 +39,10 @@ interface TabLayoutServiceDeps {
   store: Pick<
     StateStore,
     'getTabLayout' | 'getTabLayouts' | 'getSessions' | 'getSessionOrder' | 'commitTabLayoutProjection'
+      | 'planStaleSessionCleanup' | 'confirmStaleSessionCleanup' | 'commitStaleSessionCleanup'
   >;
   sessions: ReadonlyMap<string, TabLayoutSessionLike>;
+  sessionProtectsSavedRecord?(id: string): boolean;
   readWebviews(): Promise<readonly TabLayoutWebviewRecord[]>;
   broadcast(event: string, data: unknown): void;
   broadcastSessionOrder(change: SessionOrderProjectionChange): void;
@@ -94,88 +96,10 @@ interface PreparedOwnerLayout {
   needsReconciliationCommit: boolean;
 }
 
-interface OwnerProjectionPublication {
-  owner: string;
-  previous: TabLayout | null;
-  next: TabLayout;
-  metadata: readonly TabRefMetadata[];
-  excludedSessionIds?: ReadonlySet<string>;
-}
-
-interface PreparedOrderProjection {
-  owner: string;
-  previousOrder: string[];
-  authoritativeBeforeIds: string[];
-  excludedIds: string[];
-  currentIds: string[];
-  order: string[];
-}
-
 const ownerOf = (record: { owner?: string }): string => record.owner ?? SINGLE_USER_LAYOUT_OWNER;
-const refKey = (ref: Pick<TabRef, 'kind' | 'id'>): string => `${ref.kind}\u0000${ref.id}`;
 const sameLayout = (a: TabLayout, b: TabLayout): boolean => JSON.stringify(a) === JSON.stringify(b);
 const sameOrder = (a: readonly string[], b: readonly string[]): boolean =>
   a.length === b.length && a.every((id, index) => id === b[index]);
-
-/**
- * Hand-place a just-created child where normalization put it (right after its
- * parent), so it stops following. A session that does not follow anything is
- * left alone.
- */
-function pinCreatedChild(layout: TabLayout, sessionId: string, metadata: readonly TabRefMetadata[]): TabLayout {
-  const item = metadata.find((fact) => fact.kind === 'session' && fact.id === sessionId);
-  const parentId = item?.parentSessionId;
-  if (!item?.ownerValid || !parentId) return layout;
-  const refs = [...layout.groups.flatMap((group) => group.refs), ...layout.ungrouped];
-  const ref = refs.find((candidate) => candidate.kind === 'session' && candidate.id === sessionId);
-  const parentStored = refs.some((candidate) => candidate.kind === 'session' && candidate.id === parentId);
-  const parentValid = metadata.some((fact) => fact.kind === 'session' && fact.id === parentId && fact.ownerValid);
-  if (!ref || ref.placement === 'manual' || !parentStored || !parentValid) return layout;
-  const pinned = setManualPlacement(layout, ref, true);
-  // Normalization put the child right after its parent's FOLLOWING block, i.e.
-  // ahead of the siblings pinned before it. Step past those (and their
-  // descendants) so a fan-out keeps creation order.
-  const parentOf = new Map<string, string>();
-  for (const fact of metadata) {
-    if (fact.kind === 'session' && fact.ownerValid && fact.parentSessionId) parentOf.set(fact.id, fact.parentSessionId);
-  }
-  const descendsFromParent = (id: string): boolean => {
-    let current = parentOf.get(id);
-    for (let hops = 0; current !== undefined && hops <= parentOf.size; hops++) {
-      if (current === parentId) return true;
-      current = parentOf.get(current);
-    }
-    return false;
-  };
-  const isChild = (candidate: TabRef): boolean => candidate.kind === 'session' && candidate.id === sessionId;
-  const group = pinned.groups.find((candidate) => candidate.refs.some(isChild));
-  const container = group ? group.refs : pinned.ungrouped;
-  const from = container.findIndex(isChild);
-  let to = from;
-  while (to + 1 < container.length && container[to + 1].kind === 'session' && descendsFromParent(container[to + 1].id))
-    to++;
-  if (to === from) return pinned;
-  return moveRef(pinned, { kind: 'session', id: sessionId }, { groupId: group?.id ?? null, index: to }, metadata);
-}
-
-/** Move a just-created session to the end of `groupId`, or leave the layout alone. */
-function placeCreatedSession(
-  layout: TabLayout,
-  sessionId: string,
-  groupId: string,
-  metadata: readonly TabRefMetadata[]
-): TabLayout {
-  const group = layout.groups.find((candidate) => candidate.id === groupId);
-  if (!group) return layout;
-  const index = group.refs.filter((ref) => ref.kind !== 'session' || ref.id !== sessionId).length;
-  try {
-    return moveRef(layout, { kind: 'session', id: sessionId }, { groupId, index }, metadata);
-  } catch (error) {
-    // Not an owner-valid ref of this layout: the hint does not apply.
-    if (error instanceof TabLayoutValidationError) return layout;
-    throw error;
-  }
-}
 
 export class TabLayoutService {
   private restorationState: 'pending' | 'complete' | 'failed' | 'skipped' = 'pending';
@@ -247,155 +171,81 @@ export class TabLayoutService {
     return { persisted, live };
   }
 
-  private async facts(owner: string): Promise<{
-    persisted: TabLayoutSessionRecord[];
-    live: TabLayoutSessionRecord[];
-    webviews: readonly TabLayoutWebviewRecord[];
-    metadata: TabRefMetadata[];
-  }> {
+  private async observations() {
     const { persisted, live } = this.sessionRecords();
     const webviews = await this.deps.readWebviews();
-    const sessions = new Map<string, TabLayoutSessionRecord>();
-    for (const record of persisted) sessions.set(record.id, record);
-    for (const record of live) sessions.set(record.id, record);
-    const ownedSessions = [...sessions.values()]
-      .filter((record) => ownerOf(record) === owner)
-      .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-    const sessionOrder = new Map(ownedSessions.map((record, index) => [record.id, index]));
-    const metadata: TabRefMetadata[] = [...sessions.values()].map((record) => ({
-      kind: 'session',
-      id: record.id,
-      ownerValid: ownerOf(record) === owner,
-      visible: true,
-      order: sessionOrder.get(record.id) ?? record.createdAt,
-      parentSessionId: record.parentSessionId,
-    }));
-    const offset = ownedSessions.length;
-    webviews.forEach((record, index) =>
-      metadata.push({
-        kind: 'webview',
-        id: record.id,
-        ownerValid: ownerOf(record) === owner,
-        visible: true,
-        order: offset + index,
-      })
-    );
-    return { persisted, live, webviews, metadata };
+    return { persistedSessions: persisted, liveSessions: live, webviews };
   }
 
-  private prepareCommit(base: TabLayout, next: TabLayout): TabLayout {
-    return validateTabLayout({
-      ...next,
-      version: base.version + 1,
-      updatedAt: (this.deps.now ?? (() => new Date().toISOString()))(),
+  private projectLayout(
+    owner: string,
+    current: TabLayout | null,
+    observations: Pick<TabLayoutMigrationInput, 'persistedSessions' | 'liveSessions' | 'webviews'>,
+    updatedAt?: string,
+    deletedWebviewId?: string
+  ) {
+    return normalizeOrMigrateOwnerTabLayout({
+      ...observations,
+      owner,
+      layouts: current ? { [owner]: current } : undefined,
+      sessionOrder: current ? undefined : this.deps.store.getSessionOrder(),
+      updatedAt,
+      deletedWebviewId,
     });
   }
 
-  private prepareOrderProjection(item: OwnerProjectionPublication): PreparedOrderProjection {
-    const excluded = item.excludedSessionIds ?? new Set<string>();
-    const authoritativeBeforeIds = item.metadata
-      .filter((fact) => fact.kind === 'session' && fact.ownerValid && fact.visible)
-      .map((fact) => fact.id);
-    const facts = authoritativeBeforeIds.filter((id) => !excluded.has(id));
-    const visible = new Set(facts);
-    const rawPrevious = item.previous ? flattenOwnerSessionOrder(item.previous) : [];
-    const rawNext = flattenOwnerSessionOrder(item.next);
-    const previousOrder = rawPrevious.filter((id) => visible.has(id) || excluded.has(id));
-    const order = rawNext.filter((id) => visible.has(id) && !excluded.has(id));
-    const excludedIds = normalizeSessionOrder([...excluded]);
-    return {
-      owner: item.owner,
-      previousOrder,
-      authoritativeBeforeIds: normalizeSessionOrder([...authoritativeBeforeIds, ...excluded]),
-      excludedIds,
-      currentIds: normalizeSessionOrder([...order, ...facts]),
-      order,
-    };
-  }
-
-  private projectOrder(
-    latest: readonly string[],
-    projections: readonly PreparedOrderProjection[],
-    preferred?: readonly string[]
-  ): string[] {
-    const before = normalizeSessionOrder(latest);
-    const removed = new Set(
-      projections.flatMap((projection) => projection.excludedIds.filter((id) => !projection.currentIds.includes(id)))
-    );
-    return recomposeGlobalSessionOrder(
-      before.filter((id) => !removed.has(id)),
-      projections.map((projection) => ({
-        owner: projection.owner,
-        ownedIds: projection.currentIds,
-        order: projection.order,
-      })),
-      preferred
-    );
+  private prepareCommit(baseVersion: number | undefined, next: TabLayout): TabLayout {
+    return stageTabLayoutVersion(next, (this.deps.now ?? (() => new Date().toISOString()))(), baseVersion);
   }
 
   private publish(
     layouts: Readonly<Record<string, TabLayout>>,
-    publications: readonly OwnerProjectionPublication[],
+    owners: readonly OwnerTabLayoutPublication[],
     preferred?: readonly string[]
   ): SessionOrderProjectionChange {
-    const projections = publications.map((item) => this.prepareOrderProjection(item));
-    let beforeOrder: string[] = [];
-    const accepted = this.deps.store.commitTabLayoutProjection(layouts, (latest) => {
-      beforeOrder = normalizeSessionOrder(latest);
-      return this.projectOrder(beforeOrder, projections, preferred);
-    });
-    const changedEntries: Array<[string, string[]]> = [];
-    for (const projection of projections) {
-      const beforeIds = new Set(projection.authoritativeBeforeIds);
-      const currentIds = new Set(projection.currentIds);
-      const persistedBefore = beforeOrder.filter((id) => beforeIds.has(id));
-      const persistedAfter = accepted.sessionOrder.filter((id) => currentIds.has(id));
-      const layoutOrderChanged = !sameOrder(projection.previousOrder, projection.order);
-      const persistedOwnerSliceChanged = !sameOrder(persistedBefore, persistedAfter);
-      if (layoutOrderChanged || persistedOwnerSliceChanged) {
-        changedEntries.push([projection.owner, persistedAfter]);
-      }
-    }
+    return this.broadcastProjection(this.deps.store.commitTabLayoutProjection(layouts, { owners, preferred }));
+  }
+
+  private broadcastProjection(accepted: AppliedTabLayout): SessionOrderProjectionChange {
     const change: SessionOrderProjectionChange = {
-      changedOwnerOrders: Object.fromEntries(changedEntries),
-      globalOrder: [...accepted.sessionOrder],
-      globalChanged: !sameOrder(beforeOrder, accepted.sessionOrder),
+      changedOwnerOrders: accepted.changedOwnerOrders,
+      globalOrder: accepted.sessionOrder,
+      globalChanged: accepted.globalChanged,
     };
     for (const [owner, layout] of Object.entries(accepted.layouts)) {
       this.deps.broadcast(SseEvent.TabLayoutChanged, { owner, version: layout.version });
     }
-    if (changedEntries.length > 0 || change.globalChanged) this.deps.broadcastSessionOrder(change);
+    if (Object.keys(change.changedOwnerOrders).length > 0 || change.globalChanged) {
+      this.deps.broadcastSessionOrder(change);
+    }
     return change;
   }
 
   private commit(
     owner: string,
-    base: TabLayout,
+    previous: TabLayout | null,
     next: TabLayout,
     metadata: readonly TabRefMetadata[],
-    previous: TabLayout | null = base.version < 0 ? null : base
+    baseVersion = previous?.version
   ): TabLayout {
-    const stored = this.prepareCommit(base, next);
+    const stored = this.prepareCommit(baseVersion, next);
     this.publish({ [owner]: stored }, [{ owner, previous, next: stored, metadata }]);
     return stored;
   }
 
   private async prepareUnlocked(owner: string): Promise<PreparedOwnerLayout> {
-    const facts = await this.facts(owner);
+    const observations = await this.observations();
     const current = this.deps.store.getTabLayout(owner);
-    const authoritative = normalizeOrMigrateOwnerTabLayout({
+    const { layout: authoritative, metadata } = this.projectLayout(
       owner,
-      layouts: current ? { [owner]: current } : undefined,
-      sessionOrder: this.deps.store.getSessionOrder(),
-      persistedSessions: facts.persisted,
-      liveSessions: facts.live,
-      webviews: facts.webviews,
-      updatedAt: (this.deps.now ?? (() => new Date().toISOString()))(),
-    }).layout;
+      current,
+      observations,
+      (this.deps.now ?? (() => new Date().toISOString()))()
+    );
     return {
       current,
       authoritative,
-      metadata: facts.metadata,
+      metadata,
       needsReconciliationCommit: !current || !sameLayout(current, authoritative),
     };
   }
@@ -416,12 +266,10 @@ export class TabLayoutService {
         metadata: prepared.metadata,
       };
       const latest = this.deps.store.getSessionOrder();
-      const projected = this.projectOrder(latest, [this.prepareOrderProjection(publication)]);
-      if (!sameOrder(normalizeSessionOrder(latest), projected)) this.publish({}, [publication]);
+      if (previewTabLayoutOrder(latest, { owners: [publication] }).globalChanged) this.publish({}, [publication]);
       return prepared.authoritative;
     }
-    const base = prepared.current ?? { ...prepared.authoritative, version: -1 };
-    return this.commit(owner, base, next, prepared.metadata, prepared.current);
+    return this.commit(owner, prepared.current, next, prepared.metadata);
   }
 
   async get(owner: string): Promise<TabLayout> {
@@ -431,20 +279,17 @@ export class TabLayoutService {
   async put(owner: string, desired: unknown, baseVersion: number): Promise<TabLayoutPutResult> {
     return this.withOwner(owner, async () => {
       const prepared = await this.prepareUnlocked(owner);
-      if (baseVersion !== prepared.authoritative.version) return { status: 'conflict', layout: prepared.authoritative };
-      const validated = validateTabLayout(desired);
-      const owned = new Set(prepared.metadata.filter((item) => item.ownerValid && item.visible).map(refKey));
-      const refs = [...validated.groups.flatMap((group) => group.refs), ...validated.ungrouped];
-      const invalid = refs.find((ref) => !owned.has(refKey(ref)));
-      if (invalid)
-        throw new TabLayoutValidationError(`ref is not owned by layout owner: ${invalid.kind}:${invalid.id}`);
-      const normalized = normalizeTabLayout(
-        { ...validated, version: prepared.authoritative.version },
-        prepared.metadata
-      );
+      const edit = reviewTabLayoutEdit(prepared.authoritative, baseVersion, desired, prepared.metadata);
+      if (edit.status === 'conflict') return edit;
       return {
         status: 'updated',
-        layout: this.commit(owner, prepared.authoritative, normalized, prepared.metadata, prepared.current),
+        layout: this.commit(
+          owner,
+          prepared.current,
+          edit.layout,
+          prepared.metadata,
+          prepared.authoritative.version
+        ),
       };
     });
   }
@@ -453,31 +298,37 @@ export class TabLayoutService {
     return actor.isAdmin ? this.putAdminLegacyOrder(requested) : this.putOwnerLegacyOrder(actor.owner, requested);
   }
 
+  private publishLegacyOrder(
+    owners: readonly (PreparedOwnerLayout & { owner: string })[],
+    order: readonly string[],
+    knownSessions?: readonly string[]
+  ): LegacyOrderPutResult {
+    const request = JSON.stringify({
+      owners,
+      order,
+      knownSessions,
+      updatedAt: (this.deps.now ?? (() => new Date().toISOString()))(),
+    });
+    let planned: string;
+    try {
+      planned = nativeOffice().officePrepareLegacySessionOrder(request);
+    } catch (error) {
+      throw new TabLayoutValidationError(error instanceof Error ? error.message : 'Invalid session order');
+    }
+    const prepared = JSON.parse(planned) as {
+      layouts: Record<string, TabLayout>;
+      owners: OwnerTabLayoutPublication[];
+      order?: string[];
+      preferred?: string[];
+    };
+    const change = this.publish(prepared.layouts, prepared.owners, prepared.preferred);
+    return { order: prepared.order ?? [...change.globalOrder], ...change };
+  }
+
   private async putOwnerLegacyOrder(owner: string, requested: readonly string[]): Promise<LegacyOrderPutResult> {
     return this.withOwner(owner, async () => {
       const prepared = await this.prepareUnlocked(owner);
-      const normalized = normalizeSessionOrder(requested);
-      const visible = new Set(
-        prepared.metadata
-          .filter((item) => item.kind === 'session' && item.ownerValid && item.visible)
-          .map((item) => item.id)
-      );
-      // Unknown or foreign ids are DROPPED, never a 400: the browser debounces
-      // its reorder push (and swallows errors), so a session deleted inside
-      // that window would otherwise cost the user the whole reorder — and the
-      // endpoint sits on the stable /api/v1 surface, where the pre-layout
-      // server merged leniently. Same philosophy as resolveParentSessionId.
-      const requestedVisible = normalized.filter((id) => visible.has(id));
-      const currentKnown = flattenOwnerSessionOrder(prepared.authoritative).filter((id) => visible.has(id));
-      const effective = mergeSessionOrder(requestedVisible, currentKnown);
-      const ranked = applyLegacySessionRank(prepared.authoritative, effective, prepared.metadata);
-      const needsLayout = prepared.needsReconciliationCommit || !sameLayout(prepared.authoritative, ranked);
-      const base = prepared.current ?? { ...prepared.authoritative, version: -1 };
-      const next = needsLayout ? this.prepareCommit(base, ranked) : prepared.authoritative;
-      const change = this.publish(needsLayout ? { [owner]: next } : {}, [
-        { owner, previous: prepared.current, next, metadata: prepared.metadata },
-      ]);
-      return { order: flattenOwnerSessionOrder(next).filter((id) => visible.has(id)), ...change };
+      return this.publishLegacyOrder([{ owner, ...prepared }], requested);
     });
   }
 
@@ -492,37 +343,11 @@ export class TabLayoutService {
       const owners = discoverOwners();
       const result = await this.withOwners(owners, async (): Promise<LegacyOrderPutResult | null> => {
         if (!sameOrder(owners, discoverOwners())) return null;
-        const normalized = normalizeSessionOrder(requested);
-        const knownOwners = new Map<string, string>();
         const { persisted, live } = this.sessionRecords();
-        for (const record of persisted) knownOwners.set(record.id, ownerOf(record));
-        for (const record of live) knownOwners.set(record.id, ownerOf(record));
-        // Unknown ids are DROPPED, never a 400 — see putOwnerLegacyOrder. In
-        // single-user mode every request is the synthetic admin, so this path
-        // IS the one the browser's debounced (error-swallowing) push hits.
-        const known = normalized.filter((id) => knownOwners.has(id));
-
-        const publications: OwnerProjectionPublication[] = [];
-        const updates: Record<string, TabLayout> = Object.create(null) as Record<string, TabLayout>;
-        for (const owner of owners) {
-          const prepared = await this.prepareUnlocked(owner);
-          const visible = new Set(
-            prepared.metadata
-              .filter((item) => item.kind === 'session' && item.ownerValid && item.visible)
-              .map((item) => item.id)
-          );
-          const requestedOwner = known.filter((id) => visible.has(id));
-          const currentKnown = flattenOwnerSessionOrder(prepared.authoritative).filter((id) => visible.has(id));
-          const effective = mergeSessionOrder(requestedOwner, currentKnown);
-          const ranked = applyLegacySessionRank(prepared.authoritative, effective, prepared.metadata);
-          const needsLayout = prepared.needsReconciliationCommit || !sameLayout(prepared.authoritative, ranked);
-          const base = prepared.current ?? { ...prepared.authoritative, version: -1 };
-          const next = needsLayout ? this.prepareCommit(base, ranked) : prepared.authoritative;
-          if (needsLayout) updates[owner] = next;
-          publications.push({ owner, previous: prepared.current, next, metadata: prepared.metadata });
-        }
-        const change = this.publish(updates, publications, known);
-        return { order: [...change.globalOrder], ...change };
+        const prepared: Array<PreparedOwnerLayout & { owner: string }> = [];
+        for (const owner of owners) prepared.push({ owner, ...await this.prepareUnlocked(owner) });
+        if (!sameOrder(owners, discoverOwners())) return null;
+        return this.publishLegacyOrder(prepared, requested, [...persisted, ...live].map(({ id }) => id));
       });
       if (result) return result;
     }
@@ -558,10 +383,8 @@ export class TabLayoutService {
         const groupId = placement.tabGroupId;
         const adjust =
           sessionId && (groupId || !follow)
-            ? (layout: TabLayout, metadata: readonly TabRefMetadata[]) => {
-                const placed = groupId ? placeCreatedSession(layout, sessionId, groupId, metadata) : layout;
-                return follow ? placed : pinCreatedChild(placed, sessionId, metadata);
-              }
+            ? (layout: TabLayout, metadata: readonly TabRefMetadata[]) =>
+                placeCreatedTab(layout, metadata, sessionId, follow, groupId || undefined)
             : undefined;
         return await this.getUnlocked(owner, adjust, beforePublish);
       } catch (error) {
@@ -587,7 +410,7 @@ export class TabLayoutService {
     }
     const owners = [...byOwner.keys()].sort();
     await this.withOwners(owners, async () => {
-      const publications: OwnerProjectionPublication[] = [];
+      const publications: OwnerTabLayoutPublication[] = [];
       const updates: Record<string, TabLayout> = Object.create(null) as Record<string, TabLayout>;
       for (const owner of owners) {
         const ids = byOwner.get(owner) ?? [];
@@ -599,14 +422,14 @@ export class TabLayoutService {
           materializeOrphans(prepared.authoritative, ids, prepared.metadata),
           prepared.metadata
         );
-        const stored = current && !sameLayout(current, next) ? this.prepareCommit(current, next) : null;
+        const stored = current && !sameLayout(current, next) ? this.prepareCommit(current.version, next) : null;
         if (stored) updates[owner] = stored;
         publications.push({
           owner,
           previous: current,
           next: stored ?? next,
           metadata: prepared.metadata,
-          excludedSessionIds: new Set(ids),
+          excludedSessionIds: ids,
         });
       }
       if (publications.length > 0) this.publish(updates, publications);
@@ -647,7 +470,7 @@ export class TabLayoutService {
     // Prepare while the soon-to-be-deleted sessions are still known, so
     // direct children can be materialized before their parent ref is removed.
     const next = materializeOrphans(prepared.authoritative, ids, prepared.metadata);
-    const stored = current && !sameLayout(current, next) ? this.prepareCommit(current, next) : null;
+    const stored = current && !sameLayout(current, next) ? this.prepareCommit(current.version, next) : null;
     const result = await action();
     beforePublish();
     this.publish(stored ? { [owner]: stored } : {}, [
@@ -656,7 +479,7 @@ export class TabLayoutService {
         previous: current,
         next: stored ?? next,
         metadata: prepared.metadata,
-        excludedSessionIds: new Set(ids),
+        excludedSessionIds: ids,
       },
     ]);
     return result;
@@ -676,129 +499,69 @@ export class TabLayoutService {
     return this.withOwner(owner, () => this.runSessionDeletionUnlocked(owner, [removed.id], action, beforePublish));
   }
 
-  /**
-   * Prepare every affected owner layout before bulk stale-state deletion.
-   * The StateStore action remains synchronous in production, so the candidate
-   * snapshot cannot change between successful preparation and resource removal.
-   */
-  async runStaleSessionCleanup<T>(
-    activeSessionIds: ReadonlySet<string>,
-    action: (ids: ReadonlySet<string>) => T | Promise<T>
-  ): Promise<T> {
+  async runStaleSessionCleanup(readEmployeeIds: () => readonly string[]): Promise<StaleSession[]> {
     this.assertDeletionReady();
-    const candidates = Object.entries(this.deps.store.getSessions())
-      .filter(([id, record]) => !activeSessionIds.has(id) && record.pinned !== true)
-      .map(([id, record]) => ({ id, owner: record.owner }));
-    if (this.restorationState === 'skipped') return action(new Set(candidates.map((item) => item.id)));
-    if (candidates.length === 0) return action(new Set());
-
-    const byOwner = new Map<string, string[]>();
-    for (const item of candidates) {
-      const owner = ownerOf(item);
-      const ids = byOwner.get(owner) ?? [];
-      ids.push(item.id);
-      byOwner.set(owner, ids);
+    const protectedIds = (rows: readonly StaleSession[] = []) => {
+      const ids = new Set([...readEmployeeIds(), ...this.deps.sessions.keys()]);
+      for (const row of rows) {
+        if (this.deps.sessionProtectsSavedRecord?.(row.id)) ids.add(row.id);
+      }
+      return ids;
+    };
+    const store = this.deps.store;
+    const observed = store.planStaleSessionCleanup(protectedIds());
+    const candidates = observed.summaries();
+    if (candidates.length === 0) return [];
+    if (this.restorationState === 'skipped') {
+      const excluded = protectedIds(candidates);
+      const confirmed = store.confirmStaleSessionCleanup(observed, excluded);
+      return store.commitStaleSessionCleanup(confirmed, excluded).cleaned;
     }
-    const owners = [...byOwner.keys()].sort();
+    const owners = [...new Set(candidates.map((row) => row.layoutOwner))].sort();
     return this.withOwners(owners, async () => {
       const webviews = await this.deps.readWebviews();
-      const persistedState = this.deps.store.getSessions();
-      const persisted = Object.entries(persistedState).map(([id, record]) => ({
+      const confirmed = store.confirmStaleSessionCleanup(observed, protectedIds(candidates));
+      const rows = confirmed.summaries();
+      if (rows.length === 0) return [];
+      const persisted = Object.entries(store.getSessions()).map(([id, record]) => ({
         id,
         owner: record.owner,
         createdAt: record.createdAt,
         parentSessionId: record.parentSessionId,
       }));
-      const liveIds = new Set(this.deps.sessions.keys());
-      const confirmed = candidates.filter((candidate) => {
-        const record = persistedState[candidate.id];
-        return (
-          record !== undefined &&
-          ownerOf(record) === ownerOf(candidate) &&
-          record.pinned !== true &&
-          !activeSessionIds.has(candidate.id) &&
-          !liveIds.has(candidate.id)
-        );
-      });
       const confirmedByOwner = new Map<string, string[]>();
-      for (const item of confirmed) {
-        const owner = ownerOf(item);
-        const ids = confirmedByOwner.get(owner) ?? [];
-        ids.push(item.id);
-        confirmedByOwner.set(owner, ids);
+      for (const { id, layoutOwner } of rows) {
+        const ids = confirmedByOwner.get(layoutOwner) ?? [];
+        ids.push(id);
+        confirmedByOwner.set(layoutOwner, ids);
       }
 
-      const prepared: Array<{
-        owner: string;
-        current: TabLayout | null;
-        next: TabLayout;
-        stored: TabLayout | null;
-        metadata: TabRefMetadata[];
-        excludedSessionIds: ReadonlySet<string>;
-      }> = [];
+      const updates: Array<[string, TabLayout]> = [];
+      const publications: OwnerTabLayoutPublication[] = [];
+      const snapshot = { persistedSessions: persisted, liveSessions: [...this.deps.sessions.values()], webviews };
       for (const owner of owners) {
-        const ids = confirmedByOwner.get(owner) ?? [];
-        if (ids.length === 0) continue;
-        const current = this.deps.store.getTabLayout(owner);
-        const sessions = new Map<string, TabLayoutSessionRecord>();
-        for (const record of persisted) sessions.set(record.id, record);
-        for (const record of this.deps.sessions.values()) sessions.set(record.id, record);
-        const ownedSessions = [...sessions.values()]
-          .filter((record) => ownerOf(record) === owner)
-          .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-        const sessionOrder = new Map(ownedSessions.map((record, index) => [record.id, index]));
-        const metadata: TabRefMetadata[] = [...sessions.values()].map((record) => ({
-          kind: 'session',
-          id: record.id,
-          ownerValid: ownerOf(record) === owner,
-          visible: true,
-          order: sessionOrder.get(record.id) ?? record.createdAt,
-          parentSessionId: record.parentSessionId,
-        }));
-        const offset = ownedSessions.length;
-        webviews.forEach((record, index) =>
-          metadata.push({
-            kind: 'webview',
-            id: record.id,
-            ownerValid: ownerOf(record) === owner,
-            visible: true,
-            order: offset + index,
-          })
-        );
-        const authoritative = normalizeOrMigrateOwnerTabLayout({
-          owner,
-          layouts: current ? { [owner]: current } : undefined,
-          sessionOrder: this.deps.store.getSessionOrder(),
-          persistedSessions: persisted,
-          liveSessions: [...this.deps.sessions.values()],
-          webviews,
-          updatedAt: (this.deps.now ?? (() => new Date().toISOString()))(),
-        }).layout;
-        const next = materializeOrphans(authoritative, ids, metadata);
-        prepared.push({
+        const ids = confirmedByOwner.get(owner);
+        if (!ids) continue;
+        const current = store.getTabLayout(owner);
+        const { layout: authoritative, metadata } = this.projectLayout(
           owner,
           current,
-          next,
-          stored: current && !sameLayout(current, next) ? this.prepareCommit(current, next) : null,
-          metadata,
-          excludedSessionIds: new Set(ids),
-        });
-      }
-
-      const result = await action(new Set(confirmed.map((item) => item.id)));
-      if (prepared.length > 0) {
-        this.publish(
-          Object.fromEntries(prepared.filter((item) => item.stored).map((item) => [item.owner, item.stored!])),
-          prepared.map((item) => ({
-            owner: item.owner,
-            previous: item.current,
-            next: item.stored ?? item.next,
-            metadata: item.metadata,
-            excludedSessionIds: item.excludedSessionIds,
-          }))
+          snapshot,
+          (this.deps.now ?? (() => new Date().toISOString()))()
         );
+        let next = materializeOrphans(authoritative, ids, metadata);
+        if (current && !sameLayout(current, next)) {
+          next = this.prepareCommit(current.version, next);
+          updates.push([owner, next]);
+        }
+        publications.push({ owner, previous: current, next, metadata, excludedSessionIds: ids });
       }
-      return result;
+      const result = store.commitStaleSessionCleanup(confirmed, protectedIds(rows), {
+        updates: Object.fromEntries(updates),
+        publication: { owners: publications },
+      });
+      if (result.projection) this.broadcastProjection(result.projection);
+      return result.cleaned;
     });
   }
 
@@ -811,15 +574,7 @@ export class TabLayoutService {
     await this.withOwner(owner, async () => {
       const current = this.deps.store.getTabLayout(owner);
       if (!current) return;
-      const strip = (refs: readonly TabRef[]): TabRef[] =>
-        refs.filter((ref) => ref.kind !== 'webview' || ref.id !== id).map((ref) => ({ ...ref }));
-      const stripped: TabLayout = {
-        ...current,
-        groups: current.groups.map((group) => ({ ...group, refs: strip(group.refs) })),
-        ungrouped: strip(current.ungrouped),
-      };
-      const { metadata } = await this.facts(owner);
-      const next = normalizeTabLayout(stripped, metadata);
+      const { layout: next, metadata } = this.projectLayout(owner, current, await this.observations(), undefined, id);
       if (!sameLayout(current, next)) this.commit(owner, current, next, metadata);
     });
   }

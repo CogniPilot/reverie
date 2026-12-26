@@ -1,5 +1,5 @@
 import { vi } from 'vitest';
-import { DockerPlanSourceReader, DOCKER_PLAN_INIT_PROGRAM } from '../../src/docker-plan-source.js';
+import { DockerPlanSourceReader } from '../../src/docker-plan-source.js';
 import {
   DockerEmployeeBinding,
   DockerEmployeeContinuationRecord,
@@ -9,7 +9,12 @@ import { dockerContinuationDigest as digest } from '../../src/docker-employee-co
 import type { DockerEngineCommand } from '../../src/docker-engine-command.js';
 const hex = (c: string) => c.repeat(64),
   uuid = (n: number) => n.toString().padStart(8, '0') + '-0000-4000-8000-000000000001';
-export function dockerPlanSourceFixture(running = true, historicalDns?: null) {
+export const PLAN_INIT_LABEL = 'org.reverie.worker-plan-init-probe';
+export const PLAN_SOURCE_READ_LABEL = 'org.reverie.worker-plan-source-read';
+export const PLAN_INIT_ROLE = 'observe-init';
+export const PLAN_SOURCE_READ_ROLE = 'plan-source-read';
+
+export function dockerPlanSourceFixture(running = true, historicalDns?: null, initProbeVersion: string | null = 'v1') {
   const box = hex('7'),
     image = 'sha256:' + hex('e'),
     subject = {
@@ -49,6 +54,7 @@ export function dockerPlanSourceFixture(running = true, historicalDns?: null) {
         'reverie.boxed.source': hex('c'),
         'reverie.boxed.generation': '1',
         'org.reverie.worker-client.manifest': hex('b'),
+        ...(initProbeVersion !== null ? { [PLAN_INIT_LABEL]: initProbeVersion } : {}),
       },
     },
     Mounts: [
@@ -117,7 +123,7 @@ export function dockerPlanSourceFixture(running = true, historicalDns?: null) {
     }),
     run: vi.fn(async (args) => {
       if (args[0] === 'container' && args[1] === 'inspect') return JSON.stringify([raw]);
-      if (args.includes(DOCKER_PLAN_INIT_PROGRAM)) {
+      if (args.at(-1) === PLAN_INIT_ROLE) {
         const v = JSON.stringify({ startTicks: ticks });
         afterInit?.();
         return v;

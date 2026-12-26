@@ -7,14 +7,14 @@ for (let index = 2; index < process.argv.length; index += 2) {
   const key = process.argv[index]!,
     value = process.argv[index + 1];
   if (
-    !['--entry', '--esbuild', '--node', '--source', '--modules', '--output'].includes(key) ||
+    !['--entry', '--esbuild', '--source', '--modules', '--output'].includes(key) ||
     !value ||
     flags.has(key)
   )
     throw Error('Closed worker-client build arguments required');
   flags.set(key, value);
 }
-for (const key of ['--entry', '--esbuild', '--node', '--source', '--modules', '--output'])
+for (const key of ['--entry', '--esbuild', '--source', '--modules', '--output'])
   if (!flags.has(key)) throw Error('Missing worker-client build input');
 function fixedFile(value: string): string {
   const file = fs.realpathSync(value);
@@ -22,8 +22,7 @@ function fixedFile(value: string): string {
   return file;
 }
 const entry = fixedFile(flags.get('--entry')!),
-  esbuild = fixedFile(flags.get('--esbuild')!),
-  node = fixedFile(flags.get('--node')!);
+  esbuild = fixedFile(flags.get('--esbuild')!);
 const source = fs.realpathSync(flags.get('--source')!);
 if (!source.startsWith('/nix/store/')) throw Error('Immutable source notice input required');
 const modules = fs.realpathSync(flags.get('--modules')!);
@@ -71,7 +70,10 @@ if (
 const noticeRoot = join(output, 'notices');
 fs.mkdirSync(noticeRoot);
 for (const [file, name] of [
-  [source + '/apps/web/LICENSE', 'Reverie-LICENSE'],
+  [source + '/LICENSE', 'Reverie-LICENSE'],
+  [source + '/LICENSE-MIT', 'Reverie-LICENSE-MIT'],
+  [source + '/NOTICE', 'Reverie-NOTICE'],
+  [source + '/apps/web/LICENSE-Codeman', 'Codeman-LICENSE'],
   [source + '/THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_NOTICES.md'],
 ]) {
   fs.copyFileSync(fixedFile(file!), join(noticeRoot, name!));
@@ -117,12 +119,3 @@ for (const root of ordered) {
   serial++;
 }
 if (!fs.existsSync(bundle + '.LEGAL.txt')) fs.writeFileSync(bundle + '.LEGAL.txt', '');
-const settings = spawnSync(node, [bundle, 'worker-client', 'hook-settings'], {
-  encoding: 'utf8',
-  timeout: 15000,
-  maxBuffer: 128 * 1024,
-});
-if (settings.status !== 0) throw Error('Current worker-client role required; old bundles refused');
-const parsed = JSON.parse(settings.stdout) as { hooks?: unknown; statusLine?: unknown };
-if (!parsed.hooks || !parsed.statusLine) throw Error('Managed worker hook settings required');
-fs.writeFileSync(join(output, 'claude-hooks.json'), JSON.stringify(parsed));

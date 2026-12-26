@@ -5,7 +5,9 @@
 //! actual broker integration obligations.
 mod cold_tmp;
 #[cfg(test)]
-pub(crate) use cold_tmp::retained::faults::Fault as RetainedColdFault;
+pub(crate) use cold_tmp::retained::faults::{
+    Fault as RetainedColdFault, consumed as retained_cold_fault_consumed,
+};
 #[cfg(test)]
 pub(crate) fn set_retained_cold_fault(fault: RetainedColdFault) {
     cold_tmp::retained::faults::set(fault);

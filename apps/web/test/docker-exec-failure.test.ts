@@ -5,7 +5,6 @@ import {
   classifyDockerExecFailure,
   describeDockerExecFailure,
   dockerExecFailureCode,
-  dockerExecFailureRetryable,
 } from '../src/docker-exec-failure.js';
 import { dockerRecoveryGuidance } from '../src/docker-recovery-guidance.js';
 import { DockerEmployeeContinuationError } from '../src/docker-employee-continuation.js';
@@ -68,13 +67,6 @@ describe('why a docker exec failed', () => {
     );
     for (const value of [undefined, null, 'text', 17, {}, Error('plain')])
       expect(classifyDockerExecFailure(value)).toEqual({ kind: 'failed', stderrBytes: 0 });
-  });
-  it('repeats only what a second read can change', () => {
-    const kind = (value: string) => ({ kind: value, stderrBytes: 0 }) as never;
-    for (const retried of ['killed', 'out-of-memory', 'task-limit', 'exec-refused', 'failed'])
-      expect(dockerExecFailureRetryable(kind(retried))).toBe(true);
-    for (const final of ['timed-out', 'engine-unreachable', 'not-running', 'absent', 'helper-refused'])
-      expect(dockerExecFailureRetryable(kind(final))).toBe(false);
   });
   it('gives every holder read failure a sentence, and a plan move its exit status', () => {
     for (const kind of [

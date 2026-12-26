@@ -239,7 +239,6 @@ describe('exactly one function may change the terminal size', () => {
       'src/web/public/terminal-ui.js',
       'src/web/public/mobile-handlers.js',
       'src/web/public/app.js',
-      'src/web/public/ralph-panel.js',
       'src/web/public/settings-ui.js',
       'src/web/public/tab-rail-resize.js',
       'src/web/public/notification-manager.js',
@@ -380,27 +379,9 @@ describe('the failed-load notice fits the narrowest terminal this app will rende
 describe('the server reports the geometry the PTY actually holds', () => {
   it('Session reports its geometry only while a pane is actually drawing', () => {
     const session = read('src/session.ts');
-    // ⚠️ `resize()` writes _ptyCols/_ptyRows only when ptyProcess is set and
-    // nothing seeds them from the spawn geometry, so a dead-pane session still
-    // holds the constructor defaults of 120x40. Reporting those made a client
-    // adopt a size no process was ever told, and claim another device owned the
-    // pane when none existed.
     expect(session).toMatch(/get ptyGeometry\(\): \{ cols: number; rows: number \} \| null \{/);
-    expect(session).toContain('return this.ptyProcess ? { cols: this._ptyCols, rows: this._ptyRows } : null;');
+    expect(session).toContain('return this.ptyProcess ? this.terminalState.ptySize : null;');
     expect(session, 'the raw getters would report the defaults again').not.toMatch(/get ptyCols\(\)/);
-  });
-
-  it('the WebSocket answers a resize with what took', () => {
-    const ws = read('src/web/routes/ws-routes.ts');
-    const at = ws.indexOf('session.resize(msg.c, msg.r,');
-    expect(at).toBeGreaterThan(-1);
-    const after = ws.slice(at, at + 1400);
-    expect(after).toContain('"t":"zc"');
-    expect(after).toContain('const applied = session.ptyGeometry;');
-    // No pane, no frame at all.
-    expect(after).toContain('if (applied && socket.readyState === 1)');
-    // Documented in the protocol block at the top of the file, like every other frame.
-    expect(ws).toContain('{"t":"zc","c":N,"r":N}');
   });
 
   it('the HTTP resize answers with what took, not an empty object', () => {

@@ -1,6 +1,7 @@
 /** Actual CompanyService+CompanyWake, held synthetic starts; no engine or model. */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
+import fs from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { CompanyService } from '../src/company-service.js';
@@ -33,7 +34,7 @@ vi.mock('../src/session.js', () => ({
   },
 }));
 const { spendRebootRestore } = await import('../src/web/routes/reboot-restore-routes.js');
-const { createMockRouteContext } = await import('./mocks/index.js');
+const { createMockRebootRestoreContext } = await import('./mocks/index.js');
 const directories: string[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -113,6 +114,48 @@ async function delegatedAuthority(f: Awaited<ReturnType<typeof fixture>>) {
 }
 
 describe('shared owner restart/recovery in-flight fence', () => {
+  it('publishes an already-running restart intent only once', async () => {
+    const f = await fixture(true);
+    const intent = f.service.prepareRuntimeRestart('current-session', undefined)!;
+    try {
+      await intent.claim();
+      await expect(intent.claim()).rejects.toMatchObject({ status: 409 });
+      expect(intent.current()).toBe(true);
+      expect(f.store.snapshot().employees[0].desiredRunning).toBe(true);
+    } finally {
+      intent.finish();
+    }
+  });
+
+  it('refuses the restart write if the original claim finishes after draft sync', async () => {
+    const f = await fixture(false);
+    const before = await fs.readFile(f.store.file);
+    const intent = f.service.prepareRuntimeRestart('current-session', undefined)!;
+    const open = fs.open.bind(fs);
+    let reachedDraftSync = false;
+    vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+      const file = await open(...args);
+      if (String(args[0]).endsWith('.tmp')) {
+        const sync = file.sync.bind(file);
+        vi.spyOn(file, 'sync').mockImplementationOnce(async () => {
+          await sync();
+          reachedDraftSync = true;
+          intent.finish();
+        });
+      }
+      return file;
+    });
+    try {
+      await expect(intent.claim()).rejects.toMatchObject({ status: 409 });
+      expect(reachedDraftSync).toBe(true);
+      expect(await fs.readFile(f.store.file)).toEqual(before);
+      expect(f.store.publicationUnconfirmed).toBe(false);
+      expect(intent.current()).toBe(false);
+    } finally {
+      intent.finish();
+    }
+  });
+
   it.each(['generation', 'grant'] as const)('a queued canonical %s change prevents wake-claim mutation itself', async change => {
     const f = await fixture(), action = await delegatedAuthority(f), entered = gate(), release = gate(), claiming = gate();
     const prior = f.store.update(state => {
@@ -283,7 +326,7 @@ describe('real restoration path cancellation after an awaited synthetic start', 
       const f = await fixture(),
         started = gate(),
         release = gate();
-      const ctx = createMockRouteContext({ workspaceHooksEnabled: false, agentSkillEnabled: false });
+      const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false, agentSkillEnabled: false });
       startSession.mockImplementation(async () => {
         started.resolve();
         await release.promise;
@@ -295,7 +338,7 @@ describe('real restoration path cancellation after an awaited synthetic start', 
           workingDir: process.cwd(),
           state: { ...current.state, workingDir: process.cwd() },
         };
-        const result = await spendRebootRestore(ctx as never, [actual], new Set(), allowed);
+        const result = await spendRebootRestore(ctx as never, [actual], allowed);
         return result.restored.length === 1;
       });
       const flight = f.recovery.tick();
@@ -306,12 +349,10 @@ describe('real restoration path cancellation after an awaited synthetic start', 
       else await f.service.rebind('employee', undefined, 'new-session');
       release.resolve();
       expect((await flight).awakened).toEqual([]);
-      expect(ctx.reapplyPersistedSessionState).toHaveBeenCalledTimes(1);
-      expect(ctx.reapplyPersistedSessionState).toHaveBeenCalledWith(
-        expect.anything(),
-        expect.anything(),
-        'before-spawn'
-      );
+      expect(ctx.preparePersistedSessionRestore).toHaveBeenCalledTimes(1);
+      const restore = ctx.preparePersistedSessionRestore.mock.results[0].value;
+      expect(restore.beforeSpawn).toHaveBeenCalledOnce();
+      expect(restore.afterSpawn).not.toHaveBeenCalled();
       expect(ctx.persistSessionState).not.toHaveBeenCalled();
       expect(ctx.broadcast).not.toHaveBeenCalled();
       expect(ctx.discardPartiallyBuiltSession).toHaveBeenCalledWith('current-session');
@@ -319,8 +360,8 @@ describe('real restoration path cancellation after an awaited synthetic start', 
       expect(f.service.prepareWake('employee', 'current-session')).toBeUndefined();
     }
   );
-  it('does not discard a replacement object registered while this start is pending', async () => {
-    const ctx = createMockRouteContext({ workspaceHooksEnabled: false, agentSkillEnabled: false });
+  it.each([false, true])('refuses a replaced registration during start (original object returns: %s)', async (reinsert) => {
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false, agentSkillEnabled: false });
     const started = gate(),
       release = gate();
     startSession.mockImplementation(async () => {
@@ -343,14 +384,16 @@ describe('real restoration path cancellation after an awaited synthetic start', 
       state: saved,
       resumeConversationId: 'synthetic',
     };
-    const flight = spendRebootRestore(ctx as never, [entry], new Set(), () => true);
+    const flight = spendRebootRestore(ctx as never, [entry], () => true);
     await started.promise;
+    const original = ctx.sessions.get('same-id')!;
     const replacement = { id: 'same-id', toState: () => ({ id: 'same-id' }) };
     ctx.sessions.set('same-id', replacement as never);
+    if (reinsert) ctx.sessions.set('same-id', original);
     release.resolve();
     expect((await flight).restored).toEqual([]);
     expect(ctx.discardPartiallyBuiltSession).not.toHaveBeenCalled();
-    expect(ctx.sessions.get('same-id')).toBe(replacement);
+    expect(ctx.sessions.get('same-id')).toBe(reinsert ? original : replacement);
     expect(ctx.persistSessionState).not.toHaveBeenCalled();
     expect(ctx.broadcast).not.toHaveBeenCalled();
   });

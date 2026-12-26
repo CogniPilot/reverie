@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { CompanyStore } from '../src/company-store.js';
 import { CompanyService } from '../src/company-service.js';
 import { ChatroomService, type ChatSessionLike } from '../src/chatroom-service.js';
-import { PlanMoves, type PlanMoveInput, type PlanMovePort } from '../src/plan-move.js';
+import { PlanMoves, type PlanMoveInput, type PlanMovePort, type PlanMoveRecord } from '../src/plan-move.js';
 import { PlanMoveStore } from '../src/plan-move-store.js';
 import type { RuntimeRecipe } from '../src/expert-runtime-recipe.js';
 
@@ -15,6 +15,18 @@ describe('plan move recovery using real company and chatroom persistence', () =>
   let company: CompanyService;
   const panes = new Map<string, ChatSessionLike>();
   const recipes = new Map<string, RuntimeRecipe>();
+
+  const openChat = async () => {
+    const service = new ChatroomService({
+      file: join(directory, 'rooms.json'),
+      database: join(directory, 'chat.db'),
+      getSession: (id) => panes.get(id),
+      broadcast: vi.fn(),
+    });
+    await service.init();
+    service.delivery.stop();
+    return service;
+  };
 
   beforeEach(async () => {
     directory = await mkdtemp(join(tmpdir(), 'plan-move-company-'));
@@ -34,13 +46,7 @@ describe('plan move recovery using real company and chatroom persistence', () =>
       mode: 'codex', workingDir: '/scratch/casey', subscriptionProfile: { id: account, label: account, provider: 'openai' },
       configs: { codexConfig: { model: `model-${account}`, reasoningEffort: 'high' } },
     });
-    chat = new ChatroomService({
-      file: join(directory, 'rooms.json'),
-      getSession: (id) => panes.get(id),
-      broadcast: vi.fn(),
-    });
-    await chat.init();
-    chat.delivery.stop();
+    chat = await openChat();
     const store = new CompanyStore(join(directory, 'company.json'));
     await store.init();
     company = new CompanyService(store, {
@@ -78,8 +84,8 @@ describe('plan move recovery using real company and chatroom persistence', () =>
       const stopped: string[] = [];
       const postStop = failure === 'start' || failure === 'ready';
       const phase = postStop ? 'recovery-required' : 'failed';
-      // The move shows its final phase before its journal save finishes; its failure audit comes after that save.
-      let settled = false;
+      // The terminal audit arrives after the move's journal save.
+      const settled = Promise.withResolvers<PlanMoveRecord>();
       const journal = new PlanMoveStore(join(directory, 'moves.json'));
       const port: PlanMovePort = {
         load: () => journal.load(),
@@ -117,7 +123,7 @@ describe('plan move recovery using real company and chatroom persistence', () =>
           return [];
         },
         audit: async record => {
-          if (record.phase === phase) settled = true;
+          if (['completed', 'failed', 'recovery-required'].includes(record.phase)) settled.resolve(record);
           if (failure === 'audit' && record.phase === 'stopping') throw new Error('Audit storage unavailable');
         },
       };
@@ -132,7 +138,7 @@ describe('plan move recovery using real company and chatroom persistence', () =>
         handoff: 'Resume the task.',
       };
       await moves.begin(input);
-      await vi.waitFor(() => expect(settled).toBe(true));
+      expect(await settled.promise).toMatchObject({ phase });
       expect((await moves.get('move'))?.phase).toBe(phase);
       const current = postStop ? 'candidate' : 'old';
       const retired = postStop ? 'old' : 'candidate';
@@ -165,10 +171,8 @@ describe('plan move recovery using real company and chatroom persistence', () =>
         expect(port.rebind).toHaveBeenCalledExactlyOnceWith(employee.id, 'old', undefined);
         expect((await journal.load())[0].sourceStopRequested).toBeUndefined();
       }
-      await chat.stop(); // Flush the real service's debounced private persistence before reopening it.
-      chat = new ChatroomService({ file: join(directory, 'rooms.json'), getSession: (id) => panes.get(id), broadcast: vi.fn() });
-      await chat.init();
-      chat.delivery.stop();
+      await chat.stop();
+      chat = await openChat();
       expect(chat.room(room.id)?.members).toMatchObject([{ sessionId: current, role: 'coordinator', goal: 'Finish the task' }]);
       expect(chat.room(dm.id)?.dm?.slice().sort()).toEqual([current, 'user']);
       expect(chat.room(dm.id)?.messages.some((message) => message.id === original.id)).toBe(true);

@@ -16,7 +16,7 @@
  *   outnumbered the threads a person can actually resume.
  */
 import { describe, expect, it, beforeEach, afterEach } from 'vitest';
-import { appendFile, mkdtemp, mkdir, writeFile, rm, utimes } from 'node:fs/promises';
+import { appendFile, mkdtemp, mkdir, rename, writeFile, rm, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -101,6 +101,9 @@ describe('scanCodexSessionsHistory', () => {
     expect(rows[0].workingDir).toBe('/repo/one');
     expect(rows[0].firstPrompt).toBe('Continue the audit log architecture');
     expect(rows[0].sizeBytes).toBeGreaterThan(0);
+
+    const bootRows = await scanCodexSessionsHistory(undefined, { includePreviews: false });
+    expect(bootRows).toEqual(rows.map(({ firstPrompt: _first, lastPrompt: _last, ...identity }) => identity));
   });
 
   it('still reads the prompt shape older codex versions wrote', async () => {
@@ -238,6 +241,26 @@ describe('scanCodexSessionsHistory', () => {
 
     const after = await scanCodexSessionsHistory();
     expect(after[0].firstPrompt).toBe('the prompt, typed a moment later');
+  });
+
+  it('replaces cached rollout identity when the file changes underneath the same name', async () => {
+    const file = await writeRollout('before', [
+      sessionMeta({ id: 'before', cwd: '/repo/original', originator: 'reverie_sess-old' }),
+      itemCompletedUser('the original prompt'),
+    ]);
+    const before = await scanCodexSessionsHistory();
+    expect(codexThreadBySessionId(before).get('sess-old')).toBe('before');
+
+    const next = `${file}.replacement`;
+    await writeFile(next, [
+      sessionMeta({ id: 'after', cwd: '/repo/replacement', originator: 'reverie_sess-new' }),
+      itemCompletedUser('the replacement prompt'),
+    ].join('\n'));
+    await rename(next, file);
+
+    const after = await scanCodexSessionsHistory();
+    expect(after[0]).toMatchObject({ sessionId: 'after', firstPrompt: 'the replacement prompt' });
+    expect([...codexThreadBySessionId(after)]).toEqual([['sess-new', 'after']]);
   });
 
   it('does not spend the lastPrompt budget on rollouts it never returns', async () => {

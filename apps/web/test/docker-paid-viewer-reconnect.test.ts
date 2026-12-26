@@ -22,7 +22,7 @@ import { TerminalInputService, terminalInputFingerprint } from '../src/web/termi
 import { dockerContinuationDigest as digest } from '../src/docker-employee-continuation.js';
 import { DOCKER_PROVIDER_VIEW_PROGRAM } from '../src/docker-employee-provider-view-native.js';
 import { dockerPlanRetirementFixture } from './helpers/docker-plan-retirement-fixture.js';
-import { installRecordedDockerViewer, recordedDockerViewerSocketPath } from './helpers/recorded-docker-viewer.js';
+import { installRecordedDockerViewer } from './helpers/recorded-docker-viewer.js';
 
 const transport = vi.hoisted(() => ({
   clients: [] as Array<{ file: string; args: string[]; pid: number; tty: string }>,
@@ -93,29 +93,10 @@ vi.mock('node:child_process', async (original) => {
         throw Error('Unexpected native subprocess');
       return actual.spawn(command, args, options);
     }),
-    execFile: vi.fn(
-      (
-        file: string,
-        args: string[],
-        _options: unknown,
-        callback: (error: Error | null, stdout: string, stderr: string) => void
-      ) => {
-        if (
-          file !== '/bin/tmux' ||
-          args.length !== 8 ||
-          args[0] !== '-N' ||
-          args[1] !== '-f' ||
-          args[2] !== '/dev/null' ||
-          args[3] !== '-L' ||
-          args[5] !== 'display-message' ||
-          args[6] !== '-p' ||
-          args[7] !== '#{pid}|#{socket_path}'
-        )
-          throw Error('Unexpected native subprocess');
-        callback(null, '500000|' + recordedDockerViewerSocketPath(args[4]!) + '\n', '');
-        return { pid: 2147483647, on: vi.fn(), kill: vi.fn() };
-      }
-    ),
+    // The recorded fake owner answers the tmux server read; the console runs no subprocess for it.
+    execFile: vi.fn(() => {
+      throw Error('Unexpected native subprocess');
+    }),
   };
 });
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -630,6 +611,24 @@ it('keeps an explicit unknown-input fence held while repairing the paid v3 viewe
   f.unchanged();
 });
 
+it('waits for an ended-pane observation before replacing the boxed viewer', async () => {
+  const f = await paidFixture();
+  f.liveness.mockResolvedValueOnce({ state: 'ambiguous' });
+  expect(await f.session.reconnectDockerContinuationView(await f.capture(), () => true, f.capture)).toBe(false);
+  expect(f.respawn).not.toHaveBeenCalled();
+  expect(f.session.viewerInputHeld).toBe(true);
+  expect(transport.clients).toHaveLength(1);
+  f.unchanged();
+
+  expect(await f.session.reconnectDockerContinuationView(await f.capture(), () => true, f.capture)).toBe(true);
+  expect(f.respawn).toHaveBeenCalledOnce();
+  expect(transport.clients).toHaveLength(2);
+  expect(f.session.viewerInputHeld).toBe(false);
+  f.unchanged();
+});
+
+// A failed attempt gives up its proof (review finding 5). A retry adopts the client it attached and checks it against
+// the proof it reads again, without a second respawn or attach.
 it('rechecks admission after the actual final v3 read and settles only the same attached client on explicit retry', async () => {
   const f = await paidFixture();
   let allowed = true;
@@ -672,6 +671,25 @@ it('settles an unknown final observation on the same attached client without a s
   expect(f.session.viewerInputHeld).toBe(true);
   expect(await f.session.reconnectDockerContinuationView(await f.capture(), () => true, f.capture)).toBe(true);
   expect(f.respawn).toHaveBeenCalledOnce();
+  expect(transport.clients).toHaveLength(2);
+  f.unchanged();
+});
+
+it('keeps input held if the original viewer loses admission during publication', async () => {
+  const f = await paidFixture(false);
+  let allowed = true;
+  const publish = vi.fn(() => { allowed = false; });
+  expect(await f.session.reconnectDockerContinuationView(
+    await f.capture(), () => allowed, f.capture, publish
+  )).toBe(false);
+  expect(publish).toHaveBeenCalledOnce();
+  expect(f.session.viewerInputHeld).toBe(true);
+  expect(f.respawn).not.toHaveBeenCalled();
+  expect(transport.clients).toHaveLength(2);
+
+  allowed = true;
+  expect(await f.session.reconnectDockerContinuationView(await f.capture(), () => allowed, f.capture)).toBe(true);
+  expect(f.session.viewerInputHeld).toBe(false);
   expect(transport.clients).toHaveLength(2);
   f.unchanged();
 });

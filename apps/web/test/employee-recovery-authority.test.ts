@@ -1,7 +1,6 @@
 /** Actual private config/key, account, canonical grant and durable nonce owners.
  * No native controller, deployment or provider effect is represented here. */
 import * as fs from 'node:fs';
-import * as asyncStorage from 'node:fs/promises';
 import { TmuxManager } from '../src/tmux-manager.js';
 import { randomBytes, randomUUID, createHash, createHmac } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -48,6 +47,13 @@ import { relations } from '../src/owner-auth/relations.js';
 import { ResourceNativeClient } from '../src/resource-native-client.js';
 import { GoalNonceStore } from '../src/goal-nonce-store.js';
 import { OfficeScopedActionPublisher } from '../src/office-scoped-action-publisher.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
+import { lostMuxPublicationReceipt } from './helpers/mux-metadata-faults.js';
+
+// This server is called through inject and never started, so no front signs its owner in.
+vi.mock('../src/owner-auth/routes.js', async (original) =>
+  (await import('./helpers/console-sign-in.js')).withConsoleSignIn(await original())
+);
 
 vi.mock('node:fs', async (original) => {
   const actual = await original<typeof import('node:fs')>();
@@ -57,11 +63,6 @@ vi.mock('node:fs', async (original) => {
     lstatSync: ((file, options) =>
       hostRootMetadata(file, actual.lstatSync(file, options as never), { uid: 0 })) as typeof actual.lstatSync,
   };
-});
-
-vi.mock('node:fs/promises', async (original) => {
-  const actual = await original<typeof import('node:fs/promises')>();
-  return { ...actual, rename: vi.fn(actual.rename) };
 });
 
 const eid = '10000000-0000-4000-8000-000000000001';
@@ -1232,22 +1233,20 @@ it('reconciles metadata through actual nonroot WebServer Source ingress and keep
   const storage = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
   let metadataFile: string | undefined;
   const failOriginal = async () => {
-    let faulted = false;
-    vi.mocked(asyncStorage.rename).mockImplementation(async (...args) => {
-      await storage.rename(...args);
-      if (String(args[1]).endsWith('/mux-sessions.json')) {
-        if (metadataFile) expect(args[1]).toBe(metadataFile);
-        metadataFile = String(args[1]);
-        faulted = true;
-        throw Error('Synthetic metadata rename answer lost');
-      }
-    });
+    const native = nativeOffice();
+    const loseReceipt = lostMuxPublicationReceipt(native.officePublishMuxMetadata);
+    const publication = vi.spyOn(native, 'officePublishMuxMetadata')
+      .mockImplementationOnce(async (...args) => {
+        const file = join(args[0], 'mux-sessions.json');
+        if (metadataFile) expect(file).toBe(metadataFile);
+        metadataFile = file;
+        return loseReceipt(...args);
+      });
     try {
       await expect(manager.publishCurrentSessionMetadata()).rejects.toThrow('Mux metadata publication is unconfirmed');
     } finally {
-      vi.mocked(asyncStorage.rename).mockImplementation(storage.rename);
+      publication.mockRestore();
     }
-    expect(faulted).toBe(true);
     const status = manager.getMuxMetadataPublicationStatus();
     if (status.kind !== 'unconfirmed') throw Error('Expected genuine metadata incident');
     return status;
@@ -1284,6 +1283,7 @@ it('reconciles metadata through actual nonroot WebServer Source ingress and keep
         },
       },
     });
+    expect(metadataFile).toBeDefined();
     expect(JSON.parse(await storage.readFile(metadataFile!, 'utf8'))[0].sessionId).toBe(sid);
     const repaired = manager.getMuxMetadataPublicationStatus();
     const denied = await f.metadataFor(

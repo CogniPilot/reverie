@@ -3,11 +3,12 @@
  * keyed to its employee id so it survives a backend change. The server derives the employee from the
  * session, applies the turn gates and checks every cited quote; this client only formats.
  */
-import { MEMORY_BRIEF_MAX, MEMORY_BRIEF_UNREADABLE } from './memory-brief.js';
+import { MEMORY_BRIEF_UNREADABLE } from './memory-brief.js';
 import type { Command } from 'commander';
 import { resolveChatRoom, type AgentDeps, type AgentVerbOptions } from './cli-agent.js';
 import { AGENT_EXIT } from './agent-exit-codes.js';
 import { agentJournalImportLegacy, type ImportLegacyOptions } from './cli-agent-journal-import.js';
+import { runJournalBrief } from './cli-agent-office-read.js';
 import { JOURNAL_INTERPRETATION, JOURNAL_OUTCOME_STATUSES, JOURNAL_PROJECT_SAVES_PER_DAY, normalizeJournalDue, type JournalEntryView, type JournalGate,
   type JournalHeader } from './employee-journal.js';
 
@@ -214,26 +215,18 @@ export async function agentJournalReceipt(deps: AgentDeps, turnId: string): Prom
  * nothing there; for an employee whose brief could not be read, the hook says so, so a silent gap never reads as no memory.
  */
 export async function agentJournalBrief(deps: AgentDeps, hookEvent?: string): Promise<number> {
-  if (hookEvent !== undefined && hookEvent !== 'SessionStart') return refused(deps, 'The memory brief is a SessionStart hook only.');
-  const hook = (text: string) => {
-    deps.io.out(JSON.stringify({ hookSpecificOutput: { hookEventName: hookEvent, additionalContext: text } }));
-    return AGENT_EXIT.ok;
-  };
-  try {
-    const result = await call(deps, 'GET', '/api/agent/memory-brief', {});
-    const data = result.ok ? (result.data as { text?: unknown; total?: unknown }) : undefined;
-    if (!data || typeof data.text !== 'string' || data.text.length > MEMORY_BRIEF_MAX) {
-      if (!hookEvent) return refused(deps, result.ok ? 'Memory brief unavailable.' : result.error);
-      // The journal's own refusal of a caller that is no employee (403 JOURNAL_UNAVAILABLE) has no memory to point at.
-      return result.status === 403 && result.code === 'JOURNAL_UNAVAILABLE' ? AGENT_EXIT.ok : hook(MEMORY_BRIEF_UNREADABLE);
+  const result = await runJournalBrief(deps, hookEvent).catch(() => undefined);
+  if (result) {
+    if (result.kind === 'done') {
+      if (result.output != null) deps.io.out(result.output);
+      if (result.error != null) deps.io.err(result.error);
     }
-    if (hookEvent) return hook(data.text);
-    if (deps.json) deps.io.out(JSON.stringify({ success: true, data }));
-    else deps.io.out(data.text);
-    return AGENT_EXIT.ok;
-  } catch {
-    return hookEvent ? hook(MEMORY_BRIEF_UNREADABLE) : refused(deps, 'Memory brief unavailable.');
+    return result.status;
   }
+  if (hookEvent !== 'SessionStart') return refused(deps, 'Memory brief unavailable.');
+  // A client that could not start its native reader still owes the harness a diagnostic.
+  deps.io.out(JSON.stringify({ hookSpecificOutput: { hookEventName: hookEvent, additionalContext: MEMORY_BRIEF_UNREADABLE } }));
+  return AGENT_EXIT.ok;
 }
 
 export function registerJournalCommands(

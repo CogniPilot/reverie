@@ -3,16 +3,14 @@
  *
  * Phase 2 of the remote-tmux arc (builds on COD-104 durable remote sessions +
  * COD-107 connection args). These tests are tmux-safe / ssh-safe: they exercise
- * the PURE parse helper, the pure attach-command builder, and the killSession
+ * the parse helper and the killSession
  * ownership gate — none open a real ssh connection or a real tmux server.
  *
  * Port: N/A.
  */
 
-import { execFileSync } from 'node:child_process';
 import { describe, it, expect } from 'vitest';
 import { parseRemoteSessionList } from '../src/remote-hosts.js';
-import { buildRemoteAttachCommand } from '../src/tmux-manager.js';
 import { TmuxManager } from '../src/tmux-manager.js';
 import type { SessionRemote } from '../src/types.js';
 
@@ -62,48 +60,6 @@ describe('COD-105 parseRemoteSessionList', () => {
     expect(list).toEqual([
       { name: 'reverie-ok', attached: false, attachedClients: 0, created: 1700000000, windows: 1 },
     ]);
-  });
-});
-
-describe('COD-105 buildRemoteAttachCommand', () => {
-  it('emits ssh -t <target> tmux -L reverie attach -t <session>', () => {
-    const command = buildRemoteAttachCommand(baseRemote, 'reverie-disco1');
-    expect(command).toContain('ssh');
-    expect(command).toContain('BatchMode=yes');
-    expect(command).toContain('-t');
-    expect(command).toContain('ubuntu@10.0.0.42');
-    // The tmux invocation is nested-quoted (inner session name escaped, whole
-    // invocation re-escaped as one ssh arg). Assert the stable prefix here; the
-    // exact re-parsed token is verified by the argv-reparse test below.
-    expect(command).toContain('tmux -L reverie attach -t ');
-    expect(command).toContain('reverie-disco1');
-  });
-
-  it('threads the COD-107 connection args (port / identity / proxy) into the ssh invocation', () => {
-    const command = buildRemoteAttachCommand(
-      { ...baseRemote, port: 2222, identityFile: '/keys/id_ed25519', socksProxy: '127.0.0.1:1080' },
-      'reverie-disco1'
-    );
-    expect(command).toContain('-p 2222');
-    expect(command).toContain("-i '/keys/id_ed25519'");
-    expect(command).toContain('ProxyCommand=nc -X 5 -x 127.0.0.1:1080 %h %p');
-    // Port/identity/proxy belong to ssh, ahead of the target.
-    expect(command).toMatch(/ssh[\s\S]*-p 2222[\s\S]*ubuntu@10\.0\.0\.42/);
-  });
-
-  it('shell-escapes the session name so it stays a single token', () => {
-    const command = buildRemoteAttachCommand(baseRemote, 'reverie-disco1');
-    // Re-parse: stub ssh to dump argv, confirm the trailing tmux invocation is one arg.
-    const dumpArgs = (name: string, prefix: string) =>
-      `${name}() { for a in "$@"; do printf '${prefix}:%s\\n' "$a"; done; }`;
-    const out = execFileSync('/bin/sh', ['-c', `${dumpArgs('ssh', 'A')}\n${command}`], { encoding: 'utf8' });
-    const sshArgs = out
-      .split('\n')
-      .filter((l) => l.startsWith('A:'))
-      .map((l) => l.slice(2));
-    expect(sshArgs).toContain('ubuntu@10.0.0.42');
-    const tmuxArg = sshArgs.find((a) => a.includes('attach'));
-    expect(tmuxArg).toBe("tmux -L reverie attach -t 'reverie-disco1'");
   });
 });
 

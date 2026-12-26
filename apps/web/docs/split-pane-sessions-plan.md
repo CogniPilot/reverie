@@ -67,9 +67,8 @@ can drag without leaving your seat, each still a full participant in that
 window's floating subagent windows, header, and settings. This spec builds
 past detach, not a duplicate of it.
 
-**Server-side check (done, not just assumed)**: `MAX_WS_PER_SESSION = 5`
-(`src/web/routes/ws-routes.ts`), scoped by `clientId:tabNonce`
-(`ws-connection-registry.ts`). Splitting always opens a *different* session
+The Rust terminal connection registry caps each session at five sockets and
+uses `clientId:tabNonce` for reconnect replacement. Splitting always opens a *different* session
 in the second pane (self-splitting is disallowed, see below), so this is two
 sessions each getting their normal one connection — the existing cap is
 irrelevant here and needs no server change.

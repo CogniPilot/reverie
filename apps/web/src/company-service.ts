@@ -3,6 +3,7 @@ import { viewerHealth, type ProviderHealth } from './worker-provider-health.js';
 import { displayTime } from './display-time.js';
 import { RuntimeRecipeSchema, resourceSessionSourceFacts, type RuntimeRecipe } from './expert-runtime-recipe.js';
 import { Session } from './session.js';
+import { nativeOffice, type NativeEmployeeRuntimeClaim } from './owner-auth/native-module.js';
 import {EmployeeRecoveryAttempt,type EmployeeRecoverySubject} from './employee-recovery-attempt.js';
 import {
   EmployeeRecoveryApproval,
@@ -93,7 +94,7 @@ function validateEffectiveCore(company: readonly string[] = [], personal: readon
 export interface RuntimeRestartIntent {
   originallyStopped: boolean;
   /** Identifies this transaction to rebind(): an owner replacement spawn keeps its own claim across the rebind (bug 19). */
-  readonly token: object;
+  readonly token: NativeEmployeeRuntimeClaim;
   claim(): Promise<void>;
   current(): boolean;
   rollback(): Promise<void>;
@@ -257,8 +258,7 @@ function validateReportingLine(state: CompanyState, employee: Pick<CompanyEmploy
 
 export class CompanyService {
   private ticking = false;
-  private wakeFlights = new Map<string, { cancelled: boolean }>();
-  private runtimeRestarts = new Map<string, { cancelled: boolean; closed: boolean }>();
+  readonly #employeeRuntimeFlights = new (nativeOffice().OfficeEmployeeRuntimeFlights)();
   readonly #employeeRecoveries=new Map<string,EmployeeRecoveryAttempt>();
   employeeRecoveryAvailable(employeeId: string, owner: string | undefined, state = this.store.snapshot()): boolean {
     // owner is intentionally not used to reveal another principal's held row.
@@ -351,7 +351,7 @@ export class CompanyService {
       const current=this.employeeRecoveryTarget(state,employeeId,owner);
       if(selected(current)!==resourceDigest||
         this.deps.getSession(employee.sessionId)!==session||!retained()||
-        this.runtimeRestarts.has(employee.sessionId)||this.wakeFlights.has(employee.sessionId))
+        this.#employeeRuntimeFlights.occupied(employee.sessionId))
         throw new CompanyError('Original employee lifecycle or recovery binding changed',409);
     };
     const requireTarget=(state=this.store.snapshot())=>{
@@ -605,17 +605,12 @@ export class CompanyService {
       .employees.find((e) => e.sessionId === sessionId && sameOwner(e.owner, owner));
     if (!original) return undefined;
     this.assertEmployeeRecoveryAvailable(original.id, owner);
-    if (
-      original.onVacation ||
-      original.bindingMigration ||
-      this.runtimeRestarts.has(sessionId) ||
-      this.wakeFlights.has(sessionId)
-    )
+    if (original.onVacation || original.bindingMigration)
       throw new CompanyError('This expert changed or is already restarting', 409);
-    const transaction = { cancelled: false, closed: false };
     const nextIntentId = randomUUID();
-    this.runtimeRestarts.set(sessionId, transaction);
-    let claimed = false;
+    const flights = this.#employeeRuntimeFlights;
+    const transaction = flights.beginRestart(sessionId, original.desiredRunning);
+    if (!transaction) throw new CompanyError('This expert changed or is already restarting', 409);
     const matches = (employee: CompanyEmployee | undefined): employee is CompanyEmployee =>
       !!employee &&
       employee.id === original.id &&
@@ -624,33 +619,32 @@ export class CompanyService {
       sameOwner(employee.owner, owner) &&
       !employee.onVacation &&
       !employee.bindingMigration;
-    const current = () =>
-      !transaction.cancelled && !transaction.closed && this.runtimeRestarts.get(sessionId) === transaction;
+    const byId = (state: CompanyState) => state.employees.find((e) => e.id === original.id);
+    const requirePublication = (employee: CompanyEmployee | undefined, state?: CompanyState) => {
+      this.assertEmployeeRecoveryAvailable(original.id, owner, state);
+      if (!authorized(state)) throw new CompanyError('Office permission or employee binding changed', 409);
+      if (!matches(employee) || !flights.restartPublicationCurrent(transaction, employee.desiredRunning))
+        throw new CompanyError('This expert changed or stopped while runtime settings were being validated', 409);
+      return employee;
+    };
     return {
       originallyStopped: original.desiredRunning === false,
       token: transaction,
       current: () => {
-        const employee = this.store.snapshot().employees.find((e) => e.id === original.id);
+        const employee = byId(this.store.snapshot());
         return (
           authorized() &&
           this.employeeRecoveryAvailable(original.id, owner) &&
-          current() &&
           matches(employee) &&
-          employee.desiredRunning === (claimed ? true : original.desiredRunning)
+          flights.restartCurrent(transaction, employee.desiredRunning)
         );
       },
       claim: async () => {
+        if (!flights.beginRestartPublication(transaction))
+          throw new CompanyError('This expert changed or is already restarting', 409);
         await this.store.update(
           (state) => {
-            this.assertEmployeeRecoveryAvailable(original.id, owner, state);
-            const employee = state.employees.find((e) => e.id === original.id);
-            if (
-              !authorized(state) ||
-              !current() ||
-              !matches(employee) ||
-              employee.desiredRunning !== original.desiredRunning
-            )
-              throw new CompanyError('This expert changed or stopped while runtime settings were being validated', 409);
+            const employee = requirePublication(byId(state), state);
             employee.desiredRunning = true;
             supersedeStoppedRecoveryHistory(
               state.employeeRecoveryOperations,
@@ -659,29 +653,38 @@ export class CompanyService {
               nextIntentId
             );
           },
-          () => {
-            this.assertEmployeeRecoveryAvailable(original.id, owner);
-            if (!authorized()) throw new CompanyError('Office permission or employee binding changed', 409);
-          }
+          () => { requirePublication(byId(this.store.snapshot())); }
         );
-        claimed = true;
+        if (!flights.acknowledgeRestartPublication(transaction))
+          throw new CompanyError('This expert changed or stopped during restart', 409);
       },
       rollback: async () => {
-        if (!claimed) return;
-        await this.store.update((state) => {
-          const employee = state.employees.find((e) => e.id === original.id);
-          if (current() && matches(employee) && employee.desiredRunning === true)
-            employee.desiredRunning = original.desiredRunning;
-        });
+        if (!flights.restartRollbackReady(transaction)) return;
+        const employee = byId(this.store.snapshot());
+        if (!matches(employee)) return;
+        const rollback = flights.beginRestartRollback(transaction, employee.desiredRunning);
+        if (!rollback) return;
+        const requireRollback = (candidate: CompanyEmployee | undefined) => {
+          if (!matches(candidate) || !flights.restartRollbackCurrent(transaction, candidate.desiredRunning))
+            throw new CompanyError('This expert changed or stopped during restart rollback', 409);
+          return candidate;
+        };
+        await this.store.update(
+          (state) => { requireRollback(byId(state)).desiredRunning = rollback.desiredRunning; },
+          () => { requireRollback(byId(this.store.snapshot())); },
+        );
       },
       finish: () => {
-        transaction.closed = true;
-        if (this.runtimeRestarts.get(sessionId) === transaction) this.runtimeRestarts.delete(sessionId);
+        flights.finish(transaction);
       },
     };
   }
 
-  /** Shared with owner restart: the lease covers recovery claim, launch and registration. */
+  employeeRuntimeOccupied(sessionId: string): boolean {
+    return this.#employeeRuntimeFlights.occupied(sessionId);
+  }
+
+  /** Shared with owner restart and viewer restoration. */
   prepareWake(employeeId: string, sessionId: string) {
     const employee = this.store.snapshot().employees.find((e) => e.id === employeeId && e.sessionId === sessionId);
     if (
@@ -689,20 +692,17 @@ export class CompanyService {
       !this.employeeRecoveryAvailable(employeeId,employee.owner) ||
       employee.bindingMigration ||
       employee.onVacation ||
-      employee.desiredRunning === false ||
-      this.runtimeRestarts.has(sessionId) ||
-      this.wakeFlights.has(sessionId)
+      employee.desiredRunning === false
     )
       return undefined;
-    const flight = { cancelled: false };
-    this.wakeFlights.set(sessionId, flight);
+    const flight = this.#employeeRuntimeFlights.beginWake(sessionId);
+    if (!flight) return undefined;
     return {
       current: () => {
         const current = this.store.snapshot().employees.find((e) => e.id === employeeId && e.sessionId === sessionId);
         return (
-          this.wakeFlights.get(sessionId) === flight &&
+          this.#employeeRuntimeFlights.current(flight) &&
           this.employeeRecoveryAvailable(employeeId,employee.owner) &&
-          !flight.cancelled &&
           !!current &&
           sameOwner(current.owner, employee.owner) &&
           current.sessionGeneration === employee.sessionGeneration &&
@@ -712,7 +712,7 @@ export class CompanyService {
         );
       },
       finish: () => {
-        if (this.wakeFlights.get(sessionId) === flight) this.wakeFlights.delete(sessionId);
+        this.#employeeRuntimeFlights.finish(flight);
       },
     };
   }
@@ -778,11 +778,9 @@ export class CompanyService {
     if (running) this.assertRuntimePublicationAvailable(sessionId);
     const publicationCurrent = running ? this.runtimePublicationCurrent(sessionId, stillCurrent) : stillCurrent;
     if (!publicationCurrent()) return;
-    const restart = this.runtimeRestarts.get(sessionId);
-    const wake = this.wakeFlights.get(sessionId);
+    const flight = this.#employeeRuntimeFlights.capture(sessionId);
     if (
-      !restart &&
-      !wake &&
+      !flight &&
       !this.store.snapshot().employees.some((e) => e.sessionId === sessionId && e.desiredRunning !== running)
     )
       return;
@@ -790,11 +788,8 @@ export class CompanyService {
       (state) => {
         // Persistence and onRuntimeSaved may finish after an owner stop. Neither may revive it.
         if (running) this.assertRuntimePublicationAvailable(sessionId, state);
-        if (!publicationCurrent() || (running && restart && (restart.cancelled || restart.closed))) return;
-        if (!running) {
-          if (restart) restart.cancelled = true;
-          if (wake) wake.cancelled = true;
-        }
+        if (!publicationCurrent() || (running && flight?.restart && !this.#employeeRuntimeFlights.current(flight))) return;
+        if (!running && flight) this.#employeeRuntimeFlights.cancel(flight);
         const employee = state.employees.find((e) => e.sessionId === sessionId);
         if (employee) employee.desiredRunning = employee.onVacation ? false : running;
       },
@@ -846,12 +841,11 @@ export class CompanyService {
       (state) => {
         this.assertEmployeeRecoveryAvailable(employeeId, original.owner, state);
         const employee = state.employees.find((e) => e.id === employeeId && e.sessionId === sessionId);
-        if (!employee || !matches(employee) || !stillCurrent() || this.runtimeRestarts.has(sessionId)) return false;
+        if (!employee || !matches(employee) || !stillCurrent() || this.#employeeRuntimeFlights.hasRestart(sessionId)) return false;
         const settings = state.settings.find((s) => s.owner === employee.owner);
-        if (automatic && settings?.autoWakeEnabled === false) return false;
-        const attempts = employee.wakeAttempts.filter((at) => at > now - 15 * 60_000);
-        if (attempts.length >= 3) return false;
-        employee.wakeAttempts = [...attempts, now];
+        const attempts = nativeOffice().officeEmployeeWakeAttempt(employee.wakeAttempts, now, automatic, settings?.autoWakeEnabled);
+        if (!attempts) return false;
+        employee.wakeAttempts = attempts;
         employee.desiredRunning = true;
         claimed = true;
         return true;
@@ -861,7 +855,7 @@ export class CompanyService {
         if (
           claimed &&
           (!stillCurrent() ||
-            this.runtimeRestarts.has(sessionId) ||
+            this.#employeeRuntimeFlights.hasRestart(sessionId) ||
             !matches(this.store.snapshot().employees.find((e) => e.id === employeeId)))
         )
           throw new CompanyError('Recovery authority or employee binding changed before claim commit', 409);
@@ -895,10 +889,7 @@ export class CompanyService {
           throw new CompanyError('Employee office intent changed', 409);
         if (enabled && this.deps.getSession(employee.sessionId) && !this.deps.stopSession)
           throw new CompanyError('Session stopping is not ready', 503);
-        const restart = this.runtimeRestarts.get(employee.sessionId);
-        if (restart) restart.cancelled = true;
-        const wake = this.wakeFlights.get(employee.sessionId);
-        if (wake) wake.cancelled = true;
+        this.#employeeRuntimeFlights.cancelSession(employee.sessionId);
         employee.onVacation = enabled;
         employee.desiredRunning = !enabled;
         if (!enabled) {
@@ -1187,7 +1178,7 @@ export class CompanyService {
     by = 'owner',
     /** Bug 19: the owner replacement spawn's own restart transaction (RuntimeRestartIntent.token) survives the rebind;
      * every other in-flight restart or wake of the previous session is still cancelled. */
-    keep?: object,
+    keep?: NativeEmployeeRuntimeClaim,
     expected?: ExpectedCompanyBinding,
     /** Internal pre-publication admission only. A committed migration then owns
      * its continuation; the old target's generation no longer authorizes it. */
@@ -1272,10 +1263,7 @@ export class CompanyService {
         employeeId, owner, sourceSid: employee.sessionId, sourceGeneration: employee.sessionGeneration,
         targetSid: sessionId, migrationId,
       };
-      const restart = this.runtimeRestarts.get(previous);
-      if (restart && restart !== keep) restart.cancelled = true;
-      const wake = this.wakeFlights.get(previous);
-      if (wake) wake.cancelled = true;
+      this.#employeeRuntimeFlights.cancelForRebind(previous, keep);
       if (employee.sessionId !== sessionId) {
         employee.sessionGeneration += 1;
         employee.bindingMigration = { id: migrationId, from: employee.sessionId, to: sessionId };
@@ -1760,7 +1748,7 @@ export class CompanyService {
     sessionId: string,
     plan: { channelId?: string; name: string; icon: string; employeeId?: string; replacesSessionId?: string },
     by = 'owner',
-    keep?: object,
+    keep?: NativeEmployeeRuntimeClaim,
     /** Exact route/private-grant admission through first binding publication only. */
     admitReservation?: (state?: CompanyState) => void
   ): Promise<void> {
@@ -1777,6 +1765,7 @@ export class CompanyService {
     if (full(this.store.snapshot().temporaryAgents))
       throw new CompanyError('Profile limit reached; ask the owner to archive old profiles', 409);
     await this.store.update((state) => {
+      admitReservation?.(state);
       if (full(state.temporaryAgents))
         throw new CompanyError('Profile limit reached; ask the owner to archive old profiles', 409);
       if (
@@ -1798,7 +1787,7 @@ export class CompanyService {
         owner: this.deps.getSession(sessionId)?.owner,
         createdAt: this.now(),
       });
-    });
+    }, admitReservation);
   }
 
   /** Call every 30s. Claims and terminal results are durable; no catch-up launches after morning. */

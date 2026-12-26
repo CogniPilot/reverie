@@ -63,6 +63,85 @@ fn restored_native_readiness_keeps_original_id_and_native_mode() {
     assert!(invalid.is_err());
 }
 
+#[test]
+fn only_the_current_ready_candidate_exposes_its_recorded_employee_trial() {
+    for readiness in [
+        Value::Null,
+        json!("unsupported"),
+        json!("PENDING_ONE_SEAT_TRIAL"),
+        json!("ONE_SEAT_VERIFIED"),
+    ] {
+        let operation = fixture_operation();
+        let candidate = "b".repeat(64);
+        operation
+            .record("candidate", &json!({"id":candidate}))
+            .unwrap();
+        assert!(operation.status().unwrap().employee_readiness.is_none());
+        let mut ready =
+            json!({"containerId":candidate,"mode":"hybrid-rust-front","brokerChanged":false});
+        if !readiness.is_null() {
+            ready["employeeReadiness"] = readiness.clone();
+        }
+        operation.record("ready", &ready).unwrap();
+        let status = operation.status().unwrap();
+        assert_eq!(status.stage, "HYBRID_READY");
+        assert_eq!(
+            status.employee_readiness,
+            (readiness == "PENDING_ONE_SEAT_TRIAL")
+                .then_some(crate::EmployeeReadiness::PendingOneSeatTrial)
+        );
+        assert_eq!(
+            serde_json::to_value(status)
+                .unwrap()
+                .get("employee_readiness"),
+            (readiness == "PENDING_ONE_SEAT_TRIAL").then_some(&readiness)
+        );
+        operation
+            .record(
+                "restored",
+                &json!({"containerId":operation.plan.source["Id"],
+            "dataRestored":false,"brokerChanged":false}),
+            )
+            .unwrap();
+        assert!(operation.status().unwrap().employee_readiness.is_none());
+        fs::remove_dir_all(operation.directory).unwrap();
+    }
+}
+
+#[test]
+fn verified_employee_trial_requires_the_candidate_observation() {
+    for observed in [false, true] {
+        let operation = fixture_operation();
+        let candidate = "b".repeat(64);
+        operation
+            .record("candidate", &json!({"id":candidate}))
+            .unwrap();
+        let proof = json!({"candidate":candidate,"startedAt":"boot","pid":41,"proof":{
+            "operation":operation.plan.operation,"employeeId":"11111111-1111-4111-8111-111111111111",
+            "sessionId":"22222222-2222-4222-8222-222222222222","sessionGeneration":1,"bindingDigest":"a".repeat(64)
+        }});
+        if observed {
+            operation
+                .record(model::EMPLOYEE_TRIAL_OBSERVED, &proof)
+                .unwrap();
+        }
+        operation
+            .record(
+                "ready",
+                &json!({
+                    "containerId":candidate,"mode":"hybrid-rust-front","brokerChanged":false,
+                    "employeeTrial":proof,"employeeReadiness":"ONE_SEAT_VERIFIED"
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            operation.status().unwrap().employee_readiness,
+            observed.then_some(crate::EmployeeReadiness::OneSeatVerified)
+        );
+        fs::remove_dir_all(operation.directory).unwrap();
+    }
+}
+
 fn fixture_operation() -> Operation {
     let mut random = [0_u8; 16];
     getrandom::getrandom(&mut random).unwrap();

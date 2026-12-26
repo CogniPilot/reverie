@@ -77,7 +77,7 @@ in pkgs.rustPlatform.buildRustPackage {
   doCheck = true;
   meta = {
     description = "Unselected native worker broker and fixed original-process manifest";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
     mainProgram = "reverie-worker-broker";
   };

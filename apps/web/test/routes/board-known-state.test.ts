@@ -22,25 +22,31 @@ describe('GET /api/board?known=', () => {
   let dir: string;
   let store: BoardStore;
   let employees: { id: string; name: string; sessionId?: string }[];
+  let terminal: { id: string; pid: number | null; isWorking: boolean; viewerInputHeld?: boolean; lastOutputAt?: number };
 
   beforeEach(async () => {
     dir = mkdtempSync(join(tmpdir(), 'board-known-'));
     store = new BoardStore(join(dir, 'board.json'));
     await store.init();
     employees = [{ id: 'e-builder', name: 'Builder', sessionId: MEMBER }];
+    terminal = { id: MEMBER, pid: 1, isWorking: false };
     app = Fastify();
-    registerBoardRoutes(app, { sessions: new Map([[MEMBER, { id: MEMBER, pid: 1, isWorking: false }]]) } as never, {
+    registerBoardRoutes(app, { sessions: new Map([[MEMBER, terminal]]) } as never, {
       structuredDecisionWrites: true,
       store,
       company: () => ({ employees, settings: { timeZone: 'UTC', ownerName: 'Owner' } }),
       rooms: () => [],
-      audit: async () => {},
       now: () => NOW,
       verifiedOwner: trustedFixtureOwner,
     } as never);
     await app.ready();
-    for (const title of ['Open card', 'Finished card'])
-      expect((await app.inject({ method: 'POST', url: '/api/board/issues', payload: { title, owner: 'e-builder' } })).statusCode).toBe(200);
+    // The Rust Office answers the Board's writes; here the cards are saved through the store both share.
+    await store.update({}, (state) => {
+      for (const [index, title] of ['Open card', 'Finished card'].entries())
+        state.issues.push({
+          id: `i-${index}`, title, owner: 'e-builder', status: 'todo', tags: [], links: [], scale: 'day', createdAt: NOW, updatedAt: NOW,
+        });
+    });
   });
   afterEach(async () => {
     await app.close();
@@ -80,7 +86,10 @@ describe('GET /api/board?known=', () => {
     expect({ ...first, ...live }).toEqual(await read('?known='));
 
     const id = first.issues[1].id;
-    expect((await app.inject({ method: 'PATCH', url: `/api/board/issues/${id}`, payload: { status: 'done' } })).statusCode).toBe(200);
+    await store.update({}, (state) => {
+      const issue = state.issues.find((entry) => entry.id === id)!;
+      Object.assign(issue, { status: 'done', doneAt: NOW, updatedAt: NOW });
+    });
     const afterWrite = await read('?known=' + encodeURIComponent(first.stateKey));
     expect(afterWrite.unchanged).toBeUndefined();
     expect(afterWrite.rev).toBe(first.rev + 1);
@@ -104,6 +113,27 @@ describe('GET /api/board?known=', () => {
     await read();
     expect(JSON.stringify(store.committed())).toBe(before);
     expect(store.committed()).toBe(store.committed());
+  });
+
+  it('refreshes terminal observations without reading the stored cards on a cache hit', async () => {
+    const first = await read('?known=');
+    expect(first.roster[0]).toMatchObject({ state: 'idle', inputHeld: false });
+    terminal.isWorking = true;
+    terminal.viewerInputHeld = true;
+    terminal.lastOutputAt = NOW - 50;
+    const state = store.committed();
+    const field = Object.getOwnPropertyDescriptor(state, 'decisions')!;
+    Object.defineProperty(state, 'decisions', {
+      enumerable: true, configurable: true,
+      get: () => { throw new Error('Current refresh read the stored decisions'); },
+    });
+    try {
+      const same = await read('?known=' + encodeURIComponent(first.stateKey));
+      expect(same.unchanged).toBe(true);
+      expect(same.roster[0]).toMatchObject({ state: 'running', inputHeld: true, lastOutputAt: NOW - 50 });
+    } finally {
+      Object.defineProperty(state, 'decisions', field);
+    }
   });
 
   it('keeps pace grouped by owner and milestone as before', () => {

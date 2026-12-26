@@ -83,6 +83,9 @@ if (process.env.NIX_REVERIE_TEST_RUST_ROUTE_HANDLER)
   process.env.REVERIE_RUST_ROUTE_HANDLER = process.env.NIX_REVERIE_TEST_RUST_ROUTE_HANDLER;
 if (process.env.NIX_REVERIE_TEST_OWNER_STORE)
   process.env.REVERIE_OWNER_STORE_BIN = process.env.NIX_REVERIE_TEST_OWNER_STORE;
+// A test that runs `reverie web` as a process gets the front the check built. A checkout without this
+// uses its own Cargo build (see src/rust-front/launch.ts).
+if (process.env.NIX_REVERIE_TEST_FRONT) process.env.REVERIE_NATIVE_FRONT_BIN = process.env.NIX_REVERIE_TEST_FRONT;
 
 // Explicitly document the most consequential inherited settings below. The
 // loop above intentionally also catches future container/deployment variables.
@@ -160,6 +163,12 @@ delete process.env.REVERIE_TMUX_SOCKET;
 // Docker Compose binds cases outside HOME. Leaving this set makes route tests
 // write into the deployment's real case root instead of their temp HOME.
 delete process.env.REVERIE_CASES_PATH;
+
+// A manager built without a front's terminal lanes takes a fake terminal owner (test/helpers/fake-terminal-owner.ts):
+// no manager in the suite reaches tmux unless its test runs it behind a real front.
+const { useTerminalOwner } = await import('../src/rust-front/terminal-owner.js');
+const { fakeTerminalOwner } = await import('./helpers/fake-terminal-owner.js');
+useTerminalOwner(() => fakeTerminalOwner());
 
 afterEach(() => {
   vi.clearAllMocks();

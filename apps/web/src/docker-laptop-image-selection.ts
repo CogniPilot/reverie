@@ -9,7 +9,7 @@
  *
  * THE DECISION. Before a laptop is made, and before anything is discarded for one, the laptop image is shown usable:
  *
- * 1. the Engine has it, and it carries the worker-tools label (`DOCKER_WORKER_TOOLS_LABEL`) the image builder writes
+ * 1. the Engine has it, and it carries the worker-tools label the image builder writes
  *    with a verified capsule, and the worker-client label the office expects of it;
  * 2. an agent can be started and read in it: either a laptop of this image has answered the office's presence read
  *    before (the record below), or a probe of the image says so now (docker-worker-tools-probe.ts). A probe that could
@@ -30,12 +30,10 @@
  * in the owner's office room, in words (`laptopImageNotice`): what the office found, what it did, and that nothing
  * needs doing now.
  */
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
 import { z } from 'zod';
 import { DockerEmployeeContinuationError } from './docker-employee-continuation.js';
 import type { DockerEngineCommand } from './docker-engine-command.js';
-import { DOCKER_WORKER_TOOLS_LABEL } from './docker-worker-tools-probe.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 const sha = z.string().regex(/^sha256:[a-f0-9]{64}$/),
   digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -44,67 +42,34 @@ export interface DockerLaptopImage {
   readonly imageId: string;
   readonly clientManifestDigest: string;
 }
-const KNOWN_GOOD_LIMIT = 8,
-  REFUTED_LIMIT = 16;
-const LaptopImages = z
-  .object({
-    version: z.literal(1),
-    purpose: z.literal('reverie-laptop-images-v1'),
-    /** Images a laptop of which answered the presence read, newest confirmation first. */
-    knownGood: z
-      .array(
-        z
-          .object({
-            imageId: sha,
-            clientManifestDigest: digest,
-            toolsManifestDigest: digest,
-            confirmedAt: z.number().int().nonnegative(),
-          })
-          .strict()
-      )
-      .max(KNOWN_GOOD_LIMIT),
-    /** Images that have no tmux: a laptop of the image answered so, or the office's probe of the image did. */
-    refuted: z.array(sha).max(REFUTED_LIMIT),
-    /** The decision the owner was last told about, as `laptopImageDecisionKey` names it. */
-    told: z.string().max(256).optional(),
-  })
-  .strict();
-type LaptopImages = z.infer<typeof LaptopImages>;
-export type DockerKnownGoodLaptopImage = LaptopImages['knownGood'][number];
-/** How long a confirmation stands before the same image is written again. It only orders the candidates. */
-const CONFIRM_AGAIN_MS = 6 * 60 * 60_000;
+export type DockerKnownGoodLaptopImage = DockerLaptopImage & {
+  readonly toolsManifestDigest: string;
+  readonly confirmedAt: number;
+};
 
-/** The private record of the laptop images this office has seen work, and seen fail. Never throws. */
+interface LaptopImages {
+  readonly knownGood: readonly DockerKnownGoodLaptopImage[];
+  readonly refuted: readonly string[];
+  readonly told?: string;
+}
+
+/** Paired consumers use the Rust store's installed image confirmations and refutations. */
 export class DockerLaptopImageRecord {
+  readonly #native: InstanceType<ReturnType<typeof nativeOffice>['OfficeLaptopImageHistory']>;
   #value: LaptopImages;
   constructor(
-    private readonly file: string,
+    root: string,
     private readonly log: (line: string) => void = (line) => console.warn(line)
   ) {
-    this.#value = this.#read();
-  }
-  #read(): LaptopImages {
-    const empty: LaptopImages = { version: 1, purpose: 'reverie-laptop-images-v1', knownGood: [], refuted: [] };
-    try {
-      if (!existsSync(this.file)) return empty;
-      return LaptopImages.parse(JSON.parse(readFileSync(this.file, 'utf8')));
-    } catch {
+    this.#native = new (nativeOffice().OfficeLaptopImageHistory)(root);
+    if (!this.#native.readable())
       this.log('[docker] the record of laptop images that worked cannot be read; the office starts it again');
-      return empty;
-    }
+    this.#value = JSON.parse(this.#native.snapshot()) as LaptopImages;
   }
-  #write(next: LaptopImages): void {
-    this.#value = next;
-    try {
-      mkdirSync(dirname(this.file), { recursive: true });
-      const temporary = this.file + '.tmp';
-      writeFileSync(temporary, JSON.stringify(next) + '\n', { mode: 0o600 });
-      chmodSync(temporary, 0o600);
-      renameSync(temporary, this.file);
-    } catch {
-      // Kept in memory for this office process; the next confirmation writes it again.
+  #apply(change: object): void {
+    if (!this.#native.update(JSON.stringify(change)))
       this.log('[docker] the record of laptop images that worked could not be written');
-    }
+    this.#value = JSON.parse(this.#native.snapshot()) as LaptopImages;
   }
   knownGood(): readonly DockerKnownGoodLaptopImage[] {
     return this.#value.knownGood;
@@ -117,45 +82,14 @@ export class DockerLaptopImageRecord {
   }
   /** A laptop of this image answered the presence read at `at`. */
   confirm(image: DockerLaptopImage & { toolsManifestDigest: string }, at: number): void {
-    // An image that was found without tmux stays out: nothing that answers later makes it one that works.
-    if (this.refuted(image.imageId)) return;
-    const before = this.#value.knownGood.find((entry) => entry.imageId === image.imageId);
-    if (
-      before &&
-      before.clientManifestDigest === image.clientManifestDigest &&
-      before.toolsManifestDigest === image.toolsManifestDigest &&
-      at - before.confirmedAt < CONFIRM_AGAIN_MS
-    )
-      return;
-    const entry = LaptopImages.shape.knownGood.element.safeParse({
-      ...image,
-      confirmedAt: Math.max(0, Math.floor(at)),
-    });
-    if (!entry.success) return;
-    this.#write({
-      ...this.#value,
-      knownGood: [entry.data, ...this.#value.knownGood.filter((value) => value.imageId !== image.imageId)]
-        .sort((left, right) => right.confirmedAt - left.confirmedAt)
-        .slice(0, KNOWN_GOOD_LIMIT),
-    });
+    this.#apply({ kind: 'confirm', entry: { ...image, confirmedAt: Math.max(0, Math.floor(at)) } });
   }
   /** This image has no tmux: a laptop of it answered so, or the office's probe of it did. */
   refute(imageId: string): void {
-    if (
-      !sha.safeParse(imageId).success ||
-      (this.refuted(imageId) && !this.#value.knownGood.some((entry) => entry.imageId === imageId))
-    )
-      return;
-    this.#write({
-      ...this.#value,
-      knownGood: this.#value.knownGood.filter((entry) => entry.imageId !== imageId),
-      refuted: [imageId, ...this.#value.refuted.filter((value) => value !== imageId)].slice(0, REFUTED_LIMIT),
-    });
+    this.#apply({ kind: 'refute', imageId });
   }
-  tell(key: string | undefined): void {
-    if (this.#value.told === key) return;
-    const { told: _told, ...rest } = this.#value;
-    this.#write(key === undefined ? rest : { ...rest, told: key });
+  tell(key?: string): void {
+    this.#apply({ kind: 'tell', key });
   }
 }
 
@@ -181,8 +115,16 @@ export type DockerLaptopImageDecision =
     };
 
 type Check =
-  | { readonly usable: true; readonly toolsManifestDigest: string }
-  | { readonly usable: false; readonly why: string };
+  | { readonly kind: 'usable'; readonly toolsManifestDigest: string }
+  | { readonly kind: 'refused'; readonly why: string };
+
+type ImageMetadata =
+  | Extract<Check, { kind: 'refused' }>
+  | { readonly kind: 'labelled'; readonly toolsManifestDigest: string; readonly nativeProbe: boolean };
+
+type SelectionEffect =
+  | { readonly kind: 'check'; readonly image: DockerLaptopImage; readonly configured: boolean }
+  | { readonly kind: 'candidates' };
 
 const short = (imageId: string) => imageId.slice(0, 19);
 /** Names one decision, for telling the owner once per decision and not once per office start. */
@@ -281,7 +223,9 @@ export class DockerLaptopImageSelection {
   async require(): Promise<DockerLaptopImage> {
     let decision: DockerLaptopImageDecision;
     try {
+      this.deps.runtimeCurrent();
       decision = await this.resolve();
+      this.deps.runtimeCurrent();
     } catch (cause) {
       if (cause instanceof DockerEmployeeContinuationError) throw cause;
       throw new DockerEmployeeContinuationError('DOCKER_CONTINUATION_WORKER_IMAGE_UNCONFIRMED', 409, { cause });
@@ -300,8 +244,9 @@ export class DockerLaptopImageSelection {
     if (this.#resolving) return this.#resolving;
     const epoch = this.#epoch;
     const work = this.#decide().then((value) => {
-      // A laptop refuted an image while this was being decided: decided again at the next ask.
-      if (epoch === this.#epoch) this.#accept(value);
+      if (epoch !== this.#epoch) return this.resolve();
+      this.deps.runtimeCurrent();
+      this.#accept(value);
       return value;
     });
     const settled = work.finally(() => {
@@ -358,7 +303,7 @@ export class DockerLaptopImageSelection {
     this.#labels.set(image.imageId, null);
     void this.#check(image, false)
       .then((check) => {
-        if (!check.usable) return;
+        if (check.kind !== 'usable') return;
         this.#labels.set(image.imageId, check.toolsManifestDigest);
         this.deps.record.confirm({ ...image, toolsManifestDigest: check.toolsManifestDigest }, this.#now());
       })
@@ -373,53 +318,56 @@ export class DockerLaptopImageSelection {
     if (this.deps.record.refuted(imageId)) return;
     this.deps.record.refute(imageId);
     const decision = this.#decision?.value;
-    if (!decision || (decision.kind !== 'held' && decision.image.imageId === imageId)) {
-      this.#epoch++;
+    if (decision?.kind !== 'held' && decision?.image.imageId === imageId) {
       this.#decision = undefined;
-      this.#resolving = undefined;
     }
+    this.#epoch++;
+    this.#resolving = undefined;
     void this.resolve().catch(() => {});
   }
-  async #listed(imageId: string): Promise<boolean> {
-    const listed = await this.deps.command.run(['image', 'ls', '--all', '--no-trunc', '--format', '{{.ID}}']);
-    return listed.split('\n').includes(imageId);
+  async #observe(image: DockerLaptopImage): Promise<ImageMetadata> {
+    let failure: { error: unknown } | undefined;
+    try {
+      const wire = await nativeOffice().officeObserveLaptopImage(JSON.stringify(image), async (args) => {
+        try {
+          this.deps.runtimeCurrent();
+          const evidence = await this.deps.command.run(args);
+          this.deps.runtimeCurrent();
+          return evidence;
+        } catch (error) {
+          failure = { error };
+          return '';
+        }
+      });
+      if (failure) throw failure.error;
+      return JSON.parse(wire) as ImageMetadata;
+    } catch (error) {
+      throw failure ? failure.error : error;
+    }
   }
-  /** Throws when the Engine cannot say; a refusal is `usable: false` with the reason in words. */
+  /** An unavailable Engine read throws. A refusal carries the reason in words. */
   async #check(image: DockerLaptopImage, withProbe = true): Promise<Check> {
     this.deps.runtimeCurrent();
     if (this.deps.record.refuted(image.imageId))
       return {
-        usable: false,
+        kind: 'refused',
         why: 'it has no tmux: a laptop made from it, or a check of the image by the office, said so',
       };
-    // A failed inspect says nothing. Only a listing without the image shows that the Engine does not have it.
-    if (!(await this.#listed(image.imageId))) return { usable: false, why: 'the container engine does not have it' };
-    const rows = z
-      .array(z.object({ Id: z.string(), Config: z.object({ Labels: z.record(z.string(), z.string()).nullable() }) }))
-      .length(1)
-      .parse(JSON.parse(await this.deps.command.run(['image', 'inspect', image.imageId])));
-    this.deps.runtimeCurrent();
-    const labels = rows[0]!.Config.Labels ?? {},
-      tools = labels[DOCKER_WORKER_TOOLS_LABEL];
-    if (rows[0]!.Id !== image.imageId) throw Error('Laptop image identity changed');
-    if (tools === undefined || !digest.safeParse(tools).success)
-      return {
-        usable: false,
-        why: 'it was built without the worker tools (it has no ' + DOCKER_WORKER_TOOLS_LABEL + ' label)',
-      };
-    if (labels['org.reverie.worker-client.manifest'] !== image.clientManifestDigest)
-      return { usable: false, why: 'it carries another worker client than the one on record for it' };
+    const metadata = await this.#observe(image);
+    if (metadata.kind === 'refused') return metadata;
+    const { toolsManifestDigest: tools, nativeProbe: native } = metadata;
     const seen = this.deps.record
       .knownGood()
       .some((entry) => entry.imageId === image.imageId && entry.toolsManifestDigest === tools);
     if (withProbe && !seen && !this.#probed.has(image.imageId) && this.deps.command.probeWorkerTools) {
-      const answer = await this.deps.command.probeWorkerTools(image.imageId, this.deps.runtimeCurrent);
+      const answer = await this.deps.command.probeWorkerTools(image.imageId, this.deps.runtimeCurrent, native);
       this.deps.runtimeCurrent();
       if (answer.kind === 'no-tools') {
         // An image is what it is: that answer stands for good, and no second container is made to hear it again.
         this.deps.record.refute(image.imageId);
-        return { usable: false, why: answer.why };
+        return { kind: 'refused', why: answer.why };
       }
+      if (native && answer.kind === 'unknown') return { kind: 'refused', why: answer.why };
       // One probe of an image per office process, whatever it answered.
       this.#probed.add(image.imageId);
       if (answer.kind === 'unknown')
@@ -427,49 +375,28 @@ export class DockerLaptopImageSelection {
           `[docker] the check of laptop image ${short(image.imageId)} did not run to an answer (${answer.why}); its label decides`
         );
     }
-    return { usable: true, toolsManifestDigest: tools };
+    return { kind: 'usable', toolsManifestDigest: tools };
   }
   async #decide(): Promise<DockerLaptopImageDecision> {
-    const configured = this.deps.configured,
-      first = await this.#check(configured);
-    if (first.usable) return { kind: 'configured', image: configured, toolsManifestDigest: first.toolsManifestDigest };
-    const candidates = new Map<string, DockerLaptopImage & { confirmedAt?: number }>();
-    for (const entry of this.deps.record.knownGood())
-      if (!candidates.has(entry.imageId))
-        candidates.set(entry.imageId, {
-          imageId: entry.imageId,
-          clientManifestDigest: entry.clientManifestDigest,
-          confirmedAt: entry.confirmedAt,
-        });
-    for (const entry of this.deps.used())
-      if (
-        sha.safeParse(entry.imageId).success &&
-        digest.safeParse(entry.clientManifestDigest).success &&
-        !candidates.has(entry.imageId)
-      )
-        candidates.set(entry.imageId, { imageId: entry.imageId, clientManifestDigest: entry.clientManifestDigest });
-    candidates.delete(configured.imageId);
-    const tried: { imageId: string; why: string }[] = [];
-    for (const candidate of candidates.values()) {
-      let check: Check;
-      try {
-        check = await this.#check(candidate);
-      } catch (error) {
-        if (error instanceof DockerEmployeeContinuationError) throw error;
-        // The Engine could not say of this one. The next candidate is asked; this one again at the next decision.
-        check = { usable: false, why: 'the container engine could not show it just now' };
-      }
-      if (check.usable)
-        return {
-          kind: 'known-good',
-          image: { imageId: candidate.imageId, clientManifestDigest: candidate.clientManifestDigest },
-          toolsManifestDigest: check.toolsManifestDigest,
-          configured,
-          why: first.why,
-          ...(candidate.confirmedAt === undefined ? {} : { confirmedAt: candidate.confirmedAt }),
-        };
-      tried.push({ imageId: candidate.imageId, why: check.why });
+    let failure: { error: unknown } | undefined;
+    try {
+      const result = await nativeOffice().officeSelectLaptopImage(JSON.stringify(this.deps.configured), async (wire) => {
+        const effect = JSON.parse(wire) as SelectionEffect;
+        try {
+          this.deps.runtimeCurrent();
+          if (effect.kind === 'candidates')
+            return JSON.stringify({ knownGood: this.deps.record.knownGood(), used: this.deps.used() });
+          return JSON.stringify(await this.#check(effect.image));
+        } catch (error) {
+          if (effect.kind === 'check' && !effect.configured && !(error instanceof DockerEmployeeContinuationError))
+            return 'null';
+          failure = { error };
+          return '';
+        }
+      });
+      return JSON.parse(result) as DockerLaptopImageDecision;
+    } catch (error) {
+      throw failure ? failure.error : error;
     }
-    return { kind: 'held', configured, why: first.why, tried };
   }
 }

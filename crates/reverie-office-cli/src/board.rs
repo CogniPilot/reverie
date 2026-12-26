@@ -1,11 +1,16 @@
 //! The Board HTTP client renders the server's cards and forwards its filters.
 pub(super) mod decision;
+pub(super) mod entries;
+pub(super) mod import;
+pub(super) mod notes;
 pub(super) mod track;
 pub(super) mod write;
 use super::{INVALID, Result, encode_component};
 use clap::{Args, Subcommand};
 use reverie_contracts::{
+    board_attention::WAITING_PATH,
     board_issues::{ISSUE_STATUSES, valid_id},
+    board_view,
     js_json::{self, Object, Value},
 };
 use serde::Deserialize;
@@ -21,9 +26,14 @@ pub(super) enum Action {
     Show(Filters),
     /// List cards with optional server-side filters.
     #[command(
-        after_help = "Example\n  reverie office board list --owner 'Casey Lee' --status doing --fields id,title --json\nPipe an owner session with --session-stdin or use your laptop identity. --mine requires an employee session."
+        after_help = "Example\n  reverie office board list --owner 'Casey Lee' --status doing --fields id,title --json\nSign in with reverie login, pipe an owner session with --session-stdin, or use\nyour laptop identity. --mine requires an employee session."
     )]
     List(Filters),
+    /// Show decisions and polls still waiting for the owner.
+    #[command(
+        after_help = "Example\n  reverie office board waiting --session-stdin --json\nSign in with reverie login or pipe an owner session for this read."
+    )]
+    Waiting,
     /// Read, file, update or tag cards through the Board API.
     #[command(subcommand, visible_alias = "issue")]
     Card(Card),
@@ -39,6 +49,26 @@ pub(super) enum Action {
         after_help = "Examples\n  reverie board decision add 'Ship today?' --option Ship --option Hold --recommend Hold\n  reverie office board decision show d-release --session-stdin --json\n  reverie office board decision choose d-release Hold --if-decision KEY --session-stdin\n\nThe owner reads the current decision key with show before choosing. The Office checks all grants."
     )]
     Decision(decision::Action),
+    /// List and update Board milestones, wins, blockers and marks.
+    #[command(
+        subcommand,
+        after_help = "Examples\n  reverie office board entries list milestones --json\n  reverie office board entries add-milestone 'Ship 1.42' --due 2026-12-18\n  reverie office board entries clear-blocker b-1234 --if-rev 9"
+    )]
+    Entries(entries::Action),
+    /// Read or update employee focus and poll notes.
+    #[command(
+        subcommand,
+        after_help = "Examples\n  reverie office board notes set-focus e-casey --focus 'Review the release' --receipt i-a1b2c3d4\n  reverie office board notes show-poll room-id message-id --json\n  reverie office board notes set-poll room-id message-id --recommend Ship --reason 'CI passed' --if-rev 12"
+    )]
+    Notes(notes::Action),
+    /// Import schedule and Board content files through the Office API.
+    #[command(
+        after_help = "Example\n  reverie office board import --schedule schedule-data.json --content content.json --dry-run --json"
+    )]
+    Import(import::Import),
+    /// Import schedule files into the timeline.
+    #[command(subcommand)]
+    Schedule(import::Schedule),
 }
 
 #[derive(Args, Default)]
@@ -127,14 +157,20 @@ fn parameter(path: &mut String, key: &str, value: &str) {
 
 pub(super) fn path(action: &Action, json: bool) -> Result<String> {
     match action {
+        Action::Waiting => Ok(WAITING_PATH.into()),
         Action::Card(Card::Show { id }) if valid_id(id) => {
             let mut path = String::from("/api/board/issues/");
             encode_component(&mut path, id);
             Ok(path)
         }
         Action::Card(_) => Err(("invalid_issue", "Use an exact Board card ID")),
-        Action::Track(_) | Action::Decision(_) => Err(INVALID),
-        Action::Show(filters) if !filters.filtered() => Ok("/api/board".into()),
+        Action::Track(_)
+        | Action::Decision(_)
+        | Action::Entries(_)
+        | Action::Notes(_)
+        | Action::Import(_)
+        | Action::Schedule(_) => Err(INVALID),
+        Action::Show(filters) if !filters.filtered() => Ok(board_view::PATH.into()),
         Action::Show(filters) | Action::List(filters) => filters.path(json),
     }
 }
@@ -156,6 +192,9 @@ pub(super) fn report(action: &Action, json: bool, raw: &str) -> Result<(String, 
     let Value::Object(board) = js_json::parse(data.get(), 128).map_err(|_| INVALID)? else {
         return Err(INVALID);
     };
+    if matches!(action, Action::Waiting) {
+        return Ok((data.get().to_owned(), waiting_report(&board)?));
+    }
     let Some(Value::Number(rev)) = board.get("rev") else {
         return Err(INVALID);
     };
@@ -165,7 +204,15 @@ pub(super) fn report(action: &Action, json: bool, raw: &str) -> Result<(String, 
     let text = match action {
         Action::Card(Card::Show { id }) => card_report(&board, id, *rev)?,
         Action::Card(_) => return Err(INVALID),
-        Action::Track(_) | Action::Decision(_) => return Err(INVALID),
+        Action::Track(_)
+        | Action::Decision(_)
+        | Action::Entries(_)
+        | Action::Notes(_)
+        | Action::Import(_)
+        | Action::Schedule(_)
+        | Action::Waiting => {
+            return Err(INVALID);
+        }
         Action::Show(_) | Action::List(_) if json => {
             array(&board, "issues").ok_or(INVALID)?;
             String::new()
@@ -175,6 +222,24 @@ pub(super) fn report(action: &Action, json: bool, raw: &str) -> Result<(String, 
         Action::Show(_) => whole_report(&board, *rev)?,
     };
     Ok((data.get().to_owned(), text))
+}
+
+fn waiting_report(board: &Object) -> Result<String> {
+    let items = array(board, "items").ok_or(INVALID)?;
+    if items.is_empty() {
+        return Ok("Nothing is waiting for the owner.".into());
+    }
+    let mut lines = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Object(item) = item else {
+            return Err(INVALID);
+        };
+        let kind = field(item, "kind").ok_or(INVALID)?;
+        let key = field(item, "key").ok_or(INVALID)?;
+        let text = field(item, "text").ok_or(INVALID)?;
+        lines.push(format!("{kind} {key:?}  {text}"));
+    }
+    Ok(lines.join("\n"))
 }
 
 fn card_report(board: &Object, id: &str, rev: f64) -> Result<String> {

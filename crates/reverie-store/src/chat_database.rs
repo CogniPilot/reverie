@@ -14,7 +14,9 @@ pub use read::{
     Contents, Cursor, HistoryWindow, NoticeBudget, NoticePage, SearchCursor, SearchPage, StoredRoom,
 };
 pub use recovery::{ImportReport, RebuildReport, import_legacy, rebuild_from_archive};
-pub use window::{Journal, SyncResult, Trimmed, WindowInput, WindowMessage, WindowRoom};
+pub use window::{
+    Journal, Retirement, SyncResult, Trimmed, WindowInput, WindowMessage, WindowRoom,
+};
 
 use crate::chat_history::{self, Source};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -169,6 +171,21 @@ impl Store {
         })
     }
 
+    fn open_installed(path: &Path) -> Result<Self, Error> {
+        let (db, source) = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        if source.path != path {
+            return Err(Error::Replaced);
+        }
+        check_version(&db, path)?;
+        db.execute_batch("PRAGMA synchronous = FULL")?;
+        Ok(Self {
+            db,
+            path: path.to_owned(),
+            source,
+            window: window::CommittedWindow::default(),
+        })
+    }
+
     pub fn history_source(&self) -> &Source {
         &self.source
     }
@@ -182,10 +199,21 @@ impl Store {
     }
 
     fn write(&mut self, batch: &Batch, mode: WriteMode, receipts: &[String]) -> Result<(), Error> {
+        self.write_checked(batch, mode, receipts, |_| Ok(()))
+    }
+
+    fn write_checked(
+        &mut self,
+        batch: &Batch,
+        mode: WriteMode,
+        receipts: &[String],
+        check: impl FnOnce(&Connection) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         check_current(&self.path, &self.source, &self.db)?;
         let transaction = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check(&transaction)?;
         write_rooms(&transaction, &batch.rooms, mode)?;
         write_messages(&transaction, &batch.messages, mode)?;
         let mut remove = transaction.prepare_cached("DELETE FROM rooms WHERE id = ?")?;

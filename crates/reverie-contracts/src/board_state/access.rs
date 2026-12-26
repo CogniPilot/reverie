@@ -1,4 +1,4 @@
-use super::validation::units;
+use super::{Author, validation::units};
 use crate::{
     board_issues::BoardError,
     js_json::{self, Object, Value},
@@ -16,6 +16,25 @@ impl IssueAccess {
         else {
             return Err(BoardError::unavailable());
         };
+        Self::checked(caller)
+    }
+
+    /// The same observations for an author the native service resolved itself.
+    pub(super) fn observed(author: &Author, assigned: Option<&Value>) -> Result<Self, BoardError> {
+        let mut caller = Object::default();
+        caller.set("bound", Value::Bool(author.current));
+        caller.set("edit", Value::Bool(author.may_edit));
+        caller.set("manage", Value::Bool(author.may_plan));
+        if let Some(member) = author.member.as_deref().filter(|_| !author.owner) {
+            caller.set("member", Value::String(member.encode_utf16().collect()));
+        }
+        if let Some(assigned) = assigned {
+            caller.set("assigned", assigned.clone());
+        }
+        Self::checked(caller)
+    }
+
+    fn checked(caller: Object) -> Result<Self, BoardError> {
         if !flag(&caller, "bound") {
             return Err(BoardError::new(403, "Current employee session required"));
         }

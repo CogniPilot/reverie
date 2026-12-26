@@ -1,3 +1,4 @@
+import { WAKE_LINE } from './helpers/wake-payload.js';
 /**
  * A wake whose turn ended at once on a provider error is not typed again at once.
  *
@@ -8,14 +9,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   ChatroomDelivery,
-  DELIVERY_SPACING_MS,
   WAKE_BACKOFF_MS,
-  WAKE_LINE,
   type DeliverySession,
 } from '../src/chatroom-delivery.js';
 import { IDLE, PROMPT_TOO_LONG_LIMIT_ROW, WAKE_ROW, frame, incidentFrame } from './fixtures/claude-model-frames.js';
 
 type Options = Parameters<DeliverySession['writeViaMux']>[1];
+const DELIVERY_SPACING_MS = 8_000;
 
 /** A Claude pane whose turns end as `outcome` says: at once on the incident's error, or with a tool call. */
 function fixture() {

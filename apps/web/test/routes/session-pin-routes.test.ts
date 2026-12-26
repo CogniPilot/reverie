@@ -129,8 +129,7 @@ describe('POST /api/sessions/:id/pin', () => {
   // must work WITHOUT a live Session — otherwise a pinned-then-killed record could
   // never be unpinned (cleanupStaleSessions deliberately skips pinned records).
   it('unpins a persisted-only (killed but pinned) record via the store fallback', async () => {
-    const persisted = { id: 'dead-1', name: 'Dead', status: 'stopped', pinned: true, pinnedAt: 123 };
-    (harness.ctx.store.getSession as ReturnType<typeof vi.fn>).mockReturnValue(persisted);
+    harness.ctx.store.setSavedSessionPin.mockReturnValue({ pinned: false });
 
     const res = await harness.app.inject({
       method: 'POST',
@@ -141,17 +140,14 @@ describe('POST /api/sessions/:id/pin', () => {
     const body = res.json();
     expect(body.data.pinned).toBe(false);
     expect(body.data.pinnedAt).toBeUndefined();
-    expect(harness.ctx.store.setSession).toHaveBeenCalledWith(
-      'dead-1',
-      expect.objectContaining({ pinned: undefined, pinnedAt: undefined })
-    );
+    expect(harness.ctx.store.setSavedSessionPin).toHaveBeenCalledWith('dead-1', false, expect.any(Function));
+    expect(harness.ctx.store.setSession).not.toHaveBeenCalled();
     const broadcastCalls = harness.ctx.broadcast.mock.calls.map((c) => c[0]);
     expect(broadcastCalls).toContain('session:pinned');
   });
 
   it('re-pins a persisted-only record via the store fallback', async () => {
-    const persisted = { id: 'dead-2', name: 'Dead2', status: 'stopped' };
-    (harness.ctx.store.getSession as ReturnType<typeof vi.fn>).mockReturnValue(persisted);
+    harness.ctx.store.setSavedSessionPin.mockReturnValue({ pinned: true, pinnedAt: 456 });
 
     const res = await harness.app.inject({
       method: 'POST',
@@ -161,10 +157,8 @@ describe('POST /api/sessions/:id/pin', () => {
     expect(res.statusCode).toBe(200);
     const body = res.json();
     expect(body.data.pinned).toBe(true);
-    expect(typeof body.data.pinnedAt).toBe('number');
-    expect(harness.ctx.store.setSession).toHaveBeenCalledWith(
-      'dead-2',
-      expect.objectContaining({ pinned: true, pinnedAt: expect.any(Number) })
-    );
+    expect(body.data.pinnedAt).toBe(456);
+    expect(harness.ctx.store.setSavedSessionPin).toHaveBeenCalledWith('dead-2', true, expect.any(Function));
+    expect(harness.ctx.store.setSession).not.toHaveBeenCalled();
   });
 });

@@ -10,7 +10,7 @@
  * its socket closed, and every path that would write to it, fetch for it or
  * reconnect it stands aside (`_tilesOwnTerminal()`). `activeSessionId` always
  * names the FOCUSED tile's session, so everything keyed on it (files panel,
- * respawn and Ralph panels, subagent windows, voice, image paste, the tab
+ * subagent windows, voice, image paste, the tab
  * highlight) follows focus without knowing tiles exist.
  *
  * Every capture a tile fetches goes through the grid's one TileLoadQueue,
@@ -18,7 +18,7 @@
  *
  * @dependency terminal-tile.js (window.TerminalTile, window.TileLoadQueue)
  * @dependency constants.js (window.ReverieTileGrid, SPLIT_PANE_MIN_WIDTH)
- * @loadorder 7.6 of 16, loaded after terminal-split.js and before respawn-ui.js
+ * @loadorder 7.6 of 16, loaded after terminal-split.js and before run-summary-ui.js
  */
 
 // Per-device tile font size (a tile is a fraction of the screen).
@@ -2696,7 +2696,6 @@ Object.assign(ReverieApp.prototype, {
     this.updateAttachmentHistoryBadge?.();
     if (this.attachmentHistoryDrawerOpen) this.loadAttachmentHistory?.(sessionId);
     if (typeof KeyboardAccessoryBar !== 'undefined') KeyboardAccessoryBar.refreshForActiveSession();
-    this.refreshHostWakeBanner?.(sessionId);
     this.currentSessionWorkingDir = this.sessions.get(sessionId)?.workingDir || null;
     const idleCb = typeof requestIdleCallback === 'function' ? requestIdleCallback : (cb) => setTimeout(cb, 16);
     idleCb(() => this._refreshSessionPanels(sessionId, selectGen));

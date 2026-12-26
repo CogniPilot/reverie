@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { getDataDir } from './config/instance.js';
 import { handlerPath } from './rust-routes/config.js';
 import { nativeRequest } from './native-request.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 import type { PlanAccount } from './plan-accounts.js';
 import { getCli, listClis } from './config/cli-registry/registry.js';
 import { ensureOpenCodeSubscriptionAuth } from './opencode-subscription-auth.js';
@@ -182,17 +183,12 @@ export async function removeSubscriptionProfile(id: string): Promise<Subscriptio
 /** Resolve by existing registry capabilities, so custom CLI entries can take the same profiles. */
 export function subscriptionBinding(mode: string, provider: SubscriptionProvider): 'native' | 'opencode' | null {
   const cap = getCli(mode)?.capabilities;
-  const relocation = cap?.mcpConfig?.relocation?.envVar;
-  if (
-    (provider === 'anthropic' && relocation === 'CLAUDE_CONFIG_DIR') ||
-    (provider === 'openai' && relocation === 'CODEX_HOME')
-  )
-    return 'native';
   const injection = cap?.customModelInjection;
-  // A Claude subscription is only for Claude Code; OpenCode takes OpenAI accounts, API keys or local models.
-  if (provider === 'openai' && injection?.kind === 'configContentEnv' && injection.envVar === 'OPENCODE_CONFIG_CONTENT')
-    return 'opencode';
-  return null;
+  return nativeOffice().officeSubscriptionBinding(
+    provider,
+    cap?.mcpConfig?.relocation?.envVar,
+    injection?.kind === 'configContentEnv' ? injection.envVar : undefined
+  ) ?? null;
 }
 
 export function subscriptionModes(provider: SubscriptionProvider): string[] {

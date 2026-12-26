@@ -43,7 +43,7 @@
  * @dependency app.js (this.sessions, this.cases, this.pendingHooks, selectSession)
  * @dependency constants.js (ReverieSessionOrder, the shared row comparator)
  * @dependency mobile-overview.js (_mobileOverviewState, _mobileOverviewCaseFor, shouldUseMobileOverview)
- * @dependency ralph-panel.js (formatRelativeTime — the app's one relative-time formatter)
+ * @dependency app.js (formatRelativeTime — the app's one relative-time formatter)
  * @dependency webview-tabs.js (this.webviews, this.webviewOrder, openWebview)
  * @dependency mobile-handlers.js (MobileDetection)
  * @loadorder 12.56 of 16, after mobile-overview.js, before entrance-animations.js

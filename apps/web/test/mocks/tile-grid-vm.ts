@@ -362,7 +362,6 @@ const STUBS = [
   'showWelcome',
   'markIdleAlertSeen',
   'renderSessionTabs',
-  'renderRalphStatePanel',
   'renderProjectInsightsPanel',
   '_updateActiveTabImmediate',
   '_refreshSessionPanels',

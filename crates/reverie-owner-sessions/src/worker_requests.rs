@@ -136,16 +136,15 @@ impl WorkerRequest {
     /// An already-authorized plan request may retain issuer custody while its own plan
     /// journal separately proves the permitted change in binding.
     pub fn current_issuer(&self, observe: impl FnOnce() -> Option<RequestEvidence>) -> bool {
-        self.admitted.get() && self.check_issuer(observe)
+        self.admitted.get()
+            && self.check_issuer(|| observe().is_some_and(|facts| self.same_request(&facts)))
     }
 
-    fn check_issuer(&self, observe: impl FnOnce() -> Option<RequestEvidence>) -> bool {
+    fn check_issuer(&self, matches: impl FnOnce() -> bool) -> bool {
         if self.issuer_revoked.get() {
             return false;
         }
-        let open = self.open.strong_count() != 0
-            && observe().is_some_and(|facts| self.same_request(&facts))
-            && self.open.strong_count() != 0;
+        let open = self.open.strong_count() != 0 && matches() && self.open.strong_count() != 0;
         if !open {
             self.issuer_revoked.set(true);
         }
@@ -157,15 +156,34 @@ impl WorkerRequest {
         selected: impl FnOnce() -> Result<Option<WorkerBinding>, ()>,
         observe: impl FnOnce() -> Option<RequestEvidence>,
     ) -> bool {
+        self.current_with(
+            || selected().map(|value| value.as_ref().is_some_and(|binding| self.matches(binding))),
+            || observe().is_some_and(|facts| self.same_request(&facts)),
+        )
+    }
+
+    pub fn current_borrowed<'a>(
+        &self,
+        selected: impl FnOnce() -> Option<&'a WorkerBinding>,
+        evidence: &RequestEvidence,
+        key_current: impl FnOnce() -> bool,
+    ) -> bool {
+        self.current_with(
+            || Ok(selected().is_some_and(|binding| self.matches(binding))),
+            || key_current() && self.same_request(evidence),
+        )
+    }
+
+    fn current_with(
+        &self,
+        selected: impl FnOnce() -> Result<bool, ()>,
+        matches: impl FnOnce() -> bool,
+    ) -> bool {
         if self.revoked.get() {
             return false;
         }
-        let open = selected().is_ok_and(|selection| {
-            self.check_issuer(observe)
-                && selection
-                    .as_ref()
-                    .is_some_and(|binding| self.matches(binding))
-        });
+        let open =
+            selected().is_ok_and(|binding_matches| self.check_issuer(matches) && binding_matches);
         if !open {
             self.revoked.set(true);
         }

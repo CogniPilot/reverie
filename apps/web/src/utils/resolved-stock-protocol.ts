@@ -2,25 +2,30 @@
 import { isDeepStrictEqual } from 'node:util';
 import { getCli } from '../config/cli-registry/registry.js';
 import { CliEntrySchema } from '../config/cli-registry/schema.js';
-import { STOCK_CLIS } from '../config/cli-registry/stock.js';
+import { shippedCli } from '../config/cli-registry/stock.js';
 import type { CliEntry } from '../config/cli-registry/types.js';
+import { nativeOffice } from '../owner-auth/native-module.js';
 
-function protocol(entry: CliEntry): unknown {
+function protocol(entry: CliEntry, includeAdmission = false): string | undefined {
   const parsed = CliEntrySchema.safeParse(entry);
   if (!parsed.success) return undefined;
-  // Normalize optional undefined fields only after schema validation has removed
-  // any possibility of caller toJSON methods laundering another protocol.
-  return JSON.parse(JSON.stringify({ launch: parsed.data.launch, env: parsed.data.env })) as unknown;
+  const { launch, env, kind, capabilities } = parsed.data;
+  // Serialize only schema-validated fields in their existing JSON representation.
+  return JSON.stringify(includeAdmission ? { launch, env, kind, startMode: capabilities.startMode } : { launch, env });
+}
+export function observedLaunchProtocol(mode: string): string | undefined {
+  const entry = getCli(mode);
+  return entry?.enabled ? protocol(entry, true) : undefined;
 }
 export function sameLaunchProtocol(first: CliEntry, second: CliEntry): boolean {
   const left = protocol(first),
     right = protocol(second);
-  return !!left && !!right && isDeepStrictEqual(left, right);
+  return !!left && !!right && nativeOffice().officeSameLaunchProtocol(left, right);
 }
 /** Actual registry provenance only; a feature must separately validate its own declaration. */
 export function resolvedStockEntry(mode: string): { entry: CliEntry; shipped: CliEntry } | undefined {
   const entry = getCli(mode),
-    shipped = STOCK_CLIS.find((candidate) => candidate.id === mode);
+    shipped = shippedCli(mode);
   if (!entry?.stock || !shipped || !CliEntrySchema.safeParse(entry).success) return undefined;
   return { entry, shipped };
 }
@@ -46,7 +51,7 @@ function frozenProtocolCopy(entry: CliEntry): CliEntry {
  * cannot turn an identifier or a serialized projection into protocol authority. */
 export function resolvedStockProtocol(mode: string): { entry: CliEntry; shipped: CliEntry } | undefined {
   const entry = getCli(mode),
-    shipped = STOCK_CLIS.find((candidate) => candidate.id === mode);
+    shipped = shippedCli(mode);
   const memo = entry && protocols.get(entry);
   if (entry && shipped && memo && isDeepStrictEqual(entry, memo.entry) && isDeepStrictEqual(shipped, memo.shipped))
     return memo.matches ? { entry, shipped } : undefined;

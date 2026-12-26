@@ -11,6 +11,22 @@ const OBSERVATIONS = new Set([
   'listOfficeRoster', 'listOfficeRooms', 'readOfficeRoom', 'readOfficeAttendance', 'officeHeartbeat',
 ]);
 
+/** The front's own child: the socket it inherited. */
+const inherited = (): Socket => new Socket({ fd: FD, readable: true, writable: true });
+let open = inherited;
+
+/**
+ * Open the front's account lane through `next` instead of the inherited descriptor. A server that runs outside the
+ * front's own child process has no fd 5: a test that keeps the server in its own process relays the lane
+ * (test/helpers/front.ts). The returned function puts the inherited descriptor back.
+ */
+export function useOwnerMutationSocket(next: () => Socket): () => void {
+  open = next;
+  return () => {
+    if (open === next) open = inherited;
+  };
+}
+
 export function ownerMutationsInFront(): boolean {
   return process.env.REVERIE_FRONT_CHILD === '1' && process.env.REVERIE_FRONT_OWNER_MUTATIONS === '1';
 }
@@ -36,7 +52,7 @@ interface Pending extends Exchange {
 }
 
 export class OwnerMutationChannel {
-  private readonly socket = new Socket({ fd: FD, readable: true, writable: true });
+  private readonly socket = open();
   private readonly waiting: Exchange[] = [];
   private pending?: Pending;
 

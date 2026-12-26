@@ -25,6 +25,11 @@ import type { AgentDeps, RequestOptions } from '../src/cli-agent.js';
 import { registerGoalCommands } from '../src/cli-goal.js';
 import { goalClientTarget } from '../src/goal-client-target.js';
 
+// This server is called through inject and never started, so no front signs its owner in.
+vi.mock('../src/owner-auth/routes.js', async (original) =>
+  (await import('./helpers/console-sign-in.js')).withConsoleSignIn(await original())
+);
+
 const worker = 'w:._-'.padEnd(100, 'w'),
   verifier = 'v:._-'.padEnd(100, 'v'),
   longGoal = 'g:._-'.padEnd(100, 'g'),

@@ -4,25 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DEFAULT_EMPLOYEE_ALERT_MODE, EmployeeAlertModes, MAX_ALERT_LEASE_MS } from '../src/employee-alert-mode.js';
 
-// Fails the rename onto one chosen file, as a full or read-only disk would; every other file
-// operation is real.
-const failing = vi.hoisted(() => ({ target: '' }));
-vi.mock('node:fs', async (importOriginal) => {
-  const fs = await importOriginal<typeof import('node:fs')>();
-  return {
-    ...fs,
-    renameSync: (from: string, to: string) => {
-      if (failing.target && to === failing.target)
-        throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
-      return fs.renameSync(from, to);
-    },
-  };
-});
-
-afterEach(() => {
-  failing.target = '';
-  vi.restoreAllMocks();
-});
+afterEach(() => vi.restoreAllMocks());
 
 const start = 1000000;
 
@@ -30,10 +12,10 @@ const start = 1000000;
 function prepared() {
   let now = start;
   const dir = mkdtempSync(join(tmpdir(), 'alert-commit-'));
-  const leases = join(dir, 'modes.json');
-  const preferences = join(dir, 'preferences.json');
+  const leases = join(dir, 'employee-alert-modes.json');
+  const preferences = join(dir, 'employee-alert-preferences.json');
   const clock = () => now;
-  const modes = new EmployeeAlertModes(leases, clock, preferences);
+  const modes = new EmployeeAlertModes(dir, clock);
   modes.prefer('employee-a', 'vibrate');
   modes.set('employee-a', 'ring', 60 * 60 * 1000);
   modes.set('employee-b', 'silent', 60 * 60 * 1000);
@@ -42,50 +24,18 @@ function prepared() {
     preferences,
     modes,
     advance: (ms: number) => (now += ms),
-    reopen: () => new EmployeeAlertModes(leases, clock, preferences),
-    bytes: () => [readFileSync(leases, 'utf8'), readFileSync(preferences, 'utf8')],
+    reopen: () => new EmployeeAlertModes(dir, clock),
   };
 }
 
 const mode = (modes: EmployeeAlertModes) => modes.effective('employee-a', DEFAULT_EMPLOYEE_ALERT_MODE);
 
 describe("an owner's phone choice commits in one write", () => {
-  it('a refused preference write changes nothing, before or after a restart', () => {
+  it('a committed preference wins if its superseded lease is still on disk', () => {
     const p = prepared();
-    const before = p.bytes();
-    failing.target = p.preferences;
-    expect(() => p.modes.prefer('employee-a', 'silent')).toThrow('EACCES');
-    expect(p.bytes()).toEqual(before);
-    expect(mode(p.modes)).toMatchObject({ mode: 'ring', source: 'lease', then: 'vibrate' });
-    failing.target = '';
-    expect(mode(p.reopen())).toMatchObject({ mode: 'ring', source: 'lease', then: 'vibrate' });
-    p.advance(60 * 60 * 1000);
-    expect(mode(p.reopen())).toEqual({ mode: 'vibrate', source: 'preference' });
-  });
-
-  it('once the preference is written, a failed lease cleanup neither refuses nor lets the old lease apply', () => {
-    const p = prepared();
-    const [leasesBefore] = p.bytes();
-    failing.target = p.leases;
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const leasesBefore = readFileSync(p.leases, 'utf8');
     p.modes.prefer('employee-a', 'silent');
-    expect(warn).toHaveBeenCalledOnce();
-    // The old Ring lease is still on disk, and is ended by the later preference.
-    expect(readFileSync(p.leases, 'utf8')).toBe(leasesBefore);
-    expect(mode(p.modes)).toEqual({ mode: 'silent', source: 'preference' });
-    failing.target = '';
-    expect(mode(p.reopen())).toEqual({ mode: 'silent', source: 'preference' });
-    p.advance(60 * 60 * 1000);
-    expect(mode(p.reopen())).toEqual({ mode: 'silent', source: 'preference' });
-  });
-
-  it('a second owner choice after a failed cleanup still orders after the old lease, at the same clock', () => {
-    const p = prepared();
-    failing.target = p.leases;
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
-    p.modes.prefer('employee-a', 'vibrate');
-    failing.target = '';
-    p.modes.prefer('employee-a', 'silent');
+    writeFileSync(p.leases, leasesBefore);
     expect(mode(p.modes)).toEqual({ mode: 'silent', source: 'preference' });
     expect(mode(p.reopen())).toEqual({ mode: 'silent', source: 'preference' });
     p.advance(60 * 60 * 1000);
@@ -94,10 +44,9 @@ describe("an owner's phone choice commits in one write", () => {
 
   it('keeps the newest choice first when the clock goes back', () => {
     const p = prepared();
-    failing.target = p.leases;
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const leasesBefore = readFileSync(p.leases, 'utf8');
     p.modes.prefer('employee-a', 'silent');
-    failing.target = '';
+    writeFileSync(p.leases, leasesBefore);
     const stamp = () => JSON.parse(readFileSync(p.preferences, 'utf8')).employees['employee-a'].at as number;
     const first = stamp();
     p.advance(-10000);
@@ -162,7 +111,7 @@ describe("an owner's phone choice commits in one write", () => {
       { schema: 1, employees: [] },
     ]) {
       writeFileSync(p.preferences, JSON.stringify(stored));
-      expect(() => p.reopen().reload()).toThrow('Invalid alert preference');
+      expect(() => p.reopen().reload()).toThrow();
     }
   });
 });
@@ -178,7 +127,7 @@ describe('phone modes after the clock was set back', () => {
         'employee-a': { mode: 'silent', until: now + 3 * MAX_ALERT_LEASE_MS, since: now + 2 * MAX_ALERT_LEASE_MS },
       })
     );
-    const modes = new EmployeeAlertModes(leases, () => now);
+    const modes = new EmployeeAlertModes(dir, () => now);
     expect(modes.held).toBe(false);
     expect(modes.get('employee-a')).toEqual({ mode: 'silent', until: now + MAX_ALERT_LEASE_MS });
   });

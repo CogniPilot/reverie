@@ -12,6 +12,7 @@ import { bootstrap, setPolicy } from '../src/owner-auth/admin.js';
 import { ownerVerifier } from '../src/owner-auth/marks.js';
 import { registerOwnerPolicy } from '../src/owner-auth/policy.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { registerBotsPageRoutes } from '../src/web/routes/bots-page-routes.js';
 import { registerChatBotRoutes } from '../src/web/routes/chat-bot-routes.js';
 import { registerCronRoutes } from '../src/web/routes/cron-routes.js';
@@ -48,7 +49,8 @@ it('uses actual owner HTTP routes to create a bot/routine, edit content and dele
         admin: () => false,
       },
     });
-    registerOwnerRoutes(app, service, false);
+    registerOwnerRoutes(app, service);
+    registerConsoleSignIn(app, service, false);
     registerBotsPageRoutes(app, verifiedOwner);
     const bots = new ChatBotRegistry(join(task, 'bots.json'));
     registerChatBotRoutes(app, bots, verifiedOwner);

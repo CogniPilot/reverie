@@ -16,6 +16,8 @@
  * @module config/cli-registry/patterns
  */
 
+import { nativeOffice } from '../../owner-auth/native-module.js';
+
 /** Names a value pattern. Config may only reference these. */
 export type TokenPattern =
   | 'model'
@@ -29,55 +31,15 @@ export type TokenPattern =
   | 'tool-list'
   | 'config-kv';
 
-/**
- * The patterns, each traced to the builder it came from.
- *
- * ⚠️ These are ALLOWLISTS (`^...$` over a safe character class), never blocklists — with
- * one deliberate exception, `tool-list`, which mirrors the existing `--allowedTools`
- * sanitizer. That one is a metacharacter REJECTION because tool specs legitimately contain
- * `(`, `)`, `*`, `:` and spaces (`Bash(git:*), Read`), so an allowlist of safe words cannot
- * express it. Keeping it byte-identical to the original matters more than making it uniform.
- */
-const PATTERNS: Record<TokenPattern, RegExp> = {
-  // buildOpenCodeCommand / buildCodexCommand / buildGeminiCommand / buildAntigravityCommand
-  model: /^[a-zA-Z0-9._\-/]+$/,
-  // buildSpawnCommand's claude branch — `[` and `]` for bracketed model aliases
-  'model-claude': /^[a-zA-Z0-9._\-[\]]+$/,
-  // buildPiCommand — `:` for a thinking suffix (`sonnet:high`), `/` for `provider/id`
-  'model-pi': /^[a-zA-Z0-9._\-/:]+$/,
-  // opencode --session, codex resume
-  id: /^[a-zA-Z0-9_-]+$/,
-  // gemini --resume, antigravity --conversation, pi --session
-  'id-dotted': /^[a-zA-Z0-9._-]+$/,
-  // claude --resume / --session-id
-  uuid: /^[a-f0-9-]+$/,
-  // pi --provider
-  slug: /^[a-z0-9-]+$/,
-  // dsh --profile. Deliberately STRICTER than `id-dotted`: a profile name is both
-  // interpolated into the shell line AND joined into a filesystem path, so it must be a
-  // single path segment. Requiring a leading alphanumeric is what rules out `.`, `..` and
-  // dotfile names, which `id-dotted` would happily accept.
-  'path-segment': /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/,
-  // codex --config tui.animations=false
-  'config-kv': /^[A-Za-z0-9._-]+=[A-Za-z0-9._-]+$/,
-  // Placeholder; `tool-list` is handled by isSafeToolList() below, not by a match.
-  'tool-list': /^$/,
-};
-
-/**
- * Shell metacharacters rejected in an `--allowedTools` value. Transcribed verbatim from
- * buildClaudePermissionFlags so the accepted set does not move.
- */
-const TOOL_LIST_DANGEROUS = /[;&|$`\\{}<>'"[\]\n\r]/;
-
-/** Does `value` satisfy the named pattern? */
+/** Does the value satisfy the registry's named argument pattern? */
 export function matchesPattern(pattern: TokenPattern, value: string): boolean {
-  if (pattern === 'tool-list') return value.length > 0 && !TOOL_LIST_DANGEROUS.test(value);
-  return PATTERNS[pattern].test(value);
+  return nativeOffice().officeCliTokenMatches(pattern, value);
 }
 
 /** Every pattern name, for schema validation and error messages. */
-export const TOKEN_PATTERNS = Object.keys(PATTERNS) as TokenPattern[];
+export const TOKEN_PATTERNS: TokenPattern[] = [
+  'model', 'model-claude', 'model-pi', 'id', 'id-dotted', 'uuid', 'slug', 'path-segment', 'tool-list', 'config-kv',
+];
 
 /**
  * Characters a token may contain and still be emitted UNQUOTED into the `bash -c "..."`

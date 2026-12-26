@@ -90,9 +90,6 @@ const SESSION_IDS = {
   s3: 'sess-s3-0008',
 };
 
-const RALPH_SESSION_ID = 'sess-ralph-demo';
-const RALPH_SHELL_ID = 'sess-ralph-shell';
-
 function makeSession(id, name, mode, status, extra = {}) {
   return {
     id,
@@ -113,7 +110,6 @@ function makeSession(id, name, mode, status, extra = {}) {
     totalCost: mode === 'claude' ? 0.12 : 0,
     inputTokens: mode === 'claude' ? 18000 : 0,
     outputTokens: mode === 'claude' ? 11500 : 0,
-    ralphEnabled: false,
     niceEnabled: false,
     niceValue: 10,
     color: 'default',
@@ -142,12 +138,6 @@ function makeSession(id, name, mode, status, extra = {}) {
     },
     autoClear: { enabled: false, threshold: 140000 },
     nice: { enabled: false, niceValue: 10 },
-    ralphLoop: null,
-    ralphTodos: [],
-    ralphTodoStats: { total: 0, completed: 0, percentComplete: 0 },
-    respawnEnabled: false,
-    respawnConfig: null,
-    respawn: null,
     claudeSessionId: `claude-${id}`,
     ...extra,
   };
@@ -162,39 +152,6 @@ const STANDARD_SESSIONS = [
   makeSession(SESSION_IDS.s1, 's1-testcase', 'shell', 'busy'),
   makeSession(SESSION_IDS.s2, 's2-testcase', 'shell', 'idle'),
   makeSession(SESSION_IDS.s3, 's3-testcase', 'shell', 'idle'),
-];
-
-// Ralph demo sessions (2 tabs)
-const RALPH_SESSIONS = [
-  makeSession(RALPH_SESSION_ID, 'ralph-8tasks-demo', 'claude', 'busy', {
-    ralphEnabled: true,
-    tokens: { input: 22000, output: 15300, total: 37300 },
-    inputTokens: 22000,
-    outputTokens: 15300,
-    totalCost: 0.28,
-    ralphLoop: {
-      enabled: true,
-      active: true,
-      completionPhrase: 'ALL_TASKS_DONE',
-      startedAt: Date.now() - 60000,
-      cycleCount: 3,
-      maxIterations: null,
-      elapsedHours: null,
-    },
-    ralphTodos: [
-      { id: '1', text: 'Add TypeScript types to all functions', status: 'completed' },
-      { id: '2', text: 'Add input validation with proper error messages', status: 'completed' },
-      { id: '3', text: 'Add JSDoc documentation to each function', status: 'completed' },
-      { id: '4', text: 'Add unit tests for formatDate and parseJSON', status: 'in_progress' },
-      { id: '5', text: 'Add unit tests for debounce and deepClone', status: 'pending' },
-      { id: '6', text: 'Add unit tests for slugify and truncate', status: 'pending' },
-      { id: '7', text: 'Add unit tests for randomId and groupBy', status: 'pending' },
-      { id: '8', text: 'Create an index.ts that exports all utilities', status: 'pending' },
-      { id: '9', text: 'Add TypeScript types to all functions', status: 'completed' },
-    ],
-    ralphTodoStats: { total: 9, completed: 4, percentComplete: 44 },
-  }),
-  makeSession(RALPH_SHELL_ID, 's1-demo-testing', 'shell', 'busy'),
 ];
 
 // Mock mux (tmux) sessions for Monitor panel
@@ -284,25 +241,10 @@ const MOCK_SUBAGENTS = [
 ];
 
 function buildInitPayload(sessions, subagents = []) {
-  const respawnStatus = {};
-  for (const s of sessions) {
-    respawnStatus[s.id] = {
-      state: 'idle',
-      cycleCount: 0,
-      lastActivityTime: Date.now(),
-      timeSinceActivity: 0,
-      promptDetected: false,
-      workingDetected: false,
-      detection: {},
-      config: null,
-    };
-  }
-
   return {
     version: '0.1556',
     sessions,
     scheduledRuns: [],
-    respawnStatus,
     globalStats: {
       totalInputTokens: 145000,
       totalOutputTokens: 87000,
@@ -381,38 +323,6 @@ const TERMINAL_WORKING = [
   `────────────────────────────────────────────────────────────────────────────────────────────────────────────────`,
   `  ${YEL}»»${RST} ${BOLD}bypass permissions on${RST} ${GRY}(shift+tab to cycle)${RST}`,
   `                                                                                                     ${BOLD}28163 tokens${RST}`,
-  `                                                                                   ${GRY}current: 2.1.47${RST} ${DIM}·${RST} ${GRY}latest: 2.1.47${RST}`,
-].join('\r\n');
-
-// Ralph terminal content (matching ralph-tracker screenshot)
-const TERMINAL_RALPH = [
-  '',
-  `${GRN}●${RST} ${BOLD}Search${RST}(pattern: "**/*.test.ts")`,
-  `  ${GRY}░${RST} Found ${BOLD}0${RST} files`,
-  '',
-  `${GRN}●${RST} ${BOLD}Search${RST}(pattern: "**/test/**")`,
-  `  ${GRY}░${RST} Found ${BOLD}0${RST} files`,
-  '',
-  `${GRN}●${RST} ${BOLD}Search${RST}(pattern: "**/package.json")`,
-  `  ${GRY}░${RST} Found ${BOLD}0${RST} files`,
-  '',
-  `${MAG}✻${RST} ${YEL}Adding unit tests for formatDate and parseJSON...${RST} ${GRY}(${BOLD}esc${RST}${GRY} to interrupt · ${BOLD}ctrl+t${RST}${GRY} to hide todos · 1m 27s · ↓ 5.8k tokens · thinking)${RST}`,
-  `  ${GRY}░${RST} ${GRY}☒${RST} Add TypeScript types to all functions`,
-  `    ${GRY}☒${RST} Add input validation with proper error messages`,
-  `    ${GRY}☒${RST} Add JSDoc documentation to each function`,
-  `  ${GRY}░${RST} ${BOLD}Add unit tests for formatDate and parseJSON${RST}`,
-  `  ${GRY}░${RST} ☐ Add unit tests for debounce and deepClone`,
-  `  ${GRY}░${RST} ☐ Add unit tests for slugify and truncate`,
-  `  ${GRY}░${RST} ☐ Add unit tests for randomId and groupBy`,
-  `  ${GRY}░${RST} ☐ Create an index.ts that exports all utilities`,
-  '',
-  '',
-  `────────────────────────────────────────────────────────────────────────────────────────────────────────────────`,
-  `${GRY}❯${RST} █`,
-  '',
-  `────────────────────────────────────────────────────────────────────────────────────────────────────────────────`,
-  `  ${YEL}»»${RST} ${BOLD}bypass permissions on${RST} ${GRY}(shift+tab to cycle)${RST}`,
-  `                                                                                                    ${BOLD}37267 tokens${RST}`,
   `                                                                                   ${GRY}current: 2.1.47${RST} ${DIM}·${RST} ${GRY}latest: 2.1.47${RST}`,
 ].join('\r\n');
 
@@ -652,10 +562,6 @@ async function injectState(page, initPayload, terminalContent, activeSessionId) 
     const indicator = document.getElementById('connectionIndicator');
     if (indicator) indicator.remove();
 
-    // Hide respawn banner (shows "idle" state which isn't needed in screenshots)
-    const respawnBanner = document.getElementById('respawnBanner');
-    if (respawnBanner) respawnBanner.style.display = 'none';
-
     // Fix system stats display (CPU/MEM) — inject mock values
     const statsEl = document.getElementById('headerSystemStats');
     if (statsEl) {
@@ -699,7 +605,7 @@ async function injectState(page, initPayload, terminalContent, activeSessionId) 
 // ─── Screenshot Scenarios ────────────────────────────────────────────────────
 
 async function captureOverview(page) {
-  console.log('\n1/5 Capturing claude-overview.png...');
+  console.log('\n1/4 Capturing claude-overview.png...');
 
   const initPayload = buildInitPayload(STANDARD_SESSIONS);
   await setupRoutes(page, initPayload, TERMINAL_INIT);
@@ -728,7 +634,7 @@ async function captureOverview(page) {
 }
 
 async function captureSubagentSpawn(page) {
-  console.log('\n2/5 Capturing subagent-spawn.png...');
+  console.log('\n2/4 Capturing subagent-spawn.png...');
 
   const initPayload = buildInitPayload(STANDARD_SESSIONS, MOCK_SUBAGENTS);
   await setupRoutes(page, initPayload, TERMINAL_SUBAGENT);
@@ -781,42 +687,8 @@ async function captureSubagentSpawn(page) {
   console.log('  Saved: docs/images/subagent-spawn.png');
 }
 
-async function captureRalphTracker(page) {
-  console.log('\n3/5 Capturing ralph-tracker-8tasks-44percent.png...');
-
-  const initPayload = buildInitPayload(RALPH_SESSIONS);
-  await setupRoutes(page, initPayload, TERMINAL_RALPH);
-
-  await page.goto(`http://localhost:${PORT}`, { waitUntil: 'domcontentloaded' });
-  await injectState(page, initPayload, TERMINAL_RALPH, RALPH_SESSION_ID);
-
-  // Ensure Ralph state panel is visible and expanded
-  await page.evaluate((sessionId) => {
-    const app = window.app;
-    if (!app) return;
-
-    const session = app.sessions.get(sessionId);
-    if (session) {
-      app.ralphStates.set(sessionId, {
-        loop: session.ralphLoop,
-        todos: session.ralphTodos || [],
-      });
-      app.ralphStatePanelCollapsed = false;
-      app.ralphClosedSessions.delete(sessionId);
-      app._renderRalphStatePanelImmediate();
-    }
-  }, RALPH_SESSION_ID);
-  await sleep(1500);
-
-  await page.screenshot({
-    path: join(PROJECT_ROOT, 'docs', 'images', 'ralph-tracker-8tasks-44percent.png'),
-    fullPage: false,
-  });
-  console.log('  Saved: docs/images/ralph-tracker-8tasks-44percent.png');
-}
-
 async function captureMultiSessionDashboard(page) {
-  console.log('\n4/5 Capturing multi-session-dashboard.png...');
+  console.log('\n3/4 Capturing multi-session-dashboard.png...');
 
   const initPayload = buildInitPayload(STANDARD_SESSIONS);
   await setupRoutes(page, initPayload, TERMINAL_WORKING);
@@ -832,7 +704,7 @@ async function captureMultiSessionDashboard(page) {
 }
 
 async function captureMultiSessionMonitor(page) {
-  console.log('\n5/5 Capturing multi-session-monitor.png...');
+  console.log('\n4/4 Capturing multi-session-monitor.png...');
 
   const initPayload = buildInitPayload(STANDARD_SESSIONS);
   await setupRoutes(page, initPayload, TERMINAL_INIT);
@@ -887,7 +759,6 @@ async function main() {
     for (const scenario of [
       captureOverview,
       captureSubagentSpawn,
-      captureRalphTracker,
       captureMultiSessionDashboard,
       captureMultiSessionMonitor,
     ]) {
@@ -910,7 +781,6 @@ async function main() {
     console.log('\nOutput files:');
     console.log('  docs/images/claude-overview.png');
     console.log('  docs/images/subagent-spawn.png');
-    console.log('  docs/images/ralph-tracker-8tasks-44percent.png');
     console.log('  docs/screenshots/multi-session-dashboard.png');
     console.log('  docs/screenshots/multi-session-monitor.png');
   } catch (err) {

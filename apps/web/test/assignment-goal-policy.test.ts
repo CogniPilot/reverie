@@ -5,15 +5,9 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
-  GOAL_RESUME_BACKOFF_MS,
-  GOAL_RESUME_FORGET_MS,
-  GOAL_RESUME_LINE,
-  GOAL_STALL_BACKGROUND_MS,
-  GOAL_STALL_MS,
-  GOAL_STOP_CLAUSE,
-  GOAL_TEXT_MAX,
   assignmentGoalText,
   goalResumeDueAt,
+  goalResumeLine,
   planAssignmentGoal,
   readGoalIndicator,
   readGoalLostToSignIn,
@@ -25,6 +19,8 @@ import {
 import {
   GOAL_LOST_ROWS,
   GOAL_LOST_TO_SIGN_IN,
+  GOAL_RESUME_LINE,
+  GOAL_STOP_CLAUSE,
   HOUR,
   NO_GOAL,
   interrupted,
@@ -34,6 +30,8 @@ import {
   withGoal,
 } from './fixtures/assignment-goal-fixtures.js';
 import { IDLE, NOW, WORKING, frame } from './fixtures/claude-model-frames.js';
+
+const GOAL_TEXT_MAX = 600;
 
 describe('the goal line', () => {
   it('names every open item the employee owns: in progress first, then by due time, then oldest first', () => {
@@ -162,6 +160,13 @@ describe('which step the goal takes', () => {
     });
   const shown = (hours: number) => ({ state: 'set' as const, maxAgeMs: (hours + 1) * HOUR });
 
+  it('preserves the exact UTF-16 text from older goal records, including a title clipped inside a surrogate pair', () => {
+    const text = 'Goal title ending in \ud83d';
+    const previous = record('typed', text);
+    const result = plan({ desired: { ...goal, text }, record: previous, indicator: shown(3) });
+    expect(result).toStrictEqual({ kind: 'none', why: 'the goal is current', record: { ...previous, state: 'set' } });
+  });
+
   it('sets the goal when none is set', () => {
     expect(plan({})).toEqual({ kind: 'set', goal, replaces: false });
   });
@@ -286,9 +291,8 @@ describe('a goal loop that stopped', () => {
   });
 
   it('is due a resume line after ten minutes idle, and two and a half hours beside work left running', () => {
-    expect(goalResumeDueAt({ ...idle, now: NOW })).toBe(NOW + GOAL_STALL_MS);
-    expect(goalResumeDueAt({ ...idle, background: true, now: NOW })).toBe(NOW + GOAL_STALL_BACKGROUND_MS);
-    expect([GOAL_STALL_MS, GOAL_STALL_BACKGROUND_MS]).toEqual([10 * MINUTE, 150 * MINUTE]);
+    expect(goalResumeDueAt({ ...idle, now: NOW })).toBe(NOW + 10 * MINUTE);
+    expect(goalResumeDueAt({ ...idle, background: true, now: NOW })).toBe(NOW + 150 * MINUTE);
     // Without a time since when the pane is idle, nothing is due.
     expect(goalResumeDueAt({ ...idle, idleSince: 0, now: NOW })).toBeUndefined();
   });
@@ -296,7 +300,6 @@ describe('a goal loop that stopped', () => {
   it('waits longer after each line, up to six hours, and counts from none after twelve hours without one', () => {
     const after = (count: number, ago: number) =>
       goalResumeDueAt({ idleSince: NOW - ago, background: false, now: NOW, resumed: { count, lastAt: NOW - ago } });
-    expect(GOAL_RESUME_BACKOFF_MS).toEqual([30 * MINUTE, HOUR, 2 * HOUR, 6 * HOUR]);
     expect([1, 2, 3, 4, 9].map((count) => after(count, MINUTE)! - (NOW - MINUTE))).toEqual([
       30 * MINUTE,
       HOUR,
@@ -307,17 +310,13 @@ describe('a goal loop that stopped', () => {
     // A loop that ran for hours after the last line and stopped again is resumed as soon as it has stalled.
     expect(
       goalResumeDueAt({ idleSince: NOW, background: false, now: NOW, resumed: { count: 2, lastAt: NOW - 3 * HOUR } })
-    ).toBe(NOW + GOAL_STALL_MS);
-    expect(after(4, GOAL_RESUME_FORGET_MS)).toBe(NOW - GOAL_RESUME_FORGET_MS + GOAL_STALL_MS);
+    ).toBe(NOW + 10 * MINUTE);
+    expect(after(4, 12 * HOUR)).toBe(NOW - 12 * HOUR + 10 * MINUTE);
   });
 
   it('is resumed with one line that names the Board and the office room and sets no goal', () => {
-    expect(GOAL_RESUME_LINE).toBe(
-      'Reverie: your goal is still set. Check your Board (reverie board show --mine --status doing,todo).' + GOAL_STOP_CLAUSE
-    );
-    expect(GOAL_RESUME_LINE).toContain('next permitted independent task');
-    expect(GOAL_RESUME_LINE).toContain('reverie agent chat say --room reverie');
-    expect(GOAL_RESUME_LINE).not.toMatch(/[\r\n]|^\//);
+    expect(goalResumeLine()).toBe(GOAL_RESUME_LINE);
+    expect(goalResumeLine()).not.toMatch(/[\r\n]|^\//);
   });
 });
 

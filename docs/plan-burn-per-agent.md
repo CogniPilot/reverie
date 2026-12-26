@@ -19,15 +19,10 @@ payload already carries:
   way the provider prices them, so it is a better proxy for plan consumption than raw token counts.
 - `rate_limits.five_hour` and `rate_limits.seven_day`: the account's used percentages and resets.
 
-The route already resolves which plan account a report belongs to (the session's profile, or its `CLAUDE_CONFIG_DIR`
-override). Today it keeps only the latest limits per account and drops the cost.
-
-New stored data, `plan-agent-cost-history.json` next to `plan-usage-history.json`:
-
-- per session: `{ at, accountId, cost }` cumulative-cost samples, at most one per minute per session, kept 26 hours
-  (enough for a 24-hour accuracy check);
-- the existing per-account `UsageSample` gains optional `fiveHour` and `fiveHourResetAt` fields, so the five-hour
-  percentage is kept too (older samples without them still load).
+The route resolves which plan account a limit report belongs to from the session's profile or its
+`CLAUDE_CONFIG_DIR` override. Rust stores cumulative costs in `plan-agent-cost-history.json` beside the
+plan usage history. Each session keeps the latest `{ at, cost }` sample in each minute for 26 hours,
+enough for a 24-hour accuracy check. The Plans service associates these samples with the session's current plan.
 
 Sessions map to employees through the company record (`sessionId`). A session that is not an employee is still
 attributed by its own name. Codex has no per-session cost in its telemetry, so Codex plans keep today's plan-level rate,
@@ -87,7 +82,7 @@ five_P(end)   = min(100, five_P + r5_P'·H5_P)      five_Q(end)   = min(100, fiv
 `plan-pace.ts` computes it. `H5` is the hours to its five-hour reset. Each side also reports the run-out time when its
 projection passes 100, and the before values (without the move) for comparison. Every plan has a factor: a plan with no readings yet uses its provider and tier prior, so a move to a fresh plan, or across providers, is still estimated, just with the prior's wider band. `moveImpact` returns that band for both ends (`endAfterLow`, `endAfterHigh`).
 
-The API is `GET /api/plans/move-impact?session=<id>&to=<account id>`, for the owner or an agent with plans.view_all, like
+The API is `GET /api/plans/move-impact?session=<id>&to=<account id>`, for the owner or an agent with full plan visibility, like
 `/api/plans`. Each side's rate now is the plan's realtime rate when its sessions report cost, otherwise its 6-hour slope,
 otherwise 0 for a plan with no data, and `rateBasis` says which. The plan-move dialog shows the result for the chosen
 destination: the first estimate when the form opens, then a fresh one whenever the destination changes. A late answer

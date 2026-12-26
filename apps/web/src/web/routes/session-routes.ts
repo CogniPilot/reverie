@@ -1,12 +1,15 @@
 import { bindInitialLaunchAdmission, captureLaunchProtocolAdmission } from '../../initial-launch-admission.js';
+import { TerminalLaneFault } from '../../rust-front/terminal-lane-fault.js';
+import type { Effected } from '../../rust-front/tmux-effects.js';
 import { incompatibleLegacyThreadBinding, legacyThreadBinding } from '../../legacy-thread-binding.js';
-import {TerminalInputUnconfirmedError} from '../../terminal-input-outcome.js';
+import {TerminalInputUnconfirmedError, inputObjectIdentity} from '../../terminal-input-outcome.js';
 import {WorkerViewerProviderLaunchError} from '../../worker-execution.js';
 import { NO_OWNER, type OwnerVerifier } from '../../owner-auth/marks.js';
 import { delegatedSessionStartAdmission, employeeReplacementAuthority } from '../../owner-auth/delegated-session-create.js';
 import { sessionCreateAdmission } from '../../owner-auth/session-create-admission.js';
-import type { TabLayout } from '../../tab-layout.js';
-import { runtimeSwitches } from './session-runtime-routes.js';
+import { runtimeSwitches, type StartStatus } from '../../session-restart-policy.js';
+import { runOwnerRestart } from '../../session-owner-restart.js';
+import { SessionCapacityError } from '../../session-capacity.js';
 import { clampExternalCliBypassForOwner } from '../../session-config-clamp.js';
 /**
  * @fileoverview Session management routes.
@@ -25,7 +28,6 @@ import { z } from 'zod';
 import { join, dirname, extname, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { existsSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
-import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { finished } from 'node:stream/promises';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -35,7 +37,6 @@ import {
   createErrorResponse,
   getErrorMessage,
   type ApiResponse,
-  type SessionColor,
   type SessionStatus,
   type SessionMode,
   type CodexConfig,
@@ -45,42 +46,28 @@ import {
   type GrokConfig,
   type DeepSeekConfig,
   type OmpConfig,
-  type RemoteHost,
 } from '../../types.js';
 import {
   Session,
   ProviderDispatchUnconfirmedError,
   cliTakesSessionModel,
-  isAltScreenStripMode,
   isExternalCliMode,
-  isMuxAltScreenOnlyStripMode,
-  isMuxMouseStripMode,
 } from '../../session.js';
-import type { PaneCaptureOptions } from '../../mux-interface.js';
+import { nativeOffice } from '../../owner-auth/native-module.js';
+import { REMOTE_SSH_SESSIONS_RETIRED, type PaneCaptureOptions } from '../../mux-interface.js';
 import { providerInputHeldBody } from '../../provider-hold-reconcile.js';
 import { SseEvent } from '../sse-events.js';
-import {LaunchReservation} from '../launch-reservation.js';
+import { claimEmployeeThread, type ThreadClaim, type ThreadRefusal } from '../session-launch-claims.js';
 import { webviewCapabilities } from '../../webview-capabilities.js';
 import { htmlViewCapabilities } from '../../html-view-capabilities.js';
 import {
   CreateSessionSchema,
-  SessionNameSchema,
-  SessionColorSchema,
   RunPromptSchema,
   SessionInputWithLimitSchema,
   ResizeSchema,
-  AutoClearSchema,
-  AutoCompactSchema,
-  AutoResumeSchema,
-  PinSessionSchema,
   OpenCodeThreadSchema,
-  SessionModeSwitchSchema,
-  ImageWatcherSchema,
-  FlickerFilterSchema,
   QuickRunSchema,
   QuickStartSchema,
-  InteractiveStartSchema,
-  SessionOrderUpdateSchema,
   SessionWaitQuerySchema,
   SessionWaitOutputQuerySchema,
   CustomModelSelectionSchema,
@@ -94,8 +81,7 @@ import {
   CLAUDE_MIN_SAFE_CONTEXT_TOKENS,
 } from './custom-model-routes.js';
 import { matchesPattern } from '../../config/cli-registry/patterns.js';
-import { ownerLayoutKey } from '../../tab-layout-persistence.js';
-import { TabLayoutValidationError } from '../../tab-layout.js';
+import { registerLegacySessionOrderRoute } from './tab-layout-routes.js';
 import {
   sessionWaits,
   resolveWaitSignals,
@@ -103,25 +89,16 @@ import {
   signalForStatus,
   WaitCapacityError,
   type WaitSignal,
+  type WaitPaneProbe,
   type SignalWaitResult,
 } from '../session-wait-registry.js';
-import {
-  RemoteWakeRegistry,
-  REMOTE_WAKE_REQUEST_READY_TIMEOUT_MS,
-  createDefaultRemoteWakeDeps,
-  isProbeable,
-  type WakeableRemote,
-} from '../../remote-wake.js';
 import { clampWaitMs, MAX_BUFFER_SCAN_BYTES } from '../../config/agent-wait.js';
 import {
-  autoConfigureRalph,
   canAccessOwned,
   CASES_DIR,
-  findPersistedSessionOrFail,
   findSessionOrFail,
   getAuthUser,
   isAdmin,
-  isPlainPromptInput,
   isWorkingDirAllowed,
   ownerFor,
   parseBody,
@@ -131,6 +108,7 @@ import {
   resolveParentSessionId,
   auditActor,
   sessionCapacityMessage,
+  sessionNotFoundError,
   SETTINGS_PATH,
   validatePathWithinBase,
 } from '../route-helpers.js';
@@ -147,12 +125,14 @@ import {
   type TakeoverRoom,
 } from '../resume-guard.js';
 import { subscriptionLaunch } from './subscription-profile-routes.js';
+import { registerSessionSettingRoutes } from './session-setting-routes.js';
 import { getCli } from '../../config/cli-registry/registry.js';
-import type { AgentSkillDir, NewlineSequence } from '../../config/cli-registry/types.js';
+import type { AgentSkillDir } from '../../config/cli-registry/types.js';
 import { resolveCliLaunchError } from '../../utils/cli-launcher.js';
 import { applyLaunchDefaults } from '../launch-defaults.js';
 import { legacyConfigForMode } from '../../session-cli-registry-bridge.js';
 import { isMultiUserMode } from '../../config/multiuser.js';
+import { PAIRED_SESSION_READ, type PairedSessionReads } from '../../rust-front/session-reads.js';
 import { AUTH_COOKIE_NAME } from '../middleware/auth.js';
 import {
   updateCaseModel,
@@ -164,10 +144,8 @@ import {
   seedAgentSessionPreamble,
 } from '../../hooks-config.js';
 import { generateClaudeMd } from '../../templates/claude-md.js';
-import { imageWatcher } from '../../image-watcher.js';
 import { convertHeicToJpeg } from '../heic-jpeg-converter.js';
 import { getLifecycleLog } from '../../session-lifecycle-log.js';
-import { snapshotPaneTree, survivors } from '../../pane-survivors.js';
 import {
   mergeUnifiedSessions,
   filterAndPaginate,
@@ -184,21 +162,13 @@ import {
   setHistorySessionIndex,
 } from '../session-history-index.js';
 import type { SessionPort, EventPort, ConfigPort, InfraPort, AuthPort, TabLayoutPort } from '../ports/index.js';
-import { RunSummaryTracker } from '../../run-summary.js';
+import type { PublishedSession } from '../ports/session-port.js';
 
-import { MAX_INPUT_LENGTH, MAX_SESSION_NAME_LENGTH } from '../../config/terminal-limits.js';
+import { MAX_INPUT_LENGTH } from '../../config/terminal-limits.js';
 import { MAX_PASTE_IMAGE_BYTES, MAX_PASTE_VIDEO_BYTES } from '../../config/buffer-limits.js';
 import { VIDEO_ATTACHMENT_EXTENSIONS } from '../../attachment-registry.js';
 import { dataPath, getDataDir } from '../../config/instance.js';
-import {
-  checkRemoteTmuxAvailable,
-  readRemoteCases,
-  readRemoteHosts,
-  rehydrateRemoteHostFields,
-  toAttachedSessionRemote,
-  toSessionRemote,
-} from '../../remote-hosts.js';
-import { fetchRemoteScrollback } from '../../remote-pane-history.js';
+import { readRemoteCases } from '../../remote-hosts.js';
 import {
   checkDockerAvailable,
   checkDockerConfigDrift,
@@ -211,150 +181,30 @@ import {
   readDockerHosts,
   toSessionDocker,
 } from '../../docker-hosts.js';
-import { LRUMap } from '../../utils/lru-map.js';
 import { describeUnknownPath, probePathKind } from '../../utils/index.js';
 import { findLatestOmpSessionId } from '../../utils/omp-session-resolver.js';
 import { scanOmpSessionsHistory } from '../../omp-transcript.js';
+import { scanClaudeHistory } from '../../claude-history.js';
 import { scanCodexSessionsHistory, codexThreadBySessionId } from '../../codex-transcript.js';
 import {
   getLastTranscriptResponse,
   isExternalCliTranscriptMode,
   parseExternalCliTranscript,
-  selectLastAnsweredTurn,
 } from '../response-viewer-transcript.js';
 import { readDeepSeekLastResponse } from '../../deepseek-transcript.js';
 import { appendClaudeCustomTitle } from '../../claude-session-title.js';
 import { UPLOADS_DIR } from '../paste-image-gc.js';
 import { CompanyError, type CompanyService, type RuntimeRestartIntent } from '../../company-service.js';
 import type { CompanyState } from '../../company-types.js';
-import type { DeferredLaunches } from '../../deferred-launch.js';
 import { normalizeIcon } from '../../chatroom-store.js';
+import { sessionsWithStats } from '../../rust-front/terminals.js';
 
 // Path to linked-cases registry (same file used by case-routes resolveCasePath)
 const LINKED_CASES_FILE = dataPath('linked-cases.json');
 const REVERIE_CONFIG_DIR = getDataDir();
-
-// Pre-compiled regex for terminal buffer cleaning (avoids per-request compilation)
-// eslint-disable-next-line no-control-regex
-const CLAUDE_BANNER_PATTERN = /\x1b\[1mClaud/;
-// eslint-disable-next-line no-control-regex
-const CTRL_L_PATTERN = /\x0c/g;
-const LEADING_WHITESPACE_PATTERN = /^[\s\r\n]+/;
-
-/**
- * Match xterm alternate-screen mode toggles + the standalone scrollback-erase.
- *
- * - DECSET/DECRST 47, 1047, 1049 = enter/exit alternate screen buffer
- *   (1049 also saves cursor and clears the alt buffer).
- * - CSI 3 J = erase saved lines (scrollback).
- *
- * Codex AND Claude Code emit `\x1b[?1049h` and clear-scrollback sequences (the
- * latter intermittently, e.g. full-screen pickers/dialogs). xterm.js obeys them
- * by switching to the alt buffer (no native scrollback) and wiping saved lines,
- * so the user's conversation history disappears on every tab switch / pane
- * refresh (and scroll-up breaks live). Stripping these from the replayed byte
- * stream keeps everything in the main buffer with scrollback intact. Mirrors the
- * live-stream strip in Session._handleTerminalOutput (isAltScreenStripMode).
- */
-// eslint-disable-next-line no-control-regex
-const ALT_SCREEN_TOGGLE_PATTERN = /\x1b\[\?(?:47|1047|1049)[hl]/g;
-// eslint-disable-next-line no-control-regex
-const ERASE_SCROLLBACK_PATTERN = /\x1b\[3J/g;
-// Mouse-tracking enables (X10/button/any-event/UTF-8/SGR/alt-scroll) — once on,
-// xterm.js forwards wheel events to the app instead of scrolling the viewport.
-// Live streams are stripped at the source, but buffers persisted BEFORE that
-// strip existed can still carry them; strip on replay for parity.
-// eslint-disable-next-line no-control-regex
-const MOUSE_TRACKING_PATTERN = /\x1b\[\?(?:1000|1001|1002|1003|1005|1006|1007)[hl]/g;
-
-/**
- * The replay half of the strip parity triangle: what `_handleTerminalOutput` (session.ts)
- * removes from the live stream, removed again from a stored buffer before it is replayed,
- * because a buffer recorded before the live-side strip existed (or by an older server)
- * still carries the sequences, and one replayed enable is enough to re-park xterm.
- *
- * - `strip-full` (claude/codex/gemini): alt-screen toggles, `3J` and mouse DECSETs.
- *   xterm obeys the toggles by switching to its scrollback-less alt buffer and wiping
- *   saved lines, so history disappeared on tab switch.
- * - `strip-mux-and-mouse` (opencode, tmux-backed): alt-screen toggles and mouse DECSETs.
- *   A replayed tracking enable parks xterm in report mode, where a drag goes to the CLI
- *   instead of selecting text (and Ctrl+C without a selection is opencode's app_exit).
- *   `3J` stays: a TUI is not a `clear` consumer.
- * - every other mode, tmux-backed: tmux's own client smcup only (#205).
- *
- * Exported so the parity with the live strip is a test (claude-scrollback-strip.test.ts).
- */
-export function stripReplayBuffer(buffer: string, mode: SessionMode, usesMux: boolean): string {
-  if (isAltScreenStripMode(mode)) {
-    return buffer
-      .replace(ALT_SCREEN_TOGGLE_PATTERN, '')
-      .replace(ERASE_SCROLLBACK_PATTERN, '')
-      .replace(MOUSE_TRACKING_PATTERN, '');
-  }
-  if (isMuxMouseStripMode(mode, usesMux)) {
-    return buffer.replace(ALT_SCREEN_TOGGLE_PATTERN, '').replace(MOUSE_TRACKING_PATTERN, '');
-  }
-  if (isMuxAltScreenOnlyStripMode(mode, usesMux)) return buffer.replace(ALT_SCREEN_TOGGLE_PATTERN, '');
-  return buffer;
-}
-
-/**
- * Strip redundant Ink spinner/status-bar redraw frames from the terminal buffer.
- * Ink (Claude Code's TUI) uses absolute cursor positioning (CSI n d = VPA) to animate
- * the spinner and update the status bar. During long thinking phases, these frames
- * accumulate to 500KB+ of repeated overwrites to the same rows.
- *
- * Strategy: detect "redraw clusters" — dense runs of VPA escapes where each is within
- * FRAME_GAP bytes of the previous (i.e. continuous rerendering of the same UI region).
- * Collapse each big cluster down to just the bytes from its last VPA onwards (the final
- * frame). Content *between* clusters (Claude's streamed response text) is preserved.
- *
- * Without clustering, a single first-VPA-finds-all approach would discard the entire
- * conversation after Claude's first render — losing 100KB+ of legitimate scrollback.
- */
-export function stripInkRedrawBloat(buffer: string): string {
-  // eslint-disable-next-line no-control-regex
-  const vpaRe = /\x1b\[\d+d/g;
-  const positions: number[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = vpaRe.exec(buffer)) !== null) {
-    positions.push(m.index);
-  }
-  if (positions.length < 10) return buffer; // Too few VPAs to be bloat
-
-  // Group consecutive VPAs into clusters separated by gaps > FRAME_GAP.
-  // Within a cluster, VPAs are close together (continuous rerenders).
-  // Between clusters, real terminal output (response text) lives.
-  const FRAME_GAP = 8 * 1024; // 8KB — one Ink frame is typically 1-4KB
-  const MIN_BLOAT_SIZE = 32 * 1024; // Only collapse clusters spanning >= 32KB
-
-  const clusters: { start: number; end: number }[] = [];
-  let cs = positions[0];
-  let ce = positions[0];
-  for (let i = 1; i < positions.length; i++) {
-    if (positions[i] - ce <= FRAME_GAP) {
-      ce = positions[i];
-    } else {
-      clusters.push({ start: cs, end: ce });
-      cs = positions[i];
-      ce = positions[i];
-    }
-  }
-  clusters.push({ start: cs, end: ce });
-
-  // For each big cluster, replace [start..end] with the bytes from `end` onwards
-  // (which contains the last frame's content up to where the next cluster, or
-  // post-cluster content, begins).
-  const parts: string[] = [];
-  let cursor = 0;
-  for (const cl of clusters) {
-    if (cl.end - cl.start < MIN_BLOAT_SIZE) continue;
-    parts.push(buffer.slice(cursor, cl.start));
-    cursor = cl.end;
-  }
-  parts.push(buffer.slice(cursor));
-  return parts.join('');
-}
+// The paired relay bounds private replay metadata at 128 MiB. Each capture code
+// unit may use up to six JSON bytes, so leave room for the enclosing metadata.
+const FRONT_REPLAY_CAPTURE_UNITS = 20 * 1024 * 1024;
 
 /**
  * Validate image bytes against a declared extension. Sniffs the first ~12 bytes
@@ -688,131 +538,78 @@ function currentSignalFor(session: { pid: number | null; status: SessionStatus }
   return signalForStatus(session.status);
 }
 
-// ── Worker liveness for tmux-backed sessions ────────────────────────────────
-//
-// `session.pid` is the LOCAL `tmux attach` client, not the worker. Reverie sets
-// `remain-on-exit on` for every session it creates, so when the command inside the
-// pane exits, tmux keeps the pane (`pane_dead=1`), the tmux session survives, the
-// attach client keeps running and `pid` never goes null — no `exit` event is emitted
-// and nothing in `Session` changes. Measured on a shell worker killed with `exit 42`:
-// tmux reports `pane_dead=1 status=42` while Reverie reports `pid=309406 status=idle`
-// and the DEFAULT wait answers `{signal:"idle", immediate:true}` in 0 ms for a corpse.
-// So the liveness check has to ask the mux layer. `pid === null` still matters: it is
-// the right (and only) answer for a direct-PTY session, which has no pane to ask about.
-//
-// Cost control, because `isPaneDead()` is a synchronous `execSync` and `/wait` is
-// polled in a loop by design:
-//   1. Only mux-backed sessions are probed at all.
-//   2. Only requests that actually wait probe — a plain `POST .../input` (the browser's
-//      hot path, thousands per session) never touches tmux.
-//   3. Results are cached per pane for PANE_DEATH_TTL_MS, so a poll loop cannot turn
-//      into one exec per request.
-//   4. The while-blocked watcher is ONE timer per session no matter how many waiters
-//      are parked on it, and it exists only while at least one of them is.
+// A local attach client can survive its worker. Read the worker's pane before admitting a wait.
+let waitPaneReads: InstanceType<ReturnType<typeof nativeOffice>['OfficeWaitPaneReads']> | undefined;
 
-/** How long a pane-liveness probe is reused. Long enough to absorb a poll loop. */
-const PANE_DEATH_TTL_MS = 750;
+type LivenessSession = { id: string; usesMux?: boolean; muxName?: string | null };
 
-/** How often a session with a parked waiter is re-checked for a dead worker. */
-const PANE_DEATH_POLL_MS = 3_000;
+function waitPaneProbe(ctx: Pick<SessionPort, 'sessions'> & Pick<InfraPort, 'mux'>, session: LivenessSession): WaitPaneProbe | undefined {
+  const mux = ctx.mux;
+  const name = session.usesMux === false ? null : session.muxName;
+  if (!name || typeof mux?.isPaneDead !== 'function') return undefined;
 
-/** Bounded, because a 24h server churns through panes. */
-const paneDeathCache = new LRUMap<string, { dead: boolean; at: number }>({ maxSize: 256 });
-
-/** One watcher per pane, refcounted by the waits currently parked on it. */
-const paneDeathWatchers = new Map<string, { timer: NodeJS.Timeout; refs: number }>();
-
-type LivenessSession = { usesMux?: boolean; muxName?: string | null };
-
-/**
- * Whether the worker inside this session's tmux pane has exited.
- *
- * False for anything not tmux-backed (nothing to ask), and false when the probe is
- * unavailable or throws — an unknown answer must never invent a death.
- */
-function workerIsDead(mux: InfraPort['mux'], session: LivenessSession, now: number = Date.now()): boolean {
-  const muxName = session.usesMux === false ? null : session.muxName;
-  if (!muxName) return false;
-  // Defensive: `TerminalMultiplexer` declares it, but route-test doubles may not.
-  if (typeof mux?.isPaneDead !== 'function') return false;
-
-  const cached = paneDeathCache.get(muxName);
-  if (cached && now - cached.at < PANE_DEATH_TTL_MS) return cached.dead;
-
-  let dead = false;
   try {
-    dead = mux.isPaneDead(muxName) === true;
+    const pane = mux.getSession?.(session.id);
+    if (pane && pane.muxName !== name) return undefined;
+    const pid = pane?.pid ?? undefined;
+    const registration = pane ? mux.inputRegistration?.(session.id, pane) : undefined;
+    if (pane && mux.inputRegistration && !registration) return undefined;
+    const current = pane ? mux.capturePaneRegistration?.(session.id, pane, registration) : undefined;
+    if (pane && mux.capturePaneRegistration && !current) return undefined;
+    const scope = {
+      session: inputObjectIdentity(session),
+      mux: inputObjectIdentity(mux),
+      pane: pane ? inputObjectIdentity(pane) : undefined,
+      registration,
+      name,
+      pid,
+    };
+    const bound = () => ctx.sessions.get(session.id) === session && session.usesMux !== false &&
+      session.muxName === name && mux.getSession?.(session.id) === pane &&
+      (pane?.pid ?? undefined) === pid && (current?.() ?? true);
+    return {
+      scope,
+      observe() {
+        try {
+          if (!bound()) return 'retired';
+          const dead = mux.waitPaneDead?.(session.id, name) ?? mux.isPaneDead(name);
+          if (!bound()) return 'retired';
+          return dead ? 'exited' : 'pending';
+        } catch {
+          return 'pending';
+        }
+      },
+    };
   } catch {
-    dead = false;
+    return undefined;
   }
-  paneDeathCache.set(muxName, { dead, at: now });
-  return dead;
 }
 
-/**
- * Release every waiter on a session whose worker has died, in the documented order.
- *
- * The same pair the PTY-exit listener and the delete path use, for the same reason:
- * `until=exit` callers get their signal, everyone else gets `ended: true` instead of
- * burning the rest of their timeout on feeds that will never produce anything.
- */
-function releaseWaitersForDeadWorker(sessionId: string): void {
-  sessionWaits.notifySignal(sessionId, 'exit');
-  sessionWaits.cancelAll(sessionId);
-}
-
-/**
- * While a wait is parked on a mux-backed session, poll for the worker dying.
- *
- * Without this, a worker that dies DURING a wait is invisible: no `exit` event fires
- * (the attach client is still alive), no output arrives, and the caller blocks for its
- * full timeout — the common orchestration case, "send a prompt and wait", where the
- * worker crashes mid-turn.
- *
- * @returns a release function; call it in a `finally`, or the timer outlives the wait.
- */
-function watchForDeadWorker(mux: InfraPort['mux'], session: LivenessSession, sessionId: string): () => void {
-  const muxName = session.usesMux === false ? null : session.muxName;
-  if (!muxName || typeof mux?.isPaneDead !== 'function') return () => {};
-
-  const existing = paneDeathWatchers.get(muxName);
-  if (existing) {
-    existing.refs++;
-  } else {
-    const timer = setInterval(() => {
-      if (!workerIsDead(mux, session)) return;
-      releaseWaitersForDeadWorker(sessionId);
-    }, PANE_DEATH_POLL_MS);
-    // Auxiliary to the waiter's own timer, which is deliberately NOT unref'd; this one
-    // must never be the reason the process stays up.
-    timer.unref();
-    paneDeathWatchers.set(muxName, { timer, refs: 1 });
+function workerIsDead(ctx: Pick<SessionPort, 'sessions'> & Pick<InfraPort, 'mux'>, session: LivenessSession): boolean {
+  const name = session.usesMux === false ? null : session.muxName;
+  if (!name) return false;
+  if (ctx.mux?.waitPaneDead) {
+    try { return ctx.mux.waitPaneDead(session.id, name); }
+    catch { return false; }
   }
-
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    const entry = paneDeathWatchers.get(muxName);
-    if (!entry) return;
-    entry.refs--;
-    if (entry.refs <= 0) {
-      clearInterval(entry.timer);
-      paneDeathWatchers.delete(muxName);
-    }
-  };
+  const probe = waitPaneProbe(ctx, session);
+  if (!probe) return false;
+  const reads = waitPaneReads ??= new (nativeOffice().OfficeWaitPaneReads)();
+  const existing = reads.recent(probe.scope);
+  if (existing != null) return existing;
+  const observed = probe.observe();
+  if (observed !== 'retired') reads.remember(probe.scope, observed === 'exited');
+  return observed === 'exited';
 }
 
-/** Test seam: pane-liveness state is module-level, so a suite must be able to reset it. */
+/** Reset the local wait observations between route fixtures. */
 export function _resetPaneLivenessState(): void {
-  for (const entry of paneDeathWatchers.values()) clearInterval(entry.timer);
-  paneDeathWatchers.clear();
-  paneDeathCache.clear();
+  sessionWaits.clearPaneWatches();
+  waitPaneReads = undefined;
 }
 
-/** Test seam: how many panes are currently being watched for a dead worker. */
 export function _paneDeathWatcherCount(): number {
-  return paneDeathWatchers.size;
+  return sessionWaits.paneWatcherCount;
 }
 
 /**
@@ -852,6 +649,89 @@ function fenceHookWait(session: Session, until: readonly WaitSignal[], abort: Ab
   return {changed: () => changed, release: () => {
     if (enabled) session.off('workspaceHookGenerationChanged', onChange);
   }};
+}
+
+type PairedWaitIntent =
+  | { kind: 'output'; match: string; nocase: boolean; fromBuffer: boolean }
+  | { kind: 'signal'; until: readonly WaitSignal[]; current: WaitSignal | null; fresh: boolean };
+
+const INPUT_WAIT_HANDOFF = 'x-reverie-input-wait';
+const SELECT_TERMINAL_WAIT = 'x-reverie-terminal-wait';
+const waitPart = (text: string) => Buffer.from(text, 'utf16le').toString('base64');
+
+function waitReservationId(value: unknown): number | undefined {
+  if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) return;
+  const id = Number(value);
+  return Number.isSafeInteger(id) ? id : undefined;
+}
+
+function waitSubject(req: FastifyRequest, session: Session, timeoutMs: number) {
+  const owner = ownerFor(req);
+  return {
+    session: waitPart(session.id), owner: owner === undefined ? null : waitPart(owner), timeoutMs, aborted: false,
+  };
+}
+
+function waitStatus(session: Session, paneDead: boolean) {
+  return { status: session.status, limitPaused: session.isLimitPaused, hookEpoch: session.workspaceHookEpoch, paneDead };
+}
+
+function pairedInputWait(
+  req: FastifyRequest, session: Session, timeoutMs: number, paneDead: boolean,
+  intent: Extract<PairedWaitIntent, { kind: 'signal' }>,
+) {
+  if (!sessionWaits.frontOwnsWaits) return;
+  const id = waitReservationId(req.headers[INPUT_WAIT_HANDOFF]);
+  const attachment = session.frontWaitAttachment();
+  const recording = session.terminalWaitRecording();
+  if (id === undefined || attachment === undefined || recording === undefined) return;
+  const wait = waitSubject(req, session, timeoutMs);
+  return { id, grant: { attachment, recording, wait, intent, ...waitStatus(session, paneDead) } };
+}
+
+/** The front supplies this header only on the private console connection. */
+function sendPairedWaitGrant(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  session: Session,
+  timeoutMs: number,
+  paneDead: boolean,
+  intent: PairedWaitIntent,
+): FastifyReply | undefined {
+  if (!sessionWaits.frontOwnsWaits) return;
+  const handoff = req.headers[SELECT_TERMINAL_WAIT];
+  const id = waitReservationId(handoff);
+  if (id === undefined && handoff !== 'renew') return;
+  const attachment = session.frontWaitAttachment();
+  const recording = session.terminalWaitRecording();
+  if (recording === undefined) {
+    if (handoff === 'renew') return reply.code(409).send(createErrorResponse(ApiErrorCode.CONFLICT, 'Terminal session was replaced'));
+    return;
+  }
+  const grant = {
+    attachment: attachment ?? null,
+    recording,
+    wait: waitSubject(req, session, timeoutMs),
+    intent: intent.kind === 'signal' ? intent : {
+      kind: 'output' as const,
+      needle: waitPart(intent.match),
+      nocase: intent.nocase,
+      historyUnits: intent.fromBuffer ? MAX_BUFFER_SCAN_BYTES : 0,
+    },
+    ...waitStatus(session, paneDead),
+  };
+  if (id !== undefined) {
+    try {
+      sessionWaits.reserveFrontWait({ reserveReadWait: { id, grant } });
+    } catch (error) {
+      if (error instanceof WaitCapacityError) return reply.send(waitCapacityResponse(error));
+      if (error instanceof TerminalLaneFault && error.statusCode === 409)
+        return reply.code(409).send(createErrorResponse(ApiErrorCode.CONFLICT, error.message));
+      throw error;
+    }
+  }
+  return reply.header(SELECT_TERMINAL_WAIT, 'authorized')
+    .type('application/json').send(Buffer.from(JSON.stringify(grant)));
 }
 
 /**
@@ -926,40 +806,6 @@ export function resolveOmpConfigForCreate(
   return resolvedId ? { ...ompConfig, resumeSessionId: resolvedId } : ompConfig;
 }
 
-/**
- * The tmux history lines a full capture may read (`capture-pane -S -<n>`): the
- * optional `lines` query parameter, an integer of at least 1, never more than
- * the configured history limit; absent or malformed, the limit itself, as
- * before. A grid tile sends its own scrollback size: its xterm keeps no more
- * than that, while a capture of the whole history (tens of thousands of lines,
- * cut to `tail` only afterwards) is synchronous work on this event loop.
- */
-function captureHistoryLines(raw: string | undefined, historyLimit: number): number {
-  if (typeof raw !== 'string' || !/^\d{1,9}$/.test(raw)) return historyLimit;
-  const lines = Number(raw);
-  return lines >= 1 ? Math.min(lines, historyLimit) : historyLimit;
-}
-
-/**
- * `RemoteHost` → the wake registry's host shape. They differ in one field name only
- * (`id` in host config vs `hostId` on a session's `remote`), but the rename is load-
- * bearing: the registry keys its per-host wake state on `hostId`. The proxy fields
- * travel too: they are what tells the registry its probe cannot reach this host.
- */
-function wakeableHost(host: RemoteHost): WakeableRemote {
-  return {
-    hostId: host.id,
-    label: host.label,
-    host: host.host,
-    port: host.port,
-    wakeMac: host.wakeMac,
-    wakeCommand: host.wakeCommand,
-    jumpHost: host.jumpHost,
-    socksProxy: host.socksProxy,
-    extraSshOptions: host.extraSshOptions,
-  };
-}
-
 /** Persist a launch seed only once that runtime's conversation is known. */
 export async function persistDockerLaunchConversation(session: Session, configDir: string): Promise<void> {
   const seed = dockerLaunchConversationSeed(session);
@@ -970,41 +816,40 @@ export async function persistDockerLaunchConversation(session: Session, configDi
 export function registerSessionRoutes(
   app: FastifyInstance,
   ctx: SessionPort & EventPort & ConfigPort & InfraPort & AuthPort & TabLayoutPort,
-  /** Test seam: inject a registry with fake IO instead of the real TCP/WoL probes. */
   options: {
     verifiedOwner?: OwnerVerifier;
-    remoteWake?: RemoteWakeRegistry;
     company?: CompanyService;
     /** Rooms and the audit log, for a coordinator continuing a gone agent's conversation (resume-guard.ts). */
     resumeTakeover?: { rooms: () => readonly TakeoverRoom[]; audit: (entry: Record<string, unknown>) => Promise<void> };
     /** Called when a replacement launch fails after the old session was stopped (log, audit and alert the owner). */
     onReplacementFailed?: (info: { employeeId?: string; replacedSessionIds: string[]; error: string }) => void;
-    /** The office's one-time permissions to save a quick start's session without launching it (deferred-launch.ts). */
-    deferredLaunches?: Pick<DeferredLaunches, 'consume'>;
+    pairedReads?: PairedSessionReads;
+    nativeSessionList?: (user: ReturnType<typeof getAuthUser>) => string;
+    pairedSettings?: boolean;
   } = {}
-): RemoteWakeRegistry {
+): void {
+  const launchFlights = new (nativeOffice().OfficeLaunchFlights)();
   registerInputReceiptRoutes(app, ctx);
+  registerSessionSettingRoutes(app, ctx, syncClaudeTitle, options.pairedSettings === true);
   /** Bug 11: an explicit restart by the VERIFIED OWNER records running intent through the same guarded transaction as the
    * runtime route (CompanyService.prepareRuntimeRestart): intent is claimed BEFORE the launch, an owner Stop or vacation
    * that lands mid-start cancels it and wins, a failed start rolls it back. Non-owner callers and every automatic path
-   * (UI re-attach, respawn, cron, ralph, wake, observation) get no transaction and only fill missing intent. */
+   * (UI re-attach, respawn, cron, wake, observation) get no transaction and only fill missing intent. */
   const ownerRestart = async (req: FastifyRequest, session: Session, start: (stillCurrent: () => boolean, admitted: () => boolean) => Promise<boolean>): Promise<boolean> => {
+    const registrationCurrent = ctx.captureSessionRegistration(session);
     const intent =
       options.company && (options.verifiedOwner ?? NO_OWNER)(req)
         ? options.company.prepareRuntimeRestart(session.id, ownerFor(req))
         : undefined;
+    const current = () => registrationCurrent() && (!intent || intent.current());
+    const admitted = () => current() && !session.isBusy();
     try {
-      await intent?.claim();
-      const current = () => ctx.sessions.get(session.id) === session && (!intent || intent.current());
-      const admitted = () => current() && !session.isBusy();
-      if (!admitted()) {await intent?.rollback(); return false;}
-      const restarted = await start(current, admitted);
-      if (!restarted) await intent?.rollback();
-      return restarted;
-    } catch (error) {
-      if (!(error instanceof ProviderDispatchUnconfirmedError)) await intent?.rollback().catch(() => {});
-      else ctx.persistSessionStateNow(session);
-      throw error;
+      return await runOwnerRestart({
+        'claim-intent': () => intent?.claim(),
+        launch: async () => admitted() && (await start(current, admitted)),
+        rollback: () => intent?.rollback(),
+        'preserve-unconfirmed': () => { if (registrationCurrent()) ctx.persistSessionStateNow(session); },
+      });
     } finally {
       intent?.finish();
     }
@@ -1097,7 +942,7 @@ export function registerSessionRoutes(
         && error.#session === session && error.#owner === owner;
     }
   }
-  const retainUnconfirmedLaunch = (error: unknown, session: Session | undefined, claim: ThreadClaim,
+  const retainUnconfirmedLaunch = (error: unknown, session: Session | undefined, claim: ThreadClaim, registered: () => boolean,
     identity?: {employeeId?: string; replacesSessionId?: string}, owner?: string) => {
     if (!session) return undefined;
     const binding = options.company?.replacementPublicationRecovery(error, session, identity, owner);
@@ -1105,7 +950,7 @@ export function registerSessionRoutes(
     const cleanup = CandidateCleanupUnconfirmed.matches(error, session, owner);
     if (!binding && !provider && !cleanup) return undefined;
     const replacementClaim = claim.retainUnconfirmed();
-    const current = ctx.sessions.get(session.id) === session && session.owner === owner;
+    const current = registered() && ctx.sessions.get(session.id) === session && session.owner === owner;
     let persistenceUnconfirmed = false;
     if (current) {
       try { ctx.persistSessionStateNow(session); } catch { persistenceUnconfirmed = true; }
@@ -1126,9 +971,15 @@ export function registerSessionRoutes(
           : binding ? 'Canonical binding reconciliation is not implemented; do not replay this replacement.'
           : 'Persisted launch reconciliation after restart is not implemented; do not replay this launch.')};
   };
-  const cleanupOwnedCandidate = async (session: Session, owner: string | undefined, reason: string) => {
+  const requirePublishedSession = (registered: () => boolean) => {
+    if (!registered()) throw new CompanyError('The original session registration changed', 409);
+  };
+  const cleanupOwnedCandidate = async (
+    session: Session, owner: string | undefined, reason: string, registered: () => boolean
+  ) => {
     // A known refusal cannot authorize stopping a successor that reused this SID.
     try {
+      requirePublishedSession(registered);
       if (ctx.sessions.get(session.id) !== session || session.owner !== owner)
         throw new Error('original session identity changed');
       await ctx.cleanupSession(session.id, true, reason, {session, owner});
@@ -1195,39 +1046,6 @@ export function registerSessionRoutes(
     return null;
   };
 
-  // Wake-on-LAN for sleeping remote hosts (see remote-wake.ts). One registry per
-  // route registration (= one web server) — the same shape as the process-wide
-  // `sessionWaits` singleton, but without the global.
-  //
-  // ⚠️ The ONLY caller that may wake a host is the input route below. The
-  // auto-reconnect watcher and boot recovery deliberately have no access to this
-  // registry: waking there would re-wake the host seconds after every suspend, so
-  // it could never stay asleep.
-  const remoteWake =
-    options.remoteWake ??
-    new RemoteWakeRegistry(
-      createDefaultRemoteWakeDeps({
-        noteReconnected: (sessionId, success) => {
-          // Duck-typed exactly like server.ts: TmuxManager owns the COD-108 backoff
-          // state, and the port interface does not expose it.
-          const mux = ctx.mux as unknown as { noteRemoteReconnect?: (id: string, ok: boolean) => void };
-          mux.noteRemoteReconnect?.(sessionId, success);
-        },
-        broadcast: (event, payload) => ctx.broadcast(event, payload),
-        log: (message) => console.log(message),
-        // The session's `remote` block is a launch-time snapshot, so a wake target
-        // configured later (banner's config dialog, or a hand-edited remote-hosts.json)
-        // is resolved here — throttled by the registry, and the host config is
-        // authoritative in BOTH directions (removing the field turns the feature off
-        // for a live session too).
-        resolveRemote: async (session) => {
-          const remote = session.remote;
-          if (!remote) return undefined;
-          const hosts = await readRemoteHosts(REVERIE_CONFIG_DIR);
-          return rehydrateRemoteHostFields(remote, new Map(hosts.map((host) => [host.id, host])));
-        },
-      })
-    );
   // ═══════════════════════════════════════════════════════════════
   // Auth
   // ═══════════════════════════════════════════════════════════════
@@ -1255,37 +1073,23 @@ export function registerSessionRoutes(
 
   // ========== Session Listing ==========
 
-  app.get('/api/sessions', async (req) => {
-    const list = ctx.getLightSessionsState();
-    if (!isMultiUserMode()) return list;
+  app.get('/api/sessions', async (req, reply) => {
     const user = getAuthUser(req);
-    if (user.role === 'admin') return list;
+    if (options.nativeSessionList) {
+      const rows = options.nativeSessionList(user);
+      return reply.type('application/json; charset=utf-8').send(Buffer.from('{"success":true,"data":' + rows + '}'));
+    }
+    const list = ctx.getLightSessionsState();
+    if (!isMultiUserMode() || user.role === 'admin') return list;
     return (list as Array<{ owner?: string }>).filter((s) => canAccessOwned(user, s.owner));
   });
 
-  // ========== Legacy Session Tab Order (temporary synchronized compatibility bridge) ==========
-
-  app.put('/api/session-order', async (req, reply): Promise<ApiResponse<{ order: string[] }>> => {
-    try {
-      const { order } = parseBody(SessionOrderUpdateSchema, req.body, 'Invalid session order');
-      const user = getAuthUser(req);
-      const result = await ctx.tabLayouts.putLegacyOrder(
-        { owner: ownerLayoutKey(ownerFor(req)), isAdmin: user.role === 'admin' },
-        order
-      );
-      return { success: true, data: { order: result.order } };
-    } catch (error) {
-      if (error instanceof TabLayoutValidationError) {
-        return reply.code(400).send(createErrorResponse(ApiErrorCode.INVALID_INPUT, error.message));
-      }
-      throw error;
-    }
-  });
+  registerLegacySessionOrderRoute(app, ctx, Boolean(options.pairedReads));
 
   // ========== Session Creation ==========
 
   app.post('/api/sessions', async (req, reply) => {
-    const admitted = sessionCreateAdmission(req);
+    const admitted = sessionCreateAdmission(req)?.current;
     const assertAdmission = () => {
       if (admitted && !admitted()) throw new Error('Session creation admission changed during preparation');
     };
@@ -1296,6 +1100,8 @@ export function registerSessionRoutes(
     if (capMsg) return createErrorResponse(ApiErrorCode.OPERATION_FAILED, capMsg);
 
     const body = parseBody(CreateSessionSchema, req.body);
+    if (body.attachRemoteSession)
+      return retiredRemoteSession(reply);
     let replacement: ReturnType<typeof replacementAdmission>;
     try {
       replacement = replacementAdmission(req, body.employeeId);
@@ -1333,7 +1139,7 @@ export function registerSessionRoutes(
       return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'Choose an icon with at most two characters');
     }
     let spawnIdentity: ReturnType<CompanyService['prepareSpawn']> | undefined;
-    if (options.company && getCli(body.mode ?? 'claude')?.kind === 'agent' && !body.attachRemoteSession) {
+    if (options.company && getCli(body.mode ?? 'claude')?.kind === 'agent') {
       try {
         spawnIdentity = options.company.prepareSpawn({
           owner,
@@ -1357,55 +1163,7 @@ export function registerSessionRoutes(
         'model applies to claude sessions only; other CLIs take their model in their own config object, such as codexConfig.model'
       );
     }
-    // An attach launches nothing (the remote agent is already running), so a launch model
-    // or advisor would be dropped the same way, so both are refused, as they have been since
-    // they were added. The older launch fields (effort, envOverrides) predate this and keep
-    // their silent ignore here, since refusing them now would break existing callers.
-    if (body.attachRemoteSession && (body.model || body.advisorModel)) {
-      return createErrorResponse(
-        ApiErrorCode.INVALID_INPUT,
-        'model and advisorModel shape a new launch, and attachRemoteSession launches nothing; leave them out when attaching'
-      );
-    }
-    let workingDir = body.workingDir || process.cwd();
-    let remote = undefined;
-
-    // COD-105 — attach to a discovered (non-owned) remote tmux session. The
-    // remote session is already running, so we skip the tmux-prereq probe and
-    // build a NON-owned SessionRemote (detach-not-kill on close). Remote CASE
-    // creation (owned durable sessions) is handled by the dedicated case-create
-    // endpoint below, which #145 consolidated remote-host resolution into.
-    if (body.attachRemoteSession) {
-      // Remote hosts are admin-only infrastructure everywhere else (the list answers
-      // `[]` to a non-admin; write and discovery routes are `adminOnly`), and the wake
-      // below spawns the host's `wakeCommand` or broadcasts a packet. So the gate comes
-      // FIRST — before the host is even looked up — or an unprivileged account could
-      // invoke that executable for any configured `hostId` and only then be told the
-      // workingDir was outside its workspace (reproduced upstream: wake spy fired, 403).
-      if (isMultiUserMode() && !isAdmin(req)) {
-        return createErrorResponse(ApiErrorCode.FORBIDDEN, 'Remote hosts are admin-only in multi-user mode');
-      }
-      const { hostId, remoteSessionName } = body.attachRemoteSession;
-      const host = (await readRemoteHosts(REVERIE_CONFIG_DIR)).find((item) => item.id === hostId);
-      if (!host) return createErrorResponse(ApiErrorCode.NOT_FOUND, 'Remote host not found');
-      // An explicit wake request is the only thing that may wake a host, and the user
-      // pressing Attach IS one (see quick-start for the same gate, and
-      // `remote-wake.ts` for what must never call this). Without it a sleeping host
-      // answers with an ssh failure that blames anything but the machine being asleep.
-      const hostWake = await remoteWake.ensureHostAwake(wakeableHost(host), {
-        timeoutMs: REMOTE_WAKE_REQUEST_READY_TIMEOUT_MS,
-        // No session yet, so the wake events name their requester (multi-user routing).
-        requestedBy: ownerFor(req),
-      });
-      if (hostWake === 'failed') {
-        return createErrorResponse(
-          ApiErrorCode.OPERATION_FAILED,
-          `${host.label} did not come back after a wake-on-LAN request — nothing was attached`
-        );
-      }
-      workingDir = `${host.username}@${host.host}:${remoteSessionName}`;
-      remote = toAttachedSessionRemote(host, remoteSessionName, workingDir);
-    }
+    const workingDir = body.workingDir || process.cwd();
 
     // Multi-user: shell mode is arbitrary command execution as the host account,
     // gated behind the same grant as bypass (section 6.3). Resolve the owner's grant
@@ -1480,7 +1238,7 @@ export function registerSessionRoutes(
     // and resolves it into an EPHEMERAL `claude --settings` CLI flag — never
     // written to disk, so a plain `claude` run outside Reverie is untouched —
     // and applies uniformly to every claude creation path (this route, cron,
-    // the Ralph Loop API, quick-start), not just this one. That resolution
+    // quick-start), not just this one. That resolution
     // also self-heals: it strips any legacy disk-written exporter an older
     // Reverie build left behind.
 
@@ -1491,7 +1249,7 @@ export function registerSessionRoutes(
     // process-cwd fallback is $HOME under installer-created services, and hooks
     // materializing in ~/.claude/settings.local.json was never asked for.
     let workspaceHookPreparation: WorkspaceHookPreparation | undefined;
-    if (!remote && body.workingDir) {
+    if (body.workingDir) {
       workspaceHookPreparation = await prepareWorkspaceHooks(workingDir, workspaceHookPolicy(body.mode ?? 'claude', 'sessionCreate'), {
         scaffold: false, enabled: () => ctx.getWorkspaceHooksEnabled(),
       });
@@ -1526,7 +1284,7 @@ export function registerSessionRoutes(
     // conditions as the hooks above, and only once the launch pre-flight passed, so a
     // CLI that cannot start leaves nothing in the workspace.
     const createSkillDir = agentSkillDir(getCli(body.mode ?? 'claude')?.capabilities);
-    if (!remote && body.workingDir && createSkillDir && (await ctx.getAgentSkillEnabled())) {
+    if (body.workingDir && createSkillDir && (await ctx.getAgentSkillEnabled())) {
       await injectAgentSkill(workingDir, createSkillDir);
     }
 
@@ -1535,7 +1293,7 @@ export function registerSessionRoutes(
     // named, unless the caller asks to refresh from the newest (resume-guard.ts).
     const validatedResumeId = body.resumeSessionId;
     const resumeWarnings: string[] = [];
-    if (validatedResumeId && getCli(body.mode ?? 'claude')?.capabilities.transcript === 'claude-jsonl' && !remote) {
+    if (validatedResumeId && getCli(body.mode ?? 'claude')?.capabilities.transcript === 'claude-jsonl') {
       const launchEnv = {
         ...(await clampEnvOverridesForOwner(owner, body.envOverrides)),
         ...subscriptionLaunch(req).env,
@@ -1575,8 +1333,7 @@ export function registerSessionRoutes(
     const launchBinding = legacyThreadBinding(mode);
     // Synced App Settings launch defaults (capabilities.launchDefaults, codex's model and
     // effort today) fill the CLI's own config object where the caller left it unset.
-    // Local launches only: a remote attach runs whatever the remote pane already runs.
-    const launchBody = remote ? body : await applyLaunchDefaults(mode, body);
+    const launchBody = await applyLaunchDefaults(mode, body);
     // Where a model override comes from is a capability, and the three answers are
     // genuinely different mechanisms:
     //   'flag'                 — the CLI takes --model, so read the value the caller sent
@@ -1632,106 +1389,122 @@ export function registerSessionRoutes(
         .send(createErrorResponse(spawnRefusalCode(error), getErrorMessage(error)));
     }
     const claim = await claimEmployeeThread(
+      launchFlights,
       ctx,
       spawnIdentity,
       launchThread,
       req.headers['x-reverie-parent-session'] !== undefined,
       operationAdmitted
     );
-    if (claim.refusal) return createErrorResponse(ApiErrorCode.CONFLICT, claim.refusal);
+    if ('refusal' in claim) return threadLaunchFailure(claim);
     let replacementIntent: RuntimeRestartIntent | undefined;
-    try {
-      replacementIntent = ownerReplacementIntent(req, spawnIdentity);
-      await replacementIntent?.claim();
-    } catch (error) {
-      replacementIntent?.finish();
-      replacementFailed(spawnIdentity, claim, error);
-      claim.release();
-      return createErrorResponse(spawnRefusalCode(error), getErrorMessage(error));
-    }
+    let failedAt: 'intent' | 'publish' | undefined;
     let createdSession: Session | undefined;
+    let publication: PublishedSession | undefined;
+    const registered = () => publication?.current() === true && createdSession?.owner === owner;
+    const requireCreated = () => {
+      if (!createdSession || !publication || !registered()) {
+        throw new CompanyError('The original session registration changed', 409);
+      }
+      return { session: createdSession, layout: publication.layout };
+    };
     try {
-      // Await every option before the final construction guard. Constructor argument evaluation must not yield afterward.
-      const envOverrides = { ...(await clampEnvOverridesForOwner(owner, body.envOverrides)), ...subscriptionLaunch(req).env };
-      assertLaunchAdmission();
-      const session = new Session({
-        workspaceHookPreparation,
-        workingDir,
-        mode,
-        name: spawnIdentity?.name ?? body.name ?? '',
-        mux: ctx.mux,
-        useMux: true,
-        niceConfig: globalNice,
-        model,
-        claudeMode: effectiveClaudeMode,
-        allowedTools: claudeModeConfig.allowedTools,
-        openCodeConfig: launchBinding?.kind === 'forkable-continue' ? withEmployeeThread(launchBody.openCodeConfig, launchThread) : undefined,
-        codexConfig: launchBinding?.kind === 'nested-resume' ? gatedCodexConfig : undefined,
-        geminiConfig: mode === 'gemini' ? gatedGeminiConfig : undefined,
-        antigravityConfig: mode === 'antigravity' ? gatedAntigravityConfig : undefined,
-        piConfig: mode === 'pi' ? gatedPiConfig : undefined,
-        grokConfig: mode === 'grok' ? gatedGrokConfig : undefined,
-        deepSeekConfig: mode === 'deepseek' ? gatedDeepSeekConfig : undefined,
-        ompConfig: resolveOmpConfigForCreate(mode, workingDir, launchBody.ompConfig),
-        resumeSessionId: validatedResumeId,
-        envOverrides,
-        subscriptionProfile: subscriptionLaunch(req).selection,
-        effort: body.effort,
-        advisorModel: body.advisorModel,
-        tmuxHistoryLimit: terminalHistoryConfig.tmuxHistoryLimit,
-        remote,
-        owner,
-        parentSessionId,
+      const completed = await claim.runSessionCreation(() => !publication || registered(), {
+        'claim-intent': async () => {
+          failedAt = 'intent';
+          replacementIntent = ownerReplacementIntent(req, spawnIdentity);
+          await replacementIntent?.claim();
+          failedAt = undefined;
+        },
+        'register-session': async () => {
+          // Resolve asynchronous options before the final construction check.
+          const envOverrides = { ...(await clampEnvOverridesForOwner(owner, body.envOverrides)), ...subscriptionLaunch(req).env };
+          assertLaunchAdmission();
+          if (!claim.current()) throw new Error('The original launch reservation has expired');
+          const session = new Session({
+            workspaceHookPreparation,
+            workingDir,
+            mode,
+            name: spawnIdentity?.name ?? body.name ?? '',
+            mux: ctx.mux,
+            useMux: true,
+            niceConfig: globalNice,
+            model,
+            claudeMode: effectiveClaudeMode,
+            allowedTools: claudeModeConfig.allowedTools,
+            openCodeConfig: launchBinding?.kind === 'forkable-continue' ? withEmployeeThread(launchBody.openCodeConfig, launchThread) : undefined,
+            codexConfig: launchBinding?.kind === 'nested-resume' ? gatedCodexConfig : undefined,
+            geminiConfig: mode === 'gemini' ? gatedGeminiConfig : undefined,
+            antigravityConfig: mode === 'antigravity' ? gatedAntigravityConfig : undefined,
+            piConfig: mode === 'pi' ? gatedPiConfig : undefined,
+            grokConfig: mode === 'grok' ? gatedGrokConfig : undefined,
+            deepSeekConfig: mode === 'deepseek' ? gatedDeepSeekConfig : undefined,
+            ompConfig: resolveOmpConfigForCreate(mode, workingDir, launchBody.ompConfig),
+            resumeSessionId: validatedResumeId,
+            envOverrides,
+            subscriptionProfile: subscriptionLaunch(req).selection,
+            effort: body.effort,
+            advisorModel: body.advisorModel,
+            tmuxHistoryLimit: terminalHistoryConfig.tmuxHistoryLimit,
+            owner,
+            parentSessionId,
+          });
+          bindInitialLaunchAdmission(session, protocolAdmitted);
+          createdSession = session;
+          try {
+            const placement = body.tabGroupId ? { tabGroupId: body.tabGroupId } : undefined;
+            publication = await ctx.addSession(session, placement, claim.current, undefined, 'owner');
+          } catch (error) {
+            // This candidate has never launched. Dispose only its own local trackers.
+            if (ctx.sessions.get(session.id) !== session) await session.stop(false);
+            throw error;
+          }
+          requirePublishedSession(registered);
+          ctx.store.incrementSessionsCreated();
+          ctx.persistSessionState(session);
+        },
+        'prepare-listeners': async () => {
+          const { session } = requireCreated();
+          assertLaunchAdmission();
+          await ctx.setupSessionListeners(session);
+          assertLaunchAdmission();
+          requirePublishedSession(registered);
+        },
+        publish: async () => {
+          const { session } = requireCreated();
+          if (spawnIdentity) {
+            failedAt = 'publish';
+            await options.company!.completeSpawn(
+              session.id,
+              spawnIdentity,
+              auditActor(ctx, req, owner),
+              replacementIntent?.token,
+              (state) => {
+                requirePublishedSession(registered);
+                replacement?.assert(state);
+              }
+            );
+            failedAt = undefined;
+          }
+        },
       });
-
-      bindInitialLaunchAdmission(session, protocolAdmitted);
-      createdSession = session;
-      let tabLayout: TabLayout;
-      try {
-        const placement = body.tabGroupId ? { tabGroupId: body.tabGroupId } : undefined;
-        tabLayout = await ctx.addSession(session, placement, operationAdmitted);
-      } catch (error) {
-        // This newly-owned object has never launched. Dispose its local trackers only; never signal any provider/mux.
-        if (ctx.sessions.get(session.id) !== session) await session.stop(false);
-        throw error;
+      if (!completed) {
+        assertLaunchAdmission();
+        if (publication) requirePublishedSession(registered);
+        throw new Error('The original session launch reservation changed');
       }
-      ctx.store.incrementSessionsCreated();
-      ctx.persistSessionState(session);
-      assertLaunchAdmission();
-      if (!claim.admitDispatch()) throw new Error('The original replacement claim is no longer current; no provider start was admitted');
-      await ctx.setupSessionListeners(session);
-      assertLaunchAdmission();
-      if (spawnIdentity) {
-        try {
-          // The audit names the agent that asked (its header, not the body lineage); an owner's own request stays 'owner'.
-          await options.company!.completeSpawn(
-            session.id,
-            spawnIdentity,
-            auditActor(ctx, req, owner),
-            replacementIntent?.token,
-            replacement?.assert
-          );
-        } catch (error) {
-          const retained = retainUnconfirmedLaunch(error, session, claim, spawnIdentity, ownerFor(req));
-          if (retained) return retained;
-          // The session is already running; without its rooms and record it would be an orphan under the employee's name.
-          try { await cleanupOwnedCandidate(session, ownerFor(req), 'spawn_failed'); }
-          catch (cleanup) { return retainUnconfirmedLaunch(cleanup, session, claim, spawnIdentity, ownerFor(req)); }
-          await replacementIntent?.rollback().catch(() => {});
-          replacementFailed(spawnIdentity, claim, error);
-          claim.release();
-          return createErrorResponse(spawnRefusalCode(error), getErrorMessage(error));
-        }
-      }
+      const { session, layout } = requireCreated();
       claim.release();
       // Pre-seed the agent skill's preamble cache so its §0 bootstrap is a two-line
       // loader (see seedAgentSessionPreamble). Local sessions of a CLI that takes the
       // skill; best-effort.
-      if (agentSkillDir(getCli(mode)?.capabilities) && !remote && (await ctx.getAgentSkillEnabled())) {
+      if (agentSkillDir(getCli(mode)?.capabilities) && (await ctx.getAgentSkillEnabled())) {
+        requirePublishedSession(registered);
         await seedAgentSessionPreamble(session.id).catch((err: unknown) =>
           console.warn(`[agent-skill] preamble seed failed for ${session.id}: ${getErrorMessage(err)}`)
         );
       }
+      requirePublishedSession(registered);
       getLifecycleLog().log({ event: 'created', sessionId: session.id, name: session.name });
 
       // Use light state for broadcast + response — buffers are fetched on-demand via /terminal.
@@ -1743,55 +1516,37 @@ export function registerSessionRoutes(
       return {
         session: lightState,
         ...(spawnIdentity ? { identity: spawnIdentity } : {}),
-        ...(body.tabGroupId ? { tabLayout } : {}),
+        ...(body.tabGroupId ? { tabLayout: layout } : {}),
         ...(resumeWarnings.length ? { warnings: resumeWarnings } : {}),
       };
     } catch (error) {
-      const retained = retainUnconfirmedLaunch(error, createdSession, claim, spawnIdentity, ownerFor(req));
+      if (failedAt === 'intent') {
+        replacementIntent?.finish();
+        replacementIntent = undefined;
+        replacementFailed(spawnIdentity, claim, error);
+        claim.release();
+        return createErrorResponse(spawnRefusalCode(error), getErrorMessage(error));
+      }
+      const retained = retainUnconfirmedLaunch(error, createdSession, claim, registered, spawnIdentity, ownerFor(req));
       if (retained) return retained;
+      if (failedAt === 'publish' && createdSession) {
+        // A provider may have started. Clean up the original only, then settle its replacement intent.
+        try { await cleanupOwnedCandidate(createdSession, ownerFor(req), 'spawn_failed', registered); }
+        catch (cleanup) { return retainUnconfirmedLaunch(cleanup, createdSession, claim, registered, spawnIdentity, ownerFor(req)); }
+      }
       await replacementIntent?.rollback().catch(() => {});
       replacementFailed(spawnIdentity, claim, error);
       claim.release();
+      if (failedAt === 'publish')
+        return createErrorResponse(spawnRefusalCode(error), getErrorMessage(error));
+      if (error instanceof SessionCapacityError)
+        return createErrorResponse(ApiErrorCode.OPERATION_FAILED, error.message);
+      if (publication && !registered())
+        return reply.code(409).send(createErrorResponse(ApiErrorCode.CONFLICT, 'The original session registration changed'));
       throw error;
     } finally {
       replacementIntent?.finish();
     }
-  });
-
-  // ========== Rename Session ==========
-
-  app.put('/api/sessions/:id/name', async (req) => {
-    const { id } = req.params as { id: string };
-    const body = parseBody(SessionNameSchema, req.body, 'Invalid request body');
-    const session = findSessionOrFail(ctx, id, req);
-
-    const name = String(body.name || '').slice(0, MAX_SESSION_NAME_LENGTH);
-    // A no-op rename (the Session Options name field saves on blur and recomposes the same
-    // string) must not flip nameSource to 'manual' or append a custom-title row to the transcript.
-    if (name === session.name) return { name: session.name };
-    session.name = name;
-    // Also update the mux session name if applicable
-    ctx.mux.updateSessionName(id, session.name);
-    persistAndBroadcastSession(ctx, session);
-    await syncClaudeTitle(session);
-    return { name: session.name };
-  });
-
-  // ========== Set Session Color ==========
-
-  app.put('/api/sessions/:id/color', async (req) => {
-    const { id } = req.params as { id: string };
-    const body = parseBody(SessionColorSchema, req.body, 'Invalid request body');
-    const session = findSessionOrFail(ctx, id, req);
-
-    const validColors = ['default', 'red', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink'];
-    if (!validColors.includes(body.color)) {
-      return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'Invalid color');
-    }
-
-    session.setColor(body.color as SessionColor);
-    persistAndBroadcastSession(ctx, session);
-    return { color: session.color };
   });
 
   // ========== Custom Model Endpoint Profiles (docs/custom-model-endpoints-plan.md) ==========
@@ -1979,29 +1734,19 @@ export function registerSessionRoutes(
     const query = req.query as { killMux?: string };
     const killMux = query.killMux !== 'false'; // Default to true
 
-    // A resumed/detached-but-never-live row (e.g. a non-claude "Resume" that
-    // relaunched into a NEW session and wants to retire the old one it can no
-    // longer reattach to) has no entry in ctx.sessions at all — only in
-    // persisted state. Fall back to removing that persisted record directly
-    // rather than 404ing: the caller means "make this row go away", and a
-    // stale duplicate row is exactly what's left behind otherwise. Pinned
-    // sessions keep their existing demote-not-delete protection.
     if (!ctx.sessions.has(id)) {
-      // Called for its existence/ownership 404 side effect only — demoteOrRemoveSession
-      // below re-looks-up the record by id, so the returned SessionState is unused here.
-      findPersistedSessionOrFail(ctx.store, id, req);
-      ctx.store.demoteOrRemoveSession(id);
-      // Mirrors the broadcast at the tail of the live-session cleanup path
-      // (_doCleanupSession in server.ts) — without it, other open tabs keep
-      // showing the retired row until their next unrelated fetch.
+      const user = getAuthUser(req);
+      const retired = ctx.retireDetachedSession(id, (owner) => canAccessOwned(user, owner));
+      if (retired === 'absent') throw sessionNotFoundError(id);
+      if (retired === 'held' || retired === 'changed')
+        return createErrorResponse(ApiErrorCode.CONFLICT, 'The saved session is being restored or has changed');
       ctx.broadcast(SseEvent.SessionDeleted, { id });
       return {};
     }
 
     const session = findSessionOrFail(ctx, id, req);
-    // Wake state is dropped by `cleanupSession` itself (server.ts), on EVERY cleanup
-    // path — not here: the scheduled-run and admin paths clean up without this route.
-    await ctx.cleanupSession(session.id, killMux, 'user_delete');
+    if (!(await ctx.captureSessionDeletion(session)(killMux, 'user_delete')))
+      return createErrorResponse(ApiErrorCode.CONFLICT, 'The original session changed or is already closing');
     return {};
   });
 
@@ -2011,16 +1756,13 @@ export function registerSessionRoutes(
     // Security: scope the bulk sweep to sessions the caller can access — a non-admin
     // must not wipe other users' sessions (canAccessOwned is allow-all for admin/single-user).
     const user = getAuthUser(req);
-    const sessionIds = Array.from(ctx.sessions.values())
+    const candidates = Array.from(ctx.sessions.values())
       .filter((s) => canAccessOwned(user, s.owner))
-      .map((s) => s.id);
+      .map((session) => ctx.captureSessionDeletion(session));
     let killed = 0;
 
-    for (const id of sessionIds) {
-      if (ctx.sessions.has(id)) {
-        await ctx.cleanupSession(id, true, 'user_bulk_delete');
-        killed++;
-      }
+    for (const remove of candidates) {
+      if (await remove(true, 'user_bulk_delete')) killed++;
     }
 
     return { success: true, data: { killed } };
@@ -2028,47 +1770,37 @@ export function registerSessionRoutes(
 
   // ========== Get Session Detail ==========
 
-  app.get('/api/sessions/:id', async (req) => {
+  app.get('/api/sessions/:id', async (req, reply) => {
     const { id } = req.params as { id: string };
     const session = findSessionOrFail(ctx, id, req);
+    if (req.headers[PAIRED_SESSION_READ] === '1' && options.pairedReads) {
+      reply.header(PAIRED_SESSION_READ, '1');
+      return options.pairedReads.one(session);
+    }
 
     // Use light state (no full buffers) — terminal buffer available via /terminal endpoint.
-    // Full buffers were 2-3MB and caused slowness when polled frequently (e.g. Ralph wizard).
+    // Full buffers were 2-3MB and caused slowness when polled frequently.
     return ctx.getSessionStateWithRespawn(session);
   });
 
   // ═══════════════════════════════════════════════════════════════
-  // Session Data (output, ralph state, run summary, active tools)
+  // Session Data (output, run summary, active tools)
   // ═══════════════════════════════════════════════════════════════
 
   // ========== Get Session Output ==========
 
-  app.get('/api/sessions/:id/output', async (req) => {
+  app.get('/api/sessions/:id/output', async (req, reply) => {
     const { id } = req.params as { id: string };
     const session = findSessionOrFail(ctx, id, req);
+    const snapshot = session.snapshotTextOutput?.();
+    if (snapshot !== undefined) reply.header('x-reverie-recorded-output', snapshot);
 
     return {
       success: true,
       data: {
-        textOutput: session.textOutput,
+        textOutput: snapshot === undefined ? session.textOutput : '',
         messages: session.messages,
         errorBuffer: session.errorBuffer,
-      },
-    };
-  });
-
-  // ========== Get Ralph State ==========
-
-  app.get('/api/sessions/:id/ralph-state', async (req) => {
-    const { id } = req.params as { id: string };
-    const session = findSessionOrFail(ctx, id, req);
-
-    return {
-      success: true,
-      data: {
-        loop: session.ralphLoopState,
-        todos: session.ralphTodos,
-        todoStats: session.ralphTodoStats,
       },
     };
   });
@@ -2079,15 +1811,7 @@ export function registerSessionRoutes(
     const { id } = req.params as { id: string };
     const session = findSessionOrFail(ctx, id, req);
 
-    const tracker = ctx.runSummaryTrackers.get(id);
-    if (!tracker) {
-      // Create a fresh tracker if one doesn't exist (shouldn't happen normally)
-      const newTracker = new RunSummaryTracker(id, session.name);
-      ctx.runSummaryTrackers.set(id, newTracker);
-      return { summary: newTracker.getSummary() };
-    }
-
-    // Update session name in case it changed
+    const tracker = ctx.runSummaryTrackers.open(id, session.name);
     tracker.setSessionName(session.name);
 
     return { summary: tracker.getSummary() };
@@ -2113,10 +1837,11 @@ export function registerSessionRoutes(
 
   // ========== Run Prompt ==========
 
-  app.post('/api/sessions/:id/run', async (req) => {
+  app.post('/api/sessions/:id/run', async (req, reply) => {
     const { id } = req.params as { id: string };
     const { prompt } = parseBody(RunPromptSchema, req.body);
     const session = findSessionOrFail(ctx, id, req);
+    if (session.remote) return retiredRemoteSession(reply);
     if (session.providerDispatchHeld) return createErrorResponse(ApiErrorCode.CONFLICT, new ProviderDispatchUnconfirmedError().message);
     if (session.terminalInputHeld) return createErrorResponse(ApiErrorCode.CONFLICT, new TerminalInputUnconfirmedError().message);
 
@@ -2134,197 +1859,88 @@ export function registerSessionRoutes(
       });
     }
 
+    const originalOwner = session.owner;
+    const registrationCurrent = ctx.captureSessionRegistration(session);
+    const admitted = () => registrationCurrent() && session.owner === originalOwner;
+    if (!admitted()) return createErrorResponse(ApiErrorCode.CONFLICT, 'The original session registration changed');
     // Run async, don't wait
-    session.runPrompt(prompt).catch((err) => {
-      ctx.broadcast(SseEvent.SessionError, { id, error: err.message });
+    session.runPrompt(prompt, { admitted }).catch((err) => {
+      if (admitted()) ctx.broadcast(SseEvent.SessionError, { id, error: err.message });
     });
 
     ctx.broadcast(SseEvent.SessionRunning, { id, prompt });
     return {};
   });
 
-  // ========== Start Interactive Mode ==========
+  const startRefusal = (status: StartStatus, dispatched: boolean) => {
+    if (status === 'stopped') return stoppedByOwner();
+    if (status === 'busy') return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'Session is busy');
+    if (status === 'forbidden') return createErrorResponse(
+      ApiErrorCode.FORBIDDEN,
+      dispatched ? 'The delegated start outcome requires inspection' : 'The delegated start authorization changed'
+    );
+    return createErrorResponse(ApiErrorCode.CONFLICT, 'The original session registration changed');
+  };
 
-  app.post('/api/sessions/:id/interactive', async (req) => {
-    const { id } = req.params as { id: string };
-    // Body is optional (auto-reattach callers send none) — same idiom as /interactive-respawn.
-    const bodyResult = req.body
-      ? InteractiveStartSchema.safeParse(req.body)
-      : { success: true as const, data: {} as { clearBreaker?: boolean } };
-    if (!bodyResult.success) {
-      return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'Invalid request body');
-    }
-    const { clearBreaker } = bodyResult.data;
-    const session = findSessionOrFail(ctx, id, req);
-    if (ownerStopped(id)) return stoppedByOwner(); // Bug 17
-
-    if (session.isBusy()) {
-      return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'Session is busy');
-    }
-
-    try {
-      // Auto-detect completion phrase from CLAUDE.md BEFORE starting (only if globally
-      // enabled and not explicitly disabled by user).
-      //
-      // `isExternalCliMode()` is what the eight-mode `!==` chain this replaces was FOR: its
-      // own comment asked the next person to keep the list in step with that predicate by
-      // hand. Calling it instead is byte-identical today (claude and shell are the two
-      // non-external modes, exactly what the chain admitted) and cannot drift.
-      //
-      // ⚠️ Deliberately NOT `capabilities.ralph`, which the quick-start path below reads:
-      // that capability is claude-only, so using it here would stop auto-enabling Ralph for
-      // SHELL sessions, which this path has always done. The two paths genuinely disagree
-      // about shell, and they disagree upstream too — reconciling them is a behaviour change
-      // and belongs in its own PR, not in a refactor that is meant to change nothing.
-      if (
-        !isExternalCliMode(session.mode) &&
-        ctx.store.getConfig().ralphEnabled &&
-        !session.ralphTracker.autoEnableDisabled
-      ) {
-        autoConfigureRalph(session, session.workingDir, ctx);
-        if (!session.ralphTracker.enabled) {
-          session.ralphTracker.enable();
-        }
-      }
-
-      // COD-118: ONLY an explicit user-initiated restart (body {clearBreaker:true})
-      // clears a tripped PTY-exit circuit breaker. This endpoint is ALSO the frontend's
-      // automatic re-attach path (selectSession auto-POSTs it for any pid===null
-      // session), so an unconditional reset here would re-arm the exact crash loop
-      // the breaker exists to stop — auto-reattach sends no body and must not clear.
-      if (clearBreaker) {
-        session.resetRespawnBreaker();
-      }
-      // Re-attach listener wiring if a prior PTY exit detached it: the wiring exit
-      // handler removes ALL session listeners (incl. respawnBreakerTripped), and only
-      // session-create/boot-recovery paths ran setupSessionListeners before this fix —
-      // without this, a re-attached session's SSE/terminal/trip events go unobserved.
-      // setupSessionListeners is idempotent (no-op while refs are still attached).
-      const admitted = delegatedSessionStartAdmission(req);
-      await ctx.setupSessionListeners(session);
-      if (admitted && !admitted()) return createErrorResponse(ApiErrorCode.FORBIDDEN, 'The delegated start authorization changed');
-      if (admitted) await session.startInteractive(admitted);
-      else await session.startInteractive();
-      if (admitted && !admitted()) return createErrorResponse(ApiErrorCode.FORBIDDEN, 'The delegated start outcome requires inspection');
-      getLifecycleLog().log({
-        event: 'started',
-        sessionId: id,
-        name: session.name,
-        mode: session.mode,
-      });
-      // Persist, not just broadcast. Starting a command in the pane changes
-      // `pid` and retracts any `paneExit` (Ark0N/Codeman#446), and the pane-exit
-      // watcher cannot write that retraction to disk for us: its next tick finds
-      // the in-memory field already cleared, reports no change and persists
-      // nothing, so `state.json` would keep saying the agent had exited.
-      ctx.persistSessionState(session);
-      ctx.broadcast(SseEvent.SessionInteractive, { id });
-      ctx.broadcast(SseEvent.SessionUpdated, { session: ctx.getSessionStateWithRespawn(session) });
-
-      return {};
-    } catch (err) {
-      if (err instanceof ProviderDispatchUnconfirmedError) ctx.persistSessionStateNow(session);
-      return createErrorResponse(ApiErrorCode.OPERATION_FAILED, getErrorMessage(err));
-    }
-  });
-
-  // ========== Start Shell Mode ==========
-
-  app.post('/api/sessions/:id/shell', async (req) => {
+  const startAttached = async (
+    req: FastifyRequest, reply: FastifyReply, kind: 'interactive' | 'shell', clearBreaker: boolean
+  ) => {
     const { id } = req.params as { id: string };
     const session = findSessionOrFail(ctx, id, req);
-    if (ownerStopped(id)) return stoppedByOwner(); // Bug 17
-
-    if (session.isBusy()) {
-      return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'Session is busy');
-    }
-
+    if (session.remote) return retiredRemoteSession(reply);
+    const registration = ctx.captureSessionRegistration(session);
+    const owner = session.owner;
+    const mode = session.mode;
+    const registered = () => registration() && session.owner === owner && session.mode === mode;
+    const delegatedStart = kind === 'interactive' ? delegatedSessionStartAdmission(req) : undefined;
+    const start = runtimeSwitches.claimStart(id, () => ({
+      registered: registered(),
+      stopped: ownerStopped(id),
+      authorized: !delegatedStart || delegatedStart(),
+      busy: session.isBusy(),
+    }));
+    if (!start.run) return startRefusal(start.refusal, false);
     try {
-      // Re-attach listener wiring if a prior PTY exit detached it (see /interactive).
-      await ctx.setupSessionListeners(session);
-      await session.startShell();
-      getLifecycleLog().log({
-        event: 'started',
-        sessionId: id,
-        name: session.name,
-        mode: 'shell',
+      const completed = await start.run({
+        // A prior PTY exit may have detached the listener wiring.
+        'prepare-listeners': () => ctx.setupSessionListeners(session),
+        launch: async () => {
+          if (clearBreaker) session.resetRespawnBreaker();
+          const admitted = () => start.current() === 'ready';
+          if (kind === 'interactive') await session.startInteractive(admitted);
+          else await session.startShell(admitted);
+        },
+        publish: () => {
+          getLifecycleLog().log({ event: 'started', sessionId: id, name: session.name, mode: kind === 'shell' ? 'shell' : mode });
+          // The new process retracts the saved pane exit before the next watcher observation.
+          ctx.persistSessionState(session);
+          ctx.broadcast(SseEvent.SessionInteractive, kind === 'shell' ? { id, mode: 'shell' } : { id });
+          ctx.broadcast(SseEvent.SessionUpdated, { session: ctx.getSessionStateWithRespawn(session) });
+        },
       });
-      // Persist for the same reason /interactive does: a started pane retracts
-      // `paneExit`, and the watcher's next tick cannot write that retraction.
-      ctx.persistSessionState(session);
-      ctx.broadcast(SseEvent.SessionInteractive, { id, mode: 'shell' });
-      ctx.broadcast(SseEvent.SessionUpdated, { session: ctx.getSessionStateWithRespawn(session) });
+      if (!completed) {
+        const outcome = start.outcome();
+        return startRefusal(outcome?.status ?? 'changed', outcome?.dispatched ?? false);
+      }
       return {};
     } catch (err) {
-      if (err instanceof ProviderDispatchUnconfirmedError) ctx.persistSessionStateNow(session);
+      if (err instanceof ProviderDispatchUnconfirmedError && registered()) ctx.persistSessionStateNow(session);
       return createErrorResponse(ApiErrorCode.OPERATION_FAILED, getErrorMessage(err));
+    } finally {
+      start.release();
     }
+  };
+
+  app.post('/api/sessions/:id/interactive', async (req, reply) => {
+    const clearBreaker = nativeOffice().officeDecodeInteractiveStart(JSON.stringify(req.body || {}));
+    if (clearBreaker == null) return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'Invalid request body');
+    return startAttached(req, reply, 'interactive', clearBreaker);
   });
+  app.post('/api/sessions/:id/shell', (req, reply) => startAttached(req, reply, 'shell', false));
 
   // ═══════════════════════════════════════════════════════════════
   // Terminal I/O (input, resize, buffer)
   // ═══════════════════════════════════════════════════════════════
-
-  // ========== Wake-on-LAN: state + manual trigger ==========
-  //
-  // Both routes are session-scoped (not host-scoped) because the wake flow needs the
-  // SESSION: a woken host whose pane is not reattached is still a dead terminal, and an
-  // exhausted COD-108 backoff never retries on its own. The probe in `/reachability` is
-  // the same cheap TCP connect the input path uses and it NEVER wakes a host — the UI
-  // decides that, with the button.
-
-  app.get('/api/sessions/:id/reachability', async (req) => {
-    const { id } = req.params as { id: string };
-    const session = findSessionOrFail(ctx, id, req);
-    const remote = session.remote;
-    if (!remote) {
-      return { success: true, data: { reachable: true, probeable: true, wakeConfigured: 'none' as const } };
-    }
-    const force = (req.query as { force?: string })?.force === '1';
-    // `reachable: null` + `probeable: false` for a host behind a jump host / SOCKS proxy:
-    // the probe cannot reach it, so the UI shows no banner and stops polling.
-    const reachable = await remoteWake.checkReachable(session, { force });
-    return {
-      success: true,
-      data: {
-        reachable,
-        probeable: isProbeable(remote),
-        wakeConfigured: await remoteWake.wakeConfigured(session),
-        host: remote.host,
-        label: remote.label,
-      },
-    };
-  });
-
-  app.post('/api/sessions/:id/wake', async (req) => {
-    const { id } = req.params as { id: string };
-    const session = findSessionOrFail(ctx, id, req);
-    if (!session.remote) {
-      return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'Not a remote session');
-    }
-    // The UI uses this to route to the host config dialog instead of a dead button.
-    if (!(await remoteWake.hasWakeTarget(session))) {
-      return createErrorResponse(
-        ApiErrorCode.INVALID_INPUT,
-        'No wake-on-LAN target configured for this host (set a MAC address or a wake command)'
-      );
-    }
-    // The button is pressed from the SAME dashboard the create/attach paths are, under
-    // the same reverse proxy — so it holds the request open the same way and needs the
-    // same request budget, not the 90 s session default (see remote-wake.ts).
-    const woke = await remoteWake.ensureAwake(session, {
-      force: true,
-      timeoutMs: REMOTE_WAKE_REQUEST_READY_TIMEOUT_MS,
-    });
-    return {
-      success: true,
-      data: {
-        woke,
-        reachable: await remoteWake.checkReachable(session),
-        wakeConfigured: await remoteWake.wakeConfigured(session),
-      },
-    };
-  });
 
   // ========== Send Input ==========
 
@@ -2332,6 +1948,7 @@ export function registerSessionRoutes(
     const { id } = req.params as { id: string };
     const { input, useMux, seq, clientId, wait, waitTimeout, ifIdle } = parseBody(SessionInputWithLimitSchema, req.body);
     const session = findSessionOrFail(ctx, id, req);
+    if (session.remote) return retiredRemoteSession(reply);
     if (browserInputNeedsReload(req, req.headers[INPUT_PROTOCOL_HEADER]))
       return reply.code(409).send({
         ...createErrorResponse(ApiErrorCode.CONFLICT, INPUT_RELOAD_MESSAGE),
@@ -2417,75 +2034,41 @@ export function registerSessionRoutes(
       return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'A plan move owns this session\'s composer; nothing was typed');
     }
 
-    // Wake-on-LAN (remote-wake.ts): a wake-enabled remote host that suspended leaves
-    // the local ssh pane STALLED, and `send-keys` succeeds against it — the bytes
-    // would vanish with no error anywhere. Give the registry the chance to probe the
-    // host, wake it, reattach, and own delivery before we write into nothing.
-    //
-    // Costs nothing for non-wake hosts (the `wakeCommand` guard) or while the host is
-    // known reachable inside the probe throttle window; the probe itself is a bare
-    // TCP connect on wake-enabled hosts only, at most once per
-    // REMOTE_WAKE_PROBE_MIN_INTERVAL_MS.
-    if (!duplicate && (await remoteWake.hasWakeTarget(session))) {
-      // An idle-only write must not be buffered: the registry would flush it later with no idle check at all. Wake the host,
-      // then let the gated write below decide.
-      if (wantsWait || ifIdle) {
-        // Send-and-wait keeps the response open anyway, so blocking on the wake is
-        // simpler and more correct than buffering (buffering would break the wait).
-        // A host that never comes back is an error here, as on the create/attach
-        // paths: writing into the stalled pane would answer `delivered:true` plus a
-        // timeout, which is the combination the API docs send callers to the wrong
-        // recovery for.
-        if (!(await remoteWake.ensureAwake(session))) {
-          // Nothing was typed, so a refused wake's seq is handed back for its retry.
-          receipt?.refuse();
-
-          return createErrorResponse(
-            ApiErrorCode.OPERATION_FAILED,
-            `${session.remote?.label ?? 'the remote host'} did not come back after a wake-on-LAN request — nothing was sent`
-          );
-        }
-      } else {
-        const outcome = await remoteWake.handleInput(session, inputStr, { agentInput: agentCaller });
-        // The registry holds the bytes and flushes them in order once the pane is
-        // reattached. The client's ACK is this 200 — a tagged retry is deduped
-        // (`shouldApplyInput` above already consumed the seq), so nothing is lost.
-        // `buffered` is additive to the historical bare `{}`; `dropped` says the chunk
-        // was over the wake buffer's cap and is GONE (a 200 with no field could not
-        // tell delivered from buffered from dropped).
-        if (outcome === 'buffered') {
-          if (!receipt?.acceptBuffered(ctx)) return unconfirmedInput();
-          return { buffered: true };
-        }
-        if (outcome === 'dropped') {receipt?.refuse(); return { buffered: true, dropped: true };}
-      }
-    }
-
     // Only a waiting request pays for the tmux probe: the browser's plain input path
     // (thousands of calls per session) must stay exec-free.
     // For an isolated/remote runtime, this pane is only its disposable viewer.
     // Refuse before any byte and leave a fresh seq retryable. Plain browser input
     // uses recorded facts only, retaining its exec-free path.
     if (!duplicate && terminalScope && (
-      session.viewerInputHeld || session.pid == null || session.paneExit || (wantsWait && workerIsDead(ctx.mux, session))
+      session.viewerInputHeld || session.pid == null || session.paneExit || (wantsWait && workerIsDead(ctx, session))
     )) {
       receipt?.refuse();
 
       return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'Terminal viewer unavailable; reconnect it. Nothing was typed.');
     }
-    const workerDead = wantsWait && !terminalScope && workerIsDead(ctx.mux, session);
+    const workerDead = wantsWait && !terminalScope && workerIsDead(ctx, session);
 
     const timeoutMs = clampWaitMs(waitTimeout ?? undefined);
+    const intent = {
+      kind: 'signal' as const, until, fresh: !duplicate,
+      current: duplicate ? currentSignalFor(session, workerDead) : null,
+    };
+    const paired = wantsWait ? pairedInputWait(req, session, timeoutMs, workerDead, intent) : undefined;
     // Same slot leak as the GET routes: a client that gives up mid-wait would
     // otherwise hold a waiter for the full timeout. Response-side, always — see
     // abortOnClientHangUp: on THIS route a request-side listener fires the moment the
     // JSON body finishes streaming and aborts every send-and-wait before it starts.
     const abort = abortOnClientHangUp(reply);
-    const hookFence = fenceHookWait(session, wantsWait ? until : [], abort);
+    const hookFence = fenceHookWait(session, paired ? [] : until, abort);
     let waitPromise: Promise<SignalWaitResult> | null = null;
     if (wantsWait) {
       try {
-        waitPromise = sessionWaits.waitForSignal(id, {
+        if (paired) {
+          const { attachment, recording, wait } = paired.grant;
+          sessionWaits.reserveFrontWait({ reserveInputWait: { id: paired.id, scope: {
+            attachment, recording, wait, until, current: intent.current, fresh: intent.fresh,
+          } } });
+        } else waitPromise = sessionWaits.waitForSignal(id, {
           until,
           timeoutMs,
           owner: ownerFor(req),
@@ -2494,30 +2077,26 @@ export function registerSessionRoutes(
           // in: it is idle right now, which is precisely why we are typing at it.
           // A DUPLICATE has no new turn coming, so it answers from the current state
           // instead of blocking for a transition that already happened.
-          requireTransition: !duplicate,
-          currentSignal: duplicate ? currentSignalFor(session, workerDead) : undefined,
+          requireTransition: intent.fresh,
+          currentSignal: intent.current,
+          pane: waitPaneProbe(ctx, session),
         });
       } catch (err) {
+        // Admission failed before any terminal dispatch, so this input can be retried.
+        if (!duplicate) receipt?.refuse();
+        hookFence.release();
         if (err instanceof WaitCapacityError) {
-          // Nothing has been written yet, but `shouldApplyInput` already consumed the
-          // seq. Give it back or the caller's retry is rejected as a duplicate and the
-          // input is lost by the very mechanism meant to make delivery reliable.
-          if (!duplicate) receipt?.refuse();
-
-          hookFence.release();
           return waitCapacityResponse(err);
         }
-        hookFence.release();
         throw err;
       }
     }
-    const stopDeathWatch = wantsWait ? watchForDeadWorker(ctx.mux, session, id) : () => {};
     try {
 
     // Write input to PTY. Direct write is synchronous; writeViaMux
     // (tmux send-keys) is fire-and-forget to avoid blocking the HTTP response.
     // Every write here is `fromUser`: this route carries a person's prompt, or an
-    // agent's on their behalf, so it may name the tab (Ralph, respawn, cron and
+    // agent's on their behalf, so it may name the tab (cron and
     // approvals write through the session directly and never say so).
     //
     // Local PTY failures retain their historical rollback. A failed terminal
@@ -2525,7 +2104,8 @@ export function registerSessionRoutes(
     // receipt stays unconfirmed. A move gate that typed nothing is retryable.
     let terminalWriteUnconfirmed = false;
     const undoOnFailure = () => {
-      if (terminalWriteUnconfirmed || (terminalScope && !heldByMove && !idleRefused)) {
+      if (receipt?.notIssued || receipt?.held) return;
+      if (terminalWriteUnconfirmed || (terminalScope && !heldByMove && !heldByDecision && !idleRefused)) {
         terminalWriteUnconfirmed = true;
         receipt?.unconfirmed(new TerminalInputUnconfirmedError(), ctx);
         return;
@@ -2543,9 +2123,11 @@ export function registerSessionRoutes(
     // between): reported, never retried.
     let typedUnsent = false;
     let idleRefused = false;
-    // An agent's write refused before any byte because a plan move took the composer after the early check above (during the
-    // wake-target probe, say): busy, with the seq handed back for a retry once the move is done.
+    // An agent's write refused before any byte because a plan move took the composer after the early check above while the write was being prepared: busy, with the seq handed back for a retry once the move is done.
     let heldByMove = false;
+    let heldByDecision = false;
+    const decisionRefusal = () => createErrorResponse(ApiErrorCode.SESSION_BUSY,
+      'The provider is waiting at a decision screen. Automated input is held.');
     const muxFailure = (cause: unknown): false => {
       if (cause instanceof TerminalInputUnconfirmedError || session.terminalInputHeld) {
         typedUnsent = false;
@@ -2557,8 +2139,8 @@ export function registerSessionRoutes(
       return false;
     };
 
-    const writeRaw = (): boolean => {
-      try {return receipt?.writeRaw(rawOptions) ?? false;} catch (cause) {return muxFailure(cause);}
+    const writeRaw = async (): Promise<boolean> => {
+      try {return await receipt?.writeRaw(rawOptions) ?? false;} catch (cause) {return muxFailure(cause);}
     };
 
     // A plain prompt (`<text>\r`) goes through the mux even when the caller did not
@@ -2567,11 +2149,15 @@ export function registerSessionRoutes(
     // sat unsent (see isPlainPromptInput). The mux path types the text, presses Enter
     // separately and arms the SubmitVerifier. An explicit `useMux: false` keeps the
     // raw write for a caller that really wants it.
-    const autoMux = useMux === undefined && isPlainPromptInput(inputStr);
+    const autoMux = useMux === undefined && receipt?.useMux === true;
     // An agent's `send` (the request names its calling session) must not trip OpenCode's "!" shell-mode key;
     // a person's own typing, which names no session, is left exactly as typed.
     // An agent's write also answers to a plan move's hold at the write itself (agentInput); a person's typing does not.
-    const agentHold = agentCaller ? { agentInput: true, onMoveHeld: () => { heldByMove = true; } } : {};
+    const agentHold = agentCaller ? {
+      agentInput: true,
+      onMoveHeld: () => { heldByMove = true; },
+      onDecisionHeld: () => { heldByDecision = true; },
+    } : {};
     const muxOptions = agentCaller
       ? { fromUser: true, admitted: inputAdmission, opencodeGuard: true, ...agentHold, onTypedUnsent: () => { typedUnsent = true; } }
       : { fromUser: true, admitted: inputAdmission };
@@ -2579,7 +2165,8 @@ export function registerSessionRoutes(
     const rawOptions = { fromUser: true, admitted: inputAdmission, ...agentHold };
     // A terminal failure may have typed text: never replay through another write path.
     // Local fallback still respects the existing typed-unsent and move gates.
-    const mayFallBack = () => !terminalWriteUnconfirmed && !terminalScope && !typedUnsent && !heldByMove;
+    const mayFallBack = () => !terminalWriteUnconfirmed && !terminalScope && !typedUnsent && !heldByMove && !heldByDecision &&
+      !receipt?.notIssued && !receipt?.held;
 
     if (workerDead && !duplicate) {
       // An observed direct-provider dead pane is refused before any effect.
@@ -2598,7 +2185,7 @@ export function registerSessionRoutes(
       // Typed but Enter withheld is not "nothing was typed": the text sits unsent in the composer, so the seq stays spent
       // and a retry cannot type it a second time.
       if (!delivered && !typedUnsent) undoOnFailure();
-    } else if ((useMux || autoMux) && waitPromise) {
+    } else if ((useMux || autoMux) && wantsWait) {
       // The response is already staying open for the wait, so the tmux write can be
       // awaited here. This is the ONE path where a writeViaMux failure is observable.
       const ok = await receipt!.writeMux(muxOptions).catch(muxFailure);
@@ -2606,7 +2193,7 @@ export function registerSessionRoutes(
         delivered = true;
       } else if (mayFallBack()) {
         console.warn(`[Server] writeViaMux failed for session ${id}, falling back to direct write`);
-        delivered = writeRaw();
+        delivered = await writeRaw();
         if (!delivered) undoOnFailure();
       } else if (!typedUnsent) undoOnFailure();
     } else if (autoMux) {
@@ -2617,7 +2204,7 @@ export function registerSessionRoutes(
       const ok = await receipt!.writeMux(muxOptions).catch(muxFailure);
       if (!ok && mayFallBack()) {
         console.warn(`[Server] writeViaMux failed for session ${id}, falling back to direct write`);
-        if (!writeRaw()) undoOnFailure();
+        if (!await writeRaw()) undoOnFailure();
       } else if (!ok && !typedUnsent) undoOnFailure();
     } else if (useMux) {
       // Historical fire-and-forget: a 2xx accepts a still-pending write, it does
@@ -2625,46 +2212,46 @@ export function registerSessionRoutes(
       // terminal receipts settle asynchronously without replaying input.
       receipt!
         .writeMux(muxOptions)
-        .then((ok) => {
+        .then(async (ok) => {
           if (ok) return;
           if (typedUnsent) {
             return;
           }
           if (!mayFallBack()) return undoOnFailure();
           console.warn(`[Server] writeViaMux failed for session ${id}, falling back to direct write`);
-          if (!writeRaw()) undoOnFailure();
+          if (!await writeRaw()) undoOnFailure();
         })
-        .catch((cause) => {
+        .catch(async (cause) => {
           muxFailure(cause);
-          if (mayFallBack() && writeRaw()) return;
+          if (mayFallBack() && await writeRaw()) return;
           if (!typedUnsent) undoOnFailure();
         });
     } else {
       // A known missing PTY is retryable, never a delivery acknowledgement.
-      delivered = writeRaw();
+      delivered = await writeRaw();
       if (!delivered) undoOnFailure();
     }
-    if (typedUnsent) {
-      terminalWriteUnconfirmed ||= terminalScope;
-    }
-
     // A callback alone cannot settle an async writer: a later error still dominates.
-    if (!waitPromise && receipt?.pending) return {pending: true};
+    if (!wantsWait && receipt?.pending) return {pending: true};
 
     // An idle-only write (agent wake) was awaited above, so its outcome is known even without a wait: a refusal (a turn
     // just started, or a draft in the composer) must not read as accepted.
-    if (receipt?.held) return {...createErrorResponse(ApiErrorCode.CONFLICT,
-      'The original input subject changed. This request is held and will not be replayed.'), held: true, recoveryRequired: true};
-    if (heldByMove && !waitPromise) {
+    if (receipt?.held) {
+      if (wantsWait) abort.abort();
+      return {...createErrorResponse(ApiErrorCode.CONFLICT,
+        'The original input receipt is held and will not be replayed.'), held: true, recoveryRequired: true};
+    }
+    if (heldByMove) {
       return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'A plan move owns this session\'s composer; nothing was typed');
     }
-    if (!waitPromise && typedUnsent) return typedUnsentInput();
-    if (!waitPromise && terminalScope && idleRefused) return idleRefusal();
-    if (!waitPromise && terminalWriteUnconfirmed) return unconfirmedInput();
-    if (!waitPromise && receipt?.notIssued) return {...createErrorResponse(ApiErrorCode.SESSION_BUSY,
+    if (typedUnsent) return typedUnsentInput();
+    if (heldByDecision) return decisionRefusal();
+    if (terminalScope && idleRefused) return idleRefusal();
+    if (terminalWriteUnconfirmed) return unconfirmedInput();
+    if (!wantsWait && receipt?.notIssued) return {...createErrorResponse(ApiErrorCode.SESSION_BUSY,
       'Input was not issued because the terminal is unavailable or not accepting input; retry the same request when available.'),
       data: {delivered: false}};
-    if (!waitPromise) return ifIdle || typedUnsent ? (typedUnsent ? { delivered, typedUnsent } : { delivered }) : {};
+    if (!wantsWait) return ifIdle ? { delivered } : {};
 
       // `send-keys` SUCCEEDS against a dead pane — tmux is happy to write into a corpse
       // — so a truthful `delivered` cannot come from the write's return value alone.
@@ -2676,13 +2263,14 @@ export function registerSessionRoutes(
       const selfReleased = !delivered && !duplicate;
       if (selfReleased) abort.abort();
 
-      const result = await waitPromise;
-      if (heldByMove) {
-        return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'A plan move owns this session\'s composer; nothing was typed');
+      if (terminalScope && !delivered && !duplicate) return unconfirmedInput();
+      if (paired) {
+        return reply.header(INPUT_WAIT_HANDOFF, 'authorized').type('application/json').send(Buffer.from(JSON.stringify({
+          grant: paired.grant, delivery: { delivered, duplicate, workerDead, terminalScope },
+        })));
       }
-      if (typedUnsent) return typedUnsentInput();
-      if (terminalScope && idleRefused) return idleRefusal();
-      if (terminalWriteUnconfirmed || (terminalScope && !delivered && !duplicate)) return unconfirmedInput();
+
+      const result = await waitPromise!;
       if (terminalScope && (result.signal === 'exit' || result.ended)) {
         return createErrorResponse(
           ApiErrorCode.OPERATION_FAILED,
@@ -2694,7 +2282,6 @@ export function registerSessionRoutes(
         data: {
           delivered,
           duplicate,
-          ...(typedUnsent ? { typedUnsent } : {}),
           // The pane's own liveness, so a failed write is not mistaken for a dead worker: during a broker or website
           // pause the write fails while the worker keeps running, and restarting it would cut a live turn.
           workerDead,
@@ -2716,7 +2303,6 @@ export function registerSessionRoutes(
     } finally {
       hookFence.release();
       abort.abort();
-      stopDeathWatch();
     }
   });
 
@@ -2741,6 +2327,15 @@ export function registerSessionRoutes(
     // body to the next iteration instantly, turning the loop into a busy spin that
     // never observes the signal.
     reply.header('Cache-Control', 'no-store');
+    const timeoutMs = clampWaitMs(query.timeout);
+    const fresh = query.fresh === '1' || query.fresh === 'true';
+    if (req.headers[SELECT_TERMINAL_WAIT] === 'renew') {
+      const dead = workerIsDead(ctx, session);
+      const probe = sendPairedWaitGrant(req, reply, session, timeoutMs, dead, {
+        kind: 'signal', until: [], current: currentSignalFor(session, dead), fresh,
+      });
+      if (probe) return probe;
+    }
 
     // Shared with the `wait` field on POST .../input: unknown token is a 400,
     // hook-only signals are rejected explicitly but dropped from the default.
@@ -2750,15 +2345,17 @@ export function registerSessionRoutes(
     // The value actually applied after clamping, echoed below: a caller that asked
     // for 30 minutes and silently got 10 could not otherwise tell a poll boundary
     // from a wedged worker, and would kill a session that was working fine.
-    const timeoutMs = clampWaitMs(query.timeout);
+    const dead = workerIsDead(ctx, session);
+    const currentSignal = currentSignalFor(session, dead);
+    const native = sendPairedWaitGrant(req, reply, session, timeoutMs, dead, {
+      kind: 'signal', until, current: currentSignal, fresh,
+    });
+    if (native) return native;
 
     // Free the waiter when the caller hangs up; the response can no longer be sent by
     // then, so freeing the slot is the entire purpose.
     const abort = abortOnClientHangUp(reply);
     const hookFence = fenceHookWait(session, until, abort);
-    // A worker that dies while this request is parked emits nothing at all (the tmux
-    // attach client survives it), so a wait would otherwise run to its full timeout.
-    const stopDeathWatch = watchForDeadWorker(ctx.mux, session, id);
 
     try {
       const result = await sessionWaits.waitForSignal(id, {
@@ -2766,9 +2363,10 @@ export function registerSessionRoutes(
         timeoutMs,
         owner: ownerFor(req),
         abortSignal: abort.signal,
-        requireTransition: query.fresh === '1' || query.fresh === 'true',
+        requireTransition: fresh,
+        pane: waitPaneProbe(ctx, session),
         // Read BEFORE awaiting: this is the state the caller is asking about.
-        currentSignal: currentSignalFor(session, workerIsDead(ctx.mux, session)),
+        currentSignal,
       });
 
       return {
@@ -2791,16 +2389,14 @@ export function registerSessionRoutes(
       throw err;
     } finally {
       hookFence.release();
-      stopDeathWatch();
     }
   });
 
   // ========== Wait For Output (agent orchestration) ==========
   //
   // The companion to /wait: block until a literal string appears in this session's
-  // output. Same 200-on-timeout contract. Fed by the `terminal` listener in
-  // session-listener-wiring.ts, so what this scans is byte-for-byte what the pane
-  // printed, ANSI stripped.
+  // output. Same 200-on-timeout contract. The front feeds waits from attached
+  // terminals. The terminal listener feeds waits for direct clients.
   //
   // ⚠️ A tmux repaint replays text already on screen, so `from=now` can match
   // something printed before the request. Callers need a marker unique per call.
@@ -2825,27 +2421,25 @@ export function registerSessionRoutes(
     reply.header('Cache-Control', 'no-store');
 
     const timeoutMs = clampWaitMs(query.timeout);
-    const abort = abortOnClientHangUp(reply);
     const owner = ownerFor(req);
-    // Output waiters are the ones a dead worker strands hardest: the feed simply stops.
-    const stopDeathWatch = watchForDeadWorker(ctx.mux, session, id);
+    if (req.headers[SELECT_TERMINAL_WAIT] !== undefined) {
+      const native = sendPairedWaitGrant(req, reply, session, timeoutMs, workerIsDead(ctx, session), {
+        kind: 'output', match: query.match, nocase: query.nocase === '1' || query.nocase === 'true',
+        fromBuffer: query.from === 'buffer',
+      });
+      if (native) return native;
+    }
+    const abort = abortOnClientHangUp(reply);
 
     try {
-      // Check the cap BEFORE touching the buffer. `session.terminalBuffer` is
-      // `BufferAccumulator.value`, which joins the WHOLE accumulator (up to 32MB)
-      // before the slice below takes its tail — so a request that is going to be
-      // rejected anyway must not pay for a full materialization first, or the cap
-      // provides no backpressure at all against a `from=buffer` loop.
+      // Refuse excess waits before reading any history.
       sessionWaits.assertCapacity(id, owner);
 
-      // `from=buffer` scans what already scrolled past before blocking. Bounded to a
-      // tail: the buffer runs to 32MB and this is a per-request ANSI strip.
-      let initialText: string | undefined;
-      if (query.from === 'buffer') {
-        const buffer = session.terminalBuffer;
-        initialText =
-          buffer.length > MAX_BUFFER_SCAN_BYTES ? buffer.slice(buffer.length - MAX_BUFFER_SCAN_BYTES) : buffer;
-      }
+      const paired = sessionWaits.frontOwnsWaits;
+      const recording = paired ? session.terminalWaitRecording() : undefined;
+      const fromBuffer = query.from === 'buffer';
+      if (fromBuffer && paired && recording === undefined)
+        throw new TerminalLaneFault(503, 'Terminal wait history is unavailable');
 
       const result = await sessionWaits.waitForOutput(id, {
         match: query.match,
@@ -2853,7 +2447,9 @@ export function registerSessionRoutes(
         timeoutMs,
         owner,
         abortSignal: abort.signal,
-        initialText,
+        pane: waitPaneProbe(ctx, session),
+        initialText: fromBuffer && !paired ? session.terminalBuffer.slice(-MAX_BUFFER_SCAN_BYTES) : undefined,
+        history: recording === undefined ? undefined : { recording, units: fromBuffer ? MAX_BUFFER_SCAN_BYTES : 0 },
       });
 
       return {
@@ -2870,18 +2466,11 @@ export function registerSessionRoutes(
     } catch (err) {
       if (err instanceof WaitCapacityError) return waitCapacityResponse(err);
       throw err;
-    } finally {
-      stopDeathWatch();
     }
   });
 
-  // ========== Send Named Key (tmux send-keys -H) ==========
-  // Sends raw hex bytes to tmux pane for keys like Shift+Enter / Ctrl+Enter.
-  // Uses send-keys -H (hex) to inject a newline chord: 0x0a (line feed) by default, or the CLI's
-  // own `capabilities.newline`. Claude Code's Ink input recognizes 0x0a as "insert newline" vs
-  // 0x0d (carriage return = submit).
-
-  app.post('/api/sessions/:id/send-key', async (req) => {
+  // ========== Send Composer Newline ==========
+  app.post('/api/sessions/:id/send-key', async (req, reply) => {
     const { id } = req.params as { id: string };
     const body = req.body as Record<string, unknown>;
     const key = typeof body?.key === 'string' ? body.key : '';
@@ -2891,54 +2480,66 @@ export function registerSessionRoutes(
     }
 
     const session = findSessionOrFail(ctx, id, req);
-    const muxName = session.muxName;
-    if (!muxName) {
+    if (session.remote) return retiredRemoteSession(reply);
+    if (!session.muxName) {
       return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'No tmux session');
     }
 
-    // Key names map to hex byte sequences. Ctrl+Enter is always a line feed; Shift+Enter is the
-    // CLI's own newline chord (`capabilities.newline`, default line feed), so a CLI that wants
-    // Esc+Enter declares it in the registry instead of being special-cased here.
-    const NEWLINE_HEX: Record<NewlineSequence, string[]> = {
-      'line-feed': ['0a'], // \n
-      'esc-enter': ['1b', '0d'], // ESC CR, the Alt/Option+Enter chord
-    };
-    const hex =
-      key === 'C-Enter'
-        ? NEWLINE_HEX['line-feed']
-        : NEWLINE_HEX[getCli(session.mode)?.capabilities.newline ?? 'line-feed'];
-
-    try {
-      // Route through the dedicated Reverie socket — bare `tmux` would target the
-      // user's default server and never find this session (same #80 regression class).
-      await new Promise<void>((resolve, reject) => {
-        execFile(
-          'tmux',
-          ['-L', ctx.mux.muxSocket, 'send-keys', '-H', '-t', muxName, ...hex],
-          { timeout: 5000 },
-          (err) => {
-            if (err) reject(err);
-            else resolve();
-          }
-        );
-      });
-    } catch (err) {
-      console.error('[Server] send-key failed:', err);
-      return createErrorResponse(ApiErrorCode.INTERNAL_ERROR, 'tmux send-keys failed');
+    const parent = req.headers['x-reverie-parent-session'];
+    const agent = typeof parent === 'string' && parent !== '';
+    const current = () => ctx.sessions.get(id) === session
+      && session.providerInputHeld === false && !session.terminalInputHeld && !session.viewerInputHeld
+      && (!agent || !session.composerHeldByMove);
+    const admitted = session.captureInputAdmission(current);
+    const chord = key === 'C-Enter' ? 'line-feed' : getCli(session.mode)?.capabilities.newline ?? 'line-feed';
+    const bytes = chord === 'esc-enter' ? '\x1b\r' : '\n';
+    if (agent && session.refusesAgentDecisionInput(bytes)) {
+      return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'The provider is waiting at a decision screen. Automated input is held.');
     }
-    // The bytes bypassed the session's write path, so tell the auto-name
-    // tracker about them or the two lines of a prompt join with no separator.
-    session.trackUserInput(hex.map((byte) => String.fromCharCode(parseInt(byte, 16))).join(''));
+    const native = session.rawInputHasNativeOutcome;
+    let outcome: Effected | 'held' = 'refused';
+    if (admitted()) {
+      outcome = native ? await session.writePairedNewline(chord, admitted) : await ctx.mux.sendNewline(id, chord, admitted);
+    }
+    if (outcome === 'held') {
+      return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'A previous terminal input is still held. Nothing was typed.');
+    }
+    if (outcome === 'refused') {
+      return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'The terminal is unavailable for input. Nothing was typed.');
+    }
+    if (outcome === 'unconfirmed' || !admitted()) {
+      let persistenceUnconfirmed = false;
+      if (!native) {
+        session.holdUnconfirmedInput();
+        if (ctx.sessions.get(id) === session) {
+          try { ctx.persistSessionStateNow(session); } catch { persistenceUnconfirmed = true; }
+        }
+      }
+      return {
+        ...createErrorResponse(ApiErrorCode.OPERATION_FAILED, new TerminalInputUnconfirmedError().message),
+        recoveryRequired: true,
+        ...(persistenceUnconfirmed ? { sessionPersistence: 'unconfirmed' } : {}),
+      };
+    }
+    session.trackUserInput(bytes);
     return {};
   });
 
   // ========== Resize Terminal ==========
 
-  app.post('/api/sessions/:id/resize', async (req) => {
+  app.post('/api/sessions/:id/resize', async (req, reply) => {
     const { id } = req.params as { id: string };
     const { cols, rows, viewportType, force } = parseBody(ResizeSchema, req.body);
     const session = findSessionOrFail(ctx, id, req);
 
+    if (req.headers['x-reverie-terminal-resize'] === '1') {
+      const scope = session.frontTerminalResizeScope?.();
+      if (scope) {
+        const viewport = viewportType === 'desktop' ? 'desktop' : viewportType ? 'small' : 'unspecified';
+        reply.header('x-reverie-terminal-resize', JSON.stringify({ ...scope, cols, rows, viewport, force: force ?? false }));
+        return {};
+      }
+    }
     session.resize(cols, rows, { viewportType, force });
     // Answer with the geometry the PTY ACTUALLY holds, which is not always the
     // one asked for: `Session.resize` declines small-viewport requests while a
@@ -2951,261 +2552,38 @@ export function registerSessionRoutes(
 
   // ========== Get Last Response (from transcript JSONL) ==========
 
-  // How far apart a ~/.claude/history.jsonl entry and a pane's Enter may be and
-  // still be the same submission. Claude appends to history as it accepts the
-  // prompt, so the true gap is milliseconds — this is slack for a loaded box,
-  // not a search radius.
-  const CLAUDE_SUBMIT_MATCH_MS = 10_000;
-  // history.jsonl grows forever; only the tail can hold entries near a submit.
-  const CLAUDE_HISTORY_TAIL_BYTES = 256 * 1024;
+  const claudeHistoryPins = new (nativeOffice().OfficeClaudePins)();
 
-  // Resolves the Claude conversation id THIS pane is currently on by matching
-  // ~/.claude/history.jsonl (which logs every submitted prompt as
-  // {project, sessionId, timestamp}) against the pane's last Enter. After
-  // `/clear` Claude keeps writing to a new <uuid>.jsonl, and history.jsonl is
-  // the only source-of-truth update that does not rely on project-local hooks
-  // (we intentionally don't install hooks in arbitrary user repos, see the
-  // POST /api/sessions comment).
-  //
-  // The pane's own Enter is what makes an entry OURS. `project` alone is not:
-  // a cwd is shared by every other Reverie tab on it, by tabs long since
-  // closed, and by any plain `claude` the user runs in their own terminal —
-  // adopting the newest entry for the cwd pinned the viewer to whichever of
-  // those conversations was typed in last, so the eye showed a stranger's
-  // transcript. With no correlated entry we keep the id we have; a viewer one
-  // turn behind beats a viewer showing someone else's conversation.
-  const claudeHistoryPinCache = new LRUMap<string, { submitAt: number; claudeSessionId: string }>({ maxSize: 1024 });
   async function resolveActiveClaudeSessionIdFromHistory(
     session: Session,
-    projectsDir: string
+    projectsDir: string,
   ): Promise<string | null> {
-    // A pane whose conversation id came from its OWN hook needs no correlation:
-    // $REVERIE_SESSION_ID (the pane's env) -> data.session_id (the CLI's own
-    // stdin JSON) is a first-hand binding that never looks at cwd, so it cannot
-    // be stolen by a sibling pane, a closed tab, or a bare `claude` in a
-    // terminal. Guessing can only be worse than the fact. This is also what
-    // closes the hole below for a pane driven straight from tmux: it never
-    // reaches `if (!submitAt)`.
-    if (session.claudeSessionIdIsFirstHand) return null;
-
+    // A pane's own hook is stronger than a history match.
     const submitAt = session.lastSubmitAt;
-    if (!submitAt) return null; // no anchor at all — nothing to credit
-    const cached = claudeHistoryPinCache.get(session.id);
-    if (cached && cached.submitAt === submitAt) return cached.claudeSessionId;
+    if (session.claudeSessionIdIsFirstHand || !submitAt) return null;
+    const known = claudeHistoryPins.known(session.id, submitAt);
+    if (known) return known;
 
-    // Ids another live pane is already pinned to can never be ours, and every
-    // pane sharing this cwd competes for the entry we are about to claim —
-    // including non-Claude panes, since a shell pane can run `claude` too.
-    const otherClaudeIds = new Set<string>();
-    const otherSubmits: number[] = [];
-    for (const s of ctx.sessions.values()) {
-      if (s.id === session.id || s.workingDir !== session.workingDir) continue;
-      if (s.claudeSessionId) otherClaudeIds.add(s.claudeSessionId);
-      if (s.lastSubmitAt) otherSubmits.push(s.lastSubmitAt);
+    const original = session.claudeSessionId;
+    const owner = session.owner;
+    const workingDir = session.workingDir;
+    const siblingConversations: string[] = [];
+    const siblingTimestamps: number[] = [];
+    for (const sibling of ctx.sessions.values()) {
+      if (sibling.id === session.id || sibling.workingDir !== workingDir) continue;
+      if (sibling.claudeSessionId) siblingConversations.push(sibling.claudeSessionId);
+      if (sibling.lastSubmitAt) siblingTimestamps.push(sibling.lastSubmitAt);
     }
-
-    const historyPath = join(homedir(), '.claude', 'history.jsonl');
-    const stat = await fs.stat(historyPath).catch(() => null);
-    if (!stat || stat.size === 0) return null;
-    const tail = await readFileTail(historyPath, Buffer.alloc(CLAUDE_HISTORY_TAIL_BYTES), stat.size);
-    if (!tail) return null;
-
-    let best: { sessionId: string; dist: number } | undefined;
-    for (const line of tail.split('\n')) {
-      if (!line) continue;
-      let entry: { project?: string; sessionId?: string; timestamp?: number };
-      try {
-        entry = JSON.parse(line) as typeof entry;
-      } catch {
-        continue; // the first tail line is usually cut mid-JSON
-      }
-      const { sessionId, timestamp } = entry;
-      if (entry.project !== session.workingDir) continue;
-      if (typeof sessionId !== 'string' || !sessionId) continue;
-      if (typeof timestamp !== 'number') continue;
-      if (otherClaudeIds.has(sessionId)) continue;
-      const dist = Math.abs(timestamp - submitAt);
-      if (dist > CLAUDE_SUBMIT_MATCH_MS) continue;
-      if (otherSubmits.some((other) => Math.abs(timestamp - other) < dist)) continue; // another pane is closer
-      if (!best || dist <= best.dist) best = { sessionId, dist }; // ties: the newer entry wins
-    }
-    if (!best) return null;
-
-    // Sanity: the conversation we switch to must exist on disk and must not be
-    // staler than the one we are leaving. A `/clear` successor never is.
-    const currentSessionId = session.claudeSessionId || session.id;
-    if (best.sessionId !== currentSessionId) {
-      const projectDirs = await fs.readdir(projectsDir).catch(() => null);
-      if (!projectDirs) return null;
-      let candidateMtime = 0;
-      let currentMtime = 0;
-      for (const projDir of projectDirs) {
-        const candidateStat = await fs.stat(join(projectsDir, projDir, `${best.sessionId}.jsonl`)).catch(() => null);
-        if (candidateStat && candidateStat.mtimeMs > candidateMtime) candidateMtime = candidateStat.mtimeMs;
-        const currentStat = await fs.stat(join(projectsDir, projDir, `${currentSessionId}.jsonl`)).catch(() => null);
-        if (currentStat && currentStat.mtimeMs > currentMtime) currentMtime = currentStat.mtimeMs;
-      }
-      if (candidateMtime === 0) return null; // transcript not written yet — retry next poll
-      if (currentMtime > 0 && candidateMtime < currentMtime) return null;
-    }
-
-    claudeHistoryPinCache.set(session.id, { submitAt, claudeSessionId: best.sessionId });
-    return best.sessionId;
-  }
-
-  interface ClaudeResponseMessage {
-    kind: 'prompt' | 'response';
-    label: 'Prompt' | 'Response';
-    role: 'user' | 'assistant';
-    text: string;
-    timestamp?: string;
-    turn: number;
-    queued?: boolean;
-  }
-
-  interface ClaudeTranscriptEntry {
-    type?: string;
-    timestamp?: string;
-    isMeta?: boolean;
-    isSidechain?: boolean;
-    isCompactSummary?: boolean;
-    message?: { content?: unknown };
-    // A prompt typed while Claude is working is absorbed mid-turn and recorded
-    // ONLY here — the CLI never re-emits it as a `user` row. Every field stays
-    // optional and unvalidated: `queued_command` is not a documented CLI
-    // contract, so a missing/renamed field must mean "skip", which is also what
-    // the CLI's own non-human queue entries (commandMode 'task-notification',
-    // no `origin` key) require. Shape observed on Claude Code 2.1.220-2.1.251.
-    attachment?: {
-      type?: string;
-      prompt?: string;
-      commandMode?: string;
-      timestamp?: string;
-      origin?: { kind?: string };
-    };
-  }
-
-  function extractClaudeText(content: unknown, separator: string): string {
-    if (typeof content === 'string') return content;
-    if (!Array.isArray(content)) return '';
-    return content
-      .filter(
-        (block): block is { type: string; text: string } =>
-          !!block &&
-          typeof block === 'object' &&
-          (block as { type?: string }).type === 'text' &&
-          typeof (block as { text?: string }).text === 'string'
-      )
-      .map((block) => block.text)
-      .join(separator);
-  }
-
-  function isClaudeSyntheticUserMessage(entry: ClaudeTranscriptEntry, text: string): boolean {
-    if (entry.isMeta || entry.isCompactSummary) return true;
-    return /^(?:<local-command|<command-name>|<task-notification>|<system-reminder>|<teammate-message\b|Another Claude session sent a message:|Base directory for this skill:)/i.test(
-      text
+    const candidate = await nativeOffice().officeCorrelateClaudeTranscript(
+      join(homedir(), '.claude', 'history.jsonl'),
+      projectsDir,
+      { current: original || session.id, workingDir, timestamp: submitAt, siblingConversations, siblingTimestamps },
     );
-  }
-
-  /**
-   * Claude writes an append-only event log: tool results arrive as user rows,
-   * thinking/tool_use rows carry no text, and a prompt typed while the agent is
-   * working is only ever recorded as an `attachment/queued_command` row. But one
-   * assistant row IS one whole model message: measured across ~/.claude/projects
-   * (CLI 2.1.220-2.1.251) no assistant row carries more than one content block
-   * and no message id carries more than one text block, so there is nothing to
-   * reassemble. Emit one card per row and group them with `turn` instead of
-   * concatenating a human turn's replies into a single card (#169), which fused
-   * up to 74 distinct model messages into one card. Splitting is safe for
-   * markdown: no adjacent pair of assistant text rows in the corpus continues a
-   * table, a list, or an open code fence.
-   */
-  function parseClaudeResponseTranscript(
-    content: string,
-    full: boolean
-  ): { text: string; timestamp: string; messages?: ClaudeResponseMessage[] } {
-    let lastText = '';
-    let lastTimestamp = '';
-    const messages: ClaudeResponseMessage[] = [];
-    // #169's replay guards, kept: they now SKIP a duplicated row instead of
-    // concatenating it into the previous card.
-    const currentUserFragments = new Set<string>();
-    const currentAssistantFragments = new Set<string>();
-    // Turn 0 is reserved for anything emitted before the first human prompt.
-    let turn = 0;
-
-    const pushUserMessage = (text: string, timestamp: string | undefined, queued: boolean): void => {
-      // A run of consecutive human inputs (a mid-turn queued burst) is ONE turn,
-      // so the viewer renders it under one badge instead of one badge per line.
-      if (messages.at(-1)?.role !== 'user') turn += 1;
-      const message: ClaudeResponseMessage = { kind: 'prompt', label: 'Prompt', role: 'user', text, timestamp, turn };
-      if (queued) message.queued = true;
-      messages.push(message);
-      currentUserFragments.add(text);
-      currentAssistantFragments.clear();
-    };
-
-    for (const line of content.split('\n')) {
-      if (!line) continue;
-      let entry: ClaudeTranscriptEntry;
-      try {
-        entry = JSON.parse(line) as ClaudeTranscriptEntry;
-      } catch {
-        continue;
-      }
-      // Sidechains belong to agents/forks, not the main conversation. Meta user
-      // rows include repeated image dimensions and other UI-generated context.
-      if (entry.isSidechain) continue;
-
-      // A prompt typed while Claude is working is absorbed mid-turn and lives
-      // ONLY in an attachment row, so it was lost outright. `origin.kind` and
-      // `commandMode` separate the human's queue entries from the CLI's own:
-      // measured over 57 real transcripts on 2026-09-01, 322 queued_command rows
-      // split 163 `prompt`/`human` and 159 `task-notification`, and not one of
-      // those 159 carries an `origin` key. The 163 human rows become 162 user
-      // cards here — one is a verbatim repeat inside a still-unanswered user run
-      // and is collapsed by the dedup guard below — out of 353 user cards total.
-      if (entry.type === 'attachment') {
-        if (!full) continue;
-        const queued = entry.attachment;
-        if (!queued || queued.type !== 'queued_command') continue;
-        if (queued.origin?.kind !== 'human' || queued.commandMode !== 'prompt') continue;
-        const text = typeof queued.prompt === 'string' ? queued.prompt.trim() : '';
-        if (!text || isClaudeSyntheticUserMessage(entry, text)) continue;
-        if (currentUserFragments.has(text)) continue;
-        pushUserMessage(text, queued.timestamp || entry.timestamp, true);
-        continue;
-      }
-
-      if (entry.type === 'user') {
-        const text = extractClaudeText(entry.message?.content, '\n').trim();
-        // A tool_result block has no text block and naturally drops out here.
-        if (!text || isClaudeSyntheticUserMessage(entry, text)) continue;
-        if (!full) continue;
-        // Claude replays the initial user row while restoring a transcript, and
-        // a CLI that also wrote an absorbed prompt as a user row would double it.
-        // Both collapse here. The same prompt sent again AFTER a reply is a
-        // legitimate second turn, because that reply cleared the set.
-        if (currentUserFragments.has(text)) continue;
-        pushUserMessage(text, entry.timestamp, false);
-        continue;
-      }
-
-      if (entry.type !== 'assistant') continue;
-      const text = extractClaudeText(entry.message?.content, '\n\n').trim();
-      if (!text) continue;
-      lastText = text;
-      lastTimestamp = entry.timestamp || '';
-      if (!full) continue;
-
-      // Replayed snapshots repeat an identical text block inside one turn.
-      if (currentAssistantFragments.has(text)) continue;
-      messages.push({ kind: 'response', label: 'Response', role: 'assistant', text, timestamp: entry.timestamp, turn });
-      currentAssistantFragments.add(text);
-      currentUserFragments.clear();
-    }
-
-    return full ? { text: lastText, timestamp: lastTimestamp, messages } : { text: lastText, timestamp: lastTimestamp };
+    if (!candidate || ctx.sessions.get(session.id) !== session || session.owner !== owner ||
+        session.claudeSessionId !== original || session.lastSubmitAt !== submitAt || session.claudeSessionIdIsFirstHand)
+      return null;
+    claudeHistoryPins.remember(session.id, submitAt, candidate);
+    return candidate;
   }
 
   /**
@@ -3221,73 +2599,11 @@ export function registerSessionRoutes(
       const hookPath = ctx.getTranscriptPath(session.id);
       const transcript = hookPath
         ? { sessionId: basename(hookPath, '.jsonl'), path: hookPath }
-        : await findClaudeTranscript(projectsDir, session.claudeSessionId || session.id, session.id);
+        : await nativeOffice().officeFindClaudeTranscript(projectsDir, session.claudeSessionId || session.id, session.id);
       if (transcript) await appendClaudeCustomTitle(transcript.path, transcript.sessionId, session.name);
     } catch (err) {
       console.warn(`[Session] Could not carry rename into the Claude transcript for ${session.id}:`, err);
     }
-  }
-
-  /** Locate a top-level Claude transcript, including recovered tmux sessions. */
-  async function findClaudeTranscript(
-    projectsDir: string,
-    conversationId: string,
-    reverieSessionId: string
-  ): Promise<{ sessionId: string; path: string } | null> {
-    let projectDirs: import('node:fs').Dirent[];
-    try {
-      projectDirs = await fs.readdir(projectsDir, { withFileTypes: true });
-    } catch {
-      return null;
-    }
-
-    const safeIds = [...new Set([conversationId, reverieSessionId])].filter((value) => /^[a-zA-Z0-9._-]+$/.test(value));
-    for (const candidateId of safeIds) {
-      for (const projectDir of projectDirs) {
-        if (!projectDir.isDirectory()) continue;
-        const jsonlPath = join(projectsDir, projectDir.name, `${candidateId}.jsonl`);
-        try {
-          const stat = await fs.stat(jsonlPath);
-          if (stat.isFile()) return { sessionId: candidateId, path: jsonlPath };
-        } catch {
-          /* continue */
-        }
-      }
-    }
-
-    // If mux-sessions.json was lost or stale, reconcileSessions() historically
-    // recovered `reverie-40568a29` as `restored-40568a29` and used the server cwd.
-    // The tmux name still carries the first eight UUID characters, which safely
-    // reconnects the viewer when exactly one matching top-level transcript exists.
-    const restoredMatch = /^restored-([a-f0-9]{8,})$/i.exec(reverieSessionId);
-    if (!restoredMatch) return null;
-    const fragment = restoredMatch[1].toLowerCase();
-    const candidates: Array<{ sessionId: string; path: string; mtimeMs: number }> = [];
-    const uuidPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-5][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
-
-    for (const projectDir of projectDirs) {
-      if (!projectDir.isDirectory()) continue;
-      const dirPath = join(projectsDir, projectDir.name);
-      let files: import('node:fs').Dirent[];
-      try {
-        files = await fs.readdir(dirPath, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      for (const file of files) {
-        if (!file.isFile() || !file.name.endsWith('.jsonl')) continue;
-        const candidateId = file.name.slice(0, -'.jsonl'.length);
-        if (!candidateId.toLowerCase().startsWith(fragment) || !uuidPattern.test(candidateId)) continue;
-        const path = join(dirPath, file.name);
-        const stat = await fs.stat(path).catch(() => null);
-        if (stat) candidates.push({ sessionId: candidateId, path, mtimeMs: stat.mtimeMs });
-      }
-    }
-
-    const candidateIds = new Set(candidates.map((candidate) => candidate.sessionId));
-    if (candidateIds.size !== 1) return null;
-    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    return candidates[0] ?? null;
   }
 
   app.get('/api/sessions/:id/last-response', async (req) => {
@@ -3357,11 +2673,18 @@ export function registerSessionRoutes(
 
     // Scan ~/.claude/projects/*/ for the transcript file
     const projectsDir = join(process.env.HOME || '/tmp', '.claude', 'projects');
+    const query = req.query as { context?: string };
+    // Keep the last assistant row in text in every mode. Agent pollers hash it.
+    const context = query.context === 'turn' ? 'turn' : query.context === 'full' ? 'full' : 'latest';
+    const empty = context === 'latest' ? { text: '', timestamp: '' } : { text: '', timestamp: '', messages: [] };
+    const owner = session.owner;
+    const sameSession = () => ctx.sessions.get(id) === session && session.owner === owner;
 
     // Adopt the current conversation id if the user ran `/clear` — Claude CLI's
     // interactive PTY emits no JSON on stdout, so without this lookup the
     // stored id stays pinned to the pre-/clear transcript.
     const activeId = await resolveActiveClaudeSessionIdFromHistory(session, projectsDir);
+    if (!sameSession()) return empty;
     if (activeId && activeId !== session.claudeSessionId) {
       session.adoptClaudeSessionId(activeId);
       // Flush the Enter that vouched for this adoption to state.json. A `/clear`
@@ -3377,16 +2700,9 @@ export function registerSessionRoutes(
       }
     }
 
-    const query = req.query as { context?: string };
-    // `turn` is the brief view's context: the last ANSWERED turn's assistant
-    // messages, so a multi-row answer is not reduced to its final row. `text`
-    // stays the last assistant row in every mode (agent pollers hash it).
-    const wantsMessages = query.context === 'full' || query.context === 'turn';
-    const claudeSessionId = session.claudeSessionId || session.id;
-    const transcript = await findClaudeTranscript(projectsDir, claudeSessionId, session.id);
-    if (!transcript) {
-      return wantsMessages ? { text: '', timestamp: '', messages: [] } : { text: '', timestamp: '' };
-    }
+    const beforeSelection = session.claudeSessionId;
+    const transcript = await nativeOffice().officeFindClaudeTranscript(projectsDir, beforeSelection || session.id, session.id);
+    if (!transcript || !sameSession() || session.claudeSessionId !== beforeSelection) return empty;
 
     if (transcript.sessionId !== session.claudeSessionId && transcript.sessionId !== session.id) {
       session.adoptClaudeSessionId(transcript.sessionId);
@@ -3399,341 +2715,59 @@ export function registerSessionRoutes(
       }
     }
 
+    const beforeRead = session.claudeSessionId;
     try {
-      const content = await fs.readFile(transcript.path, 'utf8');
-      const parsed = parseClaudeResponseTranscript(content, wantsMessages);
-      if (query.context === 'turn') {
-        return {
-          text: parsed.text,
-          timestamp: parsed.timestamp,
-          messages: selectLastAnsweredTurn(parsed.messages ?? []),
-        };
-      }
-      return parsed;
-    } catch {
-      return wantsMessages ? { text: '', timestamp: '', messages: [] } : { text: '', timestamp: '' };
-    }
-  });
-
-  function isCodexInjectedContext(text: string): boolean {
-    return (
-      /^# AGENTS\.md instructions\b/i.test(text) ||
-      /^<environment_context\b/i.test(text) ||
-      /^<turn_aborted\b/i.test(text) ||
-      /^<codex_internal_context\b/i.test(text) ||
-      /^<recommended_plugins\b/i.test(text) ||
-      /^<user_instructions\b/i.test(text) ||
-      /^# Options\b/i.test(text)
-    );
-  }
-
-  // ── Codex response-viewer support ───────────────────────────────────────────────────────
-  // Read the rollout's session_meta identity fields (plus turn_context cwd as
-  // a fallback when the huge session_meta line got truncated by the head read).
-  function readCodexRolloutMeta(head: string): { cwd?: string; originator?: string } {
-    let cwd: string | undefined;
-    let originator: string | undefined;
-    for (const line of head.split('\n')) {
-      if (!line) continue;
-      try {
-        const entry = JSON.parse(line) as {
-          type?: string;
-          payload?: { cwd?: string; originator?: string };
-        };
-        if (entry.type === 'session_meta') {
-          cwd ??= entry.payload?.cwd;
-          originator ??= entry.payload?.originator;
-        } else if (entry.type === 'turn_context') {
-          cwd ??= entry.payload?.cwd;
-        }
-      } catch {
-        // Malformed or truncated head line — keep scanning.
-      }
-      if (cwd && originator) break;
-    }
-    return { cwd, originator };
-  }
-
-  // The pane's last Enter (Session.lastSubmitAt) correlated against
-  // ~/.codex/history.jsonl, which logs every submitted user message as
-  // {session_id, ts}. This identifies the thread the pane is ACTUALLY on and
-  // is the only signal that survives /resume, /new and /fork typed inside the
-  // codex TUI itself. An entry is credited to this pane only when its Enter is
-  // the closest among all codex panes, so a menu keystroke in another pane
-  // can't steal the attribution.
-  const codexHistoryPinCache = new LRUMap<string, { submitAt: number; threadId: string }>({ maxSize: 1024 });
-  async function resolveCodexThreadFromHistory(
-    session: { id: string; lastSubmitAt?: number },
-    codexHome: string
-  ): Promise<string | null> {
-    const submitAt = session.lastSubmitAt || 0;
-    if (!submitAt) return null;
-    const cached = codexHistoryPinCache.get(session.id);
-    if (cached && cached.submitAt === submitAt) return cached.threadId;
-
-    const histPath = join(codexHome, 'history.jsonl');
-    const st = await fs.stat(histPath).catch(() => null);
-    if (!st || st.size === 0) return null;
-    const tail = await readFileTail(histPath, Buffer.alloc(65536), st.size);
-    if (!tail) return null;
-
-    const WINDOW_MS = 15_000;
-    const otherSubmits: number[] = [];
-    for (const s of ctx.sessions.values()) {
-      if (s.id !== session.id && getCli(s.mode)?.capabilities.transcript === 'codex-rollout' && s.lastSubmitAt) {
-        otherSubmits.push(s.lastSubmitAt);
-      }
-    }
-
-    let best: { threadId: string; dist: number } | undefined;
-    for (const line of tail.split('\n')) {
-      if (!line) continue;
-      let e: { session_id?: string; ts?: number };
-      try {
-        e = JSON.parse(line);
-      } catch {
-        continue; // first tail line may be cut mid-JSON
-      }
-      if (!e.session_id || typeof e.ts !== 'number') continue;
-      const tsMs = e.ts * 1000; // history timestamps are unix seconds
-      const dist = Math.abs(tsMs - submitAt);
-      if (dist > WINDOW_MS) continue;
-      if (otherSubmits.some((o) => Math.abs(tsMs - o) < dist)) continue; // another pane is closer
-      if (!best || dist < best.dist) best = { threadId: e.session_id, dist };
-    }
-    if (!best) return null;
-    codexHistoryPinCache.set(session.id, { submitAt, threadId: best.threadId });
-    return best.threadId;
-  }
-
-  // Locate THIS pane's rollout, in order of confidence:
-  //   0. history match — the thread the pane last submitted a message to
-  //      (see resolveCodexThreadFromHistory); tracks the pane through
-  //      /resume //new //fork typed inside the TUI.
-  //   1. originator match — Reverie spawns codex panes with
-  //      CODEX_INTERNAL_ORIGINATOR_OVERRIDE=reverie_<sessionId>, which codex
-  //      writes into session_meta.originator of every rollout it creates
-  //      (including new files after /new in the same pane; newest match wins).
-  //   2. resume-id match — resumed rollouts keep their ORIGINAL session_meta
-  //      (codex appends without rewriting it), so originator matching can't
-  //      see them; but the rollout uuid is in the filename and we know the id.
-  //   3. legacy cwd+mtime heuristic — panes started before this feature, or
-  //      TUI-resumed threads before their first tracked submit. Case-blind
-  //      cwd compare (codex records the launch-time case, /mnt paths vary)
-  //      and rollouts claimed by OTHER reverie panes are excluded.
-  async function findActiveCodexFile(session: {
-    id: string;
-    workingDir: string;
-    lastSubmitAt?: number;
-    codexConfig?: { resumeSessionId?: string };
-  }): Promise<string | null> {
-    const codexHome = process.env.CODEX_HOME || join(process.env.HOME || '/tmp', '.codex');
-    const sessionsDir = join(codexHome, 'sessions');
-
-    const files: Array<{ path: string; mtimeMs: number }> = [];
-    const walk = async (dir: string): Promise<void> => {
-      let entries: import('node:fs').Dirent[];
-      try {
-        entries = await fs.readdir(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const entry of entries) {
-        const fullPath = join(dir, entry.name);
-        if (entry.isDirectory()) {
-          await walk(fullPath);
-          continue;
-        }
-        if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
-        const st = await fs.stat(fullPath).catch(() => null);
-        if (!st || st.size < 100) continue;
-        files.push({ path: fullPath, mtimeMs: st.mtimeMs });
-      }
-    };
-    await walk(sessionsDir);
-    files.sort((a, b) => b.mtimeMs - a.mtimeMs);
-
-    const historyThreadId = await resolveCodexThreadFromHistory(session, codexHome);
-    if (historyThreadId) {
-      const hit = files.find((f) => basename(f.path).endsWith(`-${historyThreadId}.jsonl`));
-      if (hit) return hit.path;
-    }
-
-    const rawResumeId = session.codexConfig?.resumeSessionId;
-    const resumeId =
-      rawResumeId && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(rawResumeId)
-        ? rawResumeId
-        : undefined;
-    const idMatch = resumeId ? files.find((f) => basename(f.path).endsWith(`-${resumeId}.jsonl`)) : undefined;
-
-    // Scan newest-first for our originator; anything strictly older than the
-    // id match can never beat it, so the head reads stop there (mtime ties are
-    // still scanned — a /new rollout may land in the same clock tick). The
-    // 128 KiB head budget covers the session_meta line, which embeds full
-    // base_instructions (observed max ~22 KiB on codex 0.144).
-    const originator = `reverie_${session.id}`;
-    const wantCwd = session.workingDir.toLowerCase();
-    const headBuf = Buffer.alloc(131072);
-    let cwdFallback: { path: string; mtimeMs: number } | undefined;
-    for (const f of files) {
-      if (idMatch && f.mtimeMs < idMatch.mtimeMs) break;
-      const meta = await readCodexRolloutMetaCached(f.path, headBuf);
-      if (!meta) continue;
-      if (meta.originator === originator) return f.path; // newest-first → first hit wins
-      if (
-        !cwdFallback &&
-        !idMatch &&
-        meta.cwd?.toLowerCase() === wantCwd &&
-        // A rollout stamped by another reverie pane belongs to that pane.
-        !(meta.originator?.startsWith('reverie_') && meta.originator !== originator)
-      ) {
-        cwdFallback = f;
-      }
-    }
-
-    return idMatch?.path ?? cwdFallback?.path ?? null;
-  }
-
-  // session_meta is written once when codex creates the rollout and never
-  // rewritten (verified: resume appends without touching it), so the parsed
-  // identity of a given path can be cached forever. This turns the per-request
-  // scan into stat calls plus head reads for new files only.
-  const codexRolloutMetaCache = new LRUMap<string, { cwd?: string; originator?: string }>({ maxSize: 4096 });
-  async function readCodexRolloutMetaCached(
-    filePath: string,
-    headBuf: Buffer
-  ): Promise<{ cwd?: string; originator?: string } | null> {
-    const cached = codexRolloutMetaCache.get(filePath);
-    if (cached) return cached;
-    const head = await readFileHead(filePath, headBuf);
-    if (!head) return null;
-    const meta = readCodexRolloutMeta(head);
-    // Don't cache a still-incomplete head: a rollout being created may not
-    // have flushed session_meta/turn_context yet.
-    if (!meta.cwd && !meta.originator) return meta;
-    codexRolloutMetaCache.set(filePath, meta);
-    return meta;
-  }
-
-  function extractCodexBlockText(content: unknown, kinds: string[]): string {
-    if (typeof content === 'string') return content;
-    if (!Array.isArray(content)) return '';
-    return content
-      .filter(
-        (b): b is { type: string; text: string } =>
-          !!b &&
-          typeof b === 'object' &&
-          kinds.includes((b as { type?: string }).type || '') &&
-          typeof (b as { text?: string }).text === 'string'
-      )
-      .map((b) => b.text)
-      .join('\n\n');
-  }
-
-  // Single pass over a Codex rollout: track the last assistant message (for the
-  // default eye view) and, when `full`, the whole user/assistant thread.
-  //
-  // User turns come from event_msg/user_message when available: codex emits one
-  // per REAL user input, and injected context (AGENTS.md, environment_context,
-  // compaction summaries, …) never appears there — so no filtering heuristics.
-  // response_item user rows duplicate those inputs mixed with the injections;
-  // they are kept only as a fallback for old rollouts without event_msg rows.
-  async function readCodexLastResponse(
-    session: { id: string; workingDir: string; codexConfig?: { resumeSessionId?: string } },
-    full: boolean
-  ): Promise<{
-    text: string;
-    timestamp: string;
-    messages?: Array<{ role: string; text: string; timestamp?: string }>;
-  }> {
-    const empty = full ? { text: '', timestamp: '', messages: [] } : { text: '', timestamp: '' };
-    const filePath = await findActiveCodexFile(session);
-    if (!filePath) return empty;
-
-    let content: string;
-    try {
-      content = await fs.readFile(filePath, 'utf8');
+      const response = await nativeOffice().officeReadClaudeResponse(transcript.path, context);
+      return sameSession() && session.claudeSessionId === beforeRead ? JSON.parse(response) : empty;
     } catch {
       return empty;
     }
+  });
 
-    let lastText = '';
-    let lastTimestamp = '';
-    const messages: Array<{ role: string; text: string; timestamp?: string; legacyUser?: boolean }> = [];
-    // Multiset of event-sourced user texts: a real input appears BOTH as an
-    // event_msg and as a response_item row, so each event text cancels exactly
-    // one legacy twin. Legacy rows without an event twin (turns written by an
-    // older codex appending to the same rollout) survive — a file-wide boolean
-    // would wrongly drop them.
-    const eventUserTexts = new Map<string, number>();
+  const codexRollouts = new (nativeOffice().OfficeCodexRollouts)();
 
-    for (const line of content.split('\n')) {
-      if (!line) continue;
-      let entry: {
-        timestamp?: string;
-        type?: string;
-        payload?: {
-          type?: string;
-          role?: string;
-          content?: unknown;
-          message?: unknown;
-          images?: unknown;
-          local_images?: unknown;
-        };
-      };
-      try {
-        entry = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (full && entry.type === 'event_msg' && entry.payload?.type === 'user_message') {
-        let text = typeof entry.payload.message === 'string' ? entry.payload.message.trim() : '';
-        if (text && isCodexInjectedContext(text)) continue;
-        if (text) eventUserTexts.set(text, (eventUserTexts.get(text) || 0) + 1);
-        // Image-only (or image+text) inputs: the text field alone would make
-        // the turn vanish, so surface a placeholder.
-        const imageCount =
-          (Array.isArray(entry.payload.images) ? entry.payload.images.length : 0) +
-          (Array.isArray(entry.payload.local_images) ? entry.payload.local_images.length : 0);
-        if (imageCount > 0) text = text ? `${text}\n\n*[image ×${imageCount}]*` : `*[image ×${imageCount}]*`;
-        if (text) messages.push({ role: 'user', text, timestamp: entry.timestamp });
-        continue;
-      }
-      if (entry.type !== 'response_item' || entry.payload?.type !== 'message') continue;
-      const role = entry.payload?.role;
-      if (role === 'assistant') {
-        const text = extractCodexBlockText(entry.payload?.content, ['output_text', 'text']);
-        if (text) {
-          lastText = text;
-          lastTimestamp = entry.timestamp || '';
-          if (full) messages.push({ role: 'assistant', text, timestamp: entry.timestamp });
-        }
-      } else if (role === 'user' && full) {
-        const text = extractCodexBlockText(entry.payload?.content, ['input_text', 'text']).trim();
-        // Drop Codex's injected context turns (AGENTS.md, environment_context, …)
-        // so the thread shows real user prompts only.
-        if (text && !isCodexInjectedContext(text)) {
-          messages.push({ role: 'user', text, timestamp: entry.timestamp, legacyUser: true });
-        }
+  async function readCodexLastResponse(session: Session, full: boolean) {
+    const empty = full ? { text: '', timestamp: '', messages: [] } : { text: '', timestamp: '' };
+    const owner = session.owner;
+    const mode = session.mode;
+    const lastSubmitAt = session.lastSubmitAt;
+    const resumeSessionId = session.codexConfig?.resumeSessionId;
+    const current = () => ctx.sessions.get(session.id) === session && session.owner === owner &&
+      session.mode === mode && session.lastSubmitAt === lastSubmitAt && session.codexConfig?.resumeSessionId === resumeSessionId;
+    const siblingSubmits: number[] = [];
+    for (const sibling of ctx.sessions.values()) {
+      if (sibling.id !== session.id && sibling.lastSubmitAt &&
+          getCli(sibling.mode)?.capabilities.transcript === 'codex-rollout') {
+        siblingSubmits.push(sibling.lastSubmitAt);
       }
     }
-
-    const thread = messages
-      .filter((m) => {
-        if (!m.legacyUser) return true;
-        const n = eventUserTexts.get(m.text) || 0;
-        if (n > 0) {
-          eventUserTexts.set(m.text, n - 1);
-          return false; // duplicate of an event_msg row already in the thread
-        }
-        return true;
-      })
-      .map(({ role, text, timestamp }) => ({ role, text, timestamp }));
-
-    return full
-      ? { text: lastText, timestamp: lastTimestamp, messages: thread }
-      : { text: lastText, timestamp: lastTimestamp };
+    const codexHome = process.env.CODEX_HOME || join(process.env.HOME || '/tmp', '.codex');
+    try {
+      const response = await codexRollouts.response(codexHome, {
+        id: session.id,
+        workingDir: session.workingDir,
+        lastSubmitAt: lastSubmitAt ?? 0,
+        resumeId: resumeSessionId,
+        siblingSubmits,
+      }, full);
+      return response != null && current() ? JSON.parse(response) : empty;
+    } catch {
+      return empty;
+    }
   }
+
+  // The paired front owns the public stream. This private round trip uses the
+  // same session authorization as a replay, including revocation.
+  app.get('/api/sessions/:id/terminal/stream', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const session = findSessionOrFail(ctx, id, req);
+    const recording = req.headers['x-reverie-terminal-view'] === '1'
+      ? session.frontTerminalStreamHandle() : undefined;
+    if (recording === undefined) return reply.code(503).send({
+      success: false, error: 'Terminal stream is unavailable', errorCode: 'SERVICE_UNAVAILABLE',
+    });
+    return reply.header('x-reverie-terminal-view', recording).code(204).send();
+  });
 
   // ========== Get Terminal Buffer ==========
 
@@ -3748,24 +2782,18 @@ export function registerSessionRoutes(
     const query = req.query as { tail?: string; full?: string; lines?: string; alt?: string };
     const session = findSessionOrFail(ctx, id, req);
 
-    // `full=1` is the EXPLICIT full-history signal (COD-47): capture the ENTIRE
-    // tmux scrollback so history beyond the server byte buffer can be recovered.
-    // Requests WITHOUT it — shell selection/tab switches (`tail=`) and legacy
-    // no-param callers — keep the fast visible-frame capture.
-    const tailBytes = query.tail ? parseInt(query.tail, 10) : 0;
-    let isFullReload = query.full === '1' || query.full === 'true';
     const { tmuxHistoryLimit, terminalBufferMaxBytes } = await ctx.getTerminalHistoryConfig();
-
-    // Prepend the live tmux pane buffer so tab-switch replay shows the current
-    // on-screen frame, not just the accumulated byte history. This matters for
-    // TUI modes (codex/opencode) that repaint only their latest frame: the
-    // accumulated buffer alone replays as the idle banner. We clear the viewport
-    // (`\x1b[H\x1b[2J`) between the history and the live pane so they don't
-    // overlap. `captureActivePaneBuffer` is a no-op ('') under test mode and
-    // returns null when unavailable, in which case we fall back to history.
+    const replayQuery = {
+      full: typeof query.full === 'string' ? query.full : undefined,
+      lines: typeof query.lines === 'string' ? query.lines : undefined,
+      alt: typeof query.alt === 'string' ? query.alt : undefined,
+      tail: query.tail === undefined ? undefined : String(query.tail),
+    };
+    const replay = new (nativeOffice().OfficeTerminalReplay)(replayQuery, tmuxHistoryLimit, terminalBufferMaxBytes);
     const muxName = session.muxName;
     const owner = session.owner;
     const pane = ctx.mux.getSession(id);
+    const registeredPane = pane?.discovered ? undefined : pane ?? undefined;
     const panePid = pane?.pid;
     const sessionPid = session.pid;
     const sessionIsCurrent = () =>
@@ -3774,205 +2802,73 @@ export function registerSessionRoutes(
       session.muxName === muxName && session.pid === sessionPid &&
       ctx.mux.getSession(id) === pane && pane?.pid === panePid;
     const captureStartedAt = performance.now();
-    // The visible path used to pass no options at all. It passes one now for a
-    // single reason: `capturedGeometry` comes BACK on it, and the response has
-    // to tell the client what size the frame it is about to render was built
-    // for. See PaneCaptureOptions.capturedGeometry.
-    // `lines` bounds only the history a FULL capture reads; the visible-frame
-    // path reads no history and is untouched by it.
-    let captureOpts: PaneCaptureOptions = isFullReload
-      ? {
-          fullHistory: true,
-          historyLimitLines: captureHistoryLines(query.lines, tmuxHistoryLimit),
-          maxCaptureBytes: terminalBufferMaxBytes,
-        }
-      : {};
-    // A remote session's local pane only sees the remote tmux client's repaints,
-    // so its own scrollback is a fraction of the real one: read that from the
-    // remote tmux and splice it above the local frame. Null (host unreachable,
-    // no remote session, back-off) keeps the local capture as before.
-    if (isFullReload && session.remote && muxName && captureOpts.historyLimitLines !== undefined) {
-      const remoteScrollback = await fetchRemoteScrollback(
-        session.remote,
-        session.id,
-        captureOpts.historyLimitLines,
-        terminalBufferMaxBytes
-      );
-      if (remoteScrollback !== null) {
-        captureOpts.scrollbackOverride = remoteScrollback.scrollback;
-        captureOpts.scrollbackOverrideScreen = remoteScrollback.screen;
-      }
-    }
+    const historyLimitLines = replay.historyLines ?? undefined;
+    let captureOpts: PaneCaptureOptions = historyLimitLines === undefined
+      ? {}
+      : { fullHistory: true, historyLimitLines, maxCaptureBytes: terminalBufferMaxBytes };
     const capture = async (opts: PaneCaptureOptions): Promise<string | null> => {
       if (!sessionIsCurrent() || !paneIsCurrent() || !muxName) return null;
-      const buffer = await ctx.mux.captureActivePaneBuffer?.(muxName, opts);
+      const buffer = await ctx.mux.captureActivePaneBuffer?.(muxName, opts, registeredPane);
       return sessionIsCurrent() && paneIsCurrent() ? (buffer ?? null) : null;
     };
-    let liveMuxBuffer = await capture(captureOpts);
-    // tmux adds no history while a pane is in the alternate screen, and a
-    // nested tmux client (a remote SSH or Docker case, or `tmux` run by hand
-    // in a shell) holds its pane there for good, so the full capture above is
-    // one screen plus whatever came before. The byte recording still carries
-    // the scrollback, so a caller that opts in (a shell's automatic load,
-    // `alt=recording`) gets the old visible-frame load over it, tailed, rather
-    // than losing everything above the screen. `alternate_on` cannot tell a
-    // nested tmux from vim or less, so those take this path too while open:
-    // the load the shell had before tmux-rendered loads existed. Not when the
-    // history came from the remote tmux (`scrollbackOverride`): a remote pane is
-    // in the alternate screen only because it hosts that tmux's client, and
-    // the fallback would throw the remote scrollback away.
-    if (
-      isFullReload &&
-      query.alt === 'recording' &&
-      captureOpts.scrollbackOverride === undefined &&
-      captureOpts.capturedAlternateOn === true
-    ) {
-      isFullReload = false;
+    let liveBuffer = await capture(captureOpts);
+    if (replay.switchToRecording(captureOpts.capturedAlternateOn === true, captureOpts.scrollbackOverride !== undefined)) {
       captureOpts = {};
-      liveMuxBuffer = await capture(captureOpts);
-    }
-    if (!sessionIsCurrent()) {
-      return reply.code(404).send(createErrorResponse(ApiErrorCode.NOT_FOUND, 'Session not found'));
+      liveBuffer = await capture(captureOpts);
     }
     const captureFinishedAt = performance.now();
-    const hasLiveMuxBuffer = liveMuxBuffer !== null && liveMuxBuffer.length > 0;
-    const source: 'history' | 'mux-visible' | 'mux-full-history' = hasLiveMuxBuffer
-      ? isFullReload
-        ? 'mux-full-history'
-        : 'mux-visible'
-      : 'history';
-    // What the three row-preserving skips below must key on. `isFullReload` is
-    // only what the CLIENT ASKED FOR: when the capture comes back null — ENOBUFS,
-    // a timeout, a vanished pane, or a session with no mux at all — rawBuffer
-    // falls back to the byte history, which is a stream of successive frames with
-    // no row alignment to protect and every reason to be stripped.
-    const isFullCapture = isFullReload && hasLiveMuxBuffer;
-    let rawBuffer: string;
-    if (liveMuxBuffer !== null && liveMuxBuffer.length > 0) {
-      // Full-history capture is the RENDERED form of everything already in the
-      // byte buffer (up to tmux eviction) — return it alone. Prepending the byte
-      // history would replay the whole conversation twice: `\x1b[2J` clears only
-      // the viewport, not xterm scrollback. The history+clear+frame concat stays
-      // for the visible-frame path, where the single pane frame lacks history.
-      rawBuffer = isFullReload
-        ? liveMuxBuffer
-        : session.terminalBufferLength > 0
-          ? `${session.terminalBuffer}\x1b[H\x1b[2J${liveMuxBuffer}`
-          : liveMuxBuffer;
-    } else {
-      rawBuffer = session.terminalBuffer;
-    }
-    const fullSize = rawBuffer.length;
-    let truncated = false;
-    // WHY the reason and not just the boolean (#258): `truncated` is set at two
-    // sites that mean opposite things to a user. 'tail' is an intentional
-    // partial replay and the rest is still retained, so a `full=1` pull recovers
-    // it. 'capped' means we hit the byte ceiling — and on a full-history capture
-    // that is already everything tmux holds, so the oldest output is genuinely
-    // out of reach rather than one click away. Collapsing both into one flag is
-    // why the UI could only ever say "truncated for performance".
-    let truncationReason: 'capped' | 'tail' | null = null;
-    let cleanBuffer: string;
-
-    // A `lines=` bound shallower than tmux's history left the older lines in
-    // tmux: an intentional partial read, so 'tail', and a later pull with a
-    // deeper (or no) bound recovers them. Without this a bounded window looks
-    // like the whole history to the client. The byte cap below still wins.
-    // Only a bound the CLIENT set and below the configured ceiling counts:
-    // without `lines=` the bound is the ceiling itself, and on tmux before 3.7
-    // a live pane can hold more than a lowered ceiling, which no request can
-    // read, so calling that a recoverable cut would offer a button that can
-    // never return more.
-    // `historyLinesCut` tells the client this happened, apart from any byte
-    // cut below: `fullSize` counts only what tmux returned, so the bytes a
-    // later `tail` cut are not all that is left, and the client must not name
-    // them as the remainder.
-    const capturedHistoryLines = captureOpts.capturedHistoryLines;
-    const historyLinesCut =
-      isFullCapture &&
-      captureOpts.historyLimitLines !== undefined &&
-      captureOpts.historyLimitLines < tmuxHistoryLimit &&
-      capturedHistoryLines !== undefined &&
-      capturedHistoryLines > captureOpts.historyLimitLines;
-    if (historyLinesCut) {
-      truncated = true;
-      truncationReason = 'tail';
-    }
-
-    // Cap the payload EARLY — before the regex normalization passes below run
-    // over it. A full-history tmux capture can be tens of MB of scrollback;
-    // normalizing all of it would stall the event loop only to discard most
-    // bytes anyway. Keep the most RECENT bytes (slice from the end) and align
-    // to a line boundary so we never start mid-ANSI-escape.
-    if (terminalBufferMaxBytes > 0 && rawBuffer.length > terminalBufferMaxBytes) {
-      rawBuffer = rawBuffer.slice(-terminalBufferMaxBytes);
-      truncated = true;
-      truncationReason = 'capped';
-      const capNewline = rawBuffer.indexOf('\n');
-      if (capNewline > 0 && capNewline < 4096) {
-        rawBuffer = rawBuffer.slice(capNewline + 1);
-      }
-    }
-
-    // Strip redundant Ink spinner/status redraws BEFORE tailing.
-    // During long thinking phases, Ink rewrites the same rows thousands of times
-    // (500KB+). Without stripping, tail mode returns only spinner frames and
-    // the terminal appears empty when switching tabs.
-    // A full reload's buffer IS the rendered pane, one line per screen row, and
-    // it ends with an absolute cursor move back to the pane's own position.
-    // Every transform below that can DELETE A LINE would shift the rows out from
-    // under that position, leaving the caret a row off — on the composer's
-    // border rather than its input line. Redraw-bloat stripping exists for a
-    // byte stream of successive frames; a capture holds no successive frames.
-    let strippedBuffer =
-      isFullCapture || getCli(session.mode)?.capabilities.stripInkBloat === false
-        ? rawBuffer
-        : stripInkRedrawBloat(rawBuffer);
-
-    // Same strip as the live stream (session.ts), so a buffer recorded before the
-    // live-side strip existed cannot re-park xterm on replay. See stripReplayBuffer.
-    strippedBuffer = stripReplayBuffer(strippedBuffer, session.mode, session.usesMux);
-
-    if (tailBytes > 0 && strippedBuffer.length > tailBytes) {
-      // Fast path: tail from the end, skip expensive banner search on full 2MB buffer.
-      // Banner is near the top and gets discarded by tail anyway.
-      cleanBuffer = strippedBuffer.slice(-tailBytes);
-      truncated = true;
-      // 'capped' already means the oldest bytes are gone for good; a tail cut on
-      // top of it does not soften that, so the stronger reason wins.
-      truncationReason ??= 'tail';
-      // Avoid starting mid-ANSI-escape: find first newline within the first 4KB
-      // and start from there. This prevents xterm.js from parsing a partial escape
-      // sequence which corrupts cursor position for all subsequent Ink redraws.
-      const firstNewline = cleanBuffer.indexOf('\n');
-      if (firstNewline > 0 && firstNewline < 4096) {
-        cleanBuffer = cleanBuffer.slice(firstNewline + 1);
-      }
-    } else {
-      // Full buffer: clean junk before actual Claude content
-      cleanBuffer = strippedBuffer;
-
-      // Find where Claude banner starts (has color codes before "Claude")
-      // Skipped for a full reload: the banner sits at whatever row the pane has
-      // it, and cutting to it would drop the blank rows above and move every
-      // row up by that many.
-      const claudeMatch = isFullCapture ? null : cleanBuffer.match(CLAUDE_BANNER_PATTERN);
-      if (claudeMatch && claudeMatch.index !== undefined && claudeMatch.index > 0) {
-        let lineStart = claudeMatch.index;
-        while (lineStart > 0 && cleanBuffer[lineStart - 1] !== '\n') {
-          lineStart--;
+    const deleted = () => reply.code(404).send(createErrorResponse(ApiErrorCode.NOT_FOUND, 'Session not found'));
+    const replayInput = (text: string | null) => {
+      const capabilities = getCli(session.mode)?.capabilities;
+      return {
+        capture: text === null ? undefined : {
+          text, cols: captureOpts.capturedGeometry?.cols, rows: captureOpts.capturedGeometry?.rows,
+          historyLines: captureOpts.capturedHistoryLines,
+        },
+        remote: Boolean(session.remote),
+        usesMux: session.usesMux,
+        alternateScreen: capabilities?.altScreen,
+        collapseRedraws: capabilities?.stripInkBloat !== false,
+      };
+    };
+    if (!sessionIsCurrent()) return deleted();
+    const currentCapture = paneIsCurrent() ? liveBuffer : null;
+    const largeCapture = currentCapture !== null && currentCapture.length > FRONT_REPLAY_CAPTURE_UNITS;
+    if (req.headers['x-reverie-terminal-replay'] === '1' && (!largeCapture || session.stageFrontReplayCapture)) {
+      let pairedCapture = currentCapture;
+      let staged: number | undefined;
+      if (largeCapture) {
+        staged = await session.stageFrontReplayCapture(currentCapture, () => sessionIsCurrent() && paneIsCurrent());
+        if (!sessionIsCurrent()) return deleted();
+        if (!paneIsCurrent()) {
+          pairedCapture = null;
+          staged = undefined;
         }
-        cleanBuffer = cleanBuffer.slice(lineStart);
+      }
+      const snapshot = largeCapture && pairedCapture && staged === undefined
+        ? undefined : session.frontTerminalReplaySnapshot?.(replay, Boolean(pairedCapture));
+      if (snapshot !== undefined) {
+        reply.header('x-reverie-recorded-replay', snapshot);
+        if (staged !== undefined) reply.header('x-reverie-recorded-capture', staged);
+        reply.header('Server-Timing', `capture;dur=${(captureFinishedAt - captureStartedAt).toFixed(1)}`);
+        return {
+          success: true,
+          data: {
+            ...replayInput(staged === undefined ? pairedCapture : ''),
+            query: { full: replay.historyLines == null ? undefined : replayQuery.full, lines: replayQuery.lines, tail: replayQuery.tail },
+            historyLimit: tmuxHistoryLimit,
+            maxUnits: terminalBufferMaxBytes,
+            status: session.status,
+          },
+        };
       }
     }
-
-    // Remove Ctrl+L and leading whitespace (cheap on tailed subset)
-    // Leading whitespace goes too, except on a full reload where a leading
-    // blank line is the pane's own first row and dropping it shifts every row
-    // up by one.
-    cleanBuffer = cleanBuffer.replace(CTRL_L_PATTERN, '');
-    if (!isFullCapture) cleanBuffer = cleanBuffer.replace(LEADING_WHITESPACE_PATTERN, '');
-
+    let prepared = await session.prepareTerminalReplay(replay, replayInput(currentCapture));
+    if (!sessionIsCurrent()) return deleted();
+    if (currentCapture !== null && !paneIsCurrent()) {
+      prepared = await session.prepareTerminalReplay(replay, replayInput(null));
+      if (!sessionIsCurrent()) return deleted();
+    }
     const finishedAt = performance.now();
     reply.header(
       'Server-Timing',
@@ -3980,161 +2876,7 @@ export function registerSessionRoutes(
         `prepare;dur=${(finishedAt - captureFinishedAt).toFixed(1)}, ` +
         `total;dur=${(finishedAt - routeStartedAt).toFixed(1)}`
     );
-
-    return {
-      terminalBuffer: cleanBuffer,
-      status: session.status,
-      fullSize,
-      truncated,
-      truncationReason,
-      // The `lines=` bound left older lines in tmux (see above): the remainder
-      // is more than `fullSize - retainedBytes`, by an amount unknown here.
-      historyLinesCut,
-      // `retainedBytes` is what this response actually carries; `fullSize` is
-      // what existed before the cut. The gap is what the indicator reports.
-      retainedBytes: cleanBuffer.length,
-      source,
-      // The pane geometry this frame was drawn for. A visible-frame capture
-      // positions every row absolutely, so a client whose terminal has fewer
-      // rows than this overwrites its last line with the overflow and loses
-      // the rows underneath. The client compares these against its own size.
-      //
-      // BOTH FIELDS ARE ABSENT unless this response really carries a capture,
-      // and that is the honest answer rather than a gap to paper over. Two
-      // separate things can leave a frame unpositioned. The cursor query is
-      // what produces the absolute addressing in the first place, so a capture
-      // that lost it returned a raw frame with no row positioning in it. And a
-      // capture can report geometry and STILL hand back nothing: the
-      // full-history path returns '' for a pane holding nothing visible, which
-      // drops `source` to `history` while `capturedGeometry` is already
-      // written, so the geometry has to be suppressed HERE rather than trusted
-      // to be missing. Naming a size for a body that is the byte stream would
-      // describe a frame that was never drawn and invite the client to repair
-      // damage that does not exist.
-      captureCols: hasLiveMuxBuffer ? captureOpts.capturedGeometry?.cols : undefined,
-      captureRows: hasLiveMuxBuffer ? captureOpts.capturedGeometry?.rows : undefined,
-      // Rows tmux holds above the visible frame, which is the most a `full=1`
-      // pull can add. `truncated` measures the BYTE stream, and for a pane that
-      // keeps no scrollback (a fullscreen CLI in the alternate screen) the bytes
-      // a tail cut drops are old repaints that no request can bring back, so a
-      // client must not offer to load them. Absent when the pane was not read,
-      // and for a remote session: its local pane hosts the remote tmux client in
-      // the alternate screen, so it always reports 0, while a `full=1` load reads
-      // the real scrollback from the remote tmux (`fetchRemoteScrollback`).
-      paneHistoryLines: hasLiveMuxBuffer && !session.remote ? captureOpts.capturedHistoryLines : undefined,
-    };
-  });
-
-  // ═══════════════════════════════════════════════════════════════
-  // Session Settings (auto-clear, auto-compact, image watcher, flicker filter)
-  // ═══════════════════════════════════════════════════════════════
-
-  // ========== Auto-Clear ==========
-
-  app.post('/api/sessions/:id/auto-clear', async (req) => {
-    const { id } = req.params as { id: string };
-    const body = parseBody(AutoClearSchema, req.body, 'Invalid request body');
-    const session = findSessionOrFail(ctx, id, req);
-
-    session.setAutoClear(body.enabled, body.threshold);
-    persistAndBroadcastSession(ctx, session);
-
-    return {
-      success: true,
-      data: {
-        autoClear: {
-          enabled: session.autoClearEnabled,
-          threshold: session.autoClearThreshold,
-        },
-      },
-    };
-  });
-
-  // ========== Auto-Compact ==========
-
-  app.post('/api/sessions/:id/auto-compact', async (req) => {
-    const { id } = req.params as { id: string };
-    const body = parseBody(AutoCompactSchema, req.body, 'Invalid request body');
-    const session = findSessionOrFail(ctx, id, req);
-
-    session.setAutoCompact(body.enabled, body.threshold, body.prompt);
-    persistAndBroadcastSession(ctx, session);
-
-    return {
-      success: true,
-      data: {
-        autoCompact: {
-          enabled: session.autoCompactEnabled,
-          threshold: session.autoCompactThreshold,
-          prompt: session.autoCompactPrompt,
-        },
-      },
-    };
-  });
-
-  // ========== Auto-Resume (usage-limit pause) ==========
-
-  app.post('/api/sessions/:id/auto-resume', async (req) => {
-    const { id } = req.params as { id: string };
-    const body = parseBody(AutoResumeSchema, req.body, 'Invalid request body');
-    const session = findSessionOrFail(ctx, id, req);
-
-    session.setAutoResume(body.enabled);
-    persistAndBroadcastSession(ctx, session);
-
-    return {
-      success: true,
-      data: {
-        autoResume: {
-          enabled: session.autoResumeEnabled,
-          resumeAt: session.autoResumeAt ?? undefined,
-        },
-      },
-    };
-  });
-
-  // ========== Pin (float to top of the session manager list, COD-139) ==========
-
-  app.post('/api/sessions/:id/pin', async (req) => {
-    const { id } = req.params as { id: string };
-    const body = parseBody(PinSessionSchema, req.body, 'Invalid request body');
-
-    const session = ctx.sessions.get(id);
-    if (session) {
-      if (!canAccessOwned(getAuthUser(req), session.owner)) {
-        return createErrorResponse(ApiErrorCode.NOT_FOUND, `Session ${id} not found`);
-      }
-      session.setPinned(body.pinned);
-      // Persist + broadcast session:updated (keeps tabs/state consistent), then a
-      // dedicated session:pinned event so the session manager list re-sorts live.
-      persistAndBroadcastSession(ctx, session);
-      ctx.broadcast(SseEvent.SessionPinned, {
-        id,
-        pinned: session.pinned,
-        pinnedAt: session.pinnedAt ?? undefined,
-      });
-
-      return {
-        success: true,
-        data: {
-          pinned: session.pinned,
-          pinnedAt: session.pinnedAt ?? undefined,
-        },
-      };
-    }
-
-    // COD-142 keeps a pinned session's record after kill (demoteOrRemoveSession),
-    // so pin toggles must also work WITHOUT a live Session — otherwise a
-    // pinned-then-killed record could never be unpinned (cleanup skips pinned
-    // records, and the record has no live session to route through).
-    const persisted = ctx.store.getSession(id);
-    if (!persisted || !canAccessOwned(getAuthUser(req), persisted.owner)) {
-      return createErrorResponse(ApiErrorCode.NOT_FOUND, `Session ${id} not found`);
-    }
-    const pinnedAt = body.pinned ? Date.now() : undefined;
-    ctx.store.setSession(id, { ...persisted, pinned: body.pinned || undefined, pinnedAt });
-    ctx.broadcast(SseEvent.SessionPinned, { id, pinned: body.pinned, pinnedAt });
-    return { success: true, data: { pinned: body.pinned, pinnedAt } };
+    return { ...prepared, status: session.status };
   });
 
   // ========== OpenCode thread ==========
@@ -4196,30 +2938,50 @@ export function registerSessionRoutes(
         .code(403)
         .send(createErrorResponse(ApiErrorCode.FORBIDDEN, 'Only the owner may switch a session CLI'));
     }
-    // A registry id; custom CLI ids are SessionModes by registration (docker-hosts.ts does the same cast).
-    const mode = parseBody(SessionModeSwitchSchema, req.body, 'Invalid request body').mode as SessionMode;
+    const mode = nativeOffice().officeSessionMode(JSON.stringify(req.body) ?? '');
+    if (!mode) return reply.code(400).send(createErrorResponse(ApiErrorCode.INVALID_INPUT, 'Invalid request body'));
     const session = findSessionOrFail(ctx, id, req);
     const refuse = (code: number, err: ApiErrorCode, msg: string) =>
       reply.code(code).send(createErrorResponse(err, msg));
-    if (session.remote || session.docker) {
-      return refuse(400, ApiErrorCode.INVALID_INPUT, 'A remote or Docker session cannot switch CLI');
+    const stale = () => refuse(409, ApiErrorCode.CONFLICT, 'The original session or pane changed during the CLI switch');
+    const selection = session.prepareModeSwitch(mode);
+    const { change } = selection;
+    switch (change.admit({
+      local: !(session.remote || session.docker),
+      pinned: Boolean(session.pinned),
+      enabled: getCli(mode)?.enabled === true,
+      occupied: modeSwitches.has(id),
+      busy: session.isBusy(),
+    })) {
+      case 'placement': return refuse(400, ApiErrorCode.INVALID_INPUT, 'A remote or Docker session cannot switch CLI');
+      case 'unpinned': return refuse(409, ApiErrorCode.CONFLICT, 'Pin the session before switching its CLI');
+      case 'unchanged': return refuse(400, ApiErrorCode.INVALID_INPUT, `The session already runs ${mode}`);
+      case 'disabled': return refuse(400, ApiErrorCode.INVALID_INPUT, `No enabled CLI "${mode}"`);
+      case 'occupied': return refuse(409, ApiErrorCode.CONFLICT, 'A switch of this session is already running');
+      case 'busy': return refuse(409, ApiErrorCode.SESSION_BUSY, 'Session is busy');
+      case 'stale': return stale();
     }
-    if (!session.pinned) return refuse(409, ApiErrorCode.CONFLICT, 'Pin the session before switching its CLI');
-    if (mode === session.mode) return refuse(400, ApiErrorCode.INVALID_INPUT, `The session already runs ${mode}`);
-    const entry = getCli(mode);
-    if (!entry || !entry.enabled) return refuse(400, ApiErrorCode.INVALID_INPUT, `No enabled CLI "${mode}"`);
-    if (modeSwitches.has(id)) return refuse(409, ApiErrorCode.CONFLICT, 'A switch of this session is already running');
-    if (session.isBusy()) return refuse(409, ApiErrorCode.SESSION_BUSY, 'Session is busy');
     const muxRecord = ctx.mux.getSession(id);
     if (!muxRecord) return refuse(409, ApiErrorCode.CONFLICT, 'The session has no pane to restart');
 
     if (session.providerDispatchHeld) return refuse(409, ApiErrorCode.CONFLICT, new ProviderDispatchUnconfirmedError().message);
     if (session.terminalInputHeld) return refuse(409, ApiErrorCode.CONFLICT, new TerminalInputUnconfirmedError().message);
-    modeSwitches.add(id);
+    const release = modeSwitches.claim(id);
+    if (!release) return refuse(409, ApiErrorCode.CONFLICT, 'A switch of this session is already running');
     try {
-      const from = session.mode;
+      const from = change.original;
+      const owner = session.owner;
+      const registered = ctx.captureSessionRegistration(session);
+      const original = () => registered() && ctx.mux.getSession(id) === muxRecord && session.owner === owner;
+      const current = () => original() && change.current();
       const oldPid = muxRecord.pid ?? null;
-      const oldTree = snapshotPaneTree(oldPid);
+      // `respawn-pane -k` replaces the command, but a CLI that ignores SIGHUP/SIGTERM can outlive it, detached from
+      // the pane. Only reported: nothing is signalled for it.
+      const oldTree = await ctx.mux.paneTree(oldPid);
+      const canSelect = () => original() && Boolean(session.pinned) && (muxRecord.pid ?? null) === oldPid;
+      const begin = change.begin(canSelect(), session.isBusy());
+      if (begin === 'stale') return stale();
+      if (begin === 'busy') return refuse(409, ApiErrorCode.SESSION_BUSY, 'Session is busy');
       getLifecycleLog().log({
         event: 'mode_set',
         sessionId: id,
@@ -4228,20 +2990,23 @@ export function registerSessionRoutes(
         reason: 'requested',
         extra: { from, to: mode, by: 'owner', oldPid },
       });
-      session.setMode(mode);
+      if (!selection.select(() => canSelect() && !session.isBusy())) return stale();
       ctx.mux.updateSessionMode(id, mode);
       let restarted = false;
       try {
-        restarted = await ownerRestart(req, session, (stillCurrent, admitted) => session.restartCli(stillCurrent, admitted)); // Bug 11: guarded owner intent
+        restarted = await ownerRestart(req, session, (stillCurrent, admitted) =>
+          session.restartCli(() => current() && stillCurrent(), () => current() && admitted()));
       } catch (err) {
         if (err instanceof ProviderDispatchUnconfirmedError) {
-          persistAndBroadcastSession(ctx, session);
+          if (change.settle(original(), 'unconfirmed') === 'hold') persistAndBroadcastSession(ctx, session);
           return refuse(409, ApiErrorCode.CONFLICT, err.message);
         }
         console.error('[mode] restart failed:', getErrorMessage(err));
       }
-      if (!restarted) {
-        session.setMode(from);
+      const settlement = change.settle(original(), restarted ? 'restarted' : 'refused');
+      if (settlement === 'stale') return stale();
+      if (settlement === 'restore') {
+        if (!selection.restore(original)) return stale();
         ctx.mux.updateSessionMode(id, from);
         persistAndBroadcastSession(ctx, session);
         getLifecycleLog().log({
@@ -4254,9 +3019,11 @@ export function registerSessionRoutes(
         });
         return refuse(500, ApiErrorCode.OPERATION_FAILED, 'The pane did not restart; the session keeps its CLI');
       }
+      if (settlement !== 'publish') return stale();
       persistAndBroadcastSession(ctx, session);
-      const newPid = ctx.mux.getSession(id)?.pid ?? null;
-      const leftover = survivors(oldTree).map((p) => p.pid);
+      const newPid = muxRecord.pid ?? null;
+      const leftover = (await ctx.mux.survivors(oldTree)).map((p) => p.pid);
+      if (!current()) return stale();
       getLifecycleLog().log({
         event: 'mode_set',
         sessionId: id,
@@ -4267,51 +3034,8 @@ export function registerSessionRoutes(
       });
       return { success: true, data: { from, to: mode, oldPid, newPid, survivors: leftover } };
     } finally {
-      modeSwitches.delete(id);
+      release();
     }
-  });
-
-  // ========== Image Watcher ==========
-
-  app.post('/api/sessions/:id/image-watcher', async (req) => {
-    const { id } = req.params as { id: string };
-    const body = parseBody(ImageWatcherSchema, req.body, 'Invalid request body');
-    const session = findSessionOrFail(ctx, id, req);
-
-    if (body.enabled) {
-      imageWatcher.watchSession(session.id, session.workingDir);
-    } else {
-      imageWatcher.unwatchSession(session.id);
-    }
-
-    // Store state on session for persistence
-    session.imageWatcherEnabled = body.enabled;
-    ctx.persistSessionState(session);
-
-    return {
-      success: true,
-      data: {
-        imageWatcherEnabled: body.enabled,
-      },
-    };
-  });
-
-  // ========== Flicker Filter ==========
-
-  app.post('/api/sessions/:id/flicker-filter', async (req) => {
-    const { id } = req.params as { id: string };
-    const body = parseBody(FlickerFilterSchema, req.body, 'Invalid request body');
-    const session = findSessionOrFail(ctx, id, req);
-
-    session.flickerFilterEnabled = body.enabled;
-    persistAndBroadcastSession(ctx, session);
-
-    return {
-      success: true,
-      data: {
-        flickerFilterEnabled: body.enabled,
-      },
-    };
   });
 
   // ═══════════════════════════════════════════════════════════════
@@ -4353,7 +3077,7 @@ export function registerSessionRoutes(
       }
     }
 
-    // Section 6.3: the one-shot spawn path (runPrompt/buildPromptArgs) respects the
+    // Section 6.3: the one-shot spawn path respects the
     // session's claudeMode, so resolve it for the owner (bypass -> auto for non-granted).
     const runClaudeModeConfig = await ctx.getClaudeModeConfig();
     const runClaudeMode = await resolveClaudeModeForUsername(runClaudeModeConfig.claudeMode, runOwner);
@@ -4364,35 +3088,65 @@ export function registerSessionRoutes(
       allowedTools: runClaudeModeConfig.allowedTools,
       owner: runOwner,
     });
-    await ctx.addSession(session);
-    ctx.store.incrementSessionsCreated();
-    ctx.persistSessionState(session);
-    await ctx.setupSessionListeners(session);
-    getLifecycleLog().log({
-      event: 'created',
-      sessionId: session.id,
-      name: session.name,
-      reason: 'run_prompt',
-    });
-
-    ctx.broadcast(SseEvent.SessionCreated, ctx.getSessionStateWithRespawn(session));
+    let publication: PublishedSession;
+    try {
+      publication = await ctx.addSession(session, undefined, undefined, undefined, 'owner');
+    } catch (error) {
+      if (!(error instanceof SessionCapacityError)) throw error;
+      await session.stop(false).catch(() => undefined);
+      return createErrorResponse(ApiErrorCode.SESSION_BUSY, error.message);
+    }
+    const registered = () => publication.current() && session.owner === runOwner;
+    let result: Awaited<ReturnType<Session['runPrompt']>> | undefined;
+    let failure: unknown;
 
     try {
-      const result = await session.runPrompt(prompt);
-      // Clean up session after completion to prevent memory leak
-      await ctx.cleanupSession(session.id, true, 'run_prompt_complete');
-      return { sessionId: session.id, ...result };
-    } catch (err) {
-      // Clean up session on error too. The session is destroyed here, so its id
-      // is only useful for log correlation — carry it in the error message.
-      await ctx.cleanupSession(session.id, true, 'run_prompt_error');
-      return createErrorResponse(ApiErrorCode.OPERATION_FAILED, `${getErrorMessage(err)} (session ${session.id})`);
+      requirePublishedSession(registered);
+      ctx.store.incrementSessionsCreated();
+      ctx.persistSessionState(session);
+      await ctx.setupSessionListeners(session);
+      requirePublishedSession(registered);
+      getLifecycleLog().log({
+        event: 'created',
+        sessionId: session.id,
+        name: session.name,
+        reason: 'run_prompt',
+      });
+
+      ctx.broadcast(SseEvent.SessionCreated, ctx.getSessionStateWithRespawn(session));
+      result = await session.runPrompt(prompt, { admitted: registered });
+    } catch (error) {
+      const unconfirmed = error instanceof ProviderDispatchUnconfirmedError || session.providerDispatchHeld;
+      if (unconfirmed) return {
+        ...createErrorResponse(ApiErrorCode.CONFLICT, `Provider dispatch is unconfirmed (session ${session.id})`),
+        recoveryRequired: true, sessionId: session.id,
+      };
+      failure = error;
     }
+
+    // Delete only the original candidate, and never retry an uncertain cleanup
+    // by session ID after a successor could have acquired that registration.
+    try {
+      await cleanupOwnedCandidate(session, runOwner, result ? 'run_prompt_complete' : 'run_prompt_error', registered);
+    } catch (error) {
+      return {
+        ...createErrorResponse(ApiErrorCode.CONFLICT, `${getErrorMessage(error)} (session ${session.id})`),
+        recoveryRequired: true, sessionId: session.id,
+      };
+    }
+    return result
+      ? { sessionId: session.id, ...result }
+      : createErrorResponse(ApiErrorCode.OPERATION_FAILED, `${getErrorMessage(failure)} (session ${session.id})`);
   });
 
   // ========== Quick Start ==========
 
   app.post('/api/quick-start', async (req, reply) => {
+    const creation = sessionCreateAdmission(req);
+    const creationCurrent = () => !creation || creation.current();
+    const creationRefused = () => reply.code(403).send(
+      createErrorResponse(ApiErrorCode.FORBIDDEN, 'The internal creation request is no longer authorized')
+    );
     const owner = ownerFor(req);
     const capMsg = sessionCapacityMessage(ctx.sessions, owner);
     if (capMsg) return createErrorResponse(ApiErrorCode.SESSION_BUSY, capMsg);
@@ -4433,12 +3187,12 @@ export function registerSessionRoutes(
         .send(createErrorResponse(spawnRefusalCode(error), getErrorMessage(error)));
     }
     const qsProtocol = captureLaunchProtocolAdmission(mode);
-    const qsProtocolAdmitted = () => qsProtocol() && (!replacement || replacement.current());
+    const qsProtocolAdmitted = () => qsProtocol() && (!replacement || replacement.current()) && creationCurrent();
+    if (!creationCurrent()) return creationRefused();
     if (!qsProtocolAdmitted()) return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'The selected launch protocol is unavailable');
     if (pinned && !(options.verifiedOwner ?? NO_OWNER)(req)) return reply.code(403).send(createErrorResponse(ApiErrorCode.FORBIDDEN, 'Only the verified owner may pin an expert runtime'));
-    // Consumed here, once: a deferral this office did not issue for this very request is refused, never ignored.
-    const qsDeferred = launchDeferral !== undefined;
-    if (qsDeferred && !(options.deferredLaunches?.consume(launchDeferral) && pinned && newCaseOnly && getCli(mode)?.kind === 'agent'))
+    const qsDeferred = creation?.deferred === true;
+    if (launchDeferral !== undefined || (qsDeferred && !(pinned && newCaseOnly && getCli(mode)?.kind === 'agent')))
       return reply.code(403).send(createErrorResponse(ApiErrorCode.FORBIDDEN, 'Only the office itself may save a session without launching it'));
     if (incompatibleLegacyThreadBinding(mode)) return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'The selected CLI has an incompatible legacy thread config codec');
     const qsBinding = legacyThreadBinding(mode);
@@ -4480,7 +3234,7 @@ export function registerSessionRoutes(
           parentSessionId: qsParentSessionId,
           agentCaller: req.headers['x-reverie-parent-session'] !== undefined,
           channelId: channelId ?? chatroomId,
-          name: sessionName?.slice(0, MAX_SESSION_NAME_LENGTH),
+          name: sessionName?.slice(0, nativeOffice().officeSessionNameLimit()),
           icon,
           employeeId,
         });
@@ -4495,10 +3249,8 @@ export function registerSessionRoutes(
       return createErrorResponse(ApiErrorCode.FORBIDDEN, 'Shell sessions require the can-bypass-permissions grant');
     }
 
-    // Resolve the remote case FIRST — the CLI executes on the REMOTE host over ssh,
-    // so the LOCAL availability gates below (isCodexAvailable() etc.) don't apply and
-    // would wrongly reject a machine that hasn't got the CLI installed locally.
-    let remote = undefined;
+    // An archived SSH case still reserves its name for its owner. Never
+    // reinterpret its path as a local or Docker workspace.
     let docker = undefined;
     let dockerResumeId: string | undefined;
     let casePath: string | null = null;
@@ -4518,84 +3270,12 @@ export function registerSessionRoutes(
         );
     if (newCaseOnly && (remoteCase || dockerCase))
       return createErrorResponse(ApiErrorCode.ALREADY_EXISTS, 'That case already exists. Choose a distinct expert name.');
-    if (remoteCase) {
-      const host = (await readRemoteHosts(REVERIE_CONFIG_DIR)).find((item) => item.id === remoteCase.hostId);
-      if (!host) return createErrorResponse(ApiErrorCode.NOT_FOUND, 'Remote host not found');
-
-      // Per-session config that is applied to the LOCAL tmux/CLI wrapper (env vars via
-      // tmux setenv, effort/model CLI args, codex/gemini/antigravity/opencode config) does NOT
-      // cross ssh, so it would silently no-op. Reject rather than pretend it worked —
-      // remote command/env customization goes through the per-host command override.
-      if (
-        subscriptionLaunch(req).selection ||
-        (envOverrides && Object.keys(envOverrides).length > 0) ||
-        effort ||
-        advisorModel ||
-        modelOverride !== undefined ||
-        codexConfig ||
-        geminiConfig ||
-        antigravityConfig ||
-        piConfig ||
-        grokConfig ||
-        deepSeekConfig ||
-        ompConfig ||
-        openCodeConfig ||
-        customModel
-      ) {
-        return createErrorResponse(
-          ApiErrorCode.INVALID_INPUT,
-          'envOverrides, effort, advisorModel, modelOverride, per-CLI config, and custom model endpoints are not supported for remote cases (they do not cross ssh). Configure the remote command via the host command override instead.'
-        );
-      }
-
-      // The user pressing "Run" on a case whose host is asleep IS an explicit wake
-      // request (docs/remote-sessions.md §Wake-on-LAN), and the tmux probe below would
-      // otherwise fail with "could not verify tmux on remote host …" — an ssh failure
-      // that blames tmux for a machine that is merely suspended. Wired HERE, in the HTTP
-      // route, and deliberately NOT in the shared session service: `cron-service.ts`
-      // builds sessions through the service, and a wake down there would re-wake the
-      // host on every schedule (the failure invariant #1 exists to prevent).
-      const hostWake = await remoteWake.ensureHostAwake(wakeableHost(host), {
-        timeoutMs: REMOTE_WAKE_REQUEST_READY_TIMEOUT_MS,
-        // No session yet, so the wake events name their requester (multi-user routing).
-        requestedBy: ownerFor(req),
-      });
-      if (hostWake === 'failed') {
-        return createErrorResponse(
-          ApiErrorCode.OPERATION_FAILED,
-          `${host.label} did not come back after a wake-on-LAN request — the session was not started`
-        );
-      }
-
-      // tmux is a hard prerequisite on the remote host (the agent runs inside a remote
-      // tmux server so it survives ssh drops). Probe before spawning so a missing tmux
-      // surfaces a clear, structured error instead of a dead "tmux: command not found" pane.
-      const tmuxCheck = await checkRemoteTmuxAvailable(host);
-      if (!tmuxCheck.ok) {
-        // An unreachable host and a host without tmux fail the same way over ssh, so the
-        // probe's own message would send the user hunting for a tmux install. Ask the
-        // registry (which just probed, when it woke the host) which of the two it is.
-        // `=== false` on purpose: a proxied host answers `null` (the probe cannot reach
-        // it), and an unknown verdict must not replace the real ssh error with
-        // "not reachable" over a host that is fine.
-        if ((await remoteWake.checkHostReachable(wakeableHost(host))) === false) {
-          return createErrorResponse(
-            ApiErrorCode.OPERATION_FAILED,
-            hostWake === 'no-target'
-              ? `${host.label} (${host.host}) is not reachable, and this host has no wake-on-LAN target — configure a MAC address or a wake command first`
-              : `${host.label} (${host.host}) is not reachable`
-          );
-        }
-        return createErrorResponse(ApiErrorCode.OPERATION_FAILED, tmuxCheck.error || 'remote host is missing tmux');
-      }
-
-      casePath = remoteCase.remotePath;
-      remote = toSessionRemote(host, remoteCase);
-    } else if (dockerCase) {
+    if (remoteCase)
+      return retiredRemoteSession(reply);
+    if (dockerCase) {
       // Docker case: the CLI executes INSIDE a container via local tmux + `docker
-      // exec`, so the LOCAL availability gates below don't apply. Mirror the remote
-      // branch's rejection of per-session config that would not cross into the
-      // container (it would silently no-op). (Ownership is enforced in the .find above.)
+      // exec`, so local availability gates do not apply. Reject per-session
+      // settings that cannot cross into the container.
       const host = (await readDockerHosts(REVERIE_CONFIG_DIR)).find((item) => item.id === dockerCase.hostId);
       if (!host) return createErrorResponse(ApiErrorCode.NOT_FOUND, 'Docker host not found');
       if (
@@ -4738,16 +3418,13 @@ export function registerSessionRoutes(
       }
     }
 
-    // By this point casePath is guaranteed non-null: for remote cases it was set from remoteCase.remotePath,
-    // for local cases the !casePath guard above returned early. TypeScript can't narrow across the if/else.
+    // Docker and local resolution both establish the host workspace above.
     const resolvedCasePath = casePath as string;
 
     // Multi-user linchpin (section 6.2): confine the resolved workingDir to the caller's
-    // own case space BEFORE any mkdir/scaffold below creates or mutates it. Applies to
-    // LOCAL and DOCKER cases (docker.hostWorkspacePath is a real host dir the file routes
-    // trust); skipped for REMOTE, whose path is an ssh path that would spuriously fail
-    // realpath confinement. No-op for admins / single-user mode.
-    if (!remote && !isWorkingDirAllowed(getAuthUser(req), resolvedCasePath)) {
+    // own case space before any creation or scaffolding, including Docker's
+    // host workspace. No-op for admins and single-user mode.
+    if (!isWorkingDirAllowed(getAuthUser(req), resolvedCasePath)) {
       return createErrorResponse(ApiErrorCode.FORBIDDEN, 'case path is outside your workspace');
     }
 
@@ -4755,7 +3432,7 @@ export function registerSessionRoutes(
     // that stopped answering, and a synchronous check there froze the whole server.
     // Only a DEFINITE absence may scaffold a new case; "did not answer" must not
     // create one over the top of where the real case is mounted.
-    const localCaseState = remote || docker ? undefined : await probePathKind(resolvedCasePath, { pastCap: true });
+    const localCaseState = docker ? undefined : await probePathKind(resolvedCasePath, { pastCap: true });
     if (localCaseState === 'unknown') {
       return createErrorResponse(
         ApiErrorCode.OPERATION_FAILED,
@@ -4770,6 +3447,8 @@ export function registerSessionRoutes(
     let workspaceHookPreparation: WorkspaceHookPreparation | undefined;
     if (localCaseState === 'absent') {
       try {
+        const templatePath = await ctx.getDefaultClaudeMdPath();
+        if (!creationCurrent()) return creationRefused();
         if (newCaseOnly) {
           mkdirSync(dirname(resolvedCasePath), { recursive: true });
           // Exclusive creation also refuses a directory or dangling symlink that
@@ -4778,8 +3457,6 @@ export function registerSessionRoutes(
         } else mkdirSync(resolvedCasePath, { recursive: true });
         mkdirSync(join(resolvedCasePath, 'src'), { recursive: true });
 
-        // Read settings to get custom template path
-        const templatePath = await ctx.getDefaultClaudeMdPath();
         const claudeMd = generateClaudeMd(caseName, '', templatePath);
         writeFileSync(join(resolvedCasePath, 'CLAUDE.md'), claudeMd);
 
@@ -4811,7 +3488,7 @@ export function registerSessionRoutes(
       } catch (err) {
         return createErrorResponse(ApiErrorCode.OPERATION_FAILED, `Failed to create case: ${getErrorMessage(err)}`);
       }
-    } else if (!remote && !docker) {
+    } else if (!docker) {
       // EXISTING case directory (a linked case, a cloned repo, anything Reverie did
       // not scaffold): install-or-refresh per the setting (see applyWorkspaceHooks).
       // Other modes keep the narrower COD-91 self-heal unconditionally: only claude
@@ -4830,7 +3507,7 @@ export function registerSessionRoutes(
     // remote cases, whose casePath lives on another host. Docker cases qualify:
     // hostWorkspacePath is a real host dir and the skill crosses the bind mount.
     const quickStartSkillDir = agentSkillDir(getCli(mode)?.capabilities);
-    if (!remote && quickStartSkillDir && (await ctx.getAgentSkillEnabled())) {
+    if (quickStartSkillDir && (await ctx.getAgentSkillEnabled())) {
       await injectAgentSkill(resolvedCasePath, quickStartSkillDir);
     }
 
@@ -4867,7 +3544,7 @@ export function registerSessionRoutes(
     // Strip stale disk entries for keys this request is actively setting (Claude only —
     // see POST /api/sessions for full rationale).
     // Same chain, same replacement as the create path above: byte-identical, drift-proof.
-    if (!isExternalCliMode(mode) && !remote && envOverrides && Object.keys(envOverrides).length > 0) {
+    if (!isExternalCliMode(mode) && envOverrides && Object.keys(envOverrides).length > 0) {
       await stripCaseEnvKeys(resolvedCasePath, Object.keys(envOverrides));
     }
 
@@ -4901,7 +3578,7 @@ export function registerSessionRoutes(
       ompConfig,
     };
     const qsLaunchConfigs =
-      remote || docker ? qsRequestConfigs : await applyLaunchDefaults(mode, qsRequestConfigs, !!customModel);
+      docker ? qsRequestConfigs : await applyLaunchDefaults(mode, qsRequestConfigs, !!customModel);
     // ⚠️ The model is read from a bag WITHOUT ompConfig, as it always was here: quick-start
     // has never taken omp's session model from ompConfig (the create path does). Kept as
     // found rather than changed in passing.
@@ -5082,11 +3759,11 @@ export function registerSessionRoutes(
       }
     }
 
-    const qsSessionOptions: ConstructorParameters<typeof Session>[0] = {
+    let qsSessionOptions: ConstructorParameters<typeof Session>[0] = {
       workspaceHookPreparation,
       id: qsCustomModelSessionId,
       workingDir: resolvedCasePath,
-      name: qsSpawnIdentity?.name ?? (sessionName ? sessionName.slice(0, MAX_SESSION_NAME_LENGTH) : ''),
+      name: qsSpawnIdentity?.name ?? (sessionName ? sessionName.slice(0, nativeOffice().officeSessionNameLimit()) : ''),
       mux: ctx.mux,
       useMux: true,
       mode: mode,
@@ -5107,28 +3784,17 @@ export function registerSessionRoutes(
       subscriptionProfile: subscriptionLaunch(req).selection,
       effort,
       advisorModel,
-      remote,
       docker,
       resumeSessionId: dockerResumeId,
       tmuxHistoryLimit: qsTerminalHistoryConfig.tmuxHistoryLimit,
       parentSessionId: qsParentSessionId,
     };
-    // Force the custom-model selection's launchModel (pi/omp `custom/<id>`, grok's
-    // `[model.<name>]` block name) onto whichever config field the registry says the
-    // CLI's `model` launch param lives in — mirrors Session._withCustomModelLaunchModel,
-    // which the restart-in-place path already uses, rather than a hardcoded per-CLI
-    // branch here that a CLI landing its injection recipe later would silently miss.
     if (qsCustomModelLaunchModel !== undefined) {
-      const qsCustomModelField = getCli(mode)?.launch.legacyConfigField;
-      if (qsCustomModelField) {
-        const qsSessionOptionsBag = qsSessionOptions as unknown as Record<string, unknown>;
-        qsSessionOptionsBag[qsCustomModelField] = {
-          ...((qsSessionOptionsBag[qsCustomModelField] as Record<string, unknown>) ?? {}),
-          model: qsCustomModelLaunchModel,
-        };
-      } else {
-        qsSessionOptions.model = qsCustomModelLaunchModel;
-      }
+      const field = getCli(mode)?.launch.legacyConfigField;
+      const bag = qsSessionOptions as unknown as Record<string, unknown>;
+      const current = field && Object.hasOwn(bag, field) ? JSON.stringify(bag[field]) : undefined;
+      const patch = nativeOffice().officeCliLaunchModelOptions(qsCustomModelLaunchModel, field, current);
+      qsSessionOptions = { ...qsSessionOptions, ...JSON.parse(patch) as Partial<typeof qsSessionOptions> };
     }
     try {
       replacement?.assert();
@@ -5137,15 +3803,25 @@ export function registerSessionRoutes(
         .send(createErrorResponse(spawnRefusalCode(error), getErrorMessage(error)));
     }
     const qsClaim = await claimEmployeeThread(
+      launchFlights,
       ctx,
       qsSpawnIdentity,
       qsThread,
       req.headers['x-reverie-parent-session'] !== undefined,
       qsProtocolAdmitted
     );
-    if (qsClaim.refusal) return createErrorResponse(ApiErrorCode.CONFLICT, qsClaim.refusal);
-    if (!qsProtocolAdmitted()) {qsClaim.release(); return createErrorResponse(ApiErrorCode.CONFLICT, 'The original launch protocol changed before construction');}
-    const session = new Session(qsSessionOptions);
+    if ('refusal' in qsClaim) return threadLaunchFailure(qsClaim);
+    if (!qsClaim.current()) {
+      qsClaim.release();
+      return createErrorResponse(ApiErrorCode.CONFLICT, 'The original launch reservation changed before construction');
+    }
+    let session: Session;
+    try {
+      session = new Session(qsSessionOptions);
+    } catch (error) {
+      qsClaim.release();
+      throw error;
+    }
     bindInitialLaunchAdmission(session, qsProtocolAdmitted);
     if (pinned) session.setPinned(true);
 
@@ -5158,85 +3834,77 @@ export function registerSessionRoutes(
       session.setCustomModel(qsCustomModelBookkeeping, qsCustomModelAppliedEnvOverrides);
     }
 
-    // Auto-detect completion phrase from CLAUDE.md BEFORE broadcasting
-    // so the initial state already has the phrase configured (only if globally enabled)
-    if (getCli(mode)?.capabilities.ralph && !remote && !docker && ctx.store.getConfig().ralphEnabled) {
-      autoConfigureRalph(session, resolvedCasePath, ctx);
-      if (!session.ralphTracker.enabled) {
-        session.ralphTracker.enable();
-        session.ralphTracker.enableAutoEnable(); // Allow re-enabling on restart
-      }
-    }
-
-    const tabLayout = await ctx.addSession(session, tabGroupId ? { tabGroupId } : undefined, qsProtocolAdmitted);
-    ctx.store.incrementSessionsCreated();
-    ctx.persistSessionState(session);
-    await ctx.setupSessionListeners(session);
-    // Pre-seed the agent skill's preamble cache so its §0 bootstrap is a two-line
-    // loader (see seedAgentSessionPreamble). Local sessions of a CLI that takes the
-    // skill; best-effort.
-    if (agentSkillDir(getCli(mode)?.capabilities) && !remote && !docker && (await ctx.getAgentSkillEnabled())) {
-      await seedAgentSessionPreamble(session.id).catch((err: unknown) =>
-        console.warn(`[agent-skill] preamble seed failed for ${session.id}: ${getErrorMessage(err)}`)
-      );
-    }
-    getLifecycleLog().log({
-      event: 'created',
-      sessionId: session.id,
-      name: session.name,
-      reason: 'quick_start',
-    });
-    ctx.broadcast(SseEvent.SessionCreated, ctx.getSessionStateWithRespawn(session));
-
-    // Bug 19: claimed right before the launch (inside the guarded block's reach), never left open by an earlier failure.
+    let publication: PublishedSession | undefined;
     let qsReplacementIntent: RuntimeRestartIntent | undefined;
+    const registered = () => publication?.current() === true && session.owner === owner;
+    const startAdmitted = () => registered() && qsClaim.current()
+      && (!qsReplacementIntent || qsReplacementIntent.current());
     try {
-      qsReplacementIntent = ownerReplacementIntent(req, qsSpawnIdentity);
-      await qsReplacementIntent?.claim();
-    } catch (error) {
-      qsReplacementIntent?.finish();
-      try { await cleanupOwnedCandidate(session, ownerFor(req), 'quick_start_error'); }
-      catch (cleanup) { return retainUnconfirmedLaunch(cleanup, session, qsClaim, qsSpawnIdentity, ownerFor(req)); }
-      replacementFailed(qsSpawnIdentity, qsClaim, error);
-      qsClaim.release();
-      return createErrorResponse(spawnRefusalCode(error), getErrorMessage(error));
-    }
-    // Start in the appropriate mode
-    try {
-      if (!qsProtocolAdmitted()) throw new Error('The original launch protocol changed before start');
-      if (!qsClaim.admitDispatch()) throw new Error('The original replacement claim is no longer current; no provider start was admitted');
-      // A deferred launch saves the session and starts nothing: the laptop's set-up launches the agent there.
-      if (qsDeferred) {
-        getLifecycleLog().log({ event: 'launch_deferred', sessionId: session.id, name: session.name, mode });
-      } else if (getCli(mode)?.capabilities.startMode === 'shell') {
-        await session.startShell();
-        getLifecycleLog().log({
-          event: 'started',
-          sessionId: session.id,
-          name: session.name,
-          mode: 'shell',
-        });
-        ctx.broadcast(SseEvent.SessionInteractive, { id: session.id, mode: 'shell' });
-      } else {
-        // every non-shell mode ('claude', the external CLIs) uses startInteractive()
-        await session.startInteractive(qsProtocolAdmitted);
-        getLifecycleLog().log({
-          event: 'started',
-          sessionId: session.id,
-          name: session.name,
-          mode,
-        });
-        ctx.broadcast(SseEvent.SessionInteractive, { id: session.id, mode });
-      }
-      if (qsSpawnIdentity)
-        await options.company!.completeSpawn(
-          session.id,
-          qsSpawnIdentity,
-          auditActor(ctx, req, owner),
-          qsReplacementIntent?.token,
-          replacement?.assert
+      publication = await ctx.addSession(session, tabGroupId ? { tabGroupId } : undefined, qsClaim.current, undefined, 'owner');
+      requirePublishedSession(registered);
+      ctx.store.incrementSessionsCreated();
+      ctx.persistSessionState(session);
+      await ctx.setupSessionListeners(session);
+      // Pre-seed the agent skill's preamble cache for compatible local sessions.
+      if (agentSkillDir(getCli(mode)?.capabilities) && !docker && (await ctx.getAgentSkillEnabled())) {
+        requirePublishedSession(registered);
+        await seedAgentSessionPreamble(session.id).catch((err: unknown) =>
+          console.warn(`[agent-skill] preamble seed failed for ${session.id}: ${getErrorMessage(err)}`)
         );
-      ctx.broadcast(SseEvent.SessionUpdated, { session: ctx.getSessionStateWithRespawn(session) });
+      }
+      requirePublishedSession(registered);
+      getLifecycleLog().log({
+        event: 'created',
+        sessionId: session.id,
+        name: session.name,
+        reason: 'quick_start',
+      });
+      ctx.broadcast(SseEvent.SessionCreated, ctx.getSessionStateWithRespawn(session));
+
+      const publishStarted = (startedMode: string) => {
+        requirePublishedSession(registered);
+        getLifecycleLog().log({
+          event: 'started',
+          sessionId: session.id,
+          name: session.name,
+          mode: startedMode,
+        });
+        ctx.broadcast(SseEvent.SessionInteractive, { id: session.id, mode: startedMode });
+      };
+      const started = await qsClaim.runQuickStart(qsDeferred, getCli(mode)?.capabilities.startMode === 'shell', startAdmitted, {
+        'claim-intent': async () => {
+          qsReplacementIntent = ownerReplacementIntent(req, qsSpawnIdentity);
+          await qsReplacementIntent?.claim();
+        },
+        'defer-launch': () => {
+          getLifecycleLog().log({ event: 'launch_deferred', sessionId: session.id, name: session.name, mode });
+        },
+        'start-shell': async () => {
+          await session.startShell(startAdmitted);
+          publishStarted('shell');
+        },
+        'start-interactive': async () => {
+          await session.startInteractive(startAdmitted);
+          publishStarted(mode);
+        },
+        publish: async () => {
+          if (qsSpawnIdentity) await options.company!.completeSpawn(
+            session.id,
+            qsSpawnIdentity,
+            auditActor(ctx, req, owner),
+            qsReplacementIntent?.token,
+            (state) => {
+              requirePublishedSession(registered);
+              replacement?.assert(state);
+            }
+          );
+          requirePublishedSession(registered);
+          ctx.broadcast(SseEvent.SessionUpdated, { session: ctx.getSessionStateWithRespawn(session) });
+        },
+      });
+      if (!started) {
+        throw new CompanyError('The original session or launch admission changed during Quick Start', 409);
+      }
 
       // Docker + claude: the pane command pins the conversation id (--session-id /
       // --resume, claudeDockerPaneCommand), so persist it as the case's resume seed
@@ -5254,6 +3922,7 @@ export function registerSessionRoutes(
         } catch (err) {
           if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
         }
+        requirePublishedSession(registered);
         settings.lastUsedCase = caseName;
         const dir = dirname(settingsFilePath);
         if (!existsSync(dir)) {
@@ -5269,20 +3938,29 @@ export function registerSessionRoutes(
         console.warn('[Server] Failed to prepare settings update:', err);
       }
 
+      requirePublishedSession(registered);
       return {
         sessionId: session.id,
         casePath: resolvedCasePath,
         caseName,
         ...(qsSpawnIdentity ? { identity: qsSpawnIdentity } : {}),
         ...(customModel ? { modelSwapInProgress: qsCustomModelSwapInProgress } : {}),
-        ...(tabGroupId ? { tabLayout } : {}),
+        ...(tabGroupId ? { tabLayout: publication.layout } : {}),
       };
     } catch (err) {
-      const retained = retainUnconfirmedLaunch(err, session, qsClaim, qsSpawnIdentity, ownerFor(req));
+      if (!publication) {
+        replacementFailed(qsSpawnIdentity, qsClaim, err);
+        if (err instanceof SessionCapacityError) {
+          await session.stop(false).catch(() => undefined);
+          return createErrorResponse(ApiErrorCode.SESSION_BUSY, err.message);
+        }
+        throw err;
+      }
+      const retained = retainUnconfirmedLaunch(err, session, qsClaim, registered, qsSpawnIdentity, ownerFor(req));
       if (retained) return retained;
       // Clean up session on error to prevent orphaned resources
-      try { await cleanupOwnedCandidate(session, ownerFor(req), 'quick_start_error'); }
-      catch (cleanup) { return retainUnconfirmedLaunch(cleanup, session, qsClaim, qsSpawnIdentity, ownerFor(req)); }
+      try { await cleanupOwnedCandidate(session, ownerFor(req), 'quick_start_error', registered); }
+      catch (cleanup) { return retainUnconfirmedLaunch(cleanup, session, qsClaim, registered, qsSpawnIdentity, ownerFor(req)); }
       await qsReplacementIntent?.rollback().catch(() => {});
       replacementFailed(qsSpawnIdentity, qsClaim, err);
       return createErrorResponse(
@@ -5299,589 +3977,9 @@ export function registerSessionRoutes(
   // History — list past Claude conversations for resume
   // ═══════════════════════════════════════════════════════════════
 
-  /** Extract the text of the first user message from a JSONL transcript head. */
-  function extractFirstUserPrompt(head: string): string | undefined {
-    const MAX_PROMPT_LEN = 120;
-    // Iterate lines without allocating a full split array
-    let start = 0;
-    while (start < head.length) {
-      const end = head.indexOf('\n', start);
-      const line = end === -1 ? head.slice(start) : head.slice(start, end);
-      start = end === -1 ? head.length : end + 1;
-      if (!line.includes('"type":"user"')) continue;
-      try {
-        const entry = JSON.parse(line);
-        if (entry.type !== 'user' || !entry.message) continue;
-        const content = entry.message.content;
-        let text: string | undefined;
-        if (typeof content === 'string') {
-          text = content;
-        } else if (Array.isArray(content)) {
-          const textBlock = content.find((b: { type: string }) => b.type === 'text');
-          if (textBlock) text = textBlock.text;
-        }
-        if (!text) continue;
-        // Strip XML-like system/command tags and ANSI escapes from transcripts
-        text = text
-          .replace(/<[^>]+>/g, '')
-          .replace(new RegExp(String.raw`\x1b\[[0-9;]*[a-zA-Z]`, 'g'), '')
-          .trim()
-          .replace(/\s+/g, ' ');
-        if (!text) continue;
-        // Skip system-injected messages, slash command artifacts, and expanded skill prompts
-        if (
-          /^(Caveat:|init\b|clear\b|resume\b|\/[a-z][\w-]*\b|You are a |\[Request |Set model to )/i.test(text) ||
-          /^(Please )?(analyze|review) this codebase/i.test(text) ||
-          /^(Read|Implement the following) .+, then (search|list|check) /i.test(text) ||
-          /^\d+ vulnerabilit/i.test(text) ||
-          /\btoolu_/.test(text) ||
-          /^[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]+/.test(text) ||
-          /\b(sk-an[t]-|ANTHROPIC_API_KEY|API_KEY=|SECRET|TOKEN=)/i.test(text) ||
-          text.length < 8
-        )
-          continue;
-        return text.length > MAX_PROMPT_LEN ? text.slice(0, MAX_PROMPT_LEN) + '\u2026' : text;
-      } catch {
-        // Malformed line — skip
-      }
-    }
-    return undefined;
-  }
-
-  /**
-   * Is this `entrypoint` value an automated/SDK-driven invocation?
-   *
-   * ⚠️ Deliberately a BLOCKLIST on the SDK shape, not an allowlist on `'cli'`.
-   * The exclusion below hides rows, so an allowlist fails CLOSED on any value
-   * Claude Code has not shipped yet: the day it stamps a new interactive
-   * entrypoint (a rename, or a second interactive host), every transcript stops
-   * matching `'cli'` and the whole Past Sessions list goes blank with nothing in
-   * the UI to explain it. A blocklist fails OPEN instead — an automated
-   * entrypoint we do not recognize yet costs a few noisy rows, which is the
-   * annoyance this filter set out to fix rather than a broken feature.
-   *
-   * Observed values: `cli` (interactive), `sdk-cli` / `sdk-py` (automated).
-   */
-  function isAutomatedEntrypoint(entrypoint: string): boolean {
-    return /^sdk(-|$)/.test(entrypoint);
-  }
-
-  /**
-   * The `entrypoint` field Claude Code stamps on its own message records:
-   * 'cli' for a real interactive session, something else (e.g. 'sdk-py') for
-   * an SDK/automated invocation. Used to exclude non-interactive transcripts
-   * (CI review bots, etc.) from the resumable history list — they were never
-   * something a user can resume into.
-   *
-   * Scans every `"type":"user"`/`"type":"assistant"` line with an entrypoint
-   * field — not just the first one — and returns 'cli' the moment ANY of them
-   * carries it. A transcript is excluded only when every entrypoint-bearing
-   * message says something else; "first field wins" would misattribute a
-   * transcript that started under an older Claude Code version (no entrypoint
-   * on its true first message) and later picked up a non-'cli' entrypoint on
-   * some later message, wrongly hiding a genuinely interactive session. This
-   * deliberately errs toward keeping a session visible: one real interactive
-   * message anywhere is enough. Returns undefined ("unknown", fail-open) only
-   * when nothing scanned carries the field at all.
-   */
-  function extractTranscriptEntrypoint(text: string): string | undefined {
-    let start = 0;
-    let sawNonCli: string | undefined;
-    while (start < text.length) {
-      const end = text.indexOf('\n', start);
-      const line = end === -1 ? text.slice(start) : text.slice(start, end);
-      start = end === -1 ? text.length : end + 1;
-      if (!line.includes('"type":"user"') && !line.includes('"type":"assistant"')) continue;
-      if (!line.includes('"entrypoint"')) continue;
-      try {
-        const entry = JSON.parse(line);
-        if ((entry.type === 'user' || entry.type === 'assistant') && typeof entry.entrypoint === 'string') {
-          if (entry.entrypoint === 'cli') return 'cli';
-          sawNonCli ??= entry.entrypoint;
-        }
-      } catch {
-        // Malformed/truncated line — skip
-      }
-    }
-    return sawNonCli;
-  }
-
-  /** Git/worktree facts recovered from a transcript. Every field is optional —
-   *  "unknown" must stay distinguishable from "not a worktree" (#265/#266). */
-  type TranscriptGitInfo = {
-    /** The literal `cwd` Claude Code stamped on its own records. */
-    cwd?: string;
-    gitBranch?: string;
-    worktreeName?: string;
-    /** Main repo root the worktree belongs to. */
-    worktreeRepo?: string;
-  };
-
-  /** `<repo>/.claude/worktrees/<name>` — the layout Claude Code's own worktree feature creates. */
-  const CLAUDE_WORKTREE_PATH = /^(.*)\/\.claude\/worktrees\/([^/]+)\/?$/;
-
-  /**
-   * Recover cwd / branch / worktree from a transcript chunk.
-   *
-   * Claude Code stamps `"cwd"` and `"gitBranch"` on every user/assistant record,
-   * and writes a dedicated `worktree-state` record when the session was started
-   * through its own worktree feature. This reads buffers `scanProjectDir` has
-   * ALREADY loaded, so it costs no extra file I/O.
-   *
-   * Why this matters beyond a label: `decodeProjectKey()` reconstructs a path by
-   * stat-walking the filesystem and falls back to `$HOME` when nothing resolves.
-   * A deleted worktree is the normal end of a worktree's life, so every past
-   * worktree session used to collapse onto `$HOME` (#265). The transcript value
-   * is the literal cwd — non-lossy, and it survives the directory being removed.
-   *
-   * cwd is taken from the FIRST record that carries it (a session's cwd does not
-   * move); gitBranch from the LAST (a branch genuinely changes mid-session, and
-   * the newest value in the scanned chunk is the closest to current).
-   */
-  function extractTranscriptGitInfo(text: string): TranscriptGitInfo {
-    const info: TranscriptGitInfo = {};
-    let start = 0;
-    while (start < text.length) {
-      const end = text.indexOf('\n', start);
-      const line = end === -1 ? text.slice(start) : text.slice(start, end);
-      start = end === -1 ? text.length : end + 1;
-
-      // Highest-confidence source: Claude's own worktree record. Names the
-      // worktree explicitly, so it beats anything inferred from the path.
-      if (line.includes('"worktree-state"')) {
-        try {
-          const rec = JSON.parse(line) as {
-            worktreeSession?: { worktreeName?: unknown; worktreePath?: unknown; originalCwd?: unknown };
-          };
-          const ws = rec.worktreeSession;
-          if (ws) {
-            if (typeof ws.worktreeName === 'string') info.worktreeName ||= ws.worktreeName;
-            if (typeof ws.originalCwd === 'string') info.worktreeRepo ||= ws.originalCwd;
-            if (typeof ws.worktreePath === 'string') info.cwd ||= ws.worktreePath;
-          }
-        } catch {
-          // Malformed/truncated line — skip
-        }
-        continue;
-      }
-
-      if (!line.includes('"cwd"') && !line.includes('"gitBranch"')) continue;
-      if (!line.includes('"type":"user"') && !line.includes('"type":"assistant"')) continue;
-      try {
-        const rec = JSON.parse(line) as { cwd?: unknown; gitBranch?: unknown };
-        if (!info.cwd && typeof rec.cwd === 'string' && rec.cwd) info.cwd = rec.cwd;
-        // Last one wins — closest to the session's current branch.
-        if (typeof rec.gitBranch === 'string' && rec.gitBranch) info.gitBranch = rec.gitBranch;
-      } catch {
-        // Malformed/truncated line — skip
-      }
-    }
-
-    // No explicit worktree record: infer from Claude's own worktree path layout.
-    // A worktree created by hand (`git worktree add` anywhere) has no recoverable
-    // NAME here — it still gets a branch, and the badge degrades to branch-only
-    // rather than guessing.
-    if (!info.worktreeName && info.cwd) {
-      const m = CLAUDE_WORKTREE_PATH.exec(info.cwd);
-      if (m) {
-        info.worktreeName = m[2];
-        info.worktreeRepo ||= m[1];
-      }
-    }
-    return info;
-  }
-
-  /**
-   * Extract the text of the LAST user message from a JSONL transcript chunk
-   * (COD-145). Mirrors `extractFirstUserPrompt` exactly — same user-message
-   * detection, same noise/secret/slash-command filters, same 120-char cap — but
-   * keeps the last qualifying match instead of returning on the first. Scan the
-   * file tail for this (the most recent prompt lives near the end).
-   */
-  function extractLastUserPrompt(text: string): string | undefined {
-    const MAX_PROMPT_LEN = 120;
-    let result: string | undefined;
-    let start = 0;
-    while (start < text.length) {
-      const end = text.indexOf('\n', start);
-      const line = end === -1 ? text.slice(start) : text.slice(start, end);
-      start = end === -1 ? text.length : end + 1;
-      if (!line.includes('"type":"user"')) continue;
-      try {
-        const entry = JSON.parse(line);
-        if (entry.type !== 'user' || !entry.message) continue;
-        const content = entry.message.content;
-        let msgText: string | undefined;
-        if (typeof content === 'string') {
-          msgText = content;
-        } else if (Array.isArray(content)) {
-          const textBlock = content.find((b: { type: string }) => b.type === 'text');
-          if (textBlock) msgText = textBlock.text;
-        }
-        if (!msgText) continue;
-        msgText = msgText
-          .replace(/<[^>]+>/g, '')
-          .replace(new RegExp(String.raw`\x1b\[[0-9;]*[a-zA-Z]`, 'g'), '')
-          .trim()
-          .replace(/\s+/g, ' ');
-        if (!msgText) continue;
-        if (
-          /^(Caveat:|init\b|clear\b|resume\b|\/[a-z][\w-]*\b|You are a |\[Request |Set model to )/i.test(msgText) ||
-          /^(Please )?(analyze|review) this codebase/i.test(msgText) ||
-          /^(Read|Implement the following) .+, then (search|list|check) /i.test(msgText) ||
-          /^\d+ vulnerabilit/i.test(msgText) ||
-          /\btoolu_/.test(msgText) ||
-          /^[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]+/.test(msgText) ||
-          /\b(sk-an[t]-|ANTHROPIC_API_KEY|API_KEY=|SECRET|TOKEN=)/i.test(msgText) ||
-          msgText.length < 8
-        )
-          continue;
-        result = msgText.length > MAX_PROMPT_LEN ? msgText.slice(0, MAX_PROMPT_LEN) + '…' : msgText;
-      } catch {
-        // Malformed line — skip
-      }
-    }
-    return result;
-  }
-
-  /**
-   * Decode a Claude project key (e.g. "-Users-teigen-Documents-Workspace-AI-project-Mirror")
-   * back to a filesystem path ("/Users/teigen/Documents/Workspace/AI_project/Mirror").
-   *
-   * Claude CLI encodes both '/' and '_' as '-', so each '-' in the key could be
-   * any of: '/' (path separator), '_' (underscore), or '-' (literal dash).
-   *
-   * Strategy: recursive backtracking with longest-match-first preference.
-   * At each segment boundary, try joining as many segments as possible (with '_'
-   * or '-') into a single existing directory name. If a shorter match leads to a
-   * dead end, backtrack and try the next-shorter candidate.
-   *
-   * Why backtracking: when both `diary/` and `diary-app/` exist as siblings, the
-   * naive shortest-match would pick `diary` and then fail to find `app` inside,
-   * leaving the rest of the key unresolved. Longest-first picks `diary-app`.
-   */
-  async function decodeProjectKey(projKey: string): Promise<string> {
-    const encoded = projKey.startsWith('-') ? projKey.slice(1) : projKey;
-    const segments = encoded.split('-');
-    const componentWindow = 4;
-
-    // Preserve the legacy dash/underscore precedence. Internal periods need
-    // mixed joins (e.g. nix-shell.opaque), not a uniform dot join. The existing
-    // four-segment window bounds this to 27 combinations; only exact CLI-key
-    // round trips become additional candidates, and stat still must prove them.
-    const componentCandidates = (start: number, end: number, underscoreFirst = false): string[] => {
-      const parts = segments.slice(start, end + 1);
-      if (parts.length > componentWindow) return [];
-      const basic = underscoreFirst ? [parts.join('_'), parts.join('-')] : [parts.join('-'), parts.join('_')];
-      const mixed = parts.slice(1).reduce<string[]>((prefixes, part) =>
-        prefixes.flatMap(prefix => ['-', '_', '.'].map(separator => prefix + separator + part)), [parts[0]]);
-      const periodCandidates = mixed.filter(child => child.includes('.') && child.replace(/[^A-Za-z0-9]/g, '-') === parts.join('-'));
-      return [...new Set([...basic, ...periodCandidates])].filter(child =>
-        child !== '' && child !== '.' && child !== '..' && !child.includes('/') && !child.includes('\\'));
-    };
-
-    const isDirCache = new Map<string, boolean>();
-    const isDir = async (p: string): Promise<boolean> => {
-      const cached = isDirCache.get(p);
-      if (cached !== undefined) return cached;
-      const result = await fs
-        .stat(p)
-        .then((s) => s.isDirectory())
-        .catch(() => false);
-      isDirCache.set(p, result);
-      return result;
-    };
-
-    // Recursive backtracking: returns the deepest valid path that consumes all
-    // segments. Tries the longest segment-join first at each step so that
-    // dash-containing directory names win over shorter same-prefix siblings.
-    async function tryDecode(idx: number, current: string): Promise<string | null> {
-      if (idx >= segments.length) return current;
-      const maxLook = Math.min(idx + componentWindow, segments.length);
-      // Longest first: end = maxLook-1 down to idx
-      for (let end = maxLook - 1; end >= idx; end--) {
-        for (const child of componentCandidates(idx, end)) {
-          const candidate = current + '/' + child;
-          if (await isDir(candidate)) {
-            const result = await tryDecode(end + 1, candidate);
-            if (result) return result;
-          }
-        }
-      }
-      // The encoder maps both '/' and '.' to '-', so a literal '.' in the
-      // original path (e.g. "/home/timkjr/.reverie") collapses into an empty
-      // split segment here. Retry this window as a dotdir/dotfile: ".<join>".
-      if (segments[idx] === '' && idx + 1 < segments.length) {
-        const dotMaxLook = Math.min(idx + 1 + componentWindow, segments.length);
-        for (let end = dotMaxLook - 1; end >= idx + 1; end--) {
-          for (const child of componentCandidates(idx + 1, end)) {
-            const candidate = current + '/.' + child;
-            if (await isDir(candidate)) {
-              const result = await tryDecode(end + 1, candidate);
-              if (result) return result;
-            }
-          }
-        }
-      }
-      return null;
-    }
-
-    const decoded = await tryDecode(0, '');
-    if (decoded) return decoded;
-
-    // Fallback: greedy shortest-match (original behavior) — best effort when
-    // no fully-valid path exists (e.g. directory was deleted after the
-    // conversation was recorded).
-    let current = '';
-    let i = 0;
-    while (i < segments.length) {
-      let matched = false;
-      const maxLook = Math.min(i + componentWindow, segments.length);
-      for (let end = i; end < maxLook; end++) {
-        for (const child of componentCandidates(i, end, true)) {
-          const candidate = current + '/' + child;
-          if (await isDir(candidate)) {
-            current = candidate;
-            i = end + 1;
-            matched = true;
-            break;
-          }
-        }
-        if (matched) break;
-      }
-      if (!matched && segments[i] === '' && i + 1 < segments.length) {
-        const dotMaxLook = Math.min(i + 1 + componentWindow, segments.length);
-        for (let end = i + 1; end < dotMaxLook; end++) {
-          for (const child of componentCandidates(i + 1, end, true)) {
-            const candidate = current + '/.' + child;
-            if (await isDir(candidate)) {
-              current = candidate;
-              i = end + 1;
-              matched = true;
-              break;
-            }
-          }
-          if (matched) break;
-        }
-      }
-      if (!matched) {
-        if (segments[i] === '') {
-          // Nothing on disk matched (the usual reason this fallback runs at all is
-          // that the directory was deleted). An empty segment still means the
-          // encoder ate a literal '.', so guess the dotdir form rather than
-          // appending a bare '/' and emitting a "//" path.
-          if (i + 1 < segments.length) {
-            current = current + '/.' + segments[i + 1];
-            i += 2;
-          } else {
-            i++;
-          }
-        } else {
-          current = current + '/' + segments[i];
-          i++;
-        }
-      }
-    }
-    const finalExists = await fs
-      .access(current)
-      .then(() => true)
-      .catch(() => false);
-    return finalExists ? current : process.env.HOME || '/tmp';
-  }
-
-  /** Read the first `buf.length` bytes of a file for content sniffing. */
-  async function readFileHead(path: string, buf: Buffer): Promise<string | null> {
-    try {
-      const fd = await fs.open(path, 'r');
-      const { bytesRead } = await fd.read(buf, 0, buf.length, 0);
-      await fd.close();
-      return buf.toString('utf8', 0, bytesRead);
-    } catch {
-      return null;
-    }
-  }
-
-  /** Read the last `buf.length` bytes of a file (for tail-scanning user prompts). */
-  async function readFileTail(path: string, buf: Buffer, fileSize: number): Promise<string | null> {
-    try {
-      const fd = await fs.open(path, 'r');
-      const offset = Math.max(0, fileSize - buf.length);
-      const { bytesRead } = await fd.read(buf, 0, buf.length, offset);
-      await fd.close();
-      const text = buf.toString('utf8', 0, bytesRead);
-      // Skip first partial line when we didn't read from the start
-      if (offset > 0) {
-        const nl = text.indexOf('\n');
-        return nl >= 0 ? text.slice(nl + 1) : null;
-      }
-      return text;
-    } catch {
-      return null;
-    }
-  }
-
-  type HistorySession = {
-    sessionId: string;
-    workingDir: string;
-    projectKey: string;
-    sizeBytes: number;
-    lastModified: string;
-    firstPrompt?: string;
-    lastPrompt?: string;
-    /** True when workingDir came from the transcript rather than decodeProjectKey's guess. */
-    workingDirExact?: boolean;
-    gitBranch?: string;
-    worktreeName?: string;
-    worktreeRepo?: string;
-  };
-
-  // Scan a single project directory and return all valid history sessions in it.
-  // Reused by both the global overview and the single-folder drill-down.
-  async function scanProjectDir(
-    projPath: string,
-    projDir: string,
-    smallHeadBuf: Buffer,
-    headBuf: Buffer
-  ): Promise<HistorySession[]> {
-    const out: HistorySession[] = [];
-    const stat = await fs.stat(projPath).catch(() => null);
-    if (!stat?.isDirectory()) return out;
-
-    const workingDir = await decodeProjectKey(projDir);
-    const entries = await fs.readdir(projPath).catch(() => [] as string[]);
-
-    for (const entry of entries) {
-      if (!entry.endsWith('.jsonl')) continue;
-      const sessionId = entry.replace('.jsonl', '');
-      if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(sessionId)) continue;
-
-      const filePath = join(projPath, entry);
-      const fileStat = await fs.stat(filePath).catch(() => null);
-      if (!fileStat) continue;
-      if (fileStat.size < 4000) continue;
-
-      const hasConversation = (text: string) =>
-        text.includes('"type":"user"') || text.includes('"type":"assistant"') || text.includes('"type":"summary"');
-
-      // Two-tier head read: try the cheap smallHeadBuf (16KB) size first -- enough
-      // for the vast majority of transcripts -- and only escalate to the full
-      // headBuf (128KB) when that wasn't enough. Reading 128KB unconditionally for
-      // EVERY file in the directory roughly quadrupled the cost of a full scan
-      // (measured against a real ~/.claude/projects tree: ~4x both bytes read and
-      // wall time) to fix a problem only ~28% of files actually have. Escalating
-      // resolves the restart-bookkeeping case (the reason 128KB exists at all)
-      // without ever touching the tail-read fallback below for most of that 28%.
-      let head = await readFileHead(filePath, smallHeadBuf);
-      let foundContent = head ? hasConversation(head) : false;
-      let firstPrompt = head ? extractFirstUserPrompt(head) : undefined;
-      if ((!foundContent || !firstPrompt) && head !== null && fileStat.size > smallHeadBuf.length) {
-        const biggerHead = await readFileHead(filePath, headBuf);
-        if (biggerHead) {
-          head = biggerHead;
-          if (!foundContent) foundContent = hasConversation(head);
-          if (!firstPrompt) firstPrompt = extractFirstUserPrompt(head);
-        }
-      }
-
-      let tail: string | null = null;
-      // `head === null` (a failed read -- e.g. EMFILE while scanning hundreds of
-      // files) must also get a shot at the tail, not just "file bigger than the
-      // head buffer". Losing this dropped the session from history entirely
-      // instead of giving it a second chance, for any file at or under the head
-      // buffer size whose head read happened to fail.
-      if (!foundContent && (head === null || fileStat.size > headBuf.length)) {
-        const tailBuf = Buffer.alloc(32768);
-        tail = await readFileTail(filePath, tailBuf, fileStat.size);
-        if (tail) foundContent = hasConversation(tail);
-      }
-      if (!foundContent) continue;
-
-      // firstPrompt was already attempted from head (both tiers) above; this is
-      // purely the tail fallback for whatever's left unresolved.
-      if (!firstPrompt && (head === null || fileStat.size > headBuf.length)) {
-        if (!tail) {
-          const tailBuf = Buffer.alloc(32768);
-          tail = await readFileTail(filePath, tailBuf, fileStat.size);
-        }
-        if (tail) firstPrompt = extractFirstUserPrompt(tail);
-      }
-
-      // COD-145: last (most recent) user prompt lives near the END of the file, so
-      // prefer the tail. For large files where no tail was read yet, read one
-      // (mirrors the firstPrompt > headBuf.length block). Small files fit in `head`,
-      // which then contains the whole transcript — scan it for the last match instead.
-      if (!tail && fileStat.size > headBuf.length) {
-        const tailBuf = Buffer.alloc(32768);
-        tail = await readFileTail(filePath, tailBuf, fileStat.size);
-      }
-      const lastPrompt =
-        (tail ? extractLastUserPrompt(tail) : undefined) ?? (head ? extractLastUserPrompt(head) : undefined);
-
-      // Automated/SDK-driven invocations (CI review bots, etc.) write transcripts
-      // into the same ~/.claude/projects tree as interactive sessions but were
-      // never something a user can resume into — no PTY, no running process, and
-      // their "conversation" is typically a single one-shot prompt (often with a
-      // full diff embedded, which is exactly why it dwarfs this scanner's read
-      // windows and shows up above as blank or as an identical boilerplate
-      // sentence across many rows). Checked last, so it reuses whatever `head`/
-      // `tail` the prompt extraction above already read rather than triggering
-      // an extra file read. Missing entrypoint (older transcripts) reads as
-      // interactive — fail open, matching every other gating check in this
-      // codebase.
-      //
-      // head and tail are checked independently and merged with "cli wins" (not
-      // a first-truthy-value `??` chain): a large file's head might land on a
-      // non-'cli' message while a real interactive message sits in the tail (or
-      // vice versa), and either one being 'cli' is enough to keep the session.
-      const headEntrypoint = head ? extractTranscriptEntrypoint(head) : undefined;
-      const tailEntrypoint = tail ? extractTranscriptEntrypoint(tail) : undefined;
-      const entrypoint =
-        headEntrypoint === 'cli' || tailEntrypoint === 'cli' ? 'cli' : (headEntrypoint ?? tailEntrypoint);
-      if (entrypoint && isAutomatedEntrypoint(entrypoint)) continue;
-
-      // Git/worktree facts from the buffers already read above — no extra I/O.
-      // head first (cwd is stamped near the top; median offset ~1KB), tail as the
-      // fallback for transcripts whose head read failed or came up empty.
-      const headGit = head ? extractTranscriptGitInfo(head) : {};
-      const tailGit = tail ? extractTranscriptGitInfo(tail) : {};
-      const git: TranscriptGitInfo = {
-        cwd: headGit.cwd ?? tailGit.cwd,
-        // Last-wins within a chunk; across chunks the tail is the newer one.
-        gitBranch: tailGit.gitBranch ?? headGit.gitBranch,
-        worktreeName: headGit.worktreeName ?? tailGit.worktreeName,
-        worktreeRepo: headGit.worktreeRepo ?? tailGit.worktreeRepo,
-      };
-
-      out.push({
-        sessionId,
-        // The transcript's literal cwd beats decodeProjectKey's stat-walked guess,
-        // which silently collapses to $HOME once the directory is gone (#265).
-        // Absent cwd falls back to the old behaviour rather than inventing a path.
-        workingDir: git.cwd ?? workingDir,
-        workingDirExact: git.cwd !== undefined,
-        projectKey: projDir,
-        sizeBytes: fileStat.size,
-        lastModified: fileStat.mtime.toISOString(),
-        firstPrompt,
-        lastPrompt,
-        gitBranch: git.gitBranch,
-        worktreeName: git.worktreeName,
-        worktreeRepo: git.worktreeRepo,
-      });
-    }
-    return out;
-  }
-
   app.get('/api/history/sessions', async (req) => {
     const query = req.query as { projectKey?: string; offset?: string; limit?: string };
-    const projectsDir = join(process.env.HOME || '/tmp', '.claude', 'projects');
-    // scanProjectDir tries smallHeadBuf (16KB, the original size) first for every
-    // file and only escalates to headBuf (128KB) when that wasn't enough — see the
-    // comment at the escalation site in scanProjectDir for why unconditional 128KB
-    // reads were too expensive to keep. 128KB matches the existing precedent
-    // elsewhere in this file (line ~1431).
-    const smallHeadBuf = Buffer.alloc(16384);
-    const headBuf = Buffer.alloc(131072);
+    const home = process.env.HOME || '/tmp';
     // Multi-user: this scans the host-wide ~/.claude/projects tree, so a non-admin
     // must only see history whose decoded workingDir is inside their own case space.
     // Do NOT trust the caller-supplied projectKey — confine on the decoded path.
@@ -5898,8 +3996,7 @@ export function registerSessionRoutes(
       }
       const offset = Math.max(0, parseInt(query.offset || '0', 10) || 0);
       const limit = Math.min(100, Math.max(1, parseInt(query.limit || '20', 10) || 20));
-      const projPath = join(projectsDir, query.projectKey);
-      let all = await scanProjectDir(projPath, query.projectKey, smallHeadBuf, headBuf);
+      let all = await scanClaudeHistory(home, query.projectKey);
       // Confine to the caller's workspace (a projectKey maps to a single foreign cwd).
       if (scopeHistory) all = all.filter((r) => isWorkingDirAllowed(user, r.workingDir));
       all.sort((a, b) => new Date(b.lastModified).getTime() - new Date(a.lastModified).getTime());
@@ -5907,17 +4004,7 @@ export function registerSessionRoutes(
     }
 
     // Global overview: scan all projects, return up to 50 most-recent sessions.
-    let results: HistorySession[] = [];
-    try {
-      const projectDirs = await fs.readdir(projectsDir);
-      for (const projDir of projectDirs) {
-        const projPath = join(projectsDir, projDir);
-        const list = await scanProjectDir(projPath, projDir, smallHeadBuf, headBuf);
-        results.push(...list);
-      }
-    } catch {
-      // Projects dir may not exist
-    }
+    let results = await scanClaudeHistory(home);
 
     // Multi-user: drop rows outside the non-admin caller's own case space.
     if (scopeHistory) results = results.filter((r) => isWorkingDirAllowed(user, r.workingDir));
@@ -6000,28 +4087,8 @@ export function registerSessionRoutes(
     // Transcript history (~/.claude/projects) — reuse the same scanner as the overview.
     const history: HistoryInput[] = [];
     try {
-      const projectsDir = join(process.env.HOME || '/tmp', '.claude', 'projects');
-      // See the sibling allocation above for why there are two sizes.
-      const smallHeadBuf = Buffer.alloc(16384);
-      const headBuf = Buffer.alloc(131072);
-      const projectDirs = await fs.readdir(projectsDir);
-      for (const projDir of projectDirs) {
-        const projPath = join(projectsDir, projDir);
-        const list = await scanProjectDir(projPath, projDir, smallHeadBuf, headBuf);
-        for (const h of list) {
-          history.push({
-            sessionId: h.sessionId,
-            workingDir: h.workingDir,
-            sizeBytes: h.sizeBytes,
-            lastModified: h.lastModified,
-            firstPrompt: h.firstPrompt,
-            lastPrompt: h.lastPrompt,
-            projectKey: h.projectKey,
-            gitBranch: h.gitBranch,
-            worktreeName: h.worktreeName,
-            worktreeRepo: h.worktreeRepo,
-          });
-        }
+      for (const { workingDirExact: _workingDirExact, ...row } of await scanClaudeHistory(process.env.HOME || '/tmp')) {
+        history.push(row);
       }
     } catch {
       // Projects dir may not exist.
@@ -6030,7 +4097,7 @@ export function registerSessionRoutes(
     // OMP's own session files (~/.omp/agent/sessions) — the non-claude twin
     // of the scan above; see omp-transcript.ts for why this exists at all.
     try {
-      for (const h of scanOmpSessionsHistory()) {
+      for (const h of await scanOmpSessionsHistory()) {
         history.push({
           sessionId: h.sessionId,
           workingDir: h.workingDir,
@@ -6088,26 +4155,18 @@ export function registerSessionRoutes(
       // Best-effort, same as the two scans above.
     }
 
-    // Mux process stats (best-effort; guard against mocks lacking the method).
+    // Mux process stats (best-effort). The Rust terminal owner samples; without its lane the
+    // sessions are listed with no statistics.
     let mux: MuxStatInput[] = [];
     try {
-      const getStats = (ctx.mux as { getSessionsWithStats?: () => Promise<unknown[]> }).getSessionsWithStats;
-      if (typeof getStats === 'function') {
-        const muxSessions = (await getStats.call(ctx.mux)) as Array<{
-          sessionId: string;
-          muxName?: string;
-          mode?: string;
-          remote?: unknown;
-          stats?: { memoryMB: number; cpuPercent: number };
-        }>;
-        mux = muxSessions.map((m) => ({
-          sessionId: m.sessionId,
-          muxName: m.muxName,
-          mode: m.mode,
-          remote: m.remote !== undefined ? true : undefined,
-          stats: m.stats ? { memoryMB: m.stats.memoryMB, cpuPercent: m.stats.cpuPercent } : undefined,
-        }));
-      }
+      const muxSessions = await sessionsWithStats(ctx.terminals, () => ctx.mux.getSessions());
+      mux = muxSessions.map((m) => ({
+        sessionId: m.sessionId,
+        muxName: m.muxName,
+        mode: m.mode,
+        remote: m.remote !== undefined ? true : undefined,
+        stats: m.stats ? { memoryMB: m.stats.memoryMB, cpuPercent: m.stats.cpuPercent } : undefined,
+      }));
     } catch {
       // Mux stats are optional.
     }
@@ -6140,7 +4199,7 @@ export function registerSessionRoutes(
 
   // Unified, read-only session list: merges live + persisted + lifecycle +
   // transcript history + mux stats into one de-duplicated, searchable list
-  // (COD-121). Pure merge/filter logic lives in unified-session-service.ts.
+  // (COD-121). Rust merges only the sources admitted for this view.
   app.get('/api/sessions/unified', async (req) => {
     const query = req.query as { q?: string; offset?: string; limit?: string };
 
@@ -6488,12 +4547,10 @@ export function registerSessionRoutes(
 
     return { path: filepath, filename };
   });
+}
 
-  // Returned so the server can own the registry's LIFETIME (drop state when a session is
-  // cleaned up on any of its paths, resolve in-flight wakes on shutdown). The wake-CAPABLE
-  // code stays here: `test/remote-wake.test.ts` pins that `server.ts` calls nothing but
-  // `drop`/`stop` on this handle, so no timer path can reach a wake through it.
-  return remoteWake;
+function retiredRemoteSession(reply: FastifyReply) {
+  return reply.code(410).send(createErrorResponse(ApiErrorCode.OPERATION_FAILED, REMOTE_SSH_SESSIONS_RETIRED));
 }
 
 /** A spawn refused by the company keeps its own meaning: a name clash is a 409, an unknown employee a 404, a foreign caller a 403. */
@@ -6505,9 +4562,16 @@ function spawnRefusalCode(error: unknown): ApiErrorCode {
   return ApiErrorCode.INVALID_INPUT;
 }
 
+function threadLaunchFailure(outcome: ThreadRefusal) {
+  const refusal = createErrorResponse(ApiErrorCode.CONFLICT, outcome.refusal);
+  return outcome.unconfirmedStop === undefined
+    ? refusal
+    : { ...refusal, recoveryRequired: true, sessionId: outcome.unconfirmedStop, replacementClaim: 'held' as const };
+}
+
 /** The thread an employee's replacement resumes: the employee's own, else the one the replaced session was running. */
 function employeeThread(
-  ctx: { store: { getSession(id: string): { openCodeConfig?: { continueSession?: unknown } } | undefined } },
+  ctx: { store: { getSession(id: string): { openCodeConfig?: { continueSession?: unknown } } | null | undefined } },
   identity: { threadId?: string; replacesSessionId?: string } | undefined
 ): string | undefined {
   if (!identity) return undefined;
@@ -6516,131 +4580,6 @@ function employeeThread(
     ? ctx.store.getSession(identity.replacesSessionId)?.openCodeConfig?.continueSession
     : undefined;
   return typeof old === 'string' ? old : undefined;
-}
-
-/** Employees whose replacement is being started, with the time the claim lapses if its holder never lets go (a throw mid-launch). */
-const replacementsInFlight = new Map<string, LaunchReservation>();
-/** Conversation threads with a launch in progress, same lease: two launches on one thread would both pass the holders() check. */
-const threadsInFlight = new Map<string, LaunchReservation>();
-const REPLACEMENT_LEASE_MS = 120_000;
-
-/**
- * One guard for every OpenCode launch that resumes a conversation thread: two processes on one thread write over each other.
- * - A live session already on `thread` blocks the launch, whoever asks and whether or not an employee is involved.
- * - The one exception is the owner (no parent header) replacing an employee: the session being replaced is stopped first, and the
- *   launch goes ahead only if the thread is then free. Call this as late as possible, after every other refusal, so a refused
- *   request never leaves the employee on a stopped session.
- * - Two replacements of one employee cannot overlap: the second is told to wait. The returned `release()` ends the claim; a claim
- *   with a known pending outcome lapses after two minutes; an unknown dispatched outcome remains held.
- */
-async function claimEmployeeThread(
-  ctx: {
-    sessions: ReadonlyMap<string, { id: string; name: string }>;
-    store: { getSession(id: string): { openCodeConfig?: { continueSession?: unknown } } | undefined };
-    cleanupSession(id: string, killMux: boolean, reason?: string): Promise<void>;
-  },
-  identity: { employeeId?: string; replacesSessionId?: string } | undefined,
-  thread: string | undefined,
-  agentCaller: boolean,
-  admitted: () => boolean
-): Promise<ThreadClaim> {
-  const noop = () => {};
-  const stopped: string[] = [];
-  const employeeId = identity?.employeeId;
-  if (employeeId) {
-    const until = replacementsInFlight.get(employeeId);
-    if (until?.blocks(Date.now()))
-      return {
-        refusal: 'This employee is already being replaced; wait for that launch to finish',
-        release: noop,
-        retainUnconfirmed: () => 'not-applicable',
-        admitDispatch: () => false,
-        stopped,
-        released: true,
-      };
-  }
-  const holders = () =>
-    [...ctx.sessions.values()].filter(
-      (s) =>
-        ctx.store.getSession(s.id)?.openCodeConfig?.continueSession === thread ||
-        (s.id === identity?.replacesSessionId && !!thread)
-    );
-  const threadUntil = thread ? threadsInFlight.get(thread) : undefined;
-  if (thread && threadUntil?.blocks(Date.now())) {
-    return {
-      refusal: 'Another launch is starting on this conversation thread; wait for it to finish',
-      release: noop,
-      retainUnconfirmed: () => 'not-applicable',
-      admitDispatch: () => false,
-      stopped,
-      released: true,
-    };
-  }
-  const lease = new LaunchReservation(Date.now() + REPLACEMENT_LEASE_MS);
-  if (employeeId) replacementsInFlight.set(employeeId, lease);
-  if (thread) threadsInFlight.set(thread, lease);
-  const claim: ThreadClaim = {
-    admitDispatch: () => admitted() && (!employeeId || lease.owns(replacementsInFlight, employeeId))
-      && (!thread || lease.owns(threadsInFlight, thread)) && lease.beginDispatch(),
-    retainUnconfirmed: () => {
-      lease.retainUnconfirmed();
-      if (!employeeId && !thread) return 'not-applicable';
-      return (!employeeId || lease.owns(replacementsInFlight, employeeId)) && (!thread || lease.owns(threadsInFlight, thread))
-        ? 'held' : 'ownership-lost';
-    },
-    release: () => {
-      if (!lease.release()) return;
-      claim.released = true;
-      if (employeeId) lease.removeOwned(replacementsInFlight, employeeId);
-      if (thread) lease.removeOwned(threadsInFlight, thread);
-    },
-    stopped,
-    released: false,
-  };
-  const release = claim.release;
-  const refuseChanged = () => {claim.refusal = 'The original launch protocol or admission changed; no further stop or launch was admitted'; release(); return claim;};
-  if (!admitted()) return refuseChanged();
-  if (!thread) return claim;
-  const busy = (s: { id: string; name: string }) =>
-    `Stop ${s.name} (${s.id}) first: it is still running this conversation thread`;
-  let blocking = holders();
-  if (blocking.length && !agentCaller && blocking.every((s) => s.id === identity?.replacesSessionId)) {
-    for (const old of blocking) {
-      if (!admitted()) return refuseChanged();
-      await ctx.cleanupSession(old.id, true, 'employee_replaced');
-      stopped.push(old.id);
-      if (!admitted()) return refuseChanged();
-    }
-    blocking = holders();
-  }
-  // The replaced session counts only while it is alive; after the stop the list is empty or the stop failed.
-  if (blocking.length) {
-    release();
-    // An agent never replaces a running employee session, its own included: that is the owner's call.
-    const own = agentCaller && blocking.every((s) => s.id === identity?.replacesSessionId);
-    return {
-      refusal: own
-        ? `${busy(blocking[0])}. Only the owner can replace a running session; ask the owner`
-        : busy(blocking[0]),
-      release: noop,
-      retainUnconfirmed: () => 'not-applicable',
-      admitDispatch: () => false,
-      stopped,
-      released: true,
-    };
-  }
-  return claim;
-}
-
-/** What a claim hands back: `stopped` lists the sessions it stopped, so a launch that fails afterwards can say who is left without one. */
-interface ThreadClaim {
-  refusal?: string;
-  release(): void;
-  retainUnconfirmed(): 'held' | 'ownership-lost' | 'not-applicable';
-  admitDispatch(): boolean;
-  stopped: string[];
-  /** True once the launch is over (done or given up); a failure after that is not a failed replacement. */
-  released: boolean;
 }
 
 /** A caller's own `continueSession` wins; otherwise the employee's thread is resumed. */

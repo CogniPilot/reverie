@@ -6,6 +6,10 @@ import { describe, it, expect } from 'vitest';
 import { normalizeSessionOrder, mergeSessionOrder } from '../src/session-order.js';
 
 describe('normalizeSessionOrder', () => {
+  it('keeps distinct legacy IDs containing unpaired UTF-16 units', () => {
+    expect(mergeSessionOrder(['\ud800', 'a'], ['\ud801', '\ud800', '�'])).toEqual(['\ud800', 'a', '\ud801', '�']);
+  });
+
   it('keeps a clean array unchanged', () => {
     expect(normalizeSessionOrder(['a', 'b', 'c'])).toEqual(['a', 'b', 'c']);
   });

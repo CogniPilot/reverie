@@ -22,11 +22,17 @@ serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+futures-util.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+reverie-application.workspace = true
 reverie-core.workspace = true
+reverie-time-zone.workspace = true
+reverie-host.workspace = true
+reverie-routes.workspace = true
 reverie-store.workspace = true
+tokio-tungstenite.workspace = true
 zeroize = "=1.9.1"
 
 [dev-dependencies]
@@ -35,6 +41,7 @@ hyper-util.workspace = true
 http-body-util.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 sha2.workspace = true
+rusqlite.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 hmac.workspace = true

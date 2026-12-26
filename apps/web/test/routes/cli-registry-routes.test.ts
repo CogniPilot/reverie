@@ -29,6 +29,7 @@ import { paneAcceptsChat, modePollsChat } from '../../src/chatroom-delivery.js';
 import { buildSpawnCommandFromRegistry } from '../../src/session-cli-registry-bridge.js';
 import { defaultRemoteCommandForMode } from '../../src/remote-hosts.js';
 import { defaultDockerCommandForMode } from '../../src/docker-hosts.js';
+import { mutateRegistryFile } from '../../src/config/cli-registry/registry-writer.js';
 import {
   getCli,
   registryFilePath,
@@ -685,6 +686,23 @@ describe('registry writes are serialized and never clobber a file the reader wou
       clearRegistryFile();
     }
   );
+
+  it('preserves a manual edit written after a mutation reads the registry', async () => {
+    const path = registryFilePath();
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, '{"schemaVersion":1,"clis":{}}', { mode: 0o600 });
+    const handEdit = '{ "schemaVersion": 1, "clis": { "pi": { "enabled": false } } }';
+    try {
+      await expect(mutateRegistryFile((file) => {
+        writeFileSync(path, handEdit);
+        file.clis.grok = { enabled: false };
+        return { file, result: undefined };
+      })).rejects.toThrow('changed while saving');
+      expect(readFileSync(path, 'utf-8')).toBe(handEdit);
+    } finally {
+      clearRegistryFile();
+    }
+  });
 
   it('keeps every one of several parallel toggles, with no failures', async () => {
     enableCliManagement();

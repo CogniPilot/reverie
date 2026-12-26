@@ -16,6 +16,7 @@ import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OfficeAuthService } from '../src/owner-auth/office.js';
 import { bootstrap } from '../src/owner-auth/admin.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { callerOf, registerOwnerPolicy, OWNER_COOKIE, SERVICE_HEADER } from '../src/owner-auth/policy.js';
 import { registerAuthMiddleware } from '../src/web/middleware/auth.js';
 import { createServiceAuthorization } from '../src/service-authorization.js';
@@ -231,7 +232,8 @@ beforeEach(async () => {
       admin: () => false,
     },
   });
-  registerOwnerRoutes(app, auth, false);
+  registerOwnerRoutes(app, auth);
+    registerConsoleSignIn(app, auth, false);
   registerOfficeRoutes(app, auth, {
     rooms: () => rooms.list(),
     room: (id: string) => rooms.get(id),

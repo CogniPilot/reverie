@@ -8,6 +8,7 @@ import { OwnerAuthStore } from '../../src/owner-auth/store.js';
 import { OwnerAuthService } from '../../src/owner-auth/service.js';
 import { bootstrap } from '../../src/owner-auth/admin.js';
 import { registerOwnerRoutes } from '../../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './console-sign-in.js';
 import { ownerVerifier } from '../../src/owner-auth/marks.js';
 import { OWNER_COOKIE } from '../../src/owner-auth/policy.js';
 import { WorkspaceFiles } from '../../src/workspace-files.js';
@@ -22,7 +23,8 @@ export async function workspaceServer(configure?: (app: FastifyInstance) => Prom
   const service = new OwnerAuthService({ store, auditFile: join(task, 'audit.jsonl') });
   const app = Fastify();
   await app.register(cookie);
-  registerOwnerRoutes(app, service, false);
+  registerOwnerRoutes(app, service);
+    registerConsoleSignIn(app, service, false);
   const verifier = ownerVerifier({ service, ctx: { sessions: new Map() } as never });
   const files = new WorkspaceFiles(
     () => root,

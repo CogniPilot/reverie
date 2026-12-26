@@ -67,6 +67,24 @@ fn fixture_command(name: &str, args: &[&OsStr]) {
 }
 
 #[test]
+fn archive_digest_preserves_the_shared_reader_position() {
+    use std::io::{Read, Seek, SeekFrom};
+    let fixture = Fixture::new();
+    let path = fixture.0.join("archive");
+    fs::write(&path, b"abc").unwrap();
+    let file = File::open(path).unwrap();
+    let mut reader = file.try_clone().unwrap();
+    reader.seek(SeekFrom::Start(1)).unwrap();
+    assert_eq!(
+        manifest::file_digest(&file, fixture.end()).unwrap(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    let mut remaining = Vec::new();
+    reader.read_to_end(&mut remaining).unwrap();
+    assert_eq!(remaining, b"bc");
+}
+
+#[test]
 fn complete_owned_copy_restores_bytes_modes_acl_xattrs_hardlinks_and_symlinks() {
     let fixture = Fixture::new();
     fixture.separate();
@@ -604,7 +622,7 @@ impl Live {
     fn capture(&self, settled_seconds: i64) -> LiveBase {
         LiveBase::capture_settling(
             &tools(),
-            (&self.fixture.source(), &self.fixture.destination()),
+            (&self.fixture.source(), Some(&self.fixture.destination())),
             &self.rehearsal,
             settled_seconds,
             self.fixture.end(),
@@ -656,7 +674,39 @@ fn a_live_base_finishes_with_what_changed_before_the_stop() {
     assert_eq!(mode.permissions().mode() & 0o777, 0o600);
     assert!(done.base.is_file() && done.delta.is_file() && done.removed.is_file());
     assert_eq!(done.base_sha256.len(), 64);
+    assert_eq!(
+        done.delta_sha256,
+        manifest::file_digest(&File::open(done.delta).unwrap(), live.fixture.end()).unwrap(),
+    );
     assert!(done.read_after_stop < done.entries);
+}
+
+#[test]
+fn a_live_backup_on_the_rehearsal_disk_keeps_verified_archives_beside_the_copy() {
+    let live = Live::new();
+    let file = live.console().join("account");
+    fs::write(&file, b"before").unwrap();
+    let base = LiveBase::capture_on_rehearsal_disk(
+        &tools(),
+        &live.fixture.source(),
+        &live.rehearsal,
+        live.fixture.end(),
+    )
+    .unwrap();
+    fs::write(file, b"after").unwrap();
+    let verified = base.finish(live.fixture.end()).unwrap();
+    let archive = live.rehearsal.path().join("snapshot");
+    assert_eq!(verified.base, archive.join("base.tar"));
+    assert_eq!(verified.delta, archive.join("delta.tar"));
+    assert_eq!(verified.removed, archive.join("removed"));
+    for path in [verified.base, verified.delta, verified.removed] {
+        let info = fs::symlink_metadata(path).unwrap();
+        assert!(info.is_file());
+        assert_eq!(info.permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(fs::read(live.copy().join("account")).unwrap(), b"after");
+    assert!(!live.fixture.destination().exists());
+    live.rehearsal.close().unwrap();
 }
 
 #[test]
@@ -696,12 +746,59 @@ fn settled_entries_are_not_read_again_and_an_edit_behind_an_old_time_is() {
 #[test]
 fn a_file_written_just_before_the_live_read_is_read_after_the_stop() {
     let live = Live::new();
-    fs::write(live.console().join("recent"), b"recent").unwrap();
+    let bytes = vec![0xa5; 128 * 1024];
+    fs::write(live.console().join("recent"), &bytes).unwrap();
     let base = live.capture(manifest::SETTLED_SECONDS);
-    assert_eq!(base.pending(live.fixture.end()).unwrap().bytes, 6);
+    assert_eq!(
+        base.pending(live.fixture.end()).unwrap().bytes,
+        bytes.len() as u64
+    );
+    assert_eq!(fs::read(live.copy().join("recent")).unwrap(), bytes);
     let done = base.finish(live.fixture.end()).unwrap();
     assert!(done.read_after_stop >= 1);
-    assert_eq!(fs::read(live.copy().join("recent")).unwrap(), b"recent");
+    assert!(fs::metadata(&done.base).unwrap().len() > bytes.len() as u64);
+    assert!(fs::metadata(&done.delta).unwrap().len() < bytes.len() as u64);
+    assert_eq!(fs::read(live.copy().join("recent")).unwrap(), bytes);
+}
+
+#[test]
+fn a_new_alias_rewrites_its_whole_link_group_from_the_stopped_source() {
+    use std::os::unix::fs::MetadataExt;
+
+    let live = Live::new();
+    let console = live.console();
+    fs::write(console.join("a"), b"linked").unwrap();
+    fs::hard_link(console.join("a"), console.join("b")).unwrap();
+    let base = live.capture(manifest::SETTLED_SECONDS);
+    fs::hard_link(console.join("a"), console.join("c")).unwrap();
+    base.finish(live.fixture.end()).unwrap();
+
+    let copied = fs::metadata(live.copy().join("a")).unwrap();
+    assert_eq!(copied.nlink(), 3);
+    for name in ["b", "c"] {
+        let alias = fs::metadata(live.copy().join(name)).unwrap();
+        assert_eq!((alias.dev(), alias.ino()), (copied.dev(), copied.ino()));
+    }
+}
+
+#[test]
+fn a_removed_child_restores_its_parents_original_modification_time() {
+    let live = Live::new();
+    let directory = live.console().join("folder");
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("removed"), b"temporary").unwrap();
+    let before = fs::metadata(&directory).unwrap().modified().unwrap();
+    let base = live.capture(manifest::SETTLED_SECONDS);
+    fs::remove_file(directory.join("removed")).unwrap();
+    File::open(directory)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(before))
+        .unwrap();
+    base.finish(live.fixture.end()).unwrap();
+
+    let restored = live.copy().join("folder");
+    assert!(!restored.join("removed").exists());
+    assert_eq!(fs::metadata(restored).unwrap().modified().unwrap(), before);
 }
 
 #[test]

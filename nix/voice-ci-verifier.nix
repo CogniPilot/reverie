@@ -28,7 +28,7 @@ in pkgs.rustPlatform.buildRustPackage (engine // {
   doCheck = true;
   meta = {
     description = "Native real-model speech fixture and voice acceptance verifier";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.unix;
     mainProgram = "reverie-voice-ci-verify";
   };

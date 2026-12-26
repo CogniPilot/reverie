@@ -20,6 +20,7 @@ mod rollback;
 mod scratch;
 mod shared_writers;
 mod worker_tools;
+pub use apply::LiveArchivePlacement;
 use apply::OperationDeadline;
 pub use retention::RETAINED_OPERATIONS;
 
@@ -279,6 +280,16 @@ impl DeploymentService {
         let bind_identities = pins.identities();
         let result = (|| {
             let operation = new_id()?;
+            model::pin_employee_trial(&mut body, &operation)?;
+            if model::employee_trial(&body, &operation)? {
+                require(
+                    profile == model::DeploymentProfile::ProtectedWebsite
+                        && live_account_writers.is_none()
+                        && claim_adoption.is_none(),
+                    "DEPLOYMENT_BOUNDED_TRIAL_REQUIRED",
+                )?;
+                self.control_bind(&source, "DEPLOYMENT_CONTROL_BIND_REQUIRED")?;
+            }
             let preview = DeploymentPreview {
             claim_adoption: claim_adoption.as_ref().map(|selected|selected.preview.clone()),
             operation: operation.clone(),

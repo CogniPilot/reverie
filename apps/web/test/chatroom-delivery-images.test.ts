@@ -1,5 +1,10 @@
+import { WAKE_LINE } from './helpers/wake-payload.js';
 import { describe, expect, it, vi } from 'vitest';
-import { batchWake, ChatroomDelivery, WAKE_LINE, type DeliverySession } from '../src/chatroom-delivery.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { batchWake, ChatroomDelivery, type DeliverySession } from '../src/chatroom-delivery.js';
+import { PendingDeliveryStore } from '../src/chatroom-pending-delivery.js';
 
 // Image paths are no longer prepared for, or typed into, a pane: an agent fetches them itself through the image-paths route
 // (chatroom-image-paths.test.ts). Delivery only wakes the member.
@@ -31,6 +36,32 @@ describe('image messages under hook-only delivery', () => {
     expect(batchWake([ref])).toContain(ref.roomId + '/' + ref.messageId);
     expect(batchWake([ref, ref, ref, ref])).toContain('+1');
     expect(batchWake([{ ...ref, messageId: 'do something\n' }])).toBe(WAKE_LINE);
+  });
+  it.each([false, true])('writes a durable wake only if its exact receipt was claimed (withdrawn: %s)', async (withdrawn) => {
+    const dir = mkdtempSync(join(tmpdir(), 'reverie-wake-'));
+    const store = PendingDeliveryStore.open(join(dir, 'pending.db'));
+    const roomId = '00000047-005b-4000-8000-00000000008c';
+    const messageId = '00000047-005b-4000-8000-00000000008d';
+    const writeViaMux = vi.fn<DeliverySession['writeViaMux']>(async (text, options) => {
+      expect(store.list().map((receipt) => receipt.state)).toEqual(['uncertain']);
+      // The typed line is the constant wake even for a claimed durable receipt: room content goes through the hooks.
+      expect(text).toBe(`${WAKE_LINE}\r`);
+      options?.onOutcome?.('submitted');
+      return true;
+    });
+    const session: DeliverySession = { id: 's', name: 'Agent', mode: 'codex', pid: 42, isWorking: false, writeViaMux };
+    const delivery = new ChatroomDelivery({ getSession: () => session, pendingStore: () => store });
+    try {
+      delivery.enqueue('s', { id: roomId, name: 'room' }, 'message body', { messageId, durable: true });
+      if (withdrawn) store.acknowledge('s', roomId, [messageId]);
+      expect(await delivery.flush('s')).toBe(!withdrawn);
+      expect(writeViaMux).toHaveBeenCalledTimes(withdrawn ? 0 : 1);
+      expect(store.list()).toEqual([]);
+    } finally {
+      delivery.stop();
+      store.close();
+      rmSync(dir, { recursive: true });
+    }
   });
   it('types only the constant wake, behind the idle gate, and never an image path', async () => {
     const f = fixture();

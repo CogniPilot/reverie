@@ -10,6 +10,10 @@ impl DeploymentService {
         operation: &Operation,
     ) -> Result<Option<Value>> {
         if !self.compatible_pair(operation)? {
+            require(
+                !model::employee_trial(&operation.plan.body, &operation.plan.operation)?,
+                REFUSED,
+            )?;
             return Ok(None);
         }
         let mut body = operation.plan.body.clone();
@@ -28,7 +32,11 @@ impl DeploymentService {
 
     pub(super) fn select_compatible_trial(&self, operation: &Operation) -> Result<()> {
         if !self.compatible_pair(operation)? {
-            return require(!operation.compatible_trial()?, REFUSED);
+            return require(
+                !operation.compatible_trial()?
+                    && !model::employee_trial(&operation.plan.body, &operation.plan.operation)?,
+                REFUSED,
+            );
         }
         require(
             operation.boot_rehearsed()?

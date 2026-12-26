@@ -25,6 +25,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 const PROBE_ID = 'touch-paging-probe';
 const UP = '\x1b[5~';
 
@@ -35,7 +36,7 @@ describe('touch paging of a hollow Codex pane in a real browser', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     browser = await chromium.launch({ headless: true });
     page = await browser.newPage({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 1, hasTouch: true });
     await page.goto(`http://localhost:${server.boundPort}`, { waitUntil: 'domcontentloaded' });

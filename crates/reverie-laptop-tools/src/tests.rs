@@ -1,5 +1,6 @@
 use super::*;
 use crate::cargo::{MergeError, MergeOutcome, test_merge, test_merge_with_anchor_close_failure};
+use nix::{sys::stat::Mode, unistd::mkfifo};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::PathBuf;
@@ -258,14 +259,9 @@ fn writable_cargo_directory_and_nonregular_oversized_or_nonutf8_configs_are_refu
 fn fifo_config_does_not_block() {
     let tree = Tree::new();
     fs::create_dir(tree.cargo()).unwrap();
-    let mkfifo = std::env::var_os("REVERIE_TEST_MKFIFO").unwrap_or_else(|| "mkfifo".into());
-    assert!(
-        std::process::Command::new(mkfifo)
-            .arg(tree.config())
-            .status()
-            .unwrap()
-            .success()
-    );
+    // A forked fixture process can inherit another test's Cargo directory
+    // lock until it execs, even when the original descriptor has closed.
+    mkfifo(&tree.config(), Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
     assert_eq!(
         merge_cargo_defaults(&tree.root),
         Err(MergeError::UnsafeConfig)

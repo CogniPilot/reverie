@@ -14,7 +14,6 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { registerSearchRoutes } from '../../src/web/routes/search-routes.js';
 import { installRouteErrorHandler } from '../../src/web/route-error-handler.js';
 import { createMockRouteContext } from '../mocks/index.js';
-import { RunSummaryTracker } from '../../src/run-summary.js';
 import { resetHistorySessionIndex, setHistorySessionIndex } from '../../src/web/session-history-index.js';
 
 type Ctx = ReturnType<typeof createMockRouteContext>;
@@ -94,9 +93,8 @@ describe('GET /api/search — shaping & multi-source', () => {
         's1',
         fakeSession({ id: 's1', name: 'needle session', workingDir: '/home/u/proj', lastActivityAt: 100 }) as never
       );
-      const tracker = new RunSummaryTracker('s2', 'Other session');
-      tracker.addEvent('warning', 'info', 'found a needle', 'in the logs');
-      ctx.runSummaryTrackers.set('s2', tracker);
+      const tracker = ctx.runSummaryTrackers.open('s2', 'Other session');
+      tracker.recordError('found a needle', 'in the logs');
       ctx.sessions.set(
         's2',
         fakeSession({ id: 's2', name: 'Other session', workingDir: '/x', lastActivityAt: 50 }) as never
@@ -197,9 +195,8 @@ describe('GET /api/search — caps & filters', () => {
         's1',
         fakeSession({ id: 's1', name: 'needle session', workingDir: '/x', lastActivityAt: 1 }) as never
       );
-      const tracker = new RunSummaryTracker('s1', 'needle session');
-      tracker.addEvent('warning', 'info', 'needle event', '');
-      ctx.runSummaryTrackers.set('s1', tracker);
+      const tracker = ctx.runSummaryTrackers.open('s1', 'needle session');
+      tracker.recordError('needle event', '');
     });
     const res = await app.inject({ method: 'GET', url: '/api/search?q=needle&types=event' });
     const body = JSON.parse(res.body);

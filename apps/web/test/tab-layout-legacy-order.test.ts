@@ -3,12 +3,8 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import {
-  applyLegacySessionRank,
-  recomposeGlobalSessionOrder,
-  type OwnerOrderProjection,
-} from '../src/tab-layout-legacy-order.js';
-import { normalizeTabLayout, validateTabLayout, type TabLayout, type TabRefMetadata } from '../src/tab-layout.js';
+import { recomposeGlobalSessionOrder, type OwnerOrderProjection } from '../src/session-order.js';
+import { applyLegacySessionRank, normalizeTabLayout, validateTabLayout, type TabLayout, type TabRefMetadata } from '../src/tab-layout.js';
 
 const session = (id: string, placement?: 'manual') =>
   placement ? { kind: 'session' as const, id, placement } : { kind: 'session' as const, id };

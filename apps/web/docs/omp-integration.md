@@ -179,5 +179,5 @@ remote user's home, so resolving locally would pin a stranger's id. See
   against the literal `homedir()` string, not a `realpath()`-resolved one. Whether
   omp itself canonicalizes symlinks before mangling is unconfirmed — this has not
   been tested against a symlinked-home setup.
-- Ralph, respawn heuristics, token/CLI-info parsing and the `❯` readiness probe are
+- Token/CLI-info parsing and the `❯` readiness probe are
   off for omp, as for every external CLI.

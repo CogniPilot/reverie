@@ -66,14 +66,6 @@ describe('TmuxManager restart recovery (test mode safety)', () => {
       mode: 'claude',
       attached: false,
       name: 'Recovery Test',
-      respawnConfig: {
-        enabled: true,
-        idleTimeoutMs: 10000,
-        updatePrompt: 'continue',
-        interStepDelayMs: 2000,
-        sendClear: false,
-        sendInit: true,
-      },
     });
 
     const result = await manager.reconcileSessions();
@@ -85,7 +77,6 @@ describe('TmuxManager restart recovery (test mode safety)', () => {
     const recovered = manager.getSession('test-recovery-1');
     expect(recovered).toBeDefined();
     expect(recovered!.name).toBe('Recovery Test');
-    expect(recovered!.respawnConfig?.enabled).toBe(true);
   });
 
   it('should never discover real sessions in test mode', async () => {

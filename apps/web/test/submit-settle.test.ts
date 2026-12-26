@@ -4,10 +4,6 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
-  CONFIRM_WINDOW_MS,
-  SETTLE_MAX_MS,
-  SETTLE_MIN_MS,
-  SHORT_SETTLE_MS,
   settleBudgetMs,
   submitAndConfirm,
   typeAndSubmit,
@@ -17,6 +13,10 @@ import { typeIntoOpencode, type OpencodeTypingIo } from '../src/opencode-input.j
 
 const CODEX = { glyph: '›', workingLine: '[Ee]sc to interrupt' };
 const OPENCODE = { glyph: '┃', workingLine: '[⬝■]{8}' };
+const SETTLE_MAX_MS = 2_000;
+const SETTLE_MIN_MS = 150;
+const SHORT_SETTLE_MS = 50;
+const CONFIRM_WINDOW_MS = 1_000;
 
 type Event = { kind: 'text'; text: string } | { kind: 'enter' } | { kind: 'sleep'; ms: number } | { kind: 'capture' };
 
@@ -71,20 +71,20 @@ describe('Enter is its own keystroke after the text', () => {
   });
 
   it('OpenCode: the text and Enter are separate tmux commands', async () => {
-    const calls: string[][] = [];
+    const calls: Parameters<OpencodeTypingIo['write']>[0][] = [];
     let entered = false;
     const io: OpencodeTypingIo = {
-      tmux: async (args) => {
-        calls.push(args);
-        if (args.includes('Enter')) entered = true;
+      write: async (command) => {
+        calls.push(command);
+        if (command.kind === 'enter') entered = true;
       },
       capture: () => (entered ? '┃ prompt\n  ⬝■■■■■■⬝  esc interrupt' : '┃ [Pasted ~30 lines]\n  tab agents'),
       sleep: async () => undefined,
     };
-    await typeIntoOpencode(io, { target: 'p', text: LONG, enter: true, paste: false, buffer: 'b', confirm: OPENCODE });
+    await typeIntoOpencode(io, { text: LONG, enter: true, paste: false, buffer: 'b', confirm: OPENCODE });
     expect(calls).toEqual([
-      ['send-keys', '-t', 'p', '-l', LONG],
-      ['send-keys', '-t', 'p', 'Enter'],
+      { kind: 'literal', text: LONG },
+      { kind: 'enter' },
     ]);
   });
 });

@@ -168,6 +168,15 @@ impl Journal {
         request: SaveRequest,
         read: impl FnMut(&str, &str) -> Result<Option<VisibleMessage>, Error>,
     ) -> Result<SaveReply, Error> {
+        self.save_guarded(request, read, || true)
+    }
+
+    pub(super) fn save_guarded(
+        &self,
+        request: SaveRequest,
+        read: impl FnMut(&str, &str) -> Result<Option<VisibleMessage>, Error>,
+        current: impl FnOnce() -> bool,
+    ) -> Result<SaveReply, Error> {
         if let Err(error) = validate_request(&request) {
             return Ok(SaveReply::Refused(error));
         }
@@ -188,6 +197,9 @@ impl Journal {
         } else {
             finish(&tx, &request, approved, progress)?
         };
+        if !current() {
+            return Err(Error::AuthorityChanged);
+        }
         tx.commit()?;
         Ok(reply)
     }

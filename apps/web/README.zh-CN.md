@@ -48,7 +48,7 @@ reverie web
 
 - **一个仪表盘，九个 CLI**：每个会话可选 [Claude Code、OpenCode、Codex、Antigravity、Gemini、Pi、Grok、DeepSeek 或 OMP](#更多特性)（外加普通 shell），在本机、[Docker 容器](#隔离的-docker-会话)或 [SSH 远程主机](#远程-ssh-会话)上运行，你自己的仪表盘也能作为 [Web 标签页](#更多特性)并排打开
 - **真正的手机友好**：[触控优化的终端](#移动端优化的-web-ui)，即时本地回显、二维码登录、滑动导航与推送通知
-- **睡觉时也在跑**：[空闲检测 + 重生循环](#重生控制器respawn-controller)，订阅限额重置后自动续跑，支持 24 小时以上的无人值守运行
+- **睡觉时也在跑**：[空闲检测](#用量限额自动恢复)，订阅限额重置后自动续跑
 - **看见智能体在想什么**：每个子智能体和团队成员都有[实时浮动窗口](#实时智能体可视化)，附带实时活动记录
 - **什么都不会丢**：tmux 让会话挺过重启和断网，输入精确一次送达，完整的回滚缓冲区回放
 - **自托管、私有**：默认仅环回、MIT 许可、无遥测，完全运行在你自己的机器上
@@ -269,7 +269,7 @@ reverie service install           # systemd/launchd 服务：重启后自动回�
 
 - **标签（顶部）** —— 每个会话一个。`Alt+1`–`9` 跳转，`Ctrl+Tab` 下一个，拖拽排序（标签顺序会跨设备同步）。更喜欢列表？**App Settings → Appearance → Tabs** 可以把它挪进左侧边栏（带筛选框，`Alt+B` 折叠）或一条竖向导轨，导轨的行按活动状态排序：先是等你处理的，然后是跑得最久的，最后是刚刚安静下来的。
 - **终端（中央）** —— 真实的 `xterm.js` 终端；完整 TUI 正常渲染。直接输入并按 **Enter** 发送。`Shift+Enter` 插入换行。
-- **侧边面板** —— Respawn、Orchestrator、Cron、Subagents、Settings（从工具栏切换）。
+- **侧边面板** —— Cron、Subagents、Settings（从工具栏切换）。
 
 ### 4. 与智能体对话
 
@@ -284,10 +284,8 @@ reverie service install           # systemd/launchd 服务：重启后自动回�
 
 | 模式             | 用途                                                                                                      | 位置                                                               |
 | ---------------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| **Respawn**      | 长时间无人值守运行 —— 空闲/限额时自动重启 CLI，带自适应时序。预设：`solo-work`、`overnight-autonomous` 等 | Respawn 标签页                                                     |
-| **Orchestrator** | 把一个目标变成分阶段计划，并跨多个智能体推动完成。                                                        | 编排器面板                                                         |
 | **Cron**         | 已保存的、命名的定时任务（`once`/`interval`/`daily`/`weekly`），到期时拉起会话并发送提示。                | ⏰ Cron 按钮（可选启用：App Settings → Header & Panels → Scheduling） |
-| **Auto-resume**  | 订阅限额重置后自动继续。                                                                                  | Respawn 标签页（顶部）                                             |
+| **Auto-resume**  | 订阅限额重置后自动继续。                                                                                  | 会话选项 → Limits 标签页                                           |
 
 ### 6. 随时随地访问
 
@@ -346,37 +344,15 @@ xterm.js 内部一个像素级精准的 DOM 叠加层以 0ms 渲染按键。后�
   <img src="docs/images/ultracode-window-20260724.png" alt="Ultracode 工作流可视化 —— 实时运行窗口，含各智能体 token 与阶段" width="900">
 </p>
 
-**智能体团队（Agent Teams）** —— 一等公民式支持 Claude Code 原生的多智能体团队（`CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`）。`TeamWatcher` 轮询 `~/.claude/teams/`，将团队成员匹配到其主会话，并以实时子智能体窗口呈现，且具备**团队感知的空闲检测** —— 因此当团队成员仍在工作时，重生控制器不会被触发。详见 [`docs/agent-teams/`](docs/agent-teams/)。
+**智能体团队（Agent Teams）** —— 一等公民式支持 Claude Code 原生的多智能体团队（`CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`）。`TeamWatcher` 轮询 `~/.claude/teams/`，将团队成员匹配到其主会话，并以实时子智能体窗口呈现，且具备**团队感知的空闲检测**。详见 [`docs/agent-teams/`](docs/agent-teams/)。
 
 ---
 
-## 重生控制器（Respawn Controller）
+## 用量限额自动恢复
 
-自主工作的核心。当智能体进入空闲，重生控制器会检测到，发送继续提示，循环执行上下文管理命令以获得全新上下文，然后恢复工作 —— 可完全无人值守运行 **24 小时以上**。
+重生控制器（Respawn）、Ralph 循环和编排器循环（Orchestrator Loop）已停用并移除；已保存的相关设置仍原样保留在数据文件中。要按计划启动工作，请使用 Cron 定时任务。
 
-```
-WATCHING → IDLE DETECTED → SEND UPDATE → /clear → /init → CONTINUE → WATCHING
-```
-
-- **多层空闲检测** —— 完成消息、AI 驱动的空闲检查、输出静默、token 稳定性
 - **用量限额自动恢复**（_可选，默认关闭_）—— 当 Claude 因订阅用量限额而停止（"You've hit your limit · resets 3pm"）时，Reverie 会解析重置时间，等到限额刷新（外加 2 分钟安全缓冲）后自动关闭限额对话框并发送 `continue`，让通宵任务平稳跨过 5 小时窗口而不是停摆到早晨。可识别 Claude Code 各版本的全部限额消息格式；若仍受限会自动重试；计划在 Reverie 重启后依然生效；暂停期间会阻止重生循环，避免 `/clear` 清掉等待中的对话。在会话 Respawn 标签页顶部按会话启用
-- **熔断器** —— 当 Claude 卡住时防止重生抖动（CLOSED → HALF_OPEN → OPEN 状态，跟踪连续无进展与重复错误）
-- **健康评分** —— 0–100 健康分，分项涵盖循环成功率、熔断器状态、迭代进展与卡死恢复
-- **内置预设** —— `solo-work`（3s 空闲，60min）、`subagent-workflow`（45s，240min）、`team-lead`（90s，480min）、`ralph-todo`（8s，480min）、`overnight-autonomous`（10s，480min）
-
----
-
-## 编排器循环（Orchestrator Loop）
-
-超越单会话重生，**编排器**把一个高层目标转化为分阶段计划，并跨多个智能体推动其完成 —— 这是一个运行 `idle → planning → approval → executing → verifying → (replanning) → completed` 的状态机。
-
-- **先规划，后执行** —— 从你的目标生成分阶段计划，并在动手前暂停等待审批；可带反馈拒绝以重新生成
-- **逐阶段验证关卡** —— 每个阶段在下一阶段开始前都会被验证；失败时编排器会重新规划而非一头扎下去
-- **多智能体执行** —— 将各阶段分发给团队智能体 / 任务队列，协调超出单会话能力的工作
-- **崩溃安全** —— 完整状态持久化在 `state.json` 的 `orchestrator` 键下，可在重启后存续
-- **可从 UI 或 API 驱动** —— 编排器面板，或 `POST /api/orchestrator/start` → `/approve` → `/status`（共 10 个端点）
-
-> 完整设计：[`docs/orchestrator-loop-architecture.md`](docs/orchestrator-loop-architecture.md)。
 
 ---
 
@@ -436,7 +412,7 @@ reverie web --title-hostname dev-box       # reverie:dev-box（用于覆盖嘈�
 
 ### 运行摘要（Run Summary）
 
-点击任意会话标签上的图表图标，即可看到所发生一切的时间线 —— 重生周期、token 里程碑、自动 compact 触发、空闲/工作切换、hook 事件、错误等等。
+点击任意会话标签上的图表图标，即可看到所发生一切的时间线 —— token 里程碑、自动 compact 触发、空闲/工作切换、hook 事件、错误等等。
 
 ### 零闪烁终端
 
@@ -795,7 +771,7 @@ deleted 9f2d8e5f, aff9c691, be9f1f15    标签消失
 #### 两件值得知道的事
 
 - **它会自我门禁。** 不在 Reverie 会话里（`REVERIE_MUX` 未设置）时，技能拒绝动作，也不去猜 API 地址，所以全局安装对无关的 Claude Code 会话没有任何代价。
-- **它刻意保守。** 未经提示，它只会拉起会话、给它们发提示，并删除**它在同一段对话里自己创建的**会话（按精确 id，经由一个拒绝删除智能体自身会话的失败即关闭守卫）。删除 case（会抹掉一个真实的代码目录）、批量杀会话、改动 respawn/ralph/cron/orchestrator 以及写设置，都需要你开口并指名目标。
+- **它刻意保守。** 未经提示，它只会拉起会话、给它们发提示，并删除**它在同一段对话里自己创建的**会话（按精确 id，经由一个拒绝删除智能体自身会话的失败即关闭守卫）。删除 case（会抹掉一个真实的代码目录）、批量杀会话、改动 cron 以及写设置，都需要你开口并指名目标。
 
 ⚠️ 把 `agentSkillEnabled` 关回去**不会删掉已经注入的副本**（在创建时做清扫，会把技能从共用同一个 `.claude/` 目录的其他活动会话脚下抽走）。要删就按 case 删：`reverie skill uninstall --case <name>`。
 
@@ -916,7 +892,7 @@ curl -s -X POST "$API/api/cron/jobs" \
 curl -s "$API/api/subagents" | jq '.data // .'
 curl -s "$API/api/subagents/$AID/transcript" | jq -r '.data // .'
 
-# 9. 全系统快照（会话、设置、重生、统计）
+# 9. 全系统快照（会话、设置、统计）
 curl -s "$API/api/status" | jq
 ```
 
@@ -925,10 +901,7 @@ curl -s "$API/api/status" | jq
 同样的操作也有命令形式（`reverie <cmd>`，括号内为别名）—— 在会话内的 shell 工具里很顺手：
 
 ```bash
-reverie session start -d /path/to/repo   # (s)  启动会话
-reverie session list                     #      列出会话
-reverie session logs <id>                #      查看输出
-reverie task add "fix the failing test"  # (t)  排入任务
+reverie session list                     # (s)  列出会话
 reverie attach <path>                    #      为本地文件显示一张附件卡片
 reverie tui --list                       #      带编号的会话列表（管道输出时为纯文本）
 reverie tui 3                            #      附着到该列表里的第 3 个会话
@@ -963,23 +936,6 @@ Reverie 会注册 Claude Code hook，它们 `POST /api/hook-event`（`permission
 | `PUT`    | `/api/session-order`            | 跨设备同步标签顺序（`{order: [ids]}`）                                                                                       |
 | `POST`   | `/api/sessions/:id/custom-model` | 让会话的 CLI 在一个已保存的自定义端点上原地重启（`{endpointId, modelId}`；`{clear: true}` 回到官方后端）                    |
 | `DELETE` | `/api/sessions/:id`             | 删除会话                                                                                                                     |
-
-### 重生（Respawn）
-
-| 方法   | 端点                               | 说明                 |
-| ------ | ---------------------------------- | -------------------- |
-| `POST` | `/api/sessions/:id/respawn/enable` | 启用，带配置与定时器 |
-| `POST` | `/api/sessions/:id/respawn/stop`   | 停止控制器           |
-| `PUT`  | `/api/sessions/:id/respawn/config` | 更新配置             |
-
-### 编排器（Orchestrator）
-
-| 方法   | 端点                        | 说明            |
-| ------ | --------------------------- | --------------- |
-| `POST` | `/api/orchestrator/start`   | 从目标启动编排  |
-| `POST` | `/api/orchestrator/approve` | 批准生成的计划  |
-| `GET`  | `/api/orchestrator/status`  | 当前阶段 + 进度 |
-| `POST` | `/api/orchestrator/stop`    | 停止并清理      |
 
 ### Cron（定时任务）
 
@@ -1032,8 +988,6 @@ flowchart TB
             SM["会话管理器"]
             S1["会话 (PTY)"]
             S2["会话 (PTY)"]
-            RC["重生控制器"]
-            ORC["编排器循环"]
         end
 
         subgraph Detection["检测层"]
@@ -1057,13 +1011,9 @@ flowchart TB
     API --> SM
     SM --> S1
     SM --> S2
-    SM --> RC
-    SM --> ORC
     SM --> SS
     S1 --> SCR
     S2 --> SCR
-    RC --> SCR
-    ORC --> SCR
     SCR --> CLI
     SW --> BG
     SW --> SSE
@@ -1099,7 +1049,7 @@ npm test                    # 运行测试（与 CI 相同；浏览器/移动端
 | ---------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
 | **性能**         | 缓存端点、SSE 自适应批处理、缓冲区分块                                                                        | 终端延迟低于 16ms                          |
 | **路由抽取**     | `server.ts` 拆分为 15 个领域路由模块 + 认证中间件 + 端口接口                                                  | server.ts 代码量 **−67%**（6,736 → 2,254） |
-| **领域拆分**     | `types.ts` → 16 个领域文件、`ralph-tracker` → 7 个文件、`respawn-controller` → 5 个文件、`session` → 6 个文件 | 不再有上帝文件                             |
+| **领域拆分**     | `types.ts` → 16 个领域文件、`session` → 6 个文件 | 不再有上帝文件                             |
 | **前端模块**     | `app.js` → 18 个抽取模块，横跨基础设施、领域与特性层                                                          | app.js 核心降至 **约 3.4K 行**             |
 | **配置合并**     | 约 70 个散落的魔法数字 → 10 个领域聚焦的配置文件                                                              | 零跨文件重复                               |
 | **测试基础设施** | 共享 mock 库、12 个路由测试文件、统一的 MockSession                                                           | 路由处理器可通过 `app.inject()` 测试       |
@@ -1135,7 +1085,7 @@ MIT —— 见 [LICENSE](LICENSE)
 ---
 
 <p align="center">
-  <strong>跟踪会话。可视化智能体。掌控重生。让它在你睡觉时持续运行。</strong>
+  <strong>跟踪会话。可视化智能体。让它在你睡觉时持续运行。</strong>
 </p>
 
 <p align="center">

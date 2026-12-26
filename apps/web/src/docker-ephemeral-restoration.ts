@@ -6,7 +6,7 @@ import type { DockerEmployeeContinuationRecord } from './docker-employee-continu
 import type { DockerEmployeeInspect } from './docker-employee-engine-data.js';
 import { probeDockerEmployeeStorage } from './docker-employee-storage.js';
 import type { DockerEngineCommand } from './docker-engine-command.js';
-import { DOCKER_OWNER_STOP_NATIVE_ENV } from './docker-owner-stop-native.js';
+import { dockerOwnerStopNativeEnvironment } from './docker-owner-stop-native.js';
 import { EphemeralDirectoryOwner } from './docker-ephemeral-directory.js';
 import {
   EphemeralAck,
@@ -18,10 +18,28 @@ import {
   ephemeralDirectorySessionId,
   type EphemeralAttempt,
   type EphemeralJournal,
+  type EphemeralProjection,
   type EphemeralRestoration,
 } from './docker-ephemeral-data.js';
 import { EPHEMERAL_NODE, EPHEMERAL_PREPARE_PROGRAM, EPHEMERAL_DESTINATION_PROGRAM } from './docker-ephemeral-native.js';
 const cid = z.string().regex(/^[a-f0-9]{64}$/);
+const helperState = z.object({
+  Running: z.boolean(),
+  Paused: z.boolean(),
+  Status: z.string(),
+  ExitCode: z.number().int(),
+  Dead: z.boolean(),
+  OOMKilled: z.boolean(),
+  Restarting: z.boolean(),
+});
+type HelperState = z.infer<typeof helperState>;
+type PreparationScope = {
+  row: DockerEmployeeContinuationRecord;
+  owner: EphemeralDirectoryOwner;
+  projection: EphemeralProjection;
+  forbidden: readonly { dev: string; ino: string }[];
+  current: () => void;
+};
 const destination = z
   .object({
     version: z.literal(1),
@@ -32,6 +50,10 @@ const destination = z
   .strict();
 function fail(code = 'DOCKER_EPHEMERAL_PREPARATION_REQUIRED'): never {
   throw new DockerEmployeeContinuationError(code);
+}
+function exitedSuccessfully(state: HelperState): boolean {
+  return state.Status === 'exited' && state.ExitCode === 0 &&
+    !state.Running && !state.Paused && !state.Dead && !state.OOMKilled && !state.Restarting;
 }
 export class DockerEphemeralRestoration {
   readonly #owners = new Map<string, EphemeralDirectoryOwner>();
@@ -68,7 +90,7 @@ export class DockerEphemeralRestoration {
       User: root.uid + ':' + root.gid,
       Entrypoint: [EPHEMERAL_NODE],
       Cmd: ['--input-type=commonjs', '--eval', EPHEMERAL_PREPARE_PROGRAM],
-      Env: DOCKER_OWNER_STOP_NATIVE_ENV,
+      Env: dockerOwnerStopNativeEnvironment(),
       OpenStdin: true,
       StdinOnce: false,
       AttachStdin: true,
@@ -226,27 +248,13 @@ export class DockerEphemeralRestoration {
       .length(1)
       .parse(raw.Mounts);
     if (mounts.length !== 1) fail();
-    return z
-      .object({
-        Running: z.boolean(),
-        Paused: z.boolean(),
-        Status: z.string(),
-        ExitCode: z.number().int(),
-        Dead: z.boolean(),
-        OOMKilled: z.boolean(),
-        Restarting: z.boolean(),
-      })
-      .parse(raw.State);
+    return helperState.parse(raw.State);
   }
   async #census(
     row: DockerEmployeeContinuationRecord,
     current: () => void
-  ): Promise<Map<string, { Running: boolean; Status: string; Paused: boolean; Dead: boolean; Restarting: boolean }>> {
-    const before = this.journal.readEphemeral(row),
-      states = new Map<
-        string,
-        { Running: boolean; Status: string; Paused: boolean; Dead: boolean; Restarting: boolean }
-      >();
+  ): Promise<Map<string, HelperState>> {
+    const before = this.journal.readEphemeral(row), states = new Map<string, HelperState>();
     const output = await this.command.run([
       'container',
       'ls',
@@ -304,7 +312,7 @@ export class DockerEphemeralRestoration {
   }
   async #readMountedLeaves(raw: DockerEmployeeInspect, owner: EphemeralDirectoryOwner): Promise<void> {
     if (raw.Config.User !== owner.root.uid + ':' + owner.root.gid) fail('DOCKER_EPHEMERAL_USER_CHANGED');
-    const env = DOCKER_OWNER_STOP_NATIVE_ENV.flatMap((value) => ['--env', value]);
+    const env = dockerOwnerStopNativeEnvironment().flatMap((value) => ['--env', value]);
     const seen = destination.parse(
       JSON.parse(
         await this.command.run([
@@ -358,6 +366,69 @@ export class DockerEphemeralRestoration {
       throw cause;
     }
   }
+  #request({ row, owner, projection, forbidden }: PreparationScope, invocation: number) {
+    return EphemeralRequest.parse({
+      version: 1,
+      purpose: 'reverie-ephemeral-directory-restore-v1',
+      operationId: row.request.operationId,
+      employeeId: row.employeeId,
+      sessionId: ephemeralDirectorySessionId(row),
+      sessionGeneration: row.request.sessionGeneration,
+      invocation,
+      layout: projection.layout,
+      root: owner.root,
+      forbidden,
+    });
+  }
+
+  async #acknowledgement(
+    { row, owner, projection, forbidden, current }: PreparationScope,
+    request: z.infer<typeof EphemeralRequest>,
+    id: string
+  ) {
+    const output = await this.command.run(['logs', '--tail', '1', id]);
+    current();
+    if (Buffer.byteLength(output) > 8192) fail('DOCKER_EPHEMERAL_ACK_CHANGED');
+    const ack = EphemeralAck.parse(JSON.parse(output));
+    const leaves = owner.captureLeaves(projection, forbidden);
+    current();
+    const { forbidden: _forbidden, ...correlation } = request;
+    if (!isDeepStrictEqual(ack, { ...correlation, purpose: 'reverie-ephemeral-directories-ready-v1', ...leaves }))
+      fail('DOCKER_EPHEMERAL_ACK_CHANGED');
+    await this.source(row);
+    current();
+    return ack;
+  }
+
+  /** Settle a lost attached START reply only from the original helper's observed exit and matching acknowledgement. */
+  async #reconcileStarted(
+    scope: PreparationScope,
+    before: EphemeralRestoration,
+    states: Map<string, HelperState>
+  ): Promise<boolean> {
+    const { row, projection, current } = scope;
+    const continuation = before.continuation;
+    const attempt = continuation ? before.attempts[continuation.attemptOrdinal - 1]! : before.attempts.at(-1)!;
+    const active = continuation ?? attempt;
+    if (active.phase !== 'start-issued') return false;
+    const state = states.get(active.containerId);
+    if (!state || state.Running || state.Paused || state.Restarting)
+      fail('DOCKER_EPHEMERAL_CONTINUATION_UNCONFIRMED');
+    if (!exitedSuccessfully(state)) return false;
+    const invocation = continuation?.invocation ?? attempt.ordinal;
+    const request = this.#request(scope, invocation);
+    if (attempt.rootSource !== projection.rootSource || !isDeepStrictEqual({ ...attempt.request, invocation }, request))
+      fail('DOCKER_EPHEMERAL_ACK_CHANGED');
+    const ack = await this.#acknowledgement(scope, request, active.containerId);
+    const completed = { phase: 'completed' as const, containerId: active.containerId, ack };
+    const next = continuation
+      ? { ...before, continuation: { ...continuation, ...completed } }
+      : { ...before, attempts: [...before.attempts.slice(0, -1), { ...attempt, ...completed }] };
+    await this.journal.publishEphemeral(row, before, next, current);
+    current();
+    return true;
+  }
+
   async prepare(row: DockerEmployeeContinuationRecord, current: () => void): Promise<void> {
     const source = await this.source(row);
     current();
@@ -382,25 +453,19 @@ export class DockerEphemeralRestoration {
       valid();
       owner.inspectExistingPrefix(projection, forbidden);
       const states = await this.#census(row, valid);
+      const scope = { row, owner, projection, forbidden, current: valid };
       const before = this.journal.readEphemeral(row),
         ordinal = (before?.attempts.length ?? 0) + 1;
-      if (ordinal > 32) {
-        await this.#continue(row, owner, projection, forbidden, valid, states);
+      if (before && await this.#reconcileStarted(scope, before, states)) {
         this.#owners.set(row.request.operationId, owner);
         return;
       }
-      const request = EphemeralRequest.parse({
-        version: 1,
-        purpose: 'reverie-ephemeral-directory-restore-v1',
-        operationId: row.request.operationId,
-        employeeId: row.employeeId,
-        sessionId: ephemeralDirectorySessionId(row),
-        sessionGeneration: row.request.sessionGeneration,
-        invocation: ordinal,
-        layout: projection.layout,
-        root: owner.root,
-        forbidden,
-      });
+      if (ordinal > 32) {
+        await this.#continue(scope, states);
+        this.#owners.set(row.request.operationId, owner);
+        return;
+      }
+      const request = this.#request(scope, ordinal);
       let attempt: EphemeralAttempt = {
         ordinal,
         name: 'reverie-boxed-ephemeral-' + dockerContinuationDigest([this.boxId, row.request.operationId, ordinal]),
@@ -433,7 +498,7 @@ export class DockerEphemeralRestoration {
       valid();
       await publish({ ...attempt, phase: 'start-issued', containerId: id });
       valid();
-      // This START is issued once for this new metadata attempt only. Unknown => fresh attempt next request.
+      // A later request can observe this START but must never issue it again.
       await this.command.run(['container', 'start', '--attach', '--interactive', id], JSON.stringify(request) + '\n');
       valid();
       if ((await this.command.run(['container', 'wait', id])).trim() !== '0')
@@ -441,27 +506,8 @@ export class DockerEphemeralRestoration {
       valid();
       const state = await this.#inspect(row, id, attempt);
       valid();
-      if (
-        state.Running ||
-        state.Paused ||
-        state.Status !== 'exited' ||
-        state.ExitCode !== 0 ||
-        state.Dead ||
-        state.OOMKilled ||
-        state.Restarting
-      )
-        fail('DOCKER_EPHEMERAL_HELPER_UNCONFIRMED');
-      const output = await this.command.run(['logs', '--tail', '1', id]);
-      valid();
-      if (Buffer.byteLength(output) > 8192) fail();
-      const ack = EphemeralAck.parse(JSON.parse(output));
-      const leaves = owner.captureLeaves(projection, forbidden);
-      valid();
-      const { forbidden: _forbidden, ...correlation } = request;
-      if (!isDeepStrictEqual(ack, { ...correlation, purpose: 'reverie-ephemeral-directories-ready-v1', ...leaves }))
-        fail('DOCKER_EPHEMERAL_ACK_CHANGED');
-      await this.source(row);
-      valid();
+      if (!exitedSuccessfully(state)) fail('DOCKER_EPHEMERAL_HELPER_UNCONFIRMED');
+      const ack = await this.#acknowledgement(scope, request, id);
       await publish({ ...attempt, phase: 'completed', containerId: id, ack });
       valid();
       this.#owners.set(row.request.operationId, owner);
@@ -475,28 +521,14 @@ export class DockerEphemeralRestoration {
     }
   }
   async #continue(
-    row: DockerEmployeeContinuationRecord,
-    owner: EphemeralDirectoryOwner,
-    projection: import('./docker-ephemeral-data.js').EphemeralProjection,
-    forbidden: readonly { dev: string; ino: string }[],
-    current: () => void,
-    states: Map<string, { Running: boolean; Status: string; Paused: boolean; Dead: boolean; Restarting: boolean }>
+    scope: PreparationScope,
+    states: Map<string, HelperState>
   ): Promise<void> {
+    const { row, projection, current } = scope;
     let cursor = this.journal.readEphemeral(row)!;
     const invocation = (cursor.continuation?.invocation ?? 32) + 1;
     if (!Number.isSafeInteger(invocation)) fail('DOCKER_EPHEMERAL_INVOCATION_LIMIT');
-    const fresh = EphemeralRequest.parse({
-      version: 1,
-      purpose: 'reverie-ephemeral-directory-restore-v1',
-      operationId: row.request.operationId,
-      employeeId: row.employeeId,
-      sessionId: ephemeralDirectorySessionId(row),
-      sessionGeneration: row.request.sessionGeneration,
-      invocation,
-      layout: projection.layout,
-      root: owner.root,
-      forbidden,
-    });
+    const fresh = this.#request(scope, invocation);
     const sameScope = (attempt: EphemeralAttempt) =>
       attempt.imageId === row.workerImage.imageId &&
       attempt.rootSource === projection.rootSource &&
@@ -569,27 +601,8 @@ export class DockerEphemeralRestoration {
     current();
     const state = await this.#inspect(row, id, base);
     current();
-    if (
-      state.Running ||
-      state.Paused ||
-      state.Status !== 'exited' ||
-      state.ExitCode !== 0 ||
-      state.Dead ||
-      state.OOMKilled ||
-      state.Restarting
-    )
-      fail('DOCKER_EPHEMERAL_HELPER_UNCONFIRMED');
-    const output = await this.command.run(['logs', '--tail', '1', id]);
-    current();
-    if (Buffer.byteLength(output) > 8192) fail('DOCKER_EPHEMERAL_ACK_CHANGED');
-    const ack = EphemeralAck.parse(JSON.parse(output)),
-      leaves = owner.captureLeaves(projection, forbidden);
-    current();
-    const { forbidden: _forbidden, ...correlation } = fresh;
-    if (!isDeepStrictEqual(ack, { ...correlation, purpose: 'reverie-ephemeral-directories-ready-v1', ...leaves }))
-      fail('DOCKER_EPHEMERAL_ACK_CHANGED');
-    await this.source(row);
-    current();
+    if (!exitedSuccessfully(state)) fail('DOCKER_EPHEMERAL_HELPER_UNCONFIRMED');
+    const ack = await this.#acknowledgement(scope, fresh, id);
     await publish({ attemptOrdinal: base.ordinal, invocation, phase: 'completed', containerId: id, ack });
     current();
   }

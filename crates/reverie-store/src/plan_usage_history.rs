@@ -4,7 +4,7 @@
 use crate::private_document::{Document, Edit, Snapshot};
 use crate::{StoreError, StoreFault, private_fs::owned_stamp};
 use reverie_contracts::plan_usage_history_v1::{
-    FILE, History, MARKS_FILE, MAX_FILE_BYTES, Observation, Report, Request, Sample,
+    FILE, History, MARKS_FILE, MAX_FILE_BYTES, Observation, Report, Sample,
 };
 use reverie_core::plan_sampling::{
     SampleAction, action, fresh_statusline, stale_before, within_retention,
@@ -40,8 +40,15 @@ struct Mark {
 
 type Marks = BTreeMap<String, HashSet<u64>>;
 
-pub fn refresh(request: Request) -> Report {
-    let root = Path::new(&request.root);
+pub struct Samples<'a> {
+    pub root: &'a Path,
+    pub at: Number,
+    pub observations: Vec<Observation>,
+    pub pending: History,
+}
+
+pub fn refresh(request: Samples<'_>) -> Report {
+    let root = request.root;
     let marks = read_marks(root);
     let now = time(&request.at);
     let mut pending = request.pending;

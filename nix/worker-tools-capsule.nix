@@ -14,7 +14,10 @@ let
   notices = pkgs.runCommand "reverie-worker-tools-notices" {} ''
     mkdir -p "$out"
     cp ${tmux.src}/COPYING "$out/tmux-COPYING"
-    cp ${sourceFile "apps/web/LICENSE"} "$out/Reverie-LICENSE"
+    cp ${sourceFile "LICENSE"} "$out/Reverie-LICENSE"
+    cp ${sourceFile "LICENSE-MIT"} "$out/Reverie-LICENSE-MIT"
+    cp ${sourceFile "NOTICE"} "$out/Reverie-NOTICE"
+    cp ${sourceFile "apps/web/LICENSE-Codeman"} "$out/Codeman-LICENSE"
     cp ${sourceFile "THIRD_PARTY_NOTICES.md"} "$out/Reverie-THIRD-PARTY-NOTICES.md"
   '';
 in pkgs.runCommand "reverie-worker-tools-capsule" {

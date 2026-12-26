@@ -5,7 +5,7 @@
  * and a chosen model id into the concrete env vars / config-file content
  * that would redirect that CLI's session at the endpoint.
  *
- * No IO here on purpose (mirrors `session-cli-builder.ts`) — a caller
+ * No IO here on purpose — a caller
  * writes `ConfigDirInjection.files` to disk under an isolated per-session
  * directory and points `dirEnvVar` at it; this module only computes what
  * those files/env vars should contain.

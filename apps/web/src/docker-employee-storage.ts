@@ -9,41 +9,32 @@ import type { DockerContinuationTask, DockerContinuationTaskJournal } from './do
 import type { DockerCredentialHome } from './docker-employee-credential-installer.js';
 import type { DockerEngineCommand } from './docker-engine-command.js';
 import { DockerEmployeeInspect } from './docker-employee-engine-data.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 import {
   classifyDockerExecFailure,
   describeDockerExecFailure,
   dockerExecFailureCode,
-  dockerExecFailureRetryable,
   type DockerExecFailure,
 } from './docker-exec-failure.js';
-/** Waits before the second and third read of a holder's status. */
-const STATUS_RETRY_DELAYS_MS = [150, 600] as const;
-const decimal = z.string().regex(/^(0|[1-9][0-9]{0,19})$/),
-  cid = z.string().regex(/^[a-f0-9]{64}$/);
-const directory = z
-  .object({
-    dev: decimal,
-    ino: decimal,
-    uid: z.number().int().nonnegative(),
-    gid: z.number().int().nonnegative(),
-    mode: z.number().int().nonnegative(),
-  })
-  .strict();
-const storage = z
-  .object({
-    version: z.literal(1),
-    purpose: z.literal('reverie-boxed-storage-observation-v1'),
-    holderStartTicks: decimal.nullable(),
-    home: directory,
-    nix: directory,
-  })
-  .strict();
-export type DockerEmployeeStorageObservation = z.infer<typeof storage>;
+const cid = z.string().regex(/^[a-f0-9]{64}$/);
+interface Directory {
+  dev: string;
+  ino: string;
+  uid: number;
+  gid: number;
+  mode: number;
+}
+export interface DockerEmployeeStorageObservation {
+  version: 1;
+  purpose: 'reverie-boxed-storage-observation-v1';
+  holderStartTicks: string | null;
+  home: Directory;
+  nix: Directory;
+}
 type Storage = DockerEmployeeStorageObservation;
-const reference = storage.extend({
-  purpose: z.literal('reverie-boxed-storage-reference-v1'),
-  holderStartTicks: z.null(),
-});
+type Reference = Omit<Storage, 'purpose' | 'holderStartTicks'> & {
+  purpose: 'reverie-boxed-storage-reference-v1'; holderStartTicks: null;
+};
 const endedHolder = z
   .object({
     Running: z.literal(false),
@@ -57,26 +48,28 @@ const endedHolder = z
 function refuse(code: string): never {
   throw new DockerEmployeeContinuationError(code);
 }
-function sameDirectoryAcrossRestart(older: Storage['home'], current: Storage['home']): boolean {
-  return (
-    older.ino !== '0' &&
-    older.ino === current.ino &&
-    older.uid === current.uid &&
-    older.gid === current.gid &&
-    older.mode === current.mode
-  );
+function nativeStorageError(error: unknown): never {
+  return refuse(error instanceof Error ? error.message : 'DOCKER_STORAGE_HOLDER_UNCONFIRMED');
+}
+function readStorage(wire: string): Storage {
+  try {
+    return JSON.parse(nativeOffice().officeDecodeBoxedStorage(wire, false)) as Storage;
+  } catch (error) {
+    return nativeStorageError(error);
+  }
+}
+function readReference(value: unknown): Reference {
+  try {
+    return JSON.parse(nativeOffice().officeDecodeBoxedStorage(JSON.stringify(value), true)) as Reference;
+  } catch (error) {
+    return nativeStorageError(error);
+  }
+}
+function matchesDestination(held: Storage | Reference, destination: Storage | Reference, acrossRestart = false): boolean {
+  return nativeOffice().officeBoxedStorageMatchesDestination(JSON.stringify(held), JSON.stringify(destination), acrossRestart);
 }
 export async function probeDockerEmployeeStorage(command: DockerEngineCommand, containerId: string): Promise<Storage> {
-  return storage.parse(
-    JSON.parse(
-      await command.run([
-        'exec',
-        cid.parse(containerId),
-        '/opt/reverie-worker-tools/reverie-docker-resources',
-        'probe-storage',
-      ])
-    )
-  );
+  return readStorage(await command.run(nativeOffice().officeBoxedStorageProbeArguments(containerId)));
 }
 export class DockerEmployeeStorage {
   constructor(
@@ -92,89 +85,26 @@ export class DockerEmployeeStorage {
     if (!/^sha256:[a-f0-9]{64}$/.test(helperImageId)) throw Error('Fixed qualified storage helper required');
   }
   #configuration(row: DockerEmployeeContinuationRecord, source: DockerEmployeeInspect): Record<string, unknown> {
-    const selected = ['/home/agent', '/nix'].map((destination) => {
-      const mounts = source.Mounts.filter((m) => m.Destination === destination);
-      if (mounts.length !== 1 || mounts[0]!.Type !== 'bind' || !mounts[0]!.RW)
-        refuse('DOCKER_STORAGE_PRIVATE_BIND_REQUIRED');
-      return {
-        Type: 'bind',
-        Source: mounts[0]!.Source,
-        Target: destination === '/nix' ? '/run/reverie-worker-nix' : '/run/reverie-worker-home',
-        ReadOnly: true,
-        BindOptions: { Propagation: 'rprivate' },
-      };
-    });
-    return {
-      Image: this.helperImageId,
-      User: source.Config.User,
-      Entrypoint: ['/bin/reverie-docker-resources'],
-      Cmd: ['hold-storage'],
-      Labels: {
-        'reverie.box.storage.operation': row.request.operationId,
-        'reverie.box.storage.box': this.boxId,
-        'reverie.box.storage.employee': row.employeeId,
-      },
-      HostConfig: {
-        Privileged: false,
-        ReadonlyRootfs: true,
-        CapDrop: ['ALL'],
-        SecurityOpt: ['no-new-privileges'],
-        NetworkMode: 'none',
-        RestartPolicy: { Name: 'no' },
-        Memory: 16 * 1024 * 1024,
-        MemorySwap: 16 * 1024 * 1024,
-        PidsLimit: 8,
-        Mounts: selected,
-      },
-    };
+    try {
+      const wire = nativeOffice().officeStorageHolderConfiguration(JSON.stringify({
+        Config: { User: source.Config.User }, Mounts: source.Mounts,
+      }), {
+        image: this.helperImageId, operation: row.request.operationId,
+        employee: row.employeeId, boxId: this.boxId,
+      });
+      return JSON.parse(wire) as Record<string, unknown>;
+    } catch (error) {
+      return nativeStorageError(error);
+    }
   }
   async #inspect(id: string, expected: Record<string, unknown>): Promise<Record<string, unknown>> {
     cid.parse(id);
-    const raw = z
-      .array(z.record(z.string(), z.unknown()))
-      .length(1)
-      .parse(JSON.parse(await this.command.run(['container', 'inspect', id])))[0]!;
-    const config = z.record(z.string(), z.unknown()).parse(raw.Config),
-      host = z.record(z.string(), z.unknown()).parse(raw.HostConfig);
-    if (
-      raw.Id !== id ||
-      raw.Image !== this.helperImageId ||
-      config.User !== expected.User ||
-      !isDeepStrictEqual(config.Entrypoint, expected.Entrypoint) ||
-      !isDeepStrictEqual(config.Cmd, expected.Cmd) ||
-      !Object.entries(expected.Labels as Record<string, string>).every(
-        ([key, value]) => (config.Labels as Record<string, string> | null)?.[key] === value
-      )
-    )
-      refuse('DOCKER_STORAGE_HOLDER_CHANGED');
-    const desired = expected.HostConfig as Record<string, unknown>;
-    for (const key of ['Privileged', 'ReadonlyRootfs', 'NetworkMode', 'Memory', 'MemorySwap', 'PidsLimit'])
-      if (!isDeepStrictEqual(host[key], desired[key])) refuse('DOCKER_STORAGE_HOLDER_CHANGED');
-    if (!isDeepStrictEqual(host.CapDrop, ['ALL']) || !isDeepStrictEqual(host.SecurityOpt, ['no-new-privileges']))
-      refuse('DOCKER_STORAGE_HOLDER_SECURITY_CHANGED');
-    for (const key of ['CapAdd', 'Devices', 'DeviceRequests', 'VolumesFrom'])
-      if (host[key] !== null && host[key] !== undefined && !isDeepStrictEqual(host[key], []))
-        refuse('DOCKER_STORAGE_HOLDER_SECURITY_CHANGED');
-    if (
-      host.PidMode === 'host' ||
-      host.IpcMode === 'host' ||
-      host.AutoRemove === true ||
-      (!isDeepStrictEqual(host.RestartPolicy, { Name: 'no', MaximumRetryCount: 0 }) &&
-        !isDeepStrictEqual(host.RestartPolicy, { Name: 'no' }))
-    )
-      refuse('DOCKER_STORAGE_HOLDER_SECURITY_CHANGED');
-    const actualMounts = z
-      .array(z.object({ Source: z.string(), Destination: z.string(), RW: z.boolean() }))
-      .length(2)
-      .parse(raw.Mounts);
-    const wanted = desired.Mounts as Array<{ Source: string; Target: string; ReadOnly: boolean }>;
-    if (
-      actualMounts.some(
-        (m) => !wanted.some((w) => w.Source === m.Source && w.Target === m.Destination && m.RW === false)
-      )
-    )
-      refuse('DOCKER_STORAGE_HOLDER_MOUNT_CHANGED');
-    return raw;
+    const output = await this.command.run(['container', 'inspect', id]);
+    try {
+      return JSON.parse(nativeOffice().officeInspectStorageHolder(output, id, JSON.stringify(expected))) as Record<string, unknown>;
+    } catch (error) {
+      return nativeStorageError(error);
+    }
   }
   async prepare(row: DockerEmployeeContinuationRecord, current: () => void): Promise<void> {
     const source = await this.source(row);
@@ -258,53 +188,44 @@ export class DockerEmployeeStorage {
     row: DockerEmployeeContinuationRecord,
     config: Record<string, unknown>
   ): Promise<{ pid: number; value: Storage } | null> {
-    const task = this.journal.read(row, 'storage-holder');
+    const task = structuredClone(this.journal.read(row, 'storage-holder'));
     if (!task || !('containerId' in task)) return null;
-    const raw = await this.#inspect(task.containerId, config),
-      state = z.object({ Running: z.boolean(), Pid: z.number().int().nonnegative() }).parse(raw.State);
-    if (!state.Running) return null;
-    const first = storage.parse(JSON.parse(await this.command.run(['logs', task.containerId])));
-    if (!first.holderStartTicks || first.holderStartTicks === '0') refuse('DOCKER_STORAGE_ORIGINAL_HEADER_UNKNOWN');
-    const status = await this.#status(task.containerId, first.holderStartTicks, config);
-    if (status === null) return null;
-    const value = storage.parse(JSON.parse(status));
-    if (
-      !isDeepStrictEqual(value, first) ||
-      (task.phase === 'running' && (task.initPid !== state.Pid || task.initStartTicks !== value.holderStartTicks))
-    )
-      refuse('DOCKER_STORAGE_HOLDER_REPLACED');
-    return { pid: state.Pid, value };
-  }
-  /** The holder's own status, read by one exec of its fixed helper. The read
-   * changes nothing, so a failed one is repeated a bounded number of times: the
-   * holder runs under a 16 MiB memory limit and a limit of eight tasks, which
-   * an exec that overlaps another one can exceed. A holder that the Engine then
-   * positively reports as stopped is `null`, exactly as before the exec; a
-   * holder that reports a different init is a replacement and is not read
-   * again. What finally fails carries its class, not the command line. */
-  async #status(id: string, ticks: string, config: Record<string, unknown>): Promise<string | null> {
-    const args = ['exec', id, '/bin/reverie-docker-resources', 'storage-status', '--holder-start', ticks];
-    let failure: DockerExecFailure | undefined;
-    for (let attempt = 0; attempt <= STATUS_RETRY_DELAYS_MS.length; attempt++) {
-      if (attempt) await this.sleep(STATUS_RETRY_DELAYS_MS[attempt - 1]!);
-      try {
-        return await this.command.run(args);
-      } catch (error) {
-        failure = classifyDockerExecFailure(error);
-        console.warn(
-          `[docker-storage] storage-status read of holder ${id.slice(0, 12)} failed ` +
-            `(attempt ${attempt + 1}/${STATUS_RETRY_DELAYS_MS.length + 1}): ${describeDockerExecFailure(failure)}`
-        );
-        if (failure.helper === 'BOXED_STORAGE_HOLDER_CHANGED') refuse('DOCKER_STORAGE_HOLDER_REPLACED');
-        if (failure.kind === 'not-running' || failure.kind === 'absent') {
-          const state = z.object({ Running: z.boolean() }).parse((await this.#inspect(id, config)).State);
-          if (!state.Running) return null;
-        } else if (!dockerExecFailureRetryable(failure) && failure.kind !== 'helper-refused') break;
+    const expected = task.phase === 'running' ? { pid: task.initPid, birth: task.initStartTicks } : undefined;
+    let lastStatusFailure: DockerExecFailure | undefined;
+    let failure: { error: unknown } | undefined;
+    try {
+      const proof = await nativeOffice().officeReadStorageHolder(task.containerId, JSON.stringify(config), expected, async (effect) => {
+        try {
+          if (effect.action === 'wait') {
+            await this.sleep(effect.delay);
+            return { kind: 'waited' };
+          }
+          return { kind: 'output', output: await this.command.run(effect.arguments) };
+        } catch (error) {
+          if (effect.action !== 'status') {
+            failure = { error };
+            return { kind: 'refused' };
+          }
+          lastStatusFailure = classifyDockerExecFailure(error);
+          console.warn(
+            `[docker-storage] storage-status read of holder ${task.containerId.slice(0, 12)} failed ` +
+              `(attempt ${effect.attempt}/${effect.limit}): ${describeDockerExecFailure(lastStatusFailure)}`
+          );
+          return { kind: 'status-failure', failure: lastStatusFailure.kind, helper: lastStatusFailure.helper };
+        }
+      });
+      if (!isDeepStrictEqual(this.journal.read(row, 'storage-holder'), task)) refuse('DOCKER_STORAGE_HOLDER_REPLACED');
+      return proof ? { pid: proof.pid, value: JSON.parse(proof.value) as Storage } : null;
+    } catch (error) {
+      if (failure) throw failure.error;
+      if (error instanceof DockerEmployeeContinuationError) throw error;
+      if (lastStatusFailure && error instanceof Error && error.message === 'DOCKER_STORAGE_HOLDER_STATUS') {
+        throw new DockerEmployeeContinuationError(dockerExecFailureCode(error.message, lastStatusFailure), 409, {
+          cause: lastStatusFailure,
+        });
       }
+      return nativeStorageError(error);
     }
-    throw new DockerEmployeeContinuationError(dockerExecFailureCode('DOCKER_STORAGE_HOLDER_STATUS', failure!), 409, {
-      cause: failure,
-    });
   }
   /** Settle an already observed live holder cursor; never create or START.
    * Monotone task publication and the owning epoch keep this exact cursor. */
@@ -392,7 +313,7 @@ export class DockerEmployeeStorage {
   async #originalReceipt(task: Extract<DockerContinuationTask, { phase: 'running' }>): Promise<Storage> {
     const log = (await this.command.run(['logs', task.containerId])).replace(/\n$/, '');
     if (!log || log.length > 4096 || /[\r\n]/.test(log)) refuse('DOCKER_STORAGE_ORIGINAL_HEADER_UNKNOWN');
-    const receipt = storage.parse(JSON.parse(log));
+    const receipt = readStorage(log);
     if (
       !receipt.holderStartTicks ||
       receipt.holderStartTicks === '0' ||
@@ -460,18 +381,11 @@ export class DockerEmployeeStorage {
       ? migration?.observation ?? original
       : stoppedObservation ?? await probeDockerEmployeeStorage(this.command, destination.Id);
     current();
-    if (
-      seen.holderStartTicks !== null ||
-      !sameDirectoryAcrossRestart(historical.home, seen.home) ||
-      !sameDirectoryAcrossRestart(historical.nix, seen.nix)
-    )
+    if (!matchesDestination(historical, seen, true))
       refuse('DOCKER_STORAGE_DESTINATION_REPLACED');
-    const independentlyObserved = reference.parse(await verify(destination, seen, migration?.filesystemId));
+    const independentlyObserved = readReference(await verify(destination, seen, migration?.filesystemId));
     current();
-    if (
-      !isDeepStrictEqual(independentlyObserved.home, seen.home) ||
-      !isDeepStrictEqual(independentlyObserved.nix, seen.nix)
-    )
+    if (!matchesDestination(seen, independentlyObserved))
       refuse('DOCKER_STORAGE_DESTINATION_REPLACED');
 
     const after = await this.#inspect(task.containerId, config);
@@ -480,14 +394,12 @@ export class DockerEmployeeStorage {
     const repeated = await this.#originalReceipt(task);
     current();
     const destinationAfter = stoppedObservation
-      ? reference.parse(await verify(destination, seen, migration?.filesystemId))
+      ? readReference(await verify(destination, seen, migration?.filesystemId))
       : await probeDockerEmployeeStorage(this.command, destination.Id);
     current();
     if (
       !isDeepStrictEqual(repeated, historical) ||
-      !isDeepStrictEqual(destinationAfter.home, seen.home) ||
-      !isDeepStrictEqual(destinationAfter.nix, seen.nix) ||
-      destinationAfter.holderStartTicks !== null ||
+      !matchesDestination(seen, destinationAfter) ||
       !isDeepStrictEqual(this.journal.read(row, 'storage-holder'), task)
     )
       refuse('DOCKER_STORAGE_DESTINATION_REPLACED');
@@ -505,11 +417,7 @@ export class DockerEmployeeStorage {
       held = await this.#held(row, this.#configuration(row, source));
     if (!held) refuse('DOCKER_STORAGE_HOLDER_UNCONFIRMED');
     const seen = await probeDockerEmployeeStorage(this.command, row.destination.containerId);
-    if (
-      seen.holderStartTicks !== null ||
-      !isDeepStrictEqual(seen.home, held.value.home) ||
-      !isDeepStrictEqual(seen.nix, held.value.nix)
-    )
+    if (!matchesDestination(held.value, seen))
       refuse('DOCKER_STORAGE_DESTINATION_REPLACED');
   }
 }

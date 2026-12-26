@@ -21,6 +21,7 @@ import { bootstrap, issueServiceToken, setPolicy } from '../src/owner-auth/admin
 import { OWNER_COOKIE, SERVICE_HEADER, registerOwnerPolicy } from '../src/owner-auth/policy.js';
 import { ownerVerifier } from '../src/owner-auth/marks.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import type { SessionPort } from '../src/web/ports/session-port.js';
 
 const SID = '11111111-1111-4111-8111-111111111111';
@@ -177,7 +178,8 @@ describe('owner GPU HTTP and protected Q boundary', () => {
         admin: () => false,
       },
     });
-    registerOwnerRoutes(app, auth, false);
+    registerOwnerRoutes(app, auth);
+    registerConsoleSignIn(app, auth, false);
     client = new EmployeeGpuClient(socketPath, auth);
     registerEmployeeGpuRoutes(app, company, client, ownerVerifier({ service: auth, ctx }));
     await app.ready();

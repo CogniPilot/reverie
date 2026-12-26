@@ -3,15 +3,12 @@
  * The native actor owns real source closure, context/account custody and launch. */
 import type { PlanMoveInput, PlanMoveRecord, PlanMoveSnapshot } from './plan-move.js';
 import type { DockerPlanMoveJournalState, DockerPlanMoveSeed } from './docker-plan-move-data.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 export function canSettleRestoredPlanSource(
   state: Readonly<DockerPlanMoveJournalState>, init: NonNullable<PlanMoveRecord['restoredSource']>
 ): boolean {
-  const stop = state.sourceStop;
-  return stop?.phase === 'closed' && !!stop.sourceInit &&
-    (init.pid !== stop.sourceInit.pid || init.startTicks !== stop.sourceInit.startTicks) &&
-    !state.sourceReader && !state.material && !state.work && !state.paidDispatch &&
-    !state.companyPublication && !state.handoff;
+  return nativeOffice().officePlanMoveRestoredCompatible(JSON.stringify(state), JSON.stringify(init));
 }
 
 export interface PlanMoveDockerJournal {
@@ -27,7 +24,12 @@ export interface PlanMoveDockerJournal {
 export interface PlanMoveDockerJournalStore {
   /** Append only the new reservation under the actual whole-file lock. Active
    * native rows are read there, never overwritten by a stale caller snapshot. */
-  reserve(record: Readonly<PlanMoveRecord>, current: () => void, disjoint?: unknown): Promise<Readonly<PlanMoveRecord>>;
+  reserve(
+    record: Readonly<PlanMoveRecord>,
+    current: (published?: boolean) => void,
+    disjoint?: unknown,
+    beforePublication?: () => Promise<void>
+  ): Promise<Readonly<PlanMoveRecord>>;
   phase(
     id: string,
     before: Readonly<DockerPlanMoveJournalState>,

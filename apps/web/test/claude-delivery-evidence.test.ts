@@ -26,6 +26,13 @@ describe('locating the transcript', () => {
     expect(await locateClaudeTranscript('99999999-2222-4333-8444-555555555555', config)).toBeUndefined();
   });
 
+  it('accepts an exact lowercase conversation filename independently of its UUID version', async () => {
+    const conversation = '11111111-2222-7333-8444-555555555555';
+    const newerTranscript = join(config, 'projects', '-owned-case', `${conversation}.jsonl`);
+    await writeFile(newerTranscript, user(LINE));
+    expect(await locateClaudeTranscript(conversation, config)).toBe(newerTranscript);
+  });
+
   it('refuses two files for one id, and a symlink', async () => {
     await mkdir(join(config, 'projects', '-moved-case'));
     await writeFile(join(config, 'projects', '-moved-case', `${ID}.jsonl`), '');
@@ -74,6 +81,14 @@ describe('finding the delivered turn', () => {
     expect(await findDeliveredTurn(mark, LINE, new Set())).toBeUndefined();
     await appendFile(file, '\n');
     expect(await findDeliveredTurn(mark, LINE, new Set())).toBe(mark.offset);
+  });
+
+  it('matches the original UTF-16 text without substituting a replacement character', async () => {
+    const mark = (await markTranscript(file))!;
+    const text = 'before\ud800after';
+    await appendFile(file, user(text));
+    expect(await findDeliveredTurn(mark, 'before\ufffdafter', new Set())).toBeUndefined();
+    expect(await findDeliveredTurn(mark, text, new Set())).toBe(mark.offset);
   });
 
   it('is no evidence once the transcript was replaced, shrunk or removed', async () => {

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ChatroomDelivery, DELIVERY_WAIT_TEXT, type DeliverySession } from '../src/chatroom-delivery.js';
+import { ChatroomDelivery, DELIVERY_WAIT_TEXT, OWNER_TYPING_QUIET_MS, type DeliverySession } from '../src/chatroom-delivery.js';
 import { ChatroomService } from '../src/chatroom-service.js';
 
 type Options = Parameters<DeliverySession['writeViaMux']>[1];
@@ -75,6 +75,24 @@ describe('why a queued line is not typed', () => {
     expect(await f.poll()).toBe(false);
     expect(f.delivery.waitingFor('s')?.reason).toBe('not_idle');
     expect(f.writes).toEqual([]);
+  });
+
+  it('holds lines while a person is typing in the terminal and types them once they have been quiet', async () => {
+    const f = fixture();
+    let typing = true;
+    const asked: number[] = [];
+    f.session.userTypedWithin = (ms) => {
+      asked.push(ms);
+      return typing;
+    };
+    expect(await f.poll()).toBe(false);
+    expect(f.delivery.waitingFor('s')?.reason).toBe('owner_typing');
+    expect(asked).toEqual([OWNER_TYPING_QUIET_MS]);
+    expect(f.writes).toEqual([]);
+    typing = false;
+    f.clock.now += 1000;
+    expect(await f.poll()).toBe(true);
+    expect(f.writes).toHaveLength(1);
   });
 
   it('keeps the start time while the same reason holds and restarts it when the reason changes', async () => {

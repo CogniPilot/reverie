@@ -76,7 +76,7 @@ We tested three browser automation frameworks against the Reverie web UI:
 A test that starts a server binds an ephemeral port, never a fixed one:
 
 - `WebServer`: `new WebServer(0, false, true)`, then read the port the OS handed out from
-  `server.boundPort` after `await server.start()`. `test/test-ports-guard.test.ts` fails
+  `server.boundPort` after `await startBehindFront(server)`. `test/test-ports-guard.test.ts` fails
   any `WebServer` built under `test/` on a non-zero port.
 - A raw `http`, `net`, Fastify or `ws` server: `listen({ port: 0 })`, then
   `address().port`. The guard also fails a raw listen on a number or a `…PORT` constant.
@@ -86,8 +86,14 @@ A test that starts a server binds an ephemeral port, never a fixed one:
   server process on port 3222 that the guard cannot see.
 - Never port 3000: that is the live instance.
 
-`scripts/browser-comparison.mjs` is a standalone script outside the guard and still uses
-fixed ports 3180-3182.
+`scripts/browser-comparison.mjs` is a standalone script outside the guard. It starts one
+server on an ephemeral port and runs the three frameworks against it in turn.
+
+Every test server is served by the Rust front, as the installed console is. A test calls
+`startBehindFront(server)` from `test/helpers/front.ts` where it used to call
+`server.start()`. The helper finds the front in `NIX_REVERIE_TEST_FRONT`, or in the
+checkout's Cargo build, and runs `cargo build -p reverie-front` when there is none. One
+process has one server behind a front at a time, so start the next after the last has stopped.
 
 ### File Purposes
 
@@ -253,7 +259,7 @@ npx playwright install chromium
 
 ```typescript
 const server = new WebServer(0, false, true); // port 0 (the OS picks one), no TLS, testMode
-await server.start();
+await startBehindFront(server);
 const BASE_URL = `http://localhost:${server.boundPort}`;
 ```
 

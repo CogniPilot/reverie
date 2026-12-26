@@ -412,6 +412,16 @@ export interface CliCapabilities {
    */
   composerReader?: 'claude-framed-composer';
   /**
+   * A continued boxed launch sets REVERIE_MANAGED_CLAUDE_BRIEF in the laptop so the provider's own startup brief is
+   * the office-managed one (tmux-manager.ts `buildDockerEmployeeContinuationCommand`). Absent: no brief variable is set.
+   */
+  continuationBrief?: 'managed-claude-brief';
+  /**
+   * The saved session's top-level `claudeMode` and `allowedTools` are this CLI's permission launch fields and travel
+   * with a plan move's launch recipe (docker-plan-move-recipe.ts). Absent: they are not carried.
+   */
+  permissionLaunchFields?: 'claude-mode';
+  /**
    * Non-Claude run mode that uses its own TUI and output format (`isExternalCliMode`):
    * no Claude transcript, no hooks, no Claude-format token/BashTool parsing. An explicit
    * field rather than derived from `hooks`/`kind`, precisely because it must stay
@@ -599,8 +609,9 @@ export interface CliCapabilities {
   privilegedCommandGate: boolean;
   startMode: 'interactive' | 'shell';
   stripInkBloat: boolean;
-  ralph: boolean;
-  respawn: boolean;
+  /** Retired with Ralph and auto-respawn. A saved clis.json may still carry them; never read. */
+  ralph?: boolean;
+  respawn?: boolean;
   effort: boolean;
   /**
    * Reverie may write its agent skill (`skills/reverie`) into this CLI's workspace and

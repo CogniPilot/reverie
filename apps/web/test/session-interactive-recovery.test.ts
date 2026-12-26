@@ -2,9 +2,10 @@ import { acknowledgeMuxFixture } from './helpers/acknowledged-mux-fixture.js';
 import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
 import { randomUUID } from 'node:crypto';
 import { trustedFixtureOwner } from './helpers/trusted-owner-fixture.js';
+import { exitInteractiveClient } from './helpers/session-terminal.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Session } from '../src/session.js';
-import type { RespawnPaneOptions, TerminalMultiplexer } from '../src/mux-interface.js';
+import { REMOTE_SSH_SESSIONS_RETIRED, type RespawnPaneOptions, type TerminalMultiplexer } from '../src/mux-interface.js';
 import { registerSessionRoutes } from '../src/web/routes/session-routes.js';
 import { ApiErrorCode, httpStatusForErrorCode } from '../src/types.js';
 import { createRouteTestHarness } from './routes/_route-test-utils.js';
@@ -73,9 +74,49 @@ describe('interactive recovery with a retained attach client', () => {
     expect(mux.respawnPane).not.toHaveBeenCalled();
   });
 
+  it('stops ordinary restart preparation when admission is withdrawn between provider effects', async () => {
+    const { session, mux } = fixture();
+    let allowed = true;
+    vi.spyOn(session, 'applyFullAccessDefault').mockImplementation(async () => {
+      allowed = false;
+      return false;
+    });
+    const profile = vi.spyOn(
+      session as unknown as { _prepareSelectedClaudeProfile(): Promise<void> },
+      '_prepareSelectedClaudeProfile',
+    );
+    await expect(session.restartCli(() => true, () => allowed)).resolves.toBe(false);
+    expect(profile).not.toHaveBeenCalled();
+    expect(mux.respawnPane).not.toHaveBeenCalled();
+    expect(session.paneLifecycleInFlight).toBe(false);
+  });
+
+  it('refuses an explicit restart when the registered pane cannot be read', async () => {
+    const { session, mux } = fixture();
+    const observe = vi.fn(async () => 'unknown' as const);
+    Object.assign(mux, { observeStartupPane: observe });
+    await expect(session.restartCli()).resolves.toBe(false);
+    expect(observe).toHaveBeenCalledExactlyOnceWith(mux.subject.muxName);
+    expect(mux.muxSessionExists).not.toHaveBeenCalled();
+    expect(mux.respawnPane).not.toHaveBeenCalled();
+  });
+
+  it('refuses to restart a replacement installed during launch preparation', async () => {
+    const { session, mux } = fixture();
+    const replacement = { ...mux.subject, pid: 4243 };
+    vi.spyOn(session, 'applyFullAccessDefault').mockImplementation(async () => {
+      mux.sessions.set(session.id, replacement);
+      Object.assign(session, { _muxSession: replacement });
+      return [];
+    });
+    await expect(session.restartCli()).resolves.toBe(false);
+    expect(mux.getSession(session.id)).toBe(replacement);
+    expect(mux.respawnPane).not.toHaveBeenCalled();
+    expect(mux.clearPaneExit).not.toHaveBeenCalled();
+  });
+
   it.each([
     { useMux: false },
-    { remote: { hostId: 'remote-one', label: 'Remote', host: 'remote.test', user: 'developer' } },
     { docker: { hostId: 'container-one', label: 'Container', containerName: 'test-container' } },
     { discoveredMuxSession: true },
   ])('does not reinterpret an unproven local CLI: %j', async (extra) => {
@@ -84,15 +125,45 @@ describe('interactive recovery with a retained attach client', () => {
     expect(mux.respawnPane).not.toHaveBeenCalled();
   });
 
+  it('refuses to start an archived SSH session without changing its pane record', async () => {
+    const { session, mux } = fixture({
+      remote: { hostId: 'remote-one', label: 'Remote', host: 'remote.test', user: 'developer' },
+    });
+    await expect(session.startInteractive()).rejects.toThrow(REMOTE_SSH_SESSIONS_RETIRED);
+    expect(mux.respawnPane).not.toHaveBeenCalled();
+    expect(mux.clearPaneExit).not.toHaveBeenCalled();
+  });
+
   it('preserves the exit breaker and the closing-session guard', async () => {
     const { session, mux } = fixture();
-    Object.assign(session, { _respawnBlocked: true });
+    for (let i = 0; i < 5; i++) exitInteractiveClient(session, 1, i);
     await expect(session.startInteractive()).rejects.toThrow('circuit breaker tripped');
     expect(mux.respawnPane).not.toHaveBeenCalled();
     session.resetRespawnBreaker(); session.markClosing(true);
     await expect(session.startInteractive()).rejects.toThrow('Session launch authorization changed');
     expect(mux.respawnPane).not.toHaveBeenCalled();
     session.markClosing(false);
+  });
+
+  it.each([false, true])('publishes the viewer detach only for its original pane (replaced: %s)', replaced => {
+    const { session, mux, attach } = fixture();
+    const setAttached = vi.fn();
+    Object.assign(mux, {
+      setAttached,
+      capturePaneRegistration: (id: string, pane: typeof mux.subject) => () => mux.getSession(id) === pane,
+    });
+    let exit!: (event: { exitCode: number }) => void;
+    Object.assign(attach, { onData: vi.fn(), onExit: (listen: typeof exit) => { exit = listen; } });
+    (session as unknown as { _bindInteractivePty(checkFullAccess: boolean): void })._bindInteractivePty(false);
+    if (replaced) mux.sessions.set(session.id, { ...mux.subject });
+
+    const emit = vi.fn();
+    session.on('exit', emit);
+    exit({ exitCode: 7 });
+    exit({ exitCode: 7 });
+    expect(emit).toHaveBeenCalledExactlyOnceWith(7);
+    if (replaced) expect(setAttached).not.toHaveBeenCalled();
+    else expect(setAttached).toHaveBeenCalledExactlyOnceWith(session.id, false);
   });
 
   it('does not create a replacement session or clear its exit when the pane vanished or respawn failed', async () => {

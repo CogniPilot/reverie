@@ -29,7 +29,7 @@ describe('Session.cliPinnedName', () => {
 
   it('pins nothing for an auto name, whose cut of the prompt Claude beats', () => {
     const session = new Session({ workingDir: '/tmp', name: 'w1-demo' });
-    expect(session.applyAutoName('w1-demo: fix the login redirect')).toBe(true);
+    expect(session.applyAutoName('fix the login redirect')).toBe(true);
     expect(session.cliPinnedName).toBeUndefined();
   });
 

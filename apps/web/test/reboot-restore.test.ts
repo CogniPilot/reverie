@@ -201,6 +201,28 @@ describe('a workspace that is no longer on disk', () => {
     expect(plan.restore.map((entry) => entry.sessionId)).toEqual(['kept']);
     expect(plan.skipped.map((s) => s.reason)).toEqual(['workspace-missing']);
   });
+
+  it('keeps the original saved offer while looking up its workspace', () => {
+    const id = 'saved-\ud800';
+    const state = {
+      ...persistedSession({ id, name: 'Original', owner: 'owner', resumeSessionId: 'original-thread' }),
+      legacyRecipe: { title: 'retained-\udfff' },
+    };
+    const plan = planRebootRestore([id, 'missing'], { [id]: state }, () => {
+      state.name = 'Changed';
+      state.owner = 'another owner';
+      state.resumeSessionId = 'different-thread';
+      return true;
+    });
+    expect(plan.restore).toMatchObject([{
+      sessionId: id,
+      name: 'Original',
+      owner: 'owner',
+      resumeConversationId: 'original-thread',
+      state: { name: 'Original', owner: 'owner', legacyRecipe: { title: 'retained-\udfff' } },
+    }]);
+    expect(plan.skipped).toEqual([{ sessionId: 'missing', reason: 'no-persisted-record' }]);
+  });
 });
 
 describe('a conversation that came back on its own before the click', () => {
@@ -245,15 +267,16 @@ describe('the plan the banner spends', () => {
   it('hands an entry to the first caller and nothing to the second', () => {
     const registry = new RebootRestoreRegistry();
     registry.set([entryFor('a'), entryFor('b')]);
-    expect(registry.take(all, undefined, undefined).map((e) => e.sessionId)).toEqual(['a', 'b']);
-    // The double-click: two panes on one conversation is what this prevents.
-    expect(registry.take(all, undefined, undefined)).toEqual([]);
+    const flight = registry.begin()!;
+    expect(flight.take(all).map((e) => e.sessionId)).toEqual(['a', 'b']);
+    expect(registry.begin()).toBeUndefined();
+    expect(flight.take(all)).toEqual([]);
   });
 
   it('spends only the ids a caller asked for', () => {
     const registry = new RebootRestoreRegistry();
     registry.set([entryFor('a'), entryFor('b')]);
-    expect(registry.take(all, ['b'], undefined).map((e) => e.sessionId)).toEqual(['b']);
+    expect(registry.begin()!.take(all, ['b']).map((e) => e.sessionId)).toEqual(['b']);
     expect(registry.list(all).map((e) => e.sessionId)).toEqual(['a']);
   });
 
@@ -262,7 +285,7 @@ describe('the plan the banner spends', () => {
     registry.set([entryFor('mine', 'alice'), entryFor('theirs', 'bob')]);
     const asAlice = (owner: string | undefined) => owner === 'alice';
     expect(registry.list(asAlice).map((e) => e.sessionId)).toEqual(['mine']);
-    expect(registry.take(asAlice, undefined, 'alice').map((e) => e.sessionId)).toEqual(['mine']);
+    expect(registry.begin('alice')!.take(asAlice).map((e) => e.sessionId)).toEqual(['mine']);
     // Bob's entry is still on offer for Bob.
     expect(registry.list(() => true).map((e) => e.sessionId)).toEqual(['theirs']);
   });
@@ -270,17 +293,55 @@ describe('the plan the banner spends', () => {
   it('puts back an entry that no pane was created for', () => {
     const registry = new RebootRestoreRegistry();
     registry.set([entryFor('a')]);
-    const taken = registry.take(all, undefined, undefined);
-    registry.releaseFlight(undefined, taken);
+    const flight = registry.begin()!;
+    expect(flight.take(all)).toHaveLength(1);
+    flight.finish();
     expect(registry.list(all).map((e) => e.sessionId)).toEqual(['a']);
+  });
+
+  it('retains the original owner and legacy fields across unconsumed restore attempts', () => {
+    const registry = new RebootRestoreRegistry();
+    const entry = entryFor('a', 'owner');
+    const saved = Object.assign(entry.state, { legacyTabLabel: '\uD800', pinned: true });
+    const original = JSON.stringify(entry);
+    registry.set([entry]);
+    entry.owner = 'replacement';
+    saved.pinned = false;
+    saved.legacyTabLabel = 'changed';
+
+    expect(registry.list((owner) => owner === 'replacement')).toEqual([]);
+    const flight = registry.begin('owner')!;
+    const [taken] = flight.take((owner) => owner === 'owner', undefined, true);
+    expect(JSON.stringify(taken)).toBe(original);
+    taken!.state.pinned = false;
+    flight.finish();
+    expect(registry.list(all, true).map((candidate) => JSON.stringify(candidate))).toEqual([original]);
   });
 
   it('runs one restore at a time', () => {
     const registry = new RebootRestoreRegistry();
-    expect(registry.beginSpending()).toBe(true);
-    expect(registry.beginSpending()).toBe(false);
-    registry.endSpending();
-    expect(registry.beginSpending()).toBe(true);
+    const flight = registry.begin();
+    expect(flight).toBeDefined();
+    expect(registry.begin()).toBeUndefined();
+    flight!.finish();
+    expect(registry.begin()).toBeDefined();
+  });
+
+  it("does not let an old owner's completion release a replacement flight", () => {
+    const registry = new RebootRestoreRegistry();
+    registry.set([entryFor('a')]);
+    const old = registry.begin()!;
+    expect(old.take(all)).toHaveLength(1);
+    registry.reset();
+    registry.set([entryFor('a')]);
+    const live = registry.begin()!;
+    expect(live.take(all)).toHaveLength(1);
+    old.consume('a');
+    old.finish();
+    expect(live.current('a')).toBe(true);
+    expect(registry.begin()).toBeUndefined();
+    live.finish();
+    expect(registry.list(all).map((entry) => entry.sessionId)).toEqual(['a']);
   });
 
   it('drops what a dismiss cleared', () => {
@@ -391,7 +452,7 @@ describe('the recovery construction path can create a resumed pane', () => {
     expect(session.claudeSessionIdPending).toBe(false);
   });
 
-  it('comes back idle, with no prompt sent and no autonomous loop armed', async () => {
+  it('comes back idle, with no prompt sent, whatever retired loop fields its record carries', async () => {
     const mux = new TmuxManager();
     const state = persistedSession({
       id: '0000002b-0033-4000-8000-000000000043',
@@ -406,8 +467,9 @@ describe('the recovery construction path can create a resumed pane', () => {
     // assertable here, because the test PTY echoes and the activity detector reads
     // that echo as work; in production the pane settles once the CLI finishes booting.
     expect(session.currentTaskId).toBeNull();
-    // The pass never touches the tracker, so a persisted Ralph loop stays cold.
-    expect(session.ralphTracker.enabled).toBe(false);
+    // Nothing reads the retired fields, so the session reports none of them.
+    expect(Object.hasOwn(session.toState(), 'ralphEnabled')).toBe(false);
+    expect(Object.hasOwn(session.toState(), 'respawnEnabled')).toBe(false);
   });
 
   it('keeps the owner it was persisted with, there being no request to read one from', async () => {

@@ -118,15 +118,23 @@ impl DeploymentService {
         operation: &Operation,
         source_root: &Path,
         rehearsal: &RehearsalRoot,
+        archive: LiveArchivePlacement,
         deadline: OperationDeadline,
     ) -> Result<LiveBase> {
-        LiveBase::capture(
-            &snapshot_tools()?,
-            source_root,
-            &operation.directory.join("snapshot"),
-            rehearsal,
-            deadline.live(),
-        )
+        let tools = snapshot_tools()?;
+        let end = deadline.live();
+        match archive {
+            LiveArchivePlacement::Operation => LiveBase::capture(
+                &tools,
+                source_root,
+                &operation.directory.join("snapshot"),
+                rehearsal,
+                end,
+            ),
+            LiveArchivePlacement::RehearsalDisk => {
+                LiveBase::capture_on_rehearsal_disk(&tools, source_root, rehearsal, end)
+            }
+        }
         .map_err(refused)
     }
     /// Stop the office, read what changed and swap. Everything that can refuse

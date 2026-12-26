@@ -14,9 +14,14 @@ pub mod administration;
 mod profile;
 pub mod roster;
 pub mod signin;
+pub(crate) use profile::primary_agent_name;
+pub(crate) use profile::primary_board_company;
+pub(crate) use profile::read_company;
+pub(crate) use profile::{BoardSeat, primary_board_seat};
 pub use profile::{
-    PrimaryProfile, primary_employee_exists, primary_employee_names, primary_issue_context,
-    primary_profile,
+    PlanEmployee, PrimaryProfile, employee_plan_grant, primary_display_zone,
+    primary_employee_exists, primary_employee_names, primary_employee_session,
+    primary_issue_context, primary_plan_employees, primary_profile, primary_timezone,
 };
 
 const PEOPLE_LIMIT: usize = 24;
@@ -227,6 +232,50 @@ pub(super) fn account_path(root: &Path, scope: &str) -> PathBuf {
 /// Read one already-resolved human scope. No lookup uses a browser-supplied path.
 pub fn read(root: &Path, scope: &str) -> Result<Option<OfficeIdentity>> {
     read_with(root, scope, |identity, _, _| Ok(identity))
+}
+
+/// Resolve a server-marked author against the current account and roster.
+pub(crate) fn message_owner(root: &Path, author: Option<&str>) -> bool {
+    let scope = match author {
+        Some(scope) => scope,
+        None if read_people(root).is_ok_and(|people| people.is_empty()) => "owner",
+        None => return false,
+    };
+    read_with(root, scope, |identity, _, bytes| {
+        let account: MessageOwnerAccount<'_> =
+            serde_json::from_slice(bytes).map_err(|_| invalid())?;
+        Ok(identity.role == Role::Owner
+            && !identity.must_change
+            && identity.epoch > 0
+            && account.valid(&identity.username))
+    })
+    .is_ok_and(|owner| owner == Some(true))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MessageOwnerAccount<'a> {
+    #[serde(borrow)]
+    username: &'a RawValue,
+    password_changed_at: f64,
+    #[serde(rename = "policy")]
+    _policy: super::Policy,
+    password: &'a RawValue,
+    #[serde(rename = "recovery")]
+    _recovery: Vec<serde::de::IgnoredAny>,
+    #[serde(rename = "devices")]
+    _devices: Vec<serde::de::IgnoredAny>,
+    #[serde(rename = "services")]
+    _services: Vec<serde::de::IgnoredAny>,
+}
+
+impl MessageOwnerAccount<'_> {
+    fn valid(&self, username: &str) -> bool {
+        super::setup::username(Some(self.username)).as_deref() == Some(username)
+            && self.password_changed_at.is_finite()
+            && self.password_changed_at >= 0.
+            && super::password::valid_message_owner_record(self.password)
+    }
 }
 
 pub struct StatusObservation {

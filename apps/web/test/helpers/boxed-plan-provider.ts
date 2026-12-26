@@ -1,5 +1,6 @@
 /** External-model fixture protocol only. CLI replies/receipts are DATA, never native grants. */
 import { createHash, randomUUID } from 'node:crypto';
+import { setTimeout as wait } from 'node:timers/promises';
 import { z } from 'zod';
 import { WORKER_CLIENT_ENTRY } from '../../src/worker-client-manifest.js';
 import { PlanRequestId } from '../../src/plan-request-capability.js';
@@ -16,6 +17,7 @@ export const PlanProviderFixtureContract = z
     pauseBeforeApproval: z.boolean(),
     approvalAllowlistOnly: z.boolean().optional(),
     sdkForceEnabled: z.literal(true).optional(),
+    resumeDecision: z.object({ originalSession: z.string().uuid(), conversation: z.string().uuid() }).strict().optional(),
   })
   .strict()
   .refine(
@@ -45,13 +47,14 @@ export interface PlanProviderFixtureReport {
   hookGenerationSha256: string;
   requestId: string | null;
   accountId: string | null;
+  inputSha256?: string;
   state: 'idle' | 'cooperation-disabled' | 'denied' | 'already-attempted' | 'approval-returned' | 'unknown';
   probes: { args: readonly string[]; exitCode: number | null; stdoutSha256: string; stderrSha256: string }[];
   limitation: 'External fake provider only; no native, permission, policy or paid-dispatch proof.';
 }
 export interface PlanProviderFixturePorts {
   /** CI image adapter executes ONLY the fixed capsule entry, never a shell. */
-  cli(args: readonly string[], input?: string): Promise<FixtureCliReply>;
+  cli(args: readonly string[], input?: string, signal?: AbortSignal): Promise<FixtureCliReply>;
   /** Exclusive, private, checked durable intent+handoff BEFORE the CLI approval. Existing means no replay. */
   prepareApproval(requestId: string, handoff: string): Promise<'prepared' | 'existing'>;
   /** Fixed private generation only. Canonical account data must never be modified. */
@@ -65,6 +68,12 @@ export interface PlanProviderFixturePorts {
 const uuid = z.string().uuid(),
   json = (value: string): unknown => JSON.parse(value);
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+const PromptContext = z.object({
+  hookSpecificOutput: z.object({
+    hookEventName: z.literal('UserPromptSubmit'),
+    additionalContext: z.string().min(1),
+  }).strict(),
+}).strict();
 const Pending = z
   .object({
     success: z.literal(true),
@@ -117,22 +126,17 @@ export function planFixtureTurnBarrier(
 }
 /** Only the ordinary generated managed callbacks may be represented by this SDK fake. */
 export function requirePlanFixtureHooks(value: unknown): void {
-  const hook = (event: string) =>
-    z.tuple([
-      z
-        .object({
-          hooks: z.tuple([
-            z
-              .object({
-                type: z.literal('command'),
-                command: z.literal(WORKER_CLIENT_ENTRY + ' worker-callback hook-event --event ' + event),
-              })
-              .passthrough(),
-          ]),
-        })
-        .passthrough(),
-    ]);
-  z.object({ hooks: z.object({ Stop: hook('stop'), UserPromptSubmit: hook('prompt_submitted') }).passthrough() })
+  const hook = (callback: string, asyncRewake?: true) => z.object({
+    hooks: z.tuple([z.object({
+      type: z.literal('command'),
+      command: z.literal(WORKER_CLIENT_ENTRY + ' worker-callback ' + callback),
+      asyncRewake: asyncRewake ? z.literal(true) : z.undefined().optional(),
+    }).passthrough()]),
+  }).passthrough();
+  z.object({ hooks: z.object({
+    Stop: z.tuple([hook('hook-event --event stop'), hook('chat-wake', true)]),
+    UserPromptSubmit: z.tuple([hook('hook-event --event prompt_submitted'), hook('chat-context UserPromptSubmit')]),
+  }).passthrough() })
     .passthrough()
     .parse(value);
 }
@@ -209,25 +213,56 @@ export class BoxedPlanProviderFixture {
     const barrier = digest(this.identity.sessionId + '\0' + (report.requestId ?? '') + '\0' + report.state);
     const turnBarrier = planFixtureTurnBarrier(report);
     // External Claude screen contract; keep the bundled fake free of server/registry imports.
-    this.ports.output(`BCPLAN_${barrier}\n${turnBarrier}\nshift+tab to cycle permissions\n❯ `);
+    this.ports.output(`BCPLAN_${barrier}\n${turnBarrier}\n⏵⏵ shift+tab to cycle permissions\n❯ `);
     return report;
   }
-  async start() {
+  async start(waitForAdmission = false) {
     const report = this.#report();
-    await this.#capability(report);
+    const deadline = performance.now() + 120_000;
+    for (;;) {
+      try {
+        await this.#capability(report);
+        break;
+      } catch (error) {
+        if (!waitForAdmission || performance.now() >= deadline) throw error;
+        // The journal holds admission until the Office adopts this process.
+        // Keep the provider alive and retry only the read-only capability.
+        report.probes.length = 0;
+        await wait(500);
+      }
+    }
     if (this.contract.exhausted) this.ports.output("You've hit your limit. Please try again later.\n");
     return this.#idle(report);
   }
-  async turn() {
+
+  /** The shipped Claude Stop hook requests an asynchronous wake. Only its
+   * actual exit-2 notice can start a turn without terminal input. */
+  async waitForChatWake(signal: AbortSignal): Promise<boolean> {
+    const reply = await this.ports.cli(
+      ['worker-callback', 'chat-wake'],
+      JSON.stringify({ session_id: this.identity.providerThread, hook_event_name: 'Stop' }),
+      signal
+    );
+    if (reply.signal !== null || reply.stdout !== '') throw Error('Fixture chat wake unconfirmed');
+    if (reply.exitCode === 0) return false;
+    if (
+      reply.exitCode === 2 &&
+      reply.stderr.trim() === 'Reverie: new chat messages are waiting. Read them with reverie agent chat read.'
+    ) return true;
+    throw Error('Fixture chat wake unconfirmed');
+  }
+
+  async turn(input?: string, fromChatWake = false) {
     if (this.#busy) return undefined;
     this.#busy = true;
     const report = this.#report();
+    if (this.contract.resumeDecision && input !== undefined) report.inputSha256 = digest(input);
     try {
-      await this.#probe(
-        report,
-        ['worker-callback', 'hook-event', '--event', 'prompt_submitted'],
-        JSON.stringify({ session_id: this.identity.providerThread, source: 'synthetic-plan-provider' })
-      );
+      const payload = JSON.stringify({ session_id: this.identity.providerThread, source: 'synthetic-plan-provider' });
+      await this.#probe(report, ['worker-callback', 'hook-event', '--event', 'prompt_submitted'], payload);
+      const context = await this.#probe(report, ['worker-callback', 'chat-context', 'UserPromptSubmit'], payload);
+      if (context !== '') PromptContext.parse(json(context));
+      if (fromChatWake && context === '') return await this.#idle(report);
       const account = await this.#identity(report);
       if (this.contract.refreshAccountId === account) await this.ports.refreshAuthOnce(account);
       if (!this.contract.autoApprove || this.contract.exhausted) {

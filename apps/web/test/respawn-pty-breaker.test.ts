@@ -1,20 +1,4 @@
-/**
- * @fileoverview Unit tests for the interactive-PTY exit circuit breaker (COD-118).
- *
- * Covers the pure trip/reset/window logic of `InteractivePtyExitBreaker` with
- * INJECTED time (no real timers, fully deterministic), plus a Session-level
- * assertion via MockSession that repeated non-zero exits flip the session to
- * `error` + block respawn, and that an explicit reset re-enables spawning.
- * Also covers the REAL listener wiring lifecycle (createSessionListeners /
- * attach / detach): the wiring exit handler detaches everything on each PTY
- * exit, so the re-attach routes must re-wire or the trip goes unobserved.
- */
 import { describe, it, expect, vi } from 'vitest';
-import {
-  InteractivePtyExitBreaker,
-  DEFAULT_BREAKER_THRESHOLD,
-  DEFAULT_BREAKER_WINDOW_MS,
-} from '../src/session-pty-exit-breaker.js';
 import { MockSession } from './mocks/index.js';
 import {
   createSessionListeners,
@@ -23,180 +7,102 @@ import {
   type SessionListenerRefs,
 } from '../src/web/session-listener-wiring.js';
 import { SseEvent } from '../src/web/sse-events.js';
-import type { Session } from '../src/session.js';
+import { Session } from '../src/session.js';
+import { sessionTerminal } from './helpers/session-terminal.js';
 
-describe('InteractivePtyExitBreaker — pure logic', () => {
-  it('exports sane default constants', () => {
-    expect(DEFAULT_BREAKER_THRESHOLD).toBeGreaterThanOrEqual(3);
-    expect(DEFAULT_BREAKER_WINDOW_MS).toBe(10_000);
+function bindInteractiveClient(session: Session) {
+  let exit!: (result: { exitCode: number }) => void;
+  const client = {
+    pid: 100,
+    onData: vi.fn(),
+    onExit(listener: typeof exit) { exit = listener; },
+  };
+  Object.assign(session, { ptyProcess: client });
+  (session as unknown as { _bindInteractivePty(checkFullAccess: boolean): void })._bindInteractivePty(false);
+  return (exitCode: number) => exit({ exitCode });
+}
+
+describe('interactive PTY recovery', () => {
+  it('blocks after the fifth failure, reports one trip and accepts an explicit reset', async () => {
+    const session = new Session({ workingDir: '/tmp' });
+    const tripped = vi.fn();
+    session.on('respawnBreakerTripped', tripped);
+
+    for (let i = 0; i < 4; i++) bindInteractiveClient(session)(1);
+    expect(session.respawnBlocked).toBe(false);
+    expect(tripped).not.toHaveBeenCalled();
+
+    bindInteractiveClient(session)(1);
+    expect(session.respawnBlocked).toBe(true);
+    expect(session.status).toBe('error');
+    expect(session.toState().respawnBlocked).toBe(true);
+    expect(tripped).toHaveBeenCalledExactlyOnceWith({ count: 5 });
+    await expect(session.startInteractive()).rejects.toThrow('circuit breaker tripped');
+
+    bindInteractiveClient(session)(0);
+    expect(session.status).toBe('error');
+    expect(tripped).toHaveBeenCalledTimes(1);
+    session.resetRespawnBreaker();
+    expect(session.respawnBlocked).toBe(false);
+    bindInteractiveClient(session)(1);
+    expect(session.respawnBlocked).toBe(false);
+    expect(tripped).toHaveBeenCalledTimes(1);
   });
 
-  it('starts untripped with a zero count', () => {
-    const b = new InteractivePtyExitBreaker();
-    expect(b.tripped).toBe(false);
+  it('ignores exits from a displaced client and clears the window on normal exit', () => {
+    const session = new Session({ workingDir: '/tmp' });
+    const old = bindInteractiveClient(session);
+    const current = bindInteractiveClient(session);
+    for (let i = 0; i < 5; i++) old(1);
+    expect(session.respawnBlocked).toBe(false);
+    expect(session.pid).toBe(100);
+    current(0);
+    expect(session.pid).toBeNull();
+
+    for (let i = 0; i < 4; i++) bindInteractiveClient(session)(1);
+    bindInteractiveClient(session)(0);
+    bindInteractiveClient(session)(1);
+    expect(session.respawnBlocked).toBe(false);
   });
 
-  it('trips after exactly N non-zero exits within the window', () => {
-    const b = new InteractivePtyExitBreaker({ threshold: 5, windowMs: 10_000 });
-    let result = { tripped: false, count: 0 };
-    // 5 rapid non-zero exits at t=0,1,2,3,4 ms
-    for (let i = 0; i < 5; i++) {
-      result = b.recordExit(1, i);
-    }
-    expect(result.count).toBe(5);
-    expect(result.tripped).toBe(true);
-    expect(b.tripped).toBe(true);
-  });
-
-  it('does NOT trip on N-1 non-zero exits', () => {
-    const b = new InteractivePtyExitBreaker({ threshold: 5, windowMs: 10_000 });
-    let result = { tripped: false, count: 0 };
-    for (let i = 0; i < 4; i++) {
-      result = b.recordExit(1, i);
-    }
-    expect(result.count).toBe(4);
-    expect(result.tripped).toBe(false);
-    expect(b.tripped).toBe(false);
-  });
-
-  it('evicts exits older than the window (rapid repeats spread across time do not trip)', () => {
-    const b = new InteractivePtyExitBreaker({ threshold: 3, windowMs: 10_000 });
-    // Three exits but spaced 6s apart: by the 3rd, the 1st is outside the 10s window.
-    expect(b.recordExit(1, 0).tripped).toBe(false); // window: [0]
-    expect(b.recordExit(1, 6_000).tripped).toBe(false); // window: [0, 6000]
-    // At t=12000, the t=0 exit is now > windowMs old → evicted. Count = {6000,12000} = 2.
-    const r = b.recordExit(1, 12_000);
-    expect(r.count).toBe(2);
-    expect(r.tripped).toBe(false);
-  });
-
-  it('trips when N non-zero exits land inside the window despite earlier evictions', () => {
-    const b = new InteractivePtyExitBreaker({ threshold: 3, windowMs: 10_000 });
-    b.recordExit(1, 0); // evicted later
-    b.recordExit(1, 100);
-    b.recordExit(1, 200);
-    // t=300: window keeps 100,200,300 (0 is fine too, all <10s) → count 4 ≥ 3
-    const r = b.recordExit(1, 300);
-    expect(r.tripped).toBe(true);
-  });
-
-  it('uses the window boundary inclusively/exclusively consistently (exactly windowMs old is evicted)', () => {
-    const b = new InteractivePtyExitBreaker({ threshold: 2, windowMs: 10_000 });
-    b.recordExit(1, 0);
-    // t=10000 is exactly windowMs after t=0 → t=0 is evicted (strictly older-than-window kept only)
-    const r = b.recordExit(1, 10_000);
-    expect(r.count).toBe(1);
-    expect(r.tripped).toBe(false);
-  });
-
-  it('a clean (zero) exit resets the counter', () => {
-    const b = new InteractivePtyExitBreaker({ threshold: 3, windowMs: 10_000 });
-    b.recordExit(1, 0);
-    b.recordExit(1, 1);
-    const clean = b.recordExit(0, 2);
-    expect(clean.count).toBe(0);
-    expect(clean.tripped).toBe(false);
-    // Counter genuinely reset: two more non-zero do NOT trip (would need 3 fresh).
-    expect(b.recordExit(1, 3).tripped).toBe(false);
-    expect(b.recordExit(1, 4).count).toBe(2);
-  });
-
-  it('stays tripped once tripped until reset(), even on further exits', () => {
-    const b = new InteractivePtyExitBreaker({ threshold: 2, windowMs: 10_000 });
-    b.recordExit(1, 0);
-    expect(b.recordExit(1, 1).tripped).toBe(true);
-    // Further non-zero exits keep it tripped.
-    expect(b.recordExit(1, 2).tripped).toBe(true);
-    // A clean exit does NOT auto-clear a tripped breaker (only explicit reset does).
-    expect(b.recordExit(0, 3).tripped).toBe(true);
-    expect(b.tripped).toBe(true);
-  });
-
-  it('reset() clears the tripped state and the counter', () => {
-    const b = new InteractivePtyExitBreaker({ threshold: 2, windowMs: 10_000 });
-    b.recordExit(1, 0);
-    b.recordExit(1, 1);
-    expect(b.tripped).toBe(true);
-    b.reset();
-    expect(b.tripped).toBe(false);
-    // After reset, it takes a full fresh threshold to trip again.
-    expect(b.recordExit(1, 2).tripped).toBe(false);
-    expect(b.recordExit(1, 3).tripped).toBe(true);
-  });
-
-  it('is deterministic with injected time (no reliance on Date.now)', () => {
-    const a = new InteractivePtyExitBreaker({ threshold: 3, windowMs: 1_000 });
-    const b = new InteractivePtyExitBreaker({ threshold: 3, windowMs: 1_000 });
-    const times = [0, 100, 200, 999, 1500];
-    const ra = times.map((t) => a.recordExit(1, t));
-    const rb = times.map((t) => b.recordExit(1, t));
-    expect(ra).toEqual(rb);
-  });
-});
-
-describe('Session-level trip/reset (AC#4, via MockSession)', () => {
-  // Lightweight harness mirroring how Session wires the breaker into its PTY
-  // exit handler: record exit → on trip, flip status to 'error', block respawn,
-  // emit a signal. An explicit reset re-enables respawn.
-  function wireBreaker(session: MockSession, breaker: InteractivePtyExitBreaker) {
-    let respawnBlocked = false;
-    const onExit = (exitCode: number, nowMs: number) => {
-      const { tripped } = breaker.recordExit(exitCode, nowMs);
-      if (tripped) {
-        respawnBlocked = true;
-        session.status = 'idle'; // MockSession only types idle|working; the real Session sets _status='error'
-        session.emit('respawnBreakerTripped', {
-          count: DEFAULT_BREAKER_THRESHOLD,
-          windowMs: DEFAULT_BREAKER_WINDOW_MS,
-        });
-      }
+  it('publishes exit only from the latest subscription to the same client', () => {
+    const session = new Session({ workingDir: '/tmp' });
+    const exits: Array<(result: { exitCode: number }) => void> = [];
+    const client = {
+      pid: 100,
+      onData: vi.fn(),
+      onExit(listener: (typeof exits)[number]) { exits.push(listener); },
     };
-    return {
-      onExit,
-      isRespawnBlocked: () => respawnBlocked,
-      reset: () => {
-        breaker.reset();
-        respawnBlocked = false;
-      },
-    };
-  }
+    const published = vi.fn();
+    session.on('exit', published);
+    Object.assign(session, { ptyProcess: client });
+    const transport = session as unknown as { _bindInteractivePty(checkFullAccess: boolean): void };
+    transport._bindInteractivePty(false);
+    transport._bindInteractivePty(false);
 
-  it('repeated non-zero exits trip → respawn blocked + event emitted; explicit reset re-enables', () => {
-    const session = new MockSession('breaker-session');
-    const breaker = new InteractivePtyExitBreaker({ threshold: 3, windowMs: 10_000 });
-    const harness = wireBreaker(session, breaker);
-
-    let trippedEvents = 0;
-    session.on('respawnBreakerTripped', () => {
-      trippedEvents++;
-    });
-
-    // Two non-zero exits: not yet blocked.
-    harness.onExit(1, 0);
-    harness.onExit(1, 1);
-    expect(harness.isRespawnBlocked()).toBe(false);
-    expect(trippedEvents).toBe(0);
-
-    // Third within window → trips.
-    harness.onExit(1, 2);
-    expect(harness.isRespawnBlocked()).toBe(true);
-    expect(trippedEvents).toBe(1);
-    expect(breaker.tripped).toBe(true);
-
-    // Explicit (user-initiated) reset re-enables respawn.
-    harness.reset();
-    expect(harness.isRespawnBlocked()).toBe(false);
-    expect(breaker.tripped).toBe(false);
+    exits[0]!({ exitCode: 1 });
+    expect(session.pid).toBe(100);
+    expect(published).not.toHaveBeenCalled();
+    exits[1]!({ exitCode: 0 });
+    exits[1]!({ exitCode: 0 });
+    expect(session.pid).toBeNull();
+    expect(published).toHaveBeenCalledExactlyOnceWith(0);
   });
 
-  it('a single normal exit never blocks respawn', () => {
-    const session = new MockSession('normal-exit-session');
-    const breaker = new InteractivePtyExitBreaker();
-    const harness = wireBreaker(session, breaker);
-    harness.onExit(1, 0); // one crash
-    harness.onExit(0, 50); // then a clean exit
-    expect(harness.isRespawnBlocked()).toBe(false);
-    expect(breaker.tripped).toBe(false);
+  it('rejects a retired shell readiness receipt and accepts the replacement once', async () => {
+    const terminal = sessionTerminal(new Session({ workingDir: '/tmp', mode: 'shell' }));
+    const retired = terminal.armShellSettle(performance.now(), true)!;
+    const current = terminal.armShellSettle(performance.now(), true)!;
+    await expect(retired.wait()).resolves.toBe(false);
+    await expect(retired.waitForShellClear()).resolves.toBe(false);
+    expect(terminal.finishLaunchSettle(retired, false, false, false, performance.now())).toBeFalsy();
+    await expect(current.waitForShellClear()).resolves.toBe(true);
+    expect(terminal.takeShellClear(current, true, performance.now())).toBe('clear\n');
+    expect(terminal.takeShellClear(current, true, performance.now())).toBeFalsy();
+    await expect(current.wait()).resolves.toBe(true);
+    const finished = terminal.finishLaunchSettle(current, false, false, false, performance.now());
+    expect(finished).toEqual({ announceIdle: true, refresh: false });
+    expect(terminal.finishLaunchSettle(current, false, false, false, performance.now())).toBeFalsy();
   });
 });
 
@@ -204,7 +110,7 @@ describe('trip observability through the REAL listener wiring (COD-118)', () => 
   // Mirrors the server: refs map + removeSessionListenerRefs (called by the wiring
   // exit handler on EVERY PTY exit) detaching all listeners, and an idempotent
   // setup() like WebServer.setupSessionListeners that the re-attach routes
-  // (/interactive, /interactive-respawn, /shell) now re-run.
+  // (/interactive, /shell) now re-run.
   function makeHarness() {
     const session = new MockSession('wiring-breaker-session');
     const refsMap = new Map<string, SessionListenerRefs>();

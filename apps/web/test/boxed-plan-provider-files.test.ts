@@ -145,6 +145,24 @@ it('reports only selected synthetic SDK auth and never exports credential bytes'
   expect(new PlanProviderFixtureFiles(f.home, undefined).authStatus().loggedIn).toBe(true);
 });
 
+it('reads the native probe’s private working copy and refuses a different directory or linked credential', () => {
+  const f = fixture();
+  const probe = fs.mkdtempSync('/tmp/reverie-account-probe-');
+  roots.push(probe);
+  const credential = path.join(probe, '.credentials.json');
+  fs.writeFileSync(credential, f.original, { mode: 0o600 });
+  const files = new PlanProviderFixtureFiles(f.home, probe);
+  expect(files.authStatus(probe)).toEqual(f.files.authStatus());
+  expect(() => files.authStatus(f.root)).toThrow('probe directory is not current');
+  fs.chmodSync(probe, 0o755);
+  expect(() => files.authStatus(probe)).toThrow('Private fixture directory refused');
+  fs.chmodSync(probe, 0o700);
+  fs.unlinkSync(credential);
+  fs.symlinkSync(f.canonical, credential);
+  expect(() => files.authStatus(probe)).toThrow();
+  expect(fs.readFileSync(f.canonical, 'utf8')).toBe(f.original);
+});
+
 it('keeps separate process receipts when a replacement container reuses the same namespace PID and SID', () => {
   const f = fixture();
   const report = {

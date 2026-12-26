@@ -2,7 +2,9 @@
 use crate::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http::{HeaderValue, Uri};
-use reverie_office_cli::{Origin, ReadError, RequestMethod, selected_worker_identity};
+use reverie_office_cli::{
+    OfficeRequest, Origin, ReadError, RequestMethod, SessionReply, selected_worker_identity,
+};
 use serde_json::Value;
 use std::{
     env,
@@ -10,6 +12,7 @@ use std::{
     io::{Read, Write},
     process::{Child, Command, ExitCode, Stdio},
 };
+use zeroize::Zeroizing;
 
 const SESSIONS: &str = "/api/v1/sessions";
 const MAX_RESPONSE: usize = 16 * 1024 * 1024;
@@ -72,7 +75,29 @@ fn headers(id: Option<&str>, default_user: &str) -> Result<String> {
     Ok(headers)
 }
 
-fn curl(url: &str, timeout: &str, method: RequestMethod, body: bool) -> Result<Child> {
+/// What one exchange sends and whether the reply must include its header.
+struct Exchange<'a> {
+    url: &'a str,
+    headers: &'a str,
+    timeout: &'a str,
+    method: RequestMethod,
+    body: Option<&'a str>,
+    /// Sign-in receives its session only as a response cookie.
+    head: bool,
+}
+
+fn curl(request: &Exchange<'_>) -> Result<Child> {
+    let Exchange {
+        url,
+        timeout,
+        method,
+        ..
+    } = *request;
+    let head: &[&str] = if request.head {
+        &["--include", "--suppress-connect-headers"]
+    } else {
+        &[]
+    };
     Command::new(CURL)
         .args([
             "-q",
@@ -89,7 +114,8 @@ fn curl(url: &str, timeout: &str, method: RequestMethod, body: bool) -> Result<C
             "--url",
             url,
         ])
-        .args(if body {
+        .args(head)
+        .args(if request.body.is_some() {
             ["--config", "-"]
         } else {
             ["--header", "@-"]
@@ -168,16 +194,17 @@ fn post_input(headers: &str, body: &str) -> String {
     config
 }
 
-fn request(
-    url: &str,
-    headers: &str,
-    timeout: &str,
-    method: RequestMethod,
-    body: Option<&str>,
-) -> FetchResult<Response> {
-    let mut child = curl(url, timeout, method, body.is_some())?;
-    let config = body.map(|body| post_input(headers, body));
-    let response = exchange(&mut child, config.as_deref().unwrap_or(headers));
+/// Run one exchange and return everything the client printed.
+fn transcript(request: &Exchange<'_>) -> FetchResult<String> {
+    let mut child = curl(request)?;
+    // A sign-in body carries the password.
+    let config = request
+        .body
+        .map(|body| Zeroizing::new(post_input(request.headers, body)));
+    let input = config
+        .as_ref()
+        .map_or(request.headers, |config| config.as_str());
+    let response = exchange(&mut child, input);
     if response.is_err() {
         let _ = child.kill();
     }
@@ -188,7 +215,11 @@ fn request(
     if !status.success() {
         return Err(FetchError::Transport);
     }
-    let response = std::str::from_utf8(&response).map_err(|_| "invalid Reverie API response")?;
+    String::from_utf8(response).map_err(|_| "invalid Reverie API response".into())
+}
+
+/// Read the body, status and redirect target the client printed after any header.
+fn outcome(response: &str) -> FetchResult<Response> {
     let mut fields = response.rsplitn(3, '\n');
     match (fields.next(), fields.next(), fields.next()) {
         (Some(_), Some(status), Some(body)) if status.starts_with('2') => {
@@ -207,22 +238,92 @@ fn request(
     }
 }
 
+fn request(
+    url: &str,
+    headers: &str,
+    timeout: &str,
+    method: RequestMethod,
+    body: Option<&str>,
+) -> FetchResult<Response> {
+    outcome(&transcript(&Exchange {
+        url,
+        headers,
+        timeout,
+        method,
+        body,
+        head: false,
+    })?)
+}
+
 pub(super) fn client_entry(raw: impl Iterator<Item = OsString>) -> ExitCode {
-    reverie_office_cli::entry(raw, Origin::Host, |read| {
-        let headers: String = read
-            .headers
-            .iter()
-            .map(|(name, value)| format!("{name}: {value}\n"))
-            .collect();
-        match request(read.url, &headers, "10", read.method, read.body) {
-            Ok(Response::Data(value)) => Ok(value),
-            Err(FetchError::Http(status, body)) if read.body.is_some() => {
-                Err(ReadError::from_response(status, &body))
-            }
-            Err(FetchError::Http(status, _)) => Err(ReadError::Status(status)),
-            _ => Err(ReadError::Unavailable),
+    reverie_office_cli::entry(
+        raw,
+        Origin::Host,
+        read,
+        Some(crate::terminal_watch::watch),
+        Some(sign_in),
+    )
+}
+
+fn header_lines(read: &OfficeRequest<'_>) -> String {
+    read.headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\n"))
+        .collect()
+}
+
+/// Split the final response header from what follows it and return the cookies it set.
+fn response_cookies(mut transcript: &str) -> Option<(Vec<String>, &str)> {
+    loop {
+        let (head, rest) = transcript.split_once("\r\n\r\n")?;
+        let mut lines = head.split("\r\n");
+        let status = lines.next()?.strip_prefix("HTTP/")?.split(' ').nth(1)?;
+        // An interim response precedes the one that answers the request.
+        if !status.starts_with('1') {
+            let cookies = lines
+                .filter_map(|line| line.split_once(':'))
+                .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+                .map(|(_, value)| value.trim().to_owned())
+                .collect();
+            return Some((cookies, rest));
         }
+        transcript = rest;
+    }
+}
+
+/// Send one sign-in request. A redirect is never followed with credentials.
+fn sign_in(read: OfficeRequest<'_>) -> std::result::Result<SessionReply, ReadError> {
+    let printed = transcript(&Exchange {
+        url: read.url,
+        headers: &header_lines(&read),
+        timeout: "20",
+        method: read.method,
+        body: read.body,
+        head: true,
     })
+    .map_err(|_| ReadError::Unavailable)?;
+    let (cookies, rest) = response_cookies(&printed).ok_or(ReadError::Unavailable)?;
+    match outcome(rest) {
+        Ok(Response::Data(body)) => Ok(SessionReply { body, cookies }),
+        Err(FetchError::Http(status, body)) => Err(ReadError::from_response(status, &body)),
+        _ => Err(ReadError::Unavailable),
+    }
+}
+
+fn read(read: OfficeRequest<'_>) -> std::result::Result<String, ReadError> {
+    let headers = header_lines(&read);
+    let timeout = read.extended_timeout_seconds().unwrap_or(10).to_string();
+    match request(read.url, &headers, &timeout, read.method, read.body) {
+        Ok(Response::Data(value)) => Ok(value),
+        Err(FetchError::Http(status, body))
+            if read.body.is_some()
+                || read.url.ends_with(reverie_office_cli::JOURNAL_BRIEF_PATH) =>
+        {
+            Err(ReadError::from_response(status, &body))
+        }
+        Err(FetchError::Http(status, _)) => Err(ReadError::Status(status)),
+        _ => Err(ReadError::Unavailable),
+    }
 }
 
 fn get(base: &str, id: Option<&str>, path: &str, user: &str, timeout: &str) -> FetchResult<Value> {
@@ -283,4 +384,37 @@ pub(super) fn resolve_session<'a>(value: &'a Value, prefix: &str) -> Result<&'a 
         });
     let unique = matches.next().filter(|_| matches.next().is_none());
     unique.ok_or("cannot uniquely resolve the current Reverie session")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sign_in_reads_cookies_only_from_the_response_that_answers() {
+        let printed = concat!(
+            "HTTP/1.1 103 Early Hints\r\nSet-Cookie: reverie_owner=early\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n",
+            "set-cookie: reverie_owner=kept; Path=/; HttpOnly\r\n",
+            "Set-Cookie:reverie_owner_device=device; Path=/api/owner\r\n\r\n",
+            "{\"note\":\"HTTP/1.1 200 OK\\r\\n\\r\\nSet-Cookie: body\"}\n200\n",
+        );
+        let (cookies, rest) = response_cookies(printed).unwrap();
+        assert_eq!(
+            cookies,
+            [
+                "reverie_owner=kept; Path=/; HttpOnly",
+                "reverie_owner_device=device; Path=/api/owner"
+            ]
+        );
+        assert!(matches!(outcome(rest), Ok(Response::Data(body)) if body.starts_with("{\"note\"")));
+
+        let (cookies, rest) =
+            response_cookies("HTTP/2 401 \r\ndate: now\r\n\r\n{}\n401\n").unwrap();
+        assert!(cookies.is_empty());
+        assert!(matches!(outcome(rest), Err(FetchError::Http(401, body)) if body == "{}"));
+        for malformed in ["", "{}\n200\n", "HTTP/1.1 100 Continue\r\n\r\n{}\n200\n"] {
+            assert!(response_cookies(malformed).is_none(), "{malformed:?}");
+        }
+    }
 }

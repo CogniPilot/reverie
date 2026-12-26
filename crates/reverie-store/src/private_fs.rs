@@ -75,6 +75,11 @@ impl Stamp {
     pub(crate) fn allows_owner_append(&self) -> bool {
         self.owned_regular() && self.mode & 0o022 == 0
     }
+
+    /// The console's private journal custody: this user's own regular file, closed to everyone else.
+    pub(crate) fn owner_only_file(&self) -> bool {
+        self.owned_regular() && self.mode & 0o077 == 0
+    }
 }
 pub(crate) fn uid() -> u32 {
     // SAFETY: geteuid has no pointer or lifetime preconditions.
@@ -166,6 +171,7 @@ enum DirectoryMode {
     Private,
     OwnerOnly,
     OwnerWritable,
+    PlanAccount,
 }
 
 impl DirectoryMode {
@@ -180,6 +186,11 @@ impl DirectoryMode {
             Self::OwnerWritable => {
                 stamp.mode & libc::S_IFMT == libc::S_IFDIR
                     && stamp.uid == uid()
+                    && stamp.mode & 0o022 == 0
+            }
+            Self::PlanAccount => {
+                stamp.mode & libc::S_IFMT == libc::S_IFDIR
+                    && (stamp.uid == uid() || stamp.uid == 0)
                     && stamp.mode & 0o022 == 0
             }
         }
@@ -205,6 +216,10 @@ impl Directory {
 
     pub(crate) fn open_owner_only(path: &Path) -> Result<Self> {
         Self::open_mode(path, DirectoryMode::OwnerOnly)
+    }
+
+    pub(crate) fn open_plan_account(path: &Path) -> Result<Self> {
+        Self::open_mode(path, DirectoryMode::PlanAccount)
     }
 
     fn open_mode(path: &Path, mode: DirectoryMode) -> Result<Self> {
@@ -293,7 +308,7 @@ impl Directory {
         self.check()?;
         Ok(self.path.join(leaf))
     }
-    pub(crate) fn image_names(&self) -> Result<Vec<Vec<u8>>> {
+    pub(crate) fn names(&self) -> Result<Vec<Vec<u8>>> {
         let file = open_at(
             self.file.as_raw_fd(),
             OsStr::new("."),
@@ -347,7 +362,7 @@ impl Directory {
         other.close_as(CloseRole::Recheck)?;
         need(same, StoreFault::DirectoryRebound)
     }
-    pub(crate) fn stamp(&self, leaf: &str) -> Result<Option<Stamp>> {
+    pub(crate) fn named_stat(&self, leaf: &str) -> Result<Option<libc::stat>> {
         let leaf = name(OsStr::new(leaf)).map_err(StoreError::io)?;
         let mut meta: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: meta is writable storage of the stat ABI size; leaf is terminated.
@@ -367,7 +382,10 @@ impl Directory {
                 Err(StoreError::io(error))
             };
         }
-        Ok(Some(Stamp {
+        Ok(Some(meta))
+    }
+    pub(crate) fn stamp(&self, leaf: &str) -> Result<Option<Stamp>> {
+        Ok(self.named_stat(leaf)?.map(|meta| Stamp {
             dev: meta.st_dev,
             ino: meta.st_ino,
             size: meta.st_size as u64,
@@ -517,8 +535,16 @@ impl Directory {
             return Ok(());
         };
         need(current.same_inode(owned), StoreFault::TemporaryRebound)?;
+        self.unlink_leaf(leaf)
+    }
+    pub(crate) fn unlink_leaf(&self, leaf: &str) -> Result<()> {
+        need(
+            Path::new(leaf).file_name() == Some(OsStr::new(leaf)),
+            StoreFault::InvalidPath,
+        )?;
         let leaf = name(OsStr::new(leaf)).map_err(StoreError::io)?;
-        // SAFETY: unlinkat removes only the verified owned leaf, never a directory tree.
+        // SAFETY: leaf is terminated and cannot contain path separators.
+        // unlinkat with zero flags cannot remove a directory.
         if unsafe { libc::unlinkat(self.file.as_raw_fd(), leaf.as_ptr(), 0) } == 0 {
             Ok(())
         } else {

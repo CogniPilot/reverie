@@ -15,6 +15,11 @@ import { GoalAccessError, type GoalAuthentication, type GoalPrincipal } from '..
 import type { GoalAction } from '../src/goal-route-policy.js';
 import type { GoalServerPorts } from '../src/goal-server-integration.js';
 
+// This server is called through inject and never started, so no front signs its owner in.
+vi.mock('../src/owner-auth/routes.js', async (original) =>
+  (await import('./helpers/console-sign-in.js')).withConsoleSignIn(await original())
+);
+
 type Internal = { app: FastifyInstance; companyService: CompanyService; setupRoutes(): Promise<void> };
 const workerSession = '00000000-0000-4000-8000-000000000001';
 const verifierSession = '00000000-0000-4000-8000-000000000002';

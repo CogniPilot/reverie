@@ -2,22 +2,20 @@
  * @fileoverview Shared constants, utility functions, and SSE event type registry for all frontend modules.
  *
  * This is the first script loaded in index.html. Every other frontend module depends on the
- * globals defined here: timing constants, Z-index layers, respawn
- * preset definitions, the SSE_EVENTS registry, and shared utilities (escapeHtml,
+ * globals defined here: timing constants, Z-index layers,
+ * the SSE_EVENTS registry, and shared utilities (escapeHtml,
  * getEventCoords, scheduleBackground, urlBase64ToUint8Array).
  *
  * @globals {function} urlBase64ToUint8Array - VAPID key conversion for Web Push
  * @globals {function} scheduleBackground - scheduler.postTask wrapper (background priority)
  * @globals {function} getEventCoords - Unified mouse/touch coordinate extractor
  * @globals {function} escapeHtml - XSS-safe HTML escaping
- * @globals {object} SSE_EVENTS - Centralized SSE event type constants (157 event types; must match backend src/web/sse-events.ts)
- * @globals {Array} BUILTIN_RESPAWN_PRESETS - Built-in respawn configuration presets
+ * @globals {object} SSE_EVENTS - Centralized SSE event type constants (117 event types; must match backend src/web/sse-events.ts)
  *
  * @dependency None (first in load order)
- * @loadorder 1 of 15 — constants.js → mobile-handlers.js → voice-input.js → notification-manager.js
- *   → keyboard-accessory.js → input-cjk.js → app.js → terminal-ui.js → respawn-ui.js
- *   → ralph-panel.js → settings-ui.js → panels-ui.js → session-ui.js → ralph-wizard.js
- *   → api-client.js → subagent-windows.js
+ * @loadorder first — constants.js → mobile-handlers.js → voice-input.js → notification-manager.js
+ *   → keyboard-accessory.js → input-cjk.js → app.js → terminal-ui.js → run-summary-ui.js
+ *   → settings-ui.js → panels-ui.js → session-ui.js → api-client.js → subagent-windows.js
  */
 
 // Reverie — Shared constants and utility functions for frontend modules
@@ -137,7 +135,6 @@ const TUI_REDRAW_SETTLE_MS = 400;           // Grace for a TUI to redraw after a
 
 // Z-index base values for layered floating windows
 const ZINDEX_SUBAGENT_BASE = 1000;
-const ZINDEX_PLAN_SUBAGENT_BASE = 1100;
 const ZINDEX_LOG_VIEWER_BASE = 2000;
 const ZINDEX_IMAGE_POPUP_BASE = 3000;
 
@@ -729,7 +726,7 @@ function computeConnectionLossUi(input) {
   };
 }
 
-// Session Options → Respawn → "Prompt cache": one sentence of the main
+// Session Options → Limits → "Prompt cache": one sentence of the main
 // conversation's cache state as Claude Code reports it on the statusline
 // (`session.promptCache`, v2.1.251+). A clock time rather than a countdown
 // because the row refreshes on SSE, not on a timer, and a countdown would sit
@@ -1578,95 +1575,6 @@ const OSC52_STRIP_RE = /(?:\x1b\]|\x9d)52;[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)/g
 // several ways (direct, tmux load-buffer -w, tmux set-clipboard forwarding).
 const OSC52_DEDUPE_MS = 1000;
 
-// Built-in respawn configuration presets
-const BUILTIN_RESPAWN_PRESETS = [
-  {
-    id: 'solo-work',
-    name: 'Solo',
-    description: 'Claude working alone — fast respawn cycles with context reset',
-    config: {
-      idleTimeoutMs: 3000,
-      updatePrompt: 'summarize your progress so far before the context reset.',
-      interStepDelayMs: 2000,
-      sendClear: true,
-      sendInit: true,
-      kickstartPrompt: 'continue working. Pick up where you left off based on the context above.',
-      autoAcceptPrompts: true,
-    },
-    durationMinutes: 60,
-    builtIn: true,
-    createdAt: 0,
-  },
-  {
-    id: 'subagent-workflow',
-    name: 'Subagents',
-    description: 'Lead session with Task tool subagents — longer idle tolerance',
-    config: {
-      idleTimeoutMs: 45000,
-      updatePrompt: 'check on your running subagents and summarize their results before the context reset. If all subagents have finished, note what was completed and what remains.',
-      interStepDelayMs: 3000,
-      sendClear: true,
-      sendInit: true,
-      kickstartPrompt: 'check on your running subagents and continue coordinating their work. If all subagents have finished, summarize their results and proceed with the next step.',
-      autoAcceptPrompts: true,
-    },
-    durationMinutes: 240,
-    builtIn: true,
-    createdAt: 0,
-  },
-  {
-    id: 'team-lead',
-    name: 'Team',
-    description: 'Leading an agent team via TeamCreate — tolerates long silences',
-    config: {
-      idleTimeoutMs: 90000,
-      updatePrompt: 'review the task list and teammate progress. Summarize the current state before the context reset.',
-      interStepDelayMs: 5000,
-      sendClear: true,
-      sendInit: true,
-      kickstartPrompt: 'check on your teammates by reviewing the task list and any messages in your inbox. Assign new tasks if teammates are idle, or continue coordinating the team effort.',
-      autoAcceptPrompts: true,
-    },
-    durationMinutes: 480,
-    builtIn: true,
-    createdAt: 0,
-  },
-  {
-    id: 'ralph-todo',
-    name: 'Ralph/Todo',
-    description: 'Ralph Loop task list — works through todos with progress tracking',
-    config: {
-      idleTimeoutMs: 8000,
-      updatePrompt: 'update CLAUDE.md with discoveries and progress notes, mark completed tasks in @fix_plan.md, write a brief summary so the next cycle can continue seamlessly.',
-      interStepDelayMs: 3000,
-      sendClear: true,
-      sendInit: true,
-      kickstartPrompt: 'read @fix_plan.md for task status, continue on the next uncompleted task. When ALL tasks are complete, output <promise>COMPLETE</promise>.',
-      autoAcceptPrompts: true,
-    },
-    durationMinutes: 480,
-    builtIn: true,
-    createdAt: 0,
-  },
-  {
-    id: 'overnight-autonomous',
-    name: 'Overnight',
-    description: 'Unattended overnight runs with full context reset between cycles',
-    config: {
-      idleTimeoutMs: 10000,
-      updatePrompt: 'summarize what you accomplished so far and write key progress notes to CLAUDE.md so the next cycle can pick up where you left off.',
-      interStepDelayMs: 3000,
-      sendClear: true,
-      sendInit: true,
-      kickstartPrompt: 'continue working on the task. Pick up where you left off based on the context above.',
-      autoAcceptPrompts: true,
-    },
-    durationMinutes: 480,
-    builtIn: true,
-    createdAt: 0,
-  },
-];
-
 // ═══════════════════════════════════════════════════════════════
 // SSE Event Types
 // ═══════════════════════════════════════════════════════════════
@@ -1721,31 +1629,6 @@ const SSE_EVENTS = {
   CRON_RUN_CREATED: 'cron:runCreated',
   CRON_RUN_UPDATED: 'cron:runUpdated',
 
-  // Respawn
-  RESPAWN_STARTED: 'respawn:started',
-  RESPAWN_STOPPED: 'respawn:stopped',
-  RESPAWN_STATE_CHANGED: 'respawn:stateChanged',
-  RESPAWN_CYCLE_STARTED: 'respawn:cycleStarted',
-  RESPAWN_CYCLE_COMPLETED: 'respawn:cycleCompleted',
-  RESPAWN_BLOCKED: 'respawn:blocked',
-  RESPAWN_STEP_SENT: 'respawn:stepSent',
-  RESPAWN_STEP_COMPLETED: 'respawn:stepCompleted',
-  RESPAWN_DETECTION_UPDATE: 'respawn:detectionUpdate',
-  RESPAWN_AUTO_ACCEPT_SENT: 'respawn:autoAcceptSent',
-  RESPAWN_AI_CHECK_STARTED: 'respawn:aiCheckStarted',
-  RESPAWN_AI_CHECK_COMPLETED: 'respawn:aiCheckCompleted',
-  RESPAWN_AI_CHECK_FAILED: 'respawn:aiCheckFailed',
-  RESPAWN_AI_CHECK_COOLDOWN: 'respawn:aiCheckCooldown',
-  RESPAWN_PLAN_CHECK_STARTED: 'respawn:planCheckStarted',
-  RESPAWN_PLAN_CHECK_COMPLETED: 'respawn:planCheckCompleted',
-  RESPAWN_PLAN_CHECK_FAILED: 'respawn:planCheckFailed',
-  RESPAWN_TIMER_STARTED: 'respawn:timerStarted',
-  RESPAWN_TIMER_CANCELLED: 'respawn:timerCancelled',
-  RESPAWN_TIMER_COMPLETED: 'respawn:timerCompleted',
-  RESPAWN_ACTION_LOG: 'respawn:actionLog',
-  RESPAWN_LOG: 'respawn:log',
-  RESPAWN_ERROR: 'respawn:error',
-  RESPAWN_CONFIG_UPDATED: 'respawn:configUpdated',
 
   // Tasks
   TASK_CREATED: 'task:created',
@@ -1759,32 +1642,10 @@ const SSE_EVENTS = {
   MUX_DIED: 'mux:died',
   MUX_STATS_UPDATED: 'mux:statsUpdated',
 
-  // Remote auto-reconnect (COD-108)
-  REMOTE_SESSION_DROPPED: 'remote:sessionDropped',
-  REMOTE_SESSION_RECONNECTED: 'remote:sessionReconnected',
-  REMOTE_RECONNECT_EXHAUSTED: 'remote:reconnectExhausted',
-  // Wake-on-LAN from user input on a sleeping remote host
-  REMOTE_HOST_WAKING: 'remote:hostWaking',
-  REMOTE_HOST_WAKE_FAILED: 'remote:hostWakeFailed',
-
-  // Ralph
-  SESSION_RALPH_LOOP_UPDATE: 'session:ralphLoopUpdate',
-  SESSION_RALPH_TODO_UPDATE: 'session:ralphTodoUpdate',
-  SESSION_RALPH_COMPLETION_DETECTED: 'session:ralphCompletionDetected',
-  SESSION_RALPH_STATUS_UPDATE: 'session:ralphStatusUpdate',
-  SESSION_CIRCUIT_BREAKER_UPDATE: 'session:circuitBreakerUpdate',
-  SESSION_EXIT_GATE_MET: 'session:exitGateMet',
-
   // Bash tools
   SESSION_BASH_TOOL_START: 'session:bashToolStart',
   SESSION_BASH_TOOL_END: 'session:bashToolEnd',
   SESSION_BASH_TOOLS_UPDATE: 'session:bashToolsUpdate',
-
-  // Session: Plan
-  SESSION_PLAN_TASK_UPDATE: 'session:planTaskUpdate',
-  SESSION_PLAN_CHECKPOINT: 'session:planCheckpoint',
-  SESSION_PLAN_ROLLBACK: 'session:planRollback',
-  SESSION_PLAN_TASK_ADDED: 'session:planTaskAdded',
 
   // Hooks (Claude Code hook events)
   HOOK_IDLE_PROMPT: 'hook:idle_prompt',
@@ -1833,26 +1694,6 @@ const SSE_EVENTS = {
   TUNNEL_QR_REGENERATED: 'tunnel:qrRegenerated',
   TUNNEL_QR_AUTH_USED: 'tunnel:qrAuthUsed',
 
-  // Plan orchestration
-  PLAN_SUBAGENT: 'plan:subagent',
-  PLAN_PROGRESS: 'plan:progress',
-  PLAN_STARTED: 'plan:started',
-  PLAN_CANCELLED: 'plan:cancelled',
-  PLAN_COMPLETED: 'plan:completed',
-
-  // Orchestrator Loop
-  ORCHESTRATOR_STATE_CHANGED: 'orchestrator:stateChanged',
-  ORCHESTRATOR_PLAN_PROGRESS: 'orchestrator:planProgress',
-  ORCHESTRATOR_PLAN_READY: 'orchestrator:planReady',
-  ORCHESTRATOR_PHASE_STARTED: 'orchestrator:phaseStarted',
-  ORCHESTRATOR_PHASE_COMPLETED: 'orchestrator:phaseCompleted',
-  ORCHESTRATOR_PHASE_FAILED: 'orchestrator:phaseFailed',
-  ORCHESTRATOR_VERIFICATION: 'orchestrator:verification',
-  ORCHESTRATOR_TASK_ASSIGNED: 'orchestrator:taskAssigned',
-  ORCHESTRATOR_TASK_COMPLETED: 'orchestrator:taskCompleted',
-  ORCHESTRATOR_TASK_FAILED: 'orchestrator:taskFailed',
-  ORCHESTRATOR_COMPLETED: 'orchestrator:completed',
-  ORCHESTRATOR_ERROR: 'orchestrator:error',
 
   // Teams (agent teams)
   TEAM_CREATED: 'team:created',
@@ -1919,7 +1760,7 @@ function getEventCoords(e) {
   return { clientX: e.clientX, clientY: e.clientY };
 }
 
-// HTML escape utility (shared by NotificationManager, ReverieApp, and ralph-wizard.js)
+// HTML escape utility (shared by NotificationManager and ReverieApp)
 const _htmlEscapeMap = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const _htmlEscapePattern = /[&<>"']/g;
 function escapeHtml(text) {

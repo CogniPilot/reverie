@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import { mock } from 'node:test';
 import child from 'node:child_process';
 import fs from 'node:fs';
-import asyncFs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type { ProviderLaunchExecution } from '../../src/provider-launch-publication.js';
 import type { CreateSessionOptions } from '../../src/mux-interface.js';
+import type { FrontAttachment } from '../../src/rust-front/terminal-attachments.js';
 
 delete process.env.VITEST; // Isolated process: all physical process APIs below are replaced BEFORE product imports.
 process.env.REVERIE_CAPACITY_RETRY = '0';
@@ -17,10 +17,9 @@ process.env.OPENAI_API_KEY = 'synthetic-original-key';
 const [root, scenario] = process.argv.slice(2);
 assert.ok(root && scenario);
 const stateFile = join(root, 'mux-state.json');
-const remoteScenario = scenario.startsWith('remote-');
 const respawnScenario = scenario.startsWith('respawn');
 process.env.HOME = root;
-process.env.REVERIE_WORKER_SOCKET = respawnScenario || remoteScenario ? '' : '/synthetic/original-broker';
+process.env.REVERIE_WORKER_SOCKET = respawnScenario ? '' : '/synthetic/original-broker';
 const commands: string[] = [];
 let dead = false;
 let panePid = 999999997;
@@ -106,11 +105,6 @@ const spawn = () => {
 };
 mock.module('node-pty', { namedExports: { spawn }, defaultExport: { spawn } });
 let failPublication = false;
-const originalRename = fs.renameSync;
-fs.renameSync = (...args: Parameters<typeof fs.renameSync>) => {
-  if (failPublication) throw new Error('synthetic pre-publication storage refusal');
-  originalRename(...args);
-};
 let release!: () => void;
 let queued!: () => void;
 const waiting = new Promise<void>((resolve) => {
@@ -120,24 +114,84 @@ const held = new Promise<void>((resolve) => {
   release = resolve;
 });
 let block = false;
-const originalAsyncRename = asyncFs.rename;
-asyncFs.rename = async (...args: Parameters<typeof asyncFs.rename>) => {
-  if (block && args[1] === stateFile) {
+syncBuiltinESMExports();
+
+const { StateStore } = await import('../../src/state-store.js');
+const { ProviderDispatchUnconfirmedError, Session } = await import('../../src/session.js');
+const { TmuxManager } = await import('../../src/tmux-manager.js');
+const { TmuxEffects } = await import('../../src/rust-front/tmux-effects.js');
+const { nativeOffice } = await import('../../src/owner-auth/native-module.js');
+const { PROVIDER_LAUNCH_DISK_KEY } = await import('../../src/provider-launch-publication.js');
+
+const terminalProbe = nativeOffice();
+const publish = terminalProbe.officePublishMainState;
+mock.method(terminalProbe, 'officePublishMainState', (...args: Parameters<typeof publish>) => {
+  if (failPublication) return { code: 'STORE_IO', uncertain: false, cleanup: [] };
+  return publish(...args);
+});
+const save = terminalProbe.officeSaveMainState;
+mock.method(terminalProbe, 'officeSaveMainState', async (...args: Parameters<typeof save>) => {
+  if (block && args[0] === stateFile) {
     block = false;
     queued();
     await held;
   }
-  await originalAsyncRename(...args);
-};
-syncBuiltinESMExports();
-
-const { StateStore } = await import('../../src/state-store.js');
-const { Session } = await import('../../src/session.js');
-const { TmuxManager } = await import('../../src/tmux-manager.js');
-const { PROVIDER_LAUNCH_DISK_KEY } = await import('../../src/provider-launch-publication.js');
+  return save(...args);
+});
+// The terminal owner's tmux effects, recorded as the tmux commands they carry out.
+const quote = (text: string) => "'" + text.replace(/'/g, "'\\''") + "'";
+const socket = process.env.REVERIE_TMUX_SOCKET || 'reverie';
+const { fakeTmuxEffects } = await import('../helpers/fake-tmux-effects.js');
+const tmuxOwner = fakeTmuxEffects((effect) => {
+  if (effect === 'liveness')
+    return { text: { part: record(`tmux -L ${socket} list-panes -a -F #{pane_dead} #{pane_pid} #{session_name}`), rest: null } };
+  if (effect === 'serverPid') {
+    record(`tmux -L ${socket} display-message -p #{pid}`);
+    return { pid: null };
+  }
+  if (effect === 'trueColor') record(`tmux -L ${socket} set-option -sa terminal-overrides ",*:Tc"`);
+  if (typeof effect !== 'object') return undefined;
+  if ('create' in effect) {
+    const { name, historyLimit, environment } = effect.create;
+    record(`new-session -d -s ${name} history-limit ${historyLimit}`, { env: environment });
+    return { done: true };
+  }
+  if ('launch' in effect) {
+    const { name, program, onlyIfDead, environment } = effect.launch;
+    record(`tmux -L ${socket} respawn-pane${onlyIfDead ? '' : ' -k'} -c /tmp -t ${name} bash -c ${program as string}`, {
+      env: environment,
+    });
+    return afterEffect().then(() => ({ effected: 'applied' }));
+  }
+  if ('panePid' in effect) {
+    const pid = Number.parseInt(record(`tmux -L ${socket} display-message -t ${effect.panePid.name} -p #{pane_pid}`), 10);
+    return { pid: Number.isNaN(pid) ? null : pid };
+  }
+  if ('paneDead' in effect)
+    return { done: record(`tmux -L ${socket} display-message -t ${effect.paneDead.name} -p #{pane_dead}`).trim() === '1' };
+  if ('exists' in effect) {
+    record(`tmux -L ${socket} has-session -t ${effect.exists.name}`);
+    return { done: true };
+  }
+  if ('setEnvironment' in effect) {
+    const { name, key, value } = effect.setEnvironment;
+    record(`tmux -L ${socket} setenv -t ${quote(name)} ${value === null ? `-u ${key}` : `${key} ${quote(value as string)}`}`);
+  }
+  if ('hideStatus' in effect) record(`tmux -L ${socket} set-option -t "${effect.hideStatus.name}" status off`);
+  if ('kill' in effect) record(`tmux -L ${socket} kill-session -t "=${effect.kill.name}"`);
+  return undefined;
+});
 const file = stateFile;
 const store = new StateStore(file);
-const mux = new TmuxManager();
+const { fakeTerminalOwner } = await import('../helpers/fake-terminal-owner.js');
+const mux = new TmuxManager(fakeTerminalOwner({ effects: tmuxOwner.transport }));
+if (scenario !== 'attach-unavailable') {
+  // The fake owner supplies the physical attachment at the production boundary.
+  mux.attachClient = async () => ({
+    ...spawn(),
+    end: async () => {},
+  }) as unknown as FrontAttachment;
+}
 const original = new Session({
   mode: 'shell',
   workingDir: root,
@@ -146,19 +200,6 @@ const original = new Session({
   owner: 'synthetic-owner',
   publicationStore: store,
   envOverrides: { SYNTHETIC_SELECTION: 'original' },
-  ...(remoteScenario
-    ? {
-        remote: {
-          hostId: 'fixture-host',
-          label: 'Fixture',
-          host: 'fixture.invalid',
-          username: 'fixture',
-          remotePath: '/work',
-          owned: true,
-          remoteSessionName: 'original-durable-name',
-        },
-      }
-    : {}),
 });
 muxName = `reverie-${original.id.slice(0, 8)}`;
 let execution: ProviderLaunchExecution | undefined;
@@ -172,6 +213,7 @@ store.stageProviderLaunch = (...args) => {
   const publication = stage(...args);
   const prepare = publication.prepare.bind(publication);
   publication.prepare = (subject, selected) => {
+    assert.ok(typeof selected !== 'string' && selected.kind === 'mux');
     execution = selected;
     staged();
     onPrepare();
@@ -270,7 +312,14 @@ if (changesWhileQueued) {
 }
 const result = await started;
 const effects = () => commands.filter((command) => /new-session|respawn-pane/.test(command));
-if (scenario === 'create-late-row' || scenario === 'create-emit-row') {
+if (scenario === 'attach-unavailable') {
+  assert.equal(result.ok, false);
+  assert.ok(result.error instanceof ProviderDispatchUnconfirmedError);
+  assert.match(String(result.error.cause), /native terminal attachment is unavailable/);
+  assert.equal(original.providerDispatchHeld, true);
+  assert.equal(effects().length, 2);
+  assert.equal(ptySpawns, 0);
+} else if (scenario === 'create-late-row' || scenario === 'create-emit-row') {
   assert.equal(result.ok, false);
   assert.equal(effects().length, 2);
   assert.equal(mux.getSession(original.id)!.owner, 'successor-owner');
@@ -284,7 +333,7 @@ if (scenario === 'create-late-row' || scenario === 'create-emit-row') {
   assert.equal(result.ok, true, String(result.error));
   const row = disk()[PROVIDER_LAUNCH_DISK_KEY].rows[original.id];
   assert.equal(effects().length, 2);
-  if (!respawnScenario && !remoteScenario) {
+  if (!respawnScenario) {
     assert.ok(execution!.command.includes(`--attempt-id '${row.attemptId}'`));
     assert.ok(execution!.command.includes("REVERIE_WORKER_SOCKET='/synthetic/original-broker'"));
     assert.ok(!execution!.command.includes('foreign'));
@@ -296,10 +345,13 @@ if (scenario === 'create-late-row' || scenario === 'create-emit-row') {
           id: string,
           mode: 'codex',
           config: undefined,
-          environment: Readonly<NodeJS.ProcessEnv>
+          environment: Readonly<NodeJS.ProcessEnv>,
+          effects: Pick<InstanceType<typeof TmuxEffects>, 'setEnvironment'>,
         ): void;
       };
-      port._configureCliEnv(muxName, original.id, 'codex', undefined, execution!.environment);
+      port._configureCliEnv(
+        muxName, original.id, 'codex', undefined, execution!.environment, new TmuxEffects(tmuxOwner.transport),
+      );
       assert.ok(commands.some((command) => command.includes("OPENAI_API_KEY 'synthetic-original-key'")));
       assert.ok(!commands.some((command) => command.includes('synthetic-changed-key')));
     }
@@ -389,7 +441,9 @@ if (scenario === 'create-late-row' || scenario === 'create-emit-row') {
           .length,
         0
       );
-      assert.equal(original.providerDispatchHeld, true);
+      // A refusal in the writer queue releases the attempt. A changed pane
+      // after claim still has an unconfirmed dispatch.
+      assert.equal(original.providerDispatchHeld, scenario === 'respawn-row-notify');
       assert.equal(mux.getSession(original.id)!.pid, 999999996);
     }
     const nextAttempt = disk()[PROVIDER_LAUNCH_DISK_KEY].rows[original.id].attemptId;
@@ -397,132 +451,6 @@ if (scenario === 'create-late-row' || scenario === 'create-emit-row') {
       assert.notEqual(nextAttempt, first);
     else assert.equal(nextAttempt, first); // Entry/queued binding loss is refused before a new canonical intent.
     assert.equal(effects().length, scenario === 'respawn' ? 3 : scenario === 'respawn-create' ? 4 : 2);
-  }
-}
-if (remoteScenario) {
-  const intent = fs.readFileSync(file, 'utf8');
-  let target = original;
-  if (scenario === 'remote-restored') {
-    target = new Session({
-      ...original.toState(),
-      workingDir: root,
-      useMux: true,
-      mux,
-      muxSession: mux.getSession(original.id)!,
-      publicationStore: store,
-    });
-    assert.equal(target.providerDispatchHeld, true);
-  }
-  dead = true;
-  const late = scenario.startsWith('remote-late-');
-  const reconciled = scenario === 'remote-reconciled';
-  const initialMismatch = scenario.startsWith('remote-initial-');
-  if (initialMismatch) {
-    const subject = mux.getSession(target.id)!;
-    if (scenario === 'remote-initial-target') subject.remote = { ...subject.remote!, host: 'successor.invalid' };
-    else if (scenario === 'remote-initial-working-dir') subject.workingDir = '/synthetic/successor';
-    else if (scenario === 'remote-initial-mode') subject.mode = 'codex';
-    else throw new Error('Unknown initial remote fixture scenario');
-  }
-  let clearCalls = 0;
-  const clearPaneExit = mux.clearPaneExit.bind(mux);
-  mux.clearPaneExit = (name) => {
-    clearCalls++;
-    clearPaneExit(name);
-  };
-  let providerCalls = 0,
-    viewerCalls = 0;
-  const respawn = mux.respawnPane.bind(mux);
-  mux.respawnPane = (selected) => {
-    assert.equal(selected.providerLaunch, undefined);
-    assert.equal(selected.remoteAttachOnly, true);
-    assert.equal(selected.onlyIfDead, true);
-    return respawn({
-      ...selected,
-      onProviderDispatch: () => {
-        providerCalls++;
-        throw new Error('Viewer cannot claim provider dispatch');
-      },
-      onViewerDispatch: () => {
-        viewerCalls++;
-      },
-    });
-  };
-  beforeEffect = () => {
-    assert.equal(fs.readFileSync(file, 'utf8'), intent);
-    assert.equal(providerCalls, 0);
-    if (scenario === 'remote-reconnect' || scenario === 'remote-restored' || reconciled) panePid = 999999995;
-  };
-  const change = scenario !== 'remote-reconnect' && scenario !== 'remote-restored' && !reconciled;
-  if (late || reconciled)
-    afterEffect = async () => {
-      queued();
-      await held;
-    };
-  else if (change && !initialMismatch) {
-    const port = mux as unknown as { _resolveStatusLine(...args: unknown[]): Promise<unknown> };
-    const resolve = port._resolveStatusLine.bind(port);
-    port._resolveStatusLine = async (...args) => {
-      const value = await resolve(...args);
-      queued();
-      await held;
-      return value;
-    };
-  }
-  const reconnect = target.reattachRemote();
-  if (reconciled) {
-    await waiting;
-    const originalPid = mux.getSession(target.id)!.pid;
-    await mux.reconcileSessions();
-    assert.equal(mux.getSession(target.id)!.pid, originalPid);
-    assert.equal(await target.reattachRemote(), false);
-    await assert.rejects(
-      respawn({
-        sessionId: target.id,
-        workingDir: root,
-        mode: target.mode,
-        owner: target.owner,
-        remote: target.remote,
-        admitted: () => true,
-      }),
-      /Another operation owns this terminal/
-    );
-    assert.equal(effects().length, 3);
-    release();
-  } else if (change && !initialMismatch) {
-    await waiting;
-    if (scenario === 'remote-host') target.toState().remote!.host = 'successor.invalid';
-    else if (scenario === 'remote-name') target.toState().remote!.remoteSessionName = 'successor-session';
-    else if (scenario === 'remote-owner') target.owner = 'successor-owner';
-    else if (scenario === 'remote-subject') mux.registerSession({ ...mux.getSession(target.id)! });
-    else if (scenario === 'remote-pid') mux.getSession(target.id)!.pid = 999999996;
-    else if (scenario === 'remote-working-dir') mux.getSession(target.id)!.workingDir = '/synthetic/successor';
-    else if (scenario === 'remote-mode') mux.getSession(target.id)!.mode = 'codex';
-    else if (scenario === 'remote-late-pid') mux.getSession(target.id)!.pid = 999999996;
-    else if (scenario === 'remote-late-subject') mux.registerSession({ ...mux.getSession(target.id)!, pid: 999999996 });
-    else throw new Error('Unknown remote fixture scenario');
-    release();
-  }
-  assert.equal(await reconnect, !change);
-  assert.equal(providerCalls, 0);
-  assert.equal(viewerCalls, change && !late ? 0 : 1);
-  assert.equal(effects().length, change && !late ? 2 : 3);
-  assert.equal(fs.readFileSync(file, 'utf8'), intent);
-  if (change) assert.equal(clearCalls, 0);
-  if (late) assert.equal(mux.getSession(target.id)!.pid, 999999996);
-  if (!change) {
-    const command = effects().at(-1)!;
-    assert.ok(command.includes(' attach -t '));
-    assert.ok(command.includes('original-durable-name'));
-    assert.ok(!command.includes('new-session'));
-    assert.ok(!command.includes('respawn-pane -k'));
-    assert.equal(mux.getSession(target.id)!.remote?.owned, true);
-    assert.equal(mux.getSession(target.id)!.pid, 999999995);
-  }
-  if (scenario === 'remote-restored') {
-    assert.equal(target.providerDispatchHeld, true);
-    assert.equal(target.canAcceptChatInput(), false);
-    await target.stop(false);
   }
 }
 failPublication = false;

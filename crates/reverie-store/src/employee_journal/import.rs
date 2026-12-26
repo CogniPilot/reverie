@@ -58,6 +58,14 @@ pub struct ImportOutcome {
 
 impl Journal {
     pub fn import_legacy(&self, request: ImportRequest) -> Result<ImportReply, Error> {
+        self.import_guarded(request, || true)
+    }
+
+    pub(super) fn import_guarded(
+        &self,
+        request: ImportRequest,
+        current: impl FnOnce() -> bool,
+    ) -> Result<ImportReply, Error> {
         let items = js_json::parse(request.items.get(), 128);
         let valid = items
             .as_ref()
@@ -77,6 +85,9 @@ impl Journal {
         let mut results = Vec::with_capacity(items.len());
         for raw in items {
             results.push(import_one(&tx, &request, cutover, raw)?);
+        }
+        if !current() {
+            return Err(Error::AuthorityChanged);
         }
         tx.commit()?;
         Ok(ImportReply::Imported { results })

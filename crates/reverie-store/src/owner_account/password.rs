@@ -93,6 +93,21 @@ pub fn verify_installed(password: &[u8], record: &RawValue) -> bool {
         .is_some_and(|record| verify_record(password, record))
 }
 
+pub(super) fn valid_message_owner_record(record: &RawValue) -> bool {
+    serde_json::from_str::<Record<'_>>(record.get()).is_ok_and(|record| {
+        record.algo == "scrypt"
+            && record.cost.n.is_power_of_two()
+            && (2..=1 << 24).contains(&record.cost.n)
+            && record.cost.r > 0
+            && record.cost.p > 0
+            && [record.salt, record.hash].into_iter().all(|value| {
+                !value.is_empty()
+                    && value.len().is_multiple_of(2)
+                    && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+    })
+}
+
 pub fn verify_record(password: &[u8], record: Record<'_>) -> bool {
     verify(password, record).unwrap_or(false)
 }

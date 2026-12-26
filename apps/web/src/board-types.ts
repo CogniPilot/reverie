@@ -263,7 +263,8 @@ export interface BoardPin {
   text: string;
   by: string;
   at: number;
-  kind: 'user' | 'agent';
+  /** Older stored pins may not record the kind. */
+  kind?: 'user' | 'agent';
 }
 
 /** GET /api/board. */

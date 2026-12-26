@@ -1,11 +1,12 @@
 # Keeping Agents Running
 
 Reverie exists for the hours you are not at the keyboard. This page covers how it notices an
-agent has stopped, what it does about it, and how to run a session overnight without
-babysitting it.
+agent has stopped and what it does when a usage limit or a failing process halts one.
 
-Everything here is **per session and off by default**. A session you never configure just
-sits there when it finishes, which is usually what you want.
+A session that finishes its work just sits there, which is usually what you want. The
+respawn controller that used to restart an idle session on a timer, with its presets and
+its `/clear` cycle, has been retired along with the Ralph and orchestrator loops. Start
+unattended work on a schedule with [Cron Jobs](Cron-Jobs) instead.
 
 ## How Reverie knows an agent is idle
 
@@ -24,9 +25,6 @@ believing the session is idle. Turn-start detection works the same way in revers
 sustained run of repaints marks a turn as started, with the same screen check vetoing mere
 keystroke echo. Idle now lands a few seconds after a turn genuinely ends.
 
-There are several layers stacked on that: a completion message from the CLI, an AI check,
-output silence, and token stability.
-
 **For the other CLIs** it depends on what the CLI tells Reverie. Codex declares its own
 prompt glyph and working line, so it gets the same screen check Claude does (before 1.26.1
 every Codex session reported idle for its whole life). DeepSeek Harness reports idle,
@@ -34,74 +32,21 @@ working and blocked to Reverie itself, which is as precise as hooks. Everything 
 output stabilization: the session is idle when output stops changing. Coarser, and it is
 why the features further down this page are Claude-only.
 
-## The Respawn Controller
-
-Respawn keeps a session working past the point where the agent would otherwise stop. When
-the session goes idle, Reverie runs a cycle and starts it again.
-
-A cycle is up to four steps, each optional:
-
-1. **Update prompt.** Ask the agent to write down where it got to, so the next round can pick
-   it up.
-2. **`/clear`.** Reset the context window.
-3. **`/init`.** Re-read the project's `CLAUDE.md`.
-4. **Kickstart prompt.** Tell it to continue.
-
-Steps 2 and 3 are what make long runs possible: without a context reset, a multi-hour
-session eventually spends its whole window on its own history.
-
-Configure it in **Session Options → Respawn**, then press **Enable**. It repeats until the
-duration you set runs out.
-
-| Setting                | What it controls                                                        |
-| ---------------------- | ----------------------------------------------------------------------- |
-| **Idle timeout**       | How long the session must be quiet before a cycle starts.                |
-| **Duration**           | How long the whole arrangement stays armed.                              |
-| **Inter-step delay**   | Pause between the steps above, so a step is not sent into a busy pane.    |
-| **`/clear` + `/init`** | Whether the context reset happens at all.                                |
-| **Update prompt**      | What the agent is asked to record before the reset.                      |
-| **Kickstart prompt**   | What starts the next round.                                              |
-| **Auto-accept prompts**| Answer routine confirmation dialogs automatically.                        |
-
-### Presets
-
-Five built-ins, and the numbers matter more than the names. The idle timeout is the main
-difference: a lead session coordinating subagents is legitimately silent for a minute at a
-time, and a three second timeout would interrupt it constantly.
-
-| Preset         | Idle timeout | Duration | Built for                                                       |
-| -------------- | ------------ | -------- | --------------------------------------------------------------- |
-| **Solo**       | 3s           | 60 min   | One agent working alone, fast cycles with a context reset.       |
-| **Subagents**  | 45s          | 240 min  | A lead session running Task subagents; tolerates their silences. |
-| **Team**       | 90s          | 480 min  | Leading an agent team; tolerates long silences.                  |
-| **Ralph/Todo** | 8s           | 480 min  | Working through a task list with progress tracking.              |
-| **Overnight**  | 10s          | 480 min  | Unattended overnight runs with a full reset between cycles.      |
-
-Start from the preset that matches your shape of work and adjust the idle timeout first.
-Presets you build yourself can be saved alongside these.
-
-### What it costs
-
-Every cycle is real tokens: the update prompt, the reset, and the kickstart, plus whatever
-work follows. An overnight run is a deliberate spend, not a background nicety. The duration
-setting is the ceiling, and it is worth setting honestly.
-
 ## Auto-resume when a usage limit resets
 
-**Claude only.** At the top of the Respawn tab.
+**Claude only.** At the top of **Session Options → Limits**, per session and off by default.
 
 When Claude halts on a subscription limit, the message names the time the limit resets.
 Reverie parses it, arms a timer for two minutes after that, then sends Escape followed by
 `continue`.
 
-The important part is what it does **not** do: respawn cycles are blocked while a session is
-limit-paused. Without that, the next cycle would fire `/clear` and wipe the conversation you
-are waiting to resume. This is the single most useful setting for overnight runs on a
-subscription plan.
+Nothing else is sent to the session while it waits, so the conversation you are waiting to
+resume is still there when the limit resets. This is the single most useful setting for
+overnight runs on a subscription plan.
 
 ## The prompt cache readout
 
-**Claude only.** On the Respawn tab, above the loop controls.
+**Claude only.** On the Limits tab, below auto-resume.
 
 Claude Code bills a turn against the cached conversation while that cache is warm, and lets the cache expire after a fixed idle time: one hour on a subscription within plan usage, five minutes on an API key, a cloud provider or extra-usage credits. The first turn after a longer break re-processes the whole context at the cache-write rate, which is why coming back to a big session after lunch costs more than the turns around it.
 
@@ -125,51 +70,27 @@ would leave it showing a dash forever, so resolve it in one place: **App Setting
 device writes the switch only when it flips the chip, so a phone (chip off by default)
 saving its font size cannot switch collection off for your desktop.
 
-## Circuit breakers
+## The PTY-exit breaker
 
-Two, and they are unrelated:
+The breaker trips when a session's process exits repeatedly and quickly, and blocks
+automatic restarts so a broken configuration cannot spin forever.
 
-- **The Ralph breaker** stops respawn thrashing. It moves from closed to half-open to open,
-  and is reset from the session's Ralph controls.
-- **The PTY-exit breaker** trips when a session's process exits repeatedly and quickly, and
-  blocks automatic restarts so a broken configuration cannot spin forever.
-
-The PTY-exit breaker resets **only** on an explicit clear. Reattaching to the session does
-not clear it, deliberately, so a UI reconnect cannot paper over a session that is genuinely
-failing to start.
+It resets **only** on an explicit clear. Reattaching to the session does not clear it,
+deliberately, so a UI reconnect cannot paper over a session that is genuinely failing to
+start.
 
 ## A working overnight setup
 
 1. Start a Claude session in the case you want worked on.
-2. Give it a clear goal and let it start. Respawn continues work, it does not invent it.
-3. **Session Options → Respawn → Overnight preset.**
-4. Turn on **auto-resume on usage limit**.
-5. Set the duration to how long you actually want it running.
-6. Press **Enable**.
-7. Optionally turn on push notifications so a blocking question reaches your phone: see
+2. Give it a clear goal and let it start.
+3. In **Session Options → Limits**, turn on **auto-resume on usage limit**.
+4. Optionally turn on push notifications so a blocking question reaches your phone: see
    [Notifications And Approvals](Notifications-And-Approvals).
 
 In the morning, the **Away Digest** summarizes what happened while you were gone, and the
 run summary and lifecycle log carry the detail.
 
-## Gotchas
-
-- **Respawn without a context reset stalls eventually.** The window fills with history and
-  the agent gets less useful every cycle.
-- **An idle timeout that is too short interrupts real work.** If the agent runs long tool
-  calls or coordinates subagents, raise it. That is what the Subagents and Team presets are.
-- **The update prompt is what makes a reset survivable.** After `/clear`, everything the
-  agent knows comes from that summary and the project files. A vague update prompt produces
-  a vague next cycle.
-- **Non-Claude sessions can respawn**, but with output-based idle detection and no
-  usage-limit auto-resume.
-- **Do not run respawn on a session you are actively typing in.** It will send prompts
-  underneath you.
-
 ## Read next
 
-- [Autonomous Loops](Autonomous-Loops) - Ralph and the orchestrator, for structured
-  autonomous work rather than "keep going".
 - [Cron Jobs](Cron-Jobs) - starting work on a schedule instead of continuing it.
 - [Notifications And Approvals](Notifications-And-Approvals) - being told when it needs you.
-- [`docs/respawn-state-machine.md`](https://github.com/CogniPilot/reverie/blob/main/apps/web/docs/respawn-state-machine.md) - the state machine itself.

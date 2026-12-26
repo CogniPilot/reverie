@@ -1449,6 +1449,12 @@ route) leaves the laptop's own client to run; so does an office client that
 cannot be fetched, checked or started, with one line on standard error that
 says why.
 
+Native Board writes from an installed laptop use its bound machine credential.
+The Office accepts the redundant same-Office origin sent by older native Board
+clients when the request has their native HTTP headers and passes the existing
+machine, session and Board permission checks. Owner sessions still require
+their same-origin check.
+
 A command the client still lacks (the office could not hand its client over,
 or the office is older) answers with the route form instead of a bare unknown
 command: every `reverie agent` command calls one office route, and
@@ -1816,6 +1822,18 @@ API key, a sign-in screen. No employee is left on one of them for the owner.
   this API key?" is answered "No (recommended)": a key found in the
   environment would be billed for every request. It is answered under the same
   key rules. No setting exists for it, because the other answer is not safe.
+- **A conversation from another Claude account is copied and continued.**
+  After a plan move between two Claude accounts, resuming the conversation
+  shows "This session belongs to another account" (Exit Claude Code
+  selected) and then "Copy this session to …?" (Go Back selected). Choosing
+  the move to that account is the owner's consent to continue there, so the
+  office answers Down, Down, Enter on "Copy to … and continue", then Up, Enter
+  on "Continue", under the same key rules. Exit and Go Back are never chosen.
+  The company setting `crossAccountResume`, or `crossAccountResumeByEmployee`
+  for one employee (which wins), set to `ask` is an explicit opt-out: the
+  office then types nothing, and the supervisor reports the question
+  (`owner-decision-screen`), which another agent is asked about after five
+  minutes ([below](#when-the-fixed-rules-are-not-enough-another-agent-is-asked)).
 - **A sign-in screen is never typed into.** The office never types a
   credential, a code or a password, and never presses a key on a screen it has
   not positively identified. What it does instead is below.
@@ -2066,8 +2084,8 @@ it asks for the first move (`plan-fallback.json`, kept across restarts with
 the move in flight). Their own plan is taken as usable again when an agent on
 it is in a turn, or the reconciler finds a usable sign-in of it (for a plan
 that was signed out), or the owner signed it in on the Plans page after it was
-last found unusable (a sign-in started there that ended signed in,
-`AccountLoginService.signedInAt`). A token refresh, or a copy of the sign-in
+last found unusable (a sign-in started there that ended signed in, which the
+Rust Office records in `plan-sign-ins.json`). A token refresh, or a copy of the sign-in
 the office placed, rewrites the credential file but is no sign-in and clears
 nothing. Without any of those it is tried
 again after a day, doubled each time it turned out unusable again within a day
@@ -2785,7 +2803,8 @@ own cgroup never has a quota.
 
 In the office page the owner sets it from the CPU meter of the machine load
 readout at the bottom of the sidebar: a slider from one CPU to all of them
-(all of them is "no ceiling"), with a mark on the meter where the ceiling is.
+(all of them is "no ceiling"). The meter shows whole-host load. The dialog
+shows the current limit for the employee pool.
 
 The ceiling limits the CPU time all employees use together. It does not keep
 them off particular CPUs; that is the reservation below, which reaches a laptop

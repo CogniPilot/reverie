@@ -15,6 +15,7 @@ import { bootstrap, setPolicy } from '../src/owner-auth/admin.js';
 import { ownerVerifier } from '../src/owner-auth/marks.js';
 import { registerOwnerPolicy } from '../src/owner-auth/policy.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { registerPreviewRoutes } from '../src/web/routes/preview-routes.js';
 
 function previewFixture(task: string): string {
@@ -123,7 +124,8 @@ it('opens a real HTTPS agent page and WASM, blocks office API/storage access and
         admin: () => false,
       },
     });
-    registerOwnerRoutes(app, service, false);
+    registerOwnerRoutes(app, service);
+    registerConsoleSignIn(app, service, false);
     registerPreviewRoutes(app, ownerVerifier({ service, ctx }));
     let sensitiveReads = 0;
     app.get('/api/private-fixture', async () => {

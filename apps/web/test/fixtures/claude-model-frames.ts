@@ -65,7 +65,7 @@ export const FOOTER = frame(["  ⎿  You've hit your Fable limit · resets 9am"]
 export const ACCOUNT_LIMIT = frame(["  ⎿  You've hit your limit · resets 1:40pm (America/New_York)"]);
 export const NOW = Date.UTC(2026, 10, 25, 0, 0);
 
-/** The office's chat wake line as it shows in the transcript (chatroom-delivery.ts WAKE_LINE). */
+/** The office's chat wake line as it shows in the transcript. */
 export const WAKE_ROW = '❯ Reverie: new chat messages are waiting. Read them with reverie agent chat read.';
 /** The error every wake's turn ended with, word for word as the owner read it off Stan's pane on 2026-11-27. */
 export const PROMPT_TOO_LONG_LIMIT_ROW =

@@ -1,49 +1,76 @@
 /** @fileoverview Authenticated owner-scoped tab-layout read/write API. */
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { nativeOffice } from '../../owner-auth/native-module.js';
 import { ownerLayoutKey } from '../../tab-layout-persistence.js';
 import { TabLayoutValidationError } from '../../tab-layout.js';
-import { ApiErrorCode, createErrorResponse } from '../../types.js';
-import { ownerFor } from '../route-helpers.js';
+import { getAuthUser, ownerFor } from '../route-helpers.js';
 import type { TabLayoutPort } from '../ports/index.js';
 
-export const TAB_LAYOUT_BODY_LIMIT = 128 * 1024;
-
 function parseWriteBody(body: unknown): { baseVersion: number; layout: unknown } {
-  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
-    throw new TabLayoutValidationError('body must be an object');
+  try {
+    return JSON.parse(nativeOffice().officeDecodeTabLayoutWrite(JSON.stringify(body) ?? 'null')) as {
+      baseVersion: number;
+      layout: unknown;
+    };
+  } catch (error) {
+    throw new TabLayoutValidationError(error instanceof Error ? error.message : 'Invalid tab layout request');
   }
-  const keys = Object.keys(body);
-  if (keys.length !== 2 || !Object.hasOwn(body, 'baseVersion') || !Object.hasOwn(body, 'layout')) {
-    throw new TabLayoutValidationError('body must contain exactly baseVersion and layout');
-  }
-  const input = body as { baseVersion?: unknown; layout?: unknown };
-  if (!Number.isSafeInteger(input.baseVersion) || (input.baseVersion as number) < 0 || input.layout === undefined) {
-    throw new TabLayoutValidationError('baseVersion must be a non-negative safe integer and layout is required');
-  }
-  return { baseVersion: input.baseVersion as number, layout: input.layout };
 }
 
-export function registerTabLayoutRoutes(app: FastifyInstance, ctx: TabLayoutPort): void {
-  app.get('/api/tab-layout', async (req) => ({
-    success: true,
-    data: { layout: await ctx.tabLayouts.get(ownerLayoutKey(ownerFor(req))) },
-  }));
+function send(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  paired: boolean,
+  outcome: 'layout' | 'conflict' | 'order' | 'invalid',
+  value: unknown
+): FastifyReply {
+  const { selection, project } = nativeOffice().officeTabLayoutHttp();
+  const payload = JSON.stringify(value);
+  reply.type('application/json; charset=utf-8');
+  if (paired && req.headers[selection] === project) {
+    return reply.header(selection, outcome).send(Buffer.from(payload));
+  }
+  const response = nativeOffice().officeTabLayoutReply(outcome, payload);
+  return reply.code(response.status).send(Buffer.from(response.body));
+}
 
-  app.put('/api/tab-layout', { bodyLimit: TAB_LAYOUT_BODY_LIMIT }, async (req, reply) => {
+export function registerTabLayoutRoutes(app: FastifyInstance, ctx: TabLayoutPort, paired = false): void {
+  const { path, bodyLimit } = nativeOffice().officeTabLayoutHttp();
+
+  app.get(path, async (req, reply) =>
+    send(req, reply, paired, 'layout', await ctx.tabLayouts.get(ownerLayoutKey(ownerFor(req))))
+  );
+
+  app.put(path, { bodyLimit }, async (req, reply) => {
     try {
       const { baseVersion, layout } = parseWriteBody(req.body);
       const result = await ctx.tabLayouts.put(ownerLayoutKey(ownerFor(req)), layout, baseVersion);
-      if (result.status === 'conflict') {
-        return reply.code(409).send({
-          ...createErrorResponse(ApiErrorCode.CONFLICT, 'Tab layout version conflict'),
-          data: { layout: result.layout },
-        });
-      }
-      return { success: true, data: { layout: result.layout } };
+      return send(req, reply, paired, result.status === 'conflict' ? 'conflict' : 'layout', result.layout);
     } catch (error) {
       if (error instanceof TabLayoutValidationError) {
-        return reply.code(400).send(createErrorResponse(ApiErrorCode.INVALID_INPUT, error.message));
+        return send(req, reply, paired, 'invalid', error.message);
       }
+      throw error;
+    }
+  });
+}
+
+export function registerLegacySessionOrderRoute(app: FastifyInstance, ctx: TabLayoutPort, paired: boolean): void {
+  const { orderPath } = nativeOffice().officeTabLayoutHttp();
+  app.put(orderPath, async (req, reply) => {
+    let order: string[];
+    try {
+      order = JSON.parse(nativeOffice().officeDecodeLegacySessionOrder(JSON.stringify(req.body) ?? 'null'));
+    } catch {
+      return send(req, reply, paired, 'invalid', 'Invalid session order');
+    }
+    const user = getAuthUser(req);
+    const actor = { owner: ownerLayoutKey(ownerFor(req)), isAdmin: user.role === 'admin' };
+    try {
+      const result = await ctx.tabLayouts.putLegacyOrder(actor, order);
+      return send(req, reply, paired, 'order', result.order);
+    } catch (error) {
+      if (error instanceof TabLayoutValidationError) return send(req, reply, paired, 'invalid', error.message);
       throw error;
     }
   });

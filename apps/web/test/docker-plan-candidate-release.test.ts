@@ -177,6 +177,16 @@ describe('the candidate laptop of a plan move that is being abandoned', () => {
     expect(stops(w)).toBe(0);
   });
 
+  it('refuses to stop a candidate published as the recorded laptop during the provider read', async () => {
+    const { w, deps } = world();
+    await expect(
+      releaseAbandonedPlanCandidate(deps, move(), () => {
+        if (w.calls.includes('read')) w.recorded = candidate;
+      })
+    ).rejects.toThrow('now the employee’s recorded laptop');
+    expect(stops(w)).toBe(0);
+  });
+
   it('throws, so that the move is not closed, when the Engine fails or the laptop still runs after the stop', async () => {
     const still = world({ stopFails: true });
     await expect(releaseAbandonedPlanCandidate(still.deps, move(), () => {})).rejects.toThrow('still running');

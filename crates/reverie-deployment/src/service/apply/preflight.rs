@@ -61,12 +61,16 @@ fn storage_report(
             (operation, "archive", archive),
             (operation, "rehearsal", extracted),
         ],
-        Some((selected, BackupFormat::Tar | BackupFormat::Live(_))) => [
-            (operation, "archive", archive),
-            (selected, "rehearsal", extracted),
-        ],
-        Some((selected, BackupFormat::Gzip)) => [
-            (selected, "archive", archive),
+        Some((selected, format)) => [
+            (
+                if format.archive_on_rehearsal_disk() {
+                    selected
+                } else {
+                    operation
+                },
+                "archive",
+                archive,
+            ),
             (selected, "rehearsal", extracted),
         ],
     };
@@ -119,10 +123,9 @@ pub(super) fn backup_admitted(
     end: Instant,
 ) -> Result<Value> {
     let durable = operation.join("snapshot");
-    let staging = match rehearsal {
-        Some((root, BackupFormat::Gzip)) => root.path().join("snapshot"),
-        _ => durable.clone(),
-    };
+    let staging = rehearsal
+        .filter(|(_, format)| format.archive_on_rehearsal_disk())
+        .map_or_else(|| durable.clone(), |(root, _)| root.path().join("snapshot"));
     admit_console(source_root, &staging, end)
         .map_err(|error| DeploymentError::snapshot("DEPLOYMENT_SNAPSHOT_REFUSED", error))?;
     require(
@@ -177,6 +180,32 @@ impl DeploymentService {
         rehearsal_root: Option<&Path>,
         compress: bool,
     ) -> Result<Value> {
+        self.check_storage(
+            rehearsal_root,
+            if compress {
+                BackupFormat::Gzip
+            } else {
+                BackupFormat::Tar
+            },
+        )
+    }
+
+    /// Use the same capacity check as a live backup with the selected placement.
+    pub fn check_live_backup_storage(
+        &self,
+        rehearsal_root: &Path,
+        archive: LiveArchivePlacement,
+    ) -> Result<Value> {
+        self.check_storage(
+            Some(rehearsal_root),
+            BackupFormat::Live {
+                archive,
+                budget: None,
+            },
+        )
+    }
+
+    fn check_storage(&self, rehearsal_root: Option<&Path>, format: BackupFormat) -> Result<Value> {
         let source_root = data_source_value(&self.running_source()?)?;
         let deployments = self.installation.state.join("console-deployments");
         let operations = if deployments.is_dir() {
@@ -185,11 +214,6 @@ impl DeploymentService {
             self.installation.state.clone()
         };
         let end = OperationDeadline::Ordinary.snapshot();
-        let format = if compress {
-            BackupFormat::Gzip
-        } else {
-            BackupFormat::Tar
-        };
         let root = rehearsal_root
             .map(|path| open_rehearsal(path, &source_root, &operations, end))
             .transpose()?;

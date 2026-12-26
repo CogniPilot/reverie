@@ -17,8 +17,8 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { dataPath } from '../src/config/instance.js';
 import { STOCK_CLIS } from '../src/config/cli-registry/stock.js';
 import { resolveRegistry, loadCliRegistry, reloadCliRegistry, listClis } from '../src/config/cli-registry/registry.js';
@@ -199,13 +199,35 @@ describe('loadCliRegistry (on disk)', () => {
   it('QUARANTINES malformed JSON rather than overwriting it', () => {
     // The file is hand-editable, so a syntax error is far more likely to be a half-finished
     // edit than junk. Renaming keeps the user's work; truncating would destroy it.
-    writeRegistryFile('{ "clis": { oops');
+    const malformed = '{ "clis": { oops';
+    writeRegistryFile(malformed);
     const { entries, warnings } = loadCliRegistry();
     expect(entries).toHaveLength(STOCK_CLIS.length);
     expect(warnings.join(' ')).toContain('not valid JSON');
     const siblings = readdirSync(dirname(dataPath('clis.json')));
-    expect(siblings.some((f) => f.startsWith('clis.json.invalid-'))).toBe(true);
+    const quarantined = siblings.filter((f) => f.startsWith('clis.json.invalid-'));
+    expect(quarantined).toHaveLength(1);
+    expect(readFileSync(join(dirname(dataPath('clis.json')), quarantined[0]!), 'utf8')).toBe(malformed);
     expect(siblings).not.toContain('clis.json');
+  });
+
+  it('uses stock definitions when the override path is a symbolic link', () => {
+    const path = dataPath('clis.json');
+    const target = join(dirname(path), 'other-clis.json');
+    const bytes = JSON.stringify({ schemaVersion: 1, clis: { grok: { enabled: false } } });
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(target, bytes, { mode: 0o600 });
+    symlinkSync(target, path);
+    try {
+      const { entries, warnings } = loadCliRegistry();
+      expect(entries.find((entry) => entry.id === 'grok')?.enabled).toBe(true);
+      expect(warnings).toHaveLength(1);
+      expect(lstatSync(path).isSymbolicLink()).toBe(true);
+      expect(readFileSync(target, 'utf8')).toBe(bytes);
+    } finally {
+      rmSync(path);
+      rmSync(target);
+    }
   });
 });
 

@@ -1,7 +1,7 @@
 //! Private one-request-at-a-time channel from the installed console child.
-use crate::owner_streams::OwnerStreams;
 #[cfg(target_os = "linux")]
-use crate::{owner_identity::now_ms, owner_stream_probe::ProbeTask};
+use crate::owner_stream_probe::ProbeTask;
+use crate::owner_streams::OwnerStreams;
 use reverie_owner_sessions::{Error as SessionError, MAX_OFFICE_FRAME, OfficeSessions};
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
@@ -89,11 +89,7 @@ impl Lane {
             if sessions.primary_registered() {
                 self.identity.close_setup();
             }
-            if previous != sessions.revocations() {
-                let now = now_ms();
-                self.streams
-                    .request_close(|ticket| !sessions.browser_is_live(ticket, now));
-            }
+            self.streams.close_revoked(&sessions, previous);
             reply
         }
         #[cfg(not(target_os = "linux"))]
@@ -177,14 +173,12 @@ async fn serve(socket: &mut UnixStream, mut lane: Lane) -> io::Result<()> {
     lane.identity.initialize_setup().await;
     let mut prefix = [0; 4];
     while lane.read_prefix(socket, &mut prefix[..1]).await? == 1 {
-        tokio::time::timeout(FRAME_TIMEOUT, request(socket, &mut lane, &mut prefix))
-            .await
-            .map_err(|_| io::ErrorKind::TimedOut)??;
+        request(socket, &mut lane, &mut prefix).await?;
     }
     Ok(())
 }
 
-async fn request(socket: &mut UnixStream, lane: &mut Lane, prefix: &mut [u8; 4]) -> io::Result<()> {
+async fn read_body(socket: &mut UnixStream, prefix: &mut [u8; 4]) -> io::Result<Vec<u8>> {
     socket.read_exact(&mut prefix[1..]).await?;
     let size = u32::from_be_bytes(*prefix) as usize;
     if size == 0 || size > MAX_OFFICE_FRAME {
@@ -195,6 +189,13 @@ async fn request(socket: &mut UnixStream, lane: &mut Lane, prefix: &mut [u8; 4])
     }
     let mut body = vec![0; size];
     socket.read_exact(&mut body).await?;
+    Ok(body)
+}
+
+async fn request(socket: &mut UnixStream, lane: &mut Lane, prefix: &mut [u8; 4]) -> io::Result<()> {
+    let body = tokio::time::timeout(FRAME_TIMEOUT, read_body(socket, prefix))
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)??;
     // A complete frame has a known boundary even when its request is refused.
     // Keep the lane so the child can still use the shared session registry.
     let result = match std::str::from_utf8(&body) {
@@ -208,8 +209,14 @@ async fn request(socket: &mut UnixStream, lane: &mut Lane, prefix: &mut [u8; 4])
             SESSION_UNAVAILABLE
         }
     };
-    socket.write_u32(reply.len() as u32).await?;
-    socket.write_all(reply.as_bytes()).await
+    // Account I/O and session lock waits each have their own bound. Once the
+    // request is complete, give the reply its own transport deadline.
+    tokio::time::timeout(FRAME_TIMEOUT, async {
+        socket.write_u32(reply.len() as u32).await?;
+        socket.write_all(reply.as_bytes()).await
+    })
+    .await
+    .map_err(|_| io::ErrorKind::TimedOut)?
 }
 
 fn dispatch_registry(sessions: &mut OfficeSessions, wire: &str) -> io::Result<String> {

@@ -22,6 +22,15 @@ impl Gate {
         }
     }
 
+    /// A gate the installing service opened, for a fixture that claims its own installation.
+    #[cfg(test)]
+    pub(crate) fn open() -> Self {
+        Self {
+            enabled: true,
+            seen: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     pub(super) fn enabled(&self) -> bool {
         self.enabled
     }

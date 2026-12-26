@@ -29,13 +29,15 @@ on:
           - self-owner-force
           - self-agent-force
           - team-plan-move
+          - self-provider-recovery
 
 permissions:
   contents: read
 
 concurrency:
-  # Manual acceptance scenarios run independently of automatic CI.
-  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ inputs.plan_office_scenario || 'all' }}
+  # Preserve the acceptance evidence of an earlier manual candidate while a
+  # follow-up commit runs. Repeating the same commit and scenario still supersedes it.
+  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ inputs.plan_office_scenario || 'all' }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.sha) || '' }}
   # Once a tagged release starts, let it finish publishing its artifacts.
   cancel-in-progress: ${{ github.event_name != 'release' }}
 
@@ -76,7 +78,8 @@ jobs:
   memory-high-native:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # The cold native image build has a one-hour budget before the physical canary.
+    timeout-minutes: 75
     permissions:
       contents: read
     steps:
@@ -117,7 +120,9 @@ jobs:
   image:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    # A cold checked flake, worker perf, and isolated Codex took nearly four
+    # hours before archive scanning, bundling, and boot/recreation could finish.
+    timeout-minutes: 300
     permissions:
       contents: read
     steps:
@@ -126,7 +131,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Free unused hosted-runner toolchains
+      - &free-image-build-space
+        name: Free unused hosted-runner toolchains
         run: |
           # This dedicated job builds with Nix; the preinstalled mobile, .NET
           # and Haskell SDKs consume space needed for image layers and scans.
@@ -152,7 +158,8 @@ jobs:
       # timing-sensitive console tests. This limits local Nix builds to two at once and asks builders for two-way
       # parallelism; cores only sets NIX_BUILD_CORES and does not bound test or child processes. It may reduce
       # contention; its effect on total CPU use and test timing is unmeasured.
-      - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31
+      - &install-image-nix
+        uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31
         with:
           extra_nix_config: |
             max-jobs = 2
@@ -184,7 +191,8 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: nix develop --command node --experimental-strip-types apps/web/scripts/control-behavior-ratchet.mts --base "$BASE_SHA"
 
-      - name: Allow isolated fixture namespaces on this ephemeral runner
+      - &allow-ci-fixture-namespaces
+        name: Allow isolated fixture namespaces on this ephemeral runner
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Check and build the flake on vanilla Ubuntu
@@ -203,12 +211,14 @@ jobs:
 
       - name: Build and load the checked Docker image
         run: |
+          set -o pipefail
           export TMPDIR="$HOME/scratch/reverie/tmp"
-          nix build .#dockerImage --out-link "$HOME/scratch/reverie/build/docker-image"
-          docker load --input "$HOME/scratch/reverie/build/docker-image"
+          stream="$HOME/scratch/reverie/build/docker-image-stream"
+          nix build .#dockerImage.stream --out-link "$stream"
+          "$stream" --repo_tag reverie:latest | docker image load
           docker tag reverie:latest "reverie:$GITHUB_SHA"
           docker image inspect --format '{{.Id}}' "reverie:$GITHUB_SHA" | tee image-id.txt
-          rm "$HOME/scratch/reverie/build/docker-image"
+          rm "$stream"
 
       - name: Retain the checked native clients for coverage runners
         if: github.ref == 'refs/heads/main' && steps.nix-cache.outputs.hit-primary-key != 'true'
@@ -221,22 +231,6 @@ jobs:
         with:
           primary-key: ${{ steps.nix-cache.outputs.primary-key }}
           gc-max-store-size-linux: 8G
-
-      - name: Prove all plan move scenarios in fresh Docker offices
-        timeout-minutes: 120
-        env:
-          REVERIE_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-          PLAN_OFFICE_SCENARIO: ${{ github.event_name == 'workflow_dispatch' && inputs.plan_office_scenario || 'all' }}
-        run: nix develop --command node --experimental-strip-types apps/web/scripts/plan-office-ci.mts --ci --scenario "$PLAN_OFFICE_SCENARIO"
-
-      # Only closed acceptance summaries are artifacts. Private synthetic owner
-      # credentials, HMAC keys, raw replies and one-attempt latches stay in RUNNER_TEMP.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: always()
-        with:
-          name: plan-office-acceptance
-          path: acceptance/plan-office/
-          if-no-files-found: error
 
       - name: Start the native application with an empty instance
         run: |
@@ -371,6 +365,38 @@ jobs:
           test "$(docker inspect --format '{{.State.Running}}' boot)" = false
           test "$(docker inspect --format '{{.RestartCount}}' boot)" = "$stopped_restarts"
           test "${ok:-}" = 1
+
+  plan-office:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    # The fixture composes its own checked inputs from the exact source.
+    # Reserve time for the physical scenarios after its cold build.
+    timeout-minutes: 300
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - *free-image-build-space
+      - *install-image-nix
+      - *restore-native
+      - *allow-ci-fixture-namespaces
+      - name: Prove plan move scenarios in fresh Docker offices
+        env:
+          REVERIE_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          PLAN_OFFICE_SCENARIO: ${{ github.event_name == 'workflow_dispatch' && inputs.plan_office_scenario || 'all' }}
+        run: nix develop --command node --experimental-strip-types apps/web/scripts/plan-office-ci.mts --ci --scenario "$PLAN_OFFICE_SCENARIO"
+
+      # Only closed acceptance summaries are artifacts. Private synthetic owner
+      # credentials, HMAC keys, raw replies and one-attempt latches stay in RUNNER_TEMP.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: plan-office-acceptance
+          path: acceptance/plan-office/
+          if-no-files-found: error
 
   worker-browser:
     needs: image
@@ -518,9 +544,9 @@ jobs:
   native-hooks:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    # The cold worker-image build includes native compilation and console
-    # checks before hook acceptance starts. Keep that work inside the gate.
-    timeout-minutes: 120
+    # Cold native compilation and console checks can consume two hours before
+    # the worker image reaches hook acceptance.
+    timeout-minutes: 200
     permissions:
       contents: read
     steps:
@@ -581,6 +607,7 @@ jobs:
           test ! -e "$client" && test ! -L "$client"
           nix build .#workerNativeClient --out-link "$client" --print-build-logs --no-write-lock-file --max-jobs 2 --cores 2
           nix build .#backendNativeCli --out-link "$RUNNER_TEMP/native-hook-owner-store" --print-build-logs --no-write-lock-file --max-jobs 2 --cores 2
+          nix build .#rustFront --out-link "$RUNNER_TEMP/native-hook-front" --print-build-logs --no-write-lock-file --max-jobs 2 --cores 2
           # The image archive keeps no store reference to its guest helper, and a restored store
           # cache may lack it; the test compares the guest copy with this exact declared path.
           child="$RUNNER_TEMP/native-hook-worker-child"
@@ -615,6 +642,7 @@ jobs:
               --image "$(cat "$GITHUB_WORKSPACE/acceptance/native-hook-image-id")" \
               --worker-exec "$RUNNER_TEMP/native-hook-client/bin/reverie-worker-exec" \
               --owner-store "$RUNNER_TEMP/native-hook-owner-store/bin/reverie-backend" \
+              --front "$RUNNER_TEMP/native-hook-front/bin/reverie-front" \
               --host-tests "$host_test" --docker "$(command -v docker)" --tmux "$(command -v tmux)" \
               --output "$GITHUB_WORKSPACE/acceptance/native-hooks.json"
           ' 2>&1 | tee acceptance/native-hooks.log
@@ -655,7 +683,7 @@ jobs:
 
   publish-image:
     needs:
-      [image, debian-install, worker-browser, memory-high-native, native-hooks]
+      [image, plan-office, debian-install, worker-browser, memory-high-native, native-hooks]
     if: github.event_name == 'release' && !github.event.release.prerelease
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -717,7 +745,7 @@ jobs:
 
   release-assets:
     needs:
-      [image, debian-install, worker-browser, memory-high-native, native-hooks]
+      [image, plan-office, debian-install, worker-browser, memory-high-native, native-hooks]
     if: github.event_name == 'release' && !github.event.release.prerelease
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -753,9 +781,9 @@ jobs:
   check:
     if: github.event_name != 'release' && github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    # Ordered gates: Rust/policies 25m + real cgroup 5m + selected package 15m,
-    # with 5m for checkout, Nix setup, boundary checks and namespace preparation.
-    timeout-minutes: 50
+    # Ordered gates: Rust/policies 40m + real cgroup 5m + selected package 15m,
+    # with 10m for checkout, Nix setup, boundary checks and namespace preparation.
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -774,7 +802,7 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: nix develop --command cargo xtask prepare-ci-userns
       - name: Verify Rust and repository policies through cargo xtask
-        timeout-minutes: 25
+        timeout-minutes: 40
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           CARGO_TARGET_DIR: ${{ runner.temp }}/reverie-rust-target
@@ -824,7 +852,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.audio == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    # Cold setup can use 35 minutes before the real browser and audio cases start.
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -890,8 +919,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.coverage == 'true'
     runs-on: ubuntu-24.04
-    # The full default suite measured 43 minutes before dependency/environment setup.
-    timeout-minutes: 90
+    # A cold native test client build took 70 minutes before the default suite.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -915,9 +944,12 @@ jobs:
           result=$(nix build .#checks.x86_64-linux.webTestClients --max-jobs 2 --cores 2 --out-link "$RUNNER_TEMP/clients" --json)
           derivation=$(jq -er '.[0].drvPath' <<< "$result")
           echo "derivation=$(basename "$derivation" .drv)" >> "$GITHUB_OUTPUT"
-          echo "$RUNNER_TEMP/clients/reverie-backend/bin" >> "$GITHUB_PATH"
-          echo "NIX_REVERIE_TEST_RUST_ROUTE_HANDLER=$RUNNER_TEMP/clients/route-handler/bin/reverie-route-handler" >> "$GITHUB_ENV"
-          echo "NIX_REVERIE_TEST_OWNER_STORE=$RUNNER_TEMP/clients/reverie-backend/bin/reverie-backend" >> "$GITHUB_ENV"
+          backend_bin=$(realpath "$RUNNER_TEMP/clients/reverie-backend/bin")
+          echo "$backend_bin" >> "$GITHUB_PATH"
+          echo "NIX_REVERIE_TEST_RUST_ROUTE_HANDLER=$(realpath "$RUNNER_TEMP/clients/route-handler/bin/reverie-route-handler")" >> "$GITHUB_ENV"
+          echo "NIX_REVERIE_TEST_OWNER_STORE=$(realpath "$backend_bin/reverie-backend")" >> "$GITHUB_ENV"
+          echo "NIX_REVERIE_TEST_FRONT=$(realpath "$RUNNER_TEMP/clients/reverie-front/bin/reverie-front")" >> "$GITHUB_ENV"
+          echo "NIX_REVERIE_TEST_WORKER_CLIENT=$(realpath "$RUNNER_TEMP/clients/worker-client-entry/bin/reverie-worker-client-entry")" >> "$GITHUB_ENV"
       - name: Save the native clients before the web coverage run
         if: github.ref == 'refs/heads/main'
         continue-on-error: true

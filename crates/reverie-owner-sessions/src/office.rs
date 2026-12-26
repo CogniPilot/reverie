@@ -1,6 +1,6 @@
 //! One front generation owns the browser sessions of the primary and invited humans.
 use super::{Account, Error, Observed, Receipt, Request, Sessions};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -48,6 +48,22 @@ pub enum BrowserAccess {
     Restricted,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserInputScope {
+    version: u8,
+    kind: InputScopeKind,
+    scope_id: String,
+    epoch: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+enum InputScopeKind {
+    Account,
+    Session,
+}
+
 impl OfficeSessions {
     /// Hold admission while the owning roster service revokes and publishes a change.
     pub fn begin_access_change(&mut self, scope: String) -> bool {
@@ -81,10 +97,10 @@ impl OfficeSessions {
         now: u64,
         account: &RawValue,
     ) -> Result<Option<String>, Error> {
-        if !valid_scope(scope) || account.get().len() > super::MAX_FRAME_BYTES {
+        if !valid_scope(scope) {
             return Err(Error::Input);
         }
-        let account: Account = serde_json::from_str(account.get()).map_err(|_| Error::Input)?;
+        let account = account_snapshot(account)?;
         let observed_epoch = Some(account.epoch);
         match self.run(
             scope,
@@ -166,6 +182,40 @@ impl OfficeSessions {
                 .get(&ticket.scope)
                 .and_then(|account| account.live.get(&ticket.key))
                 .is_some_and(|session| session.live_at(now))
+    }
+
+    /// Read the input journal partition of the exact unrestricted browser.
+    pub fn input_scope(
+        &self,
+        ticket: &BrowserTicket,
+        now: u64,
+        observed: &RawValue,
+    ) -> Result<Option<BrowserInputScope>, Error> {
+        if self.access_changing(&ticket.scope) {
+            return Ok(None);
+        }
+        let Some(sessions) = self.accounts.get(&ticket.scope) else {
+            return Ok(None);
+        };
+        let account = account_snapshot(observed)?;
+        let Receipt::Registration { scope_id, .. } =
+            sessions.registration(&ticket.key, now, &account)?
+        else {
+            return Ok(None);
+        };
+        let (kind, id) = account
+            .account_id
+            .map_or((InputScopeKind::Session, scope_id), |id| {
+                (InputScopeKind::Account, id)
+            });
+        let scope_id =
+            serde_json::to_string(&[id, ticket.scope.clone()]).map_err(|_| Error::Encoding)?;
+        Ok(Some(BrowserInputScope {
+            version: 1,
+            kind,
+            scope_id,
+            epoch: account.epoch,
+        }))
     }
 
     /// Update the attendance of an already admitted human browser.
@@ -275,6 +325,13 @@ impl OfficeSessions {
         }
         Ok(result)
     }
+}
+
+fn account_snapshot(account: &RawValue) -> Result<Account, Error> {
+    if account.get().len() > super::MAX_FRAME_BYTES {
+        return Err(Error::Input);
+    }
+    serde_json::from_str(account.get()).map_err(|_| Error::Input)
 }
 
 fn token_key(token: &str) -> Option<String> {

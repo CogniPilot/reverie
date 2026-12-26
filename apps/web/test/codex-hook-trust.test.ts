@@ -1,7 +1,6 @@
 /**
  * Reverie's own Codex hooks are trusted at launch by content hash, so a returned seat does not stop on "Hooks need
- * review"; any other or edited handler gets no trust and keeps Codex's prompt. The golden hashes were produced by the
- * real Codex 0.163 app-server (hooks/list currentHash) for the fixture below.
+ * review"; any other or edited handler gets no trust and keeps Codex's prompt.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs/promises';
@@ -9,9 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
-  codexHookHash,
   codexHookTrustArgument,
-  reverieCodexHookHashes,
   reverieCodexHookTrust,
 } from '../src/codex-hook-trust.js';
 import { applyCodexTurnSummaryHooks, generateCodexTurnSummaryHooks } from '../src/hooks-config.js';
@@ -27,39 +24,6 @@ async function writeHooks(root: string, hooks: unknown) {
   await fs.writeFile(join(root, '.codex', 'hooks.json'), JSON.stringify({ hooks }, null, 2) + '\n');
 }
 
-describe('Codex hook hash', () => {
-  it('matches the hashes Codex 0.163 reports for each normalization case', () => {
-    expect(codexHookHash('SessionStart', undefined, { type: 'command', command: 'echo start', timeout: 3 }))
-      .toBe('sha256:6606ce665e137da2d6c6c01f3dab4407dfa6adde39bbbe9a0727d944f153dd65');
-    // Matcher, shell quoting and the default 600 s timeout.
-    expect(codexHookHash('PostToolUse', 'Bash', { type: 'command', command: 'echo \'it\'\'s\' "q"' }))
-      .toBe('sha256:b3218cc4f9eb32eab4244548526d2a0f281ccedd8cb63e90ae2cc841b8db3232');
-    expect(codexHookHash('PostToolUse', 'Bash', { type: 'command', command: 'echo two', async: true, statusMessage: 'Checking…' }))
-      .toBe('sha256:05a86e34c84cc5e4099efdcb8cde136511301e20c6f41307268d85d4c01e8fab');
-    // A zero timeout is raised to Codex's 1 s minimum.
-    expect(codexHookHash('Stop', undefined, { type: 'command', command: 'echo stop', timeout: 0 }))
-      .toBe('sha256:3948c5861dd1e074727de37cb8522c8d50c592a839aae2db6f8b7c1db3db2b03');
-  });
-
-  it('gives no hash for shapes it does not model, so they are never trusted', () => {
-    for (const [event, handler] of [
-      ['SessionStart', { type: 'mcp_tool', server: 's', tool: 't' }],
-      ['SessionStart', { type: 'command', command: '  ' }],
-      ['SessionStart', { type: 'command', command: 'x', commandWindows: 'y' }],
-      ['SessionStart', { type: 'command', command: 'x', timeout: -1 }],
-      ['SessionEnd', { type: 'command', command: 'x' }],
-      ['NotAnEvent', { type: 'command', command: 'x' }],
-    ] as const) expect(codexHookHash(event, undefined, handler)).toBeNull();
-  });
-
-  it('covers every handler Reverie installs', () => {
-    const generated = generateCodexTurnSummaryHooks().hooks;
-    const hashes = reverieCodexHookHashes();
-    for (const [event, groups] of Object.entries(generated)) {
-      expect(hashes.get(event)?.size).toBe((groups as Array<{ hooks: unknown[] }>).reduce((n, g) => n + g.hooks.length, 0));
-    }
-  });
-});
 
 describe('trust for the workspace hooks file', () => {
   it('trusts exactly the Reverie handlers Reverie wrote, keyed as Codex keys hook state', async () => {

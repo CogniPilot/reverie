@@ -1,5 +1,5 @@
-//! A restore test on a separately selected owner disk. The durable archive
-//! stays with the deployment operation.
+//! A restore test on a separately selected owner disk. A live backup may also
+//! retain its archives under this private root.
 use super::{Directory, Result, SnapshotError, combine, mounts, require};
 use std::{fs, io, os::unix::fs::MetadataExt, path::Path, time::Instant};
 

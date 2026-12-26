@@ -808,8 +808,8 @@ and share one tile class:
 
 **No server change is required.**
 
-- N sockets to N different sessions each use one slot of that session's
-  `MAX_WS_PER_SESSION = 5` (`ws-routes.ts`). There is no per-client or global WS
+- N sockets to N different sessions each use one of the five slots the Rust
+  terminal connection registry gives each session. There is no per-client or global WS
   cap.
 - One `/api/events` SSE stream already carries every session's lifecycle and
   hook events, so tiles need no extra stream for their status dots.
@@ -1162,7 +1162,7 @@ Line numbers are approximate (as of 1.35.0) and drift; the names are stable.
 | Tab-group menu | `app.js` `openTabGroupMenu` ~6737 |
 | Image paste | `image-input.js` `_handleImagePaste` ~53, `_uploadAndInsertImages` ~130 |
 | Voice target | `voice-input.js` `start` ~666, `_insertText` ~962 |
-| WS route and caps | `src/web/routes/ws-routes.ts` (`MAX_WS_PER_SESSION`, frame handling), `src/web/ws-connection-registry.ts` |
+| WS route and caps | `src/web/routes/ws-routes.ts` handles frames. `crates/reverie-core/src/terminal_connections.rs` handles admission. |
 | Resize arbitration | `src/session.ts` `resize` / `claimDesktopSizing` ~4339-4426 |
 | Terminal capture | `src/web/routes/session-routes.ts` `GET /api/sessions/:id/terminal` ~2986; `src/tmux-manager.ts` `captureActivePaneBuffer` ~3825 |
 | Attach | `session-routes.ts` `POST /api/sessions/:id/interactive` ~1566 |

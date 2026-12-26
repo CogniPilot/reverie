@@ -17,6 +17,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { startBehindFront } from '../test/helpers/front.js';
 // Mirror test/setup.ts: isolate HOME before the app modules touch state.
 process.env.HOME = mkdtempSync(join(tmpdir(), 'reverie-sidebar-verify-'));
 process.env.VITEST = 'true';
@@ -75,7 +76,7 @@ const SESSIONS = reverie(25);
 
 async function main() {
   const server = new WebServer(PORT, false, true);
-  await server.start();
+  await startBehindFront(server);
   const browser = await chromium.launch({ headless: true });
   const results: string[] = [];
 

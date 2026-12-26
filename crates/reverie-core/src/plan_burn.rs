@@ -5,6 +5,7 @@ use crate::plan_pace::{
 
 mod conversion;
 mod movement;
+pub mod sampling;
 
 pub use conversion::{Conversion, Tier, prior_conversion};
 use conversion::{conversion, fit};
@@ -17,7 +18,7 @@ const CHECK_WINDOW_MS: f64 = 24.0 * HOUR_MS;
 const CHECK_STEP_MS: f64 = 10.0 * 60_000.0;
 const CHECK_SLACK_MS: f64 = 10.0 * 60_000.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct CostSample {
     pub at: f64,
     pub cost: f64,

@@ -95,8 +95,7 @@ describe('generateClaudeMd', () => {
       expect(result).not.toContain('TodoWrite');
       expect(result).not.toContain('## Planning Mode');
       expect(result).not.toContain('[TECHNOLOGIES_USED]');
-      // Ralph loop instructions live in the loop prompt (wizard) and plugin,
-      // not in every project's CLAUDE.md
+      // The retired Ralph loop's instructions never belong in a project's CLAUDE.md
       expect(result).not.toContain('RALPH_STATUS');
       expect(result).not.toContain('/ralph-loop:');
     });

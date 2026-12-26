@@ -1,6 +1,10 @@
 //! Node transport for boxed provider correlation and terminal eligibility.
+use napi::bindgen_prelude::Function;
 use napi_derive::napi;
-use reverie_contracts::docker_worker_selection::{self, Publication, SelectedWorker, Terminal};
+use reverie_contracts::docker_worker_selection::{
+    self, CompanyWorkers, ExistingProvider, Publication, SelectedWorker, SourceHolds,
+    SourceObservation, Terminal,
+};
 
 #[napi]
 pub fn office_docker_digest(wire: String) -> napi::Result<String> {
@@ -9,28 +13,108 @@ pub fn office_docker_digest(wire: String) -> napi::Result<String> {
 }
 
 #[napi]
-pub fn office_boxed_publication(employee: String, row: String) -> Option<OfficeBoxedPublication> {
-    Publication::correlate(&employee, &row)
-        .map(|publication| OfficeBoxedPublication { publication })
+pub fn office_has_boxed_publication(employee: String, row: String) -> bool {
+    Publication::correlate(&employee, &row).is_some()
+}
+
+#[napi(object)]
+pub struct OfficeSourceHolds {
+    pub recovery_available: bool,
+    pub stop_pending: bool,
+}
+
+#[napi(object)]
+pub struct OfficeSavedWorkerSource {
+    pub saved: String,
+    pub protocol: String,
+}
+
+type Holds<'scope> = Function<'scope, String, Option<OfficeSourceHolds>>;
+type Saved<'scope> = Function<'scope, String, Option<OfficeSavedWorkerSource>>;
+
+#[napi]
+pub struct OfficeBoxedCompany {
+    company: CompanyWorkers,
 }
 
 #[napi]
-pub struct OfficeBoxedPublication {
-    publication: Publication,
-}
+impl OfficeBoxedCompany {
+    #[napi(factory)]
+    pub fn open(wire: String) -> napi::Result<Self> {
+        CompanyWorkers::parse(&wire)
+            .map(|company| Self { company })
+            .map_err(|_| napi::Error::from_reason("Invalid boxed company selection"))
+    }
 
-#[napi]
-impl OfficeBoxedPublication {
     #[napi]
-    pub fn provider_ready(&self) -> bool {
-        self.publication.provider_ready()
+    pub fn subject(&self, employee: String, holds: Holds<'_>, saved: Saved<'_>) -> Option<String> {
+        serde_json::to_string(&self.company.subject(
+            &employee,
+            |id| held(&holds, id),
+            |id| source(&saved, id),
+        )?)
+        .ok()
+    }
+
+    #[napi]
+    pub fn existing_provider(
+        &self,
+        employee: String,
+        expected: Option<String>,
+        holds: Holds<'_>,
+        saved: Saved<'_>,
+    ) -> Option<OfficeExistingBoxedProvider> {
+        self.company
+            .existing_provider(
+                &employee,
+                expected.as_deref(),
+                |id| held(&holds, id),
+                |id| source(&saved, id),
+            )
+            .map(|provider| OfficeExistingBoxedProvider { provider })
+    }
+}
+
+fn held(holds: &Holds<'_>, session: &str) -> Option<SourceHolds> {
+    let value = holds.call(session.to_owned()).ok().flatten()?;
+    Some(SourceHolds {
+        recovery_available: value.recovery_available,
+        stop_pending: value.stop_pending,
+    })
+}
+
+fn source(saved: &Saved<'_>, session: &str) -> Option<SourceObservation> {
+    let value = saved.call(session.to_owned()).ok().flatten()?;
+    Some(SourceObservation {
+        saved: value.saved,
+        protocol: serde_json::from_str(&value.protocol).ok()?,
+    })
+}
+
+#[napi]
+pub struct OfficeExistingBoxedProvider {
+    provider: ExistingProvider,
+}
+
+#[napi]
+impl OfficeExistingBoxedProvider {
+    #[napi]
+    pub fn subject(&self) -> napi::Result<String> {
+        serde_json::to_string(self.provider.subject())
+            .map_err(|_| napi::Error::from_reason("Invalid boxed provider subject"))
     }
 
     #[napi]
     pub fn selected_worker(&self) -> Option<OfficeSelectedWorker> {
-        self.publication
+        self.provider
             .selected_worker()
             .map(|worker| OfficeSelectedWorker { worker })
+    }
+
+    #[napi]
+    pub fn row_index(&self) -> napi::Result<u32> {
+        u32::try_from(self.provider.row_index())
+            .map_err(|_| napi::Error::from_reason("Invalid boxed provider index"))
     }
 }
 

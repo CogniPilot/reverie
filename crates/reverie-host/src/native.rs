@@ -76,7 +76,9 @@ mod office_listener;
 pub(crate) use office_listener::OfficeListenerReady;
 mod resolve;
 mod worker_config;
-pub(crate) use office::office_plan_capability;
+pub(crate) use office::{
+    office_plan_capability, read_capability, remove_capability, write_capability,
+};
 pub(crate) use passwd::home_directory;
 pub(crate) use passwd::username;
 pub(crate) use resolve::{resolve_future_text, resolve_optional_text, resolve_strict_text};
@@ -96,6 +98,10 @@ pub(crate) struct Stamp {
     ctime: (i64, i64),
 }
 impl Stamp {
+    pub(crate) fn changed_after(&self, second: i64) -> bool {
+        self.ctime.0.max(self.mtime.0) > second
+    }
+
     /// The same file, owner and mode; its size, times and links may differ.
     pub(crate) fn same_grant(&self, other: &Self) -> bool {
         self.device == other.device

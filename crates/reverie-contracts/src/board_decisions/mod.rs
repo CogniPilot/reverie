@@ -36,7 +36,7 @@ impl Problem {
     }
 }
 
-struct Actor {
+pub(crate) struct Actor {
     verified_owner: bool,
     id: Vec<u16>,
     at: Value,
@@ -50,17 +50,18 @@ pub(crate) struct Change {
 }
 
 impl Actor {
-    fn owner(id: &str, name: &[u16], at: u64) -> Self {
+    /// The actor of a change the native service authenticated itself.
+    pub(crate) fn new(verified_owner: bool, id: &str, by: &str, name: &[u16], at: u64) -> Self {
         Self {
-            verified_owner: true,
+            verified_owner,
             id: id.encode_utf16().collect(),
             at: Value::Number(at as f64),
-            by: string("owner"),
+            by: string(by),
             name: Value::String(name.to_vec()),
         }
     }
 
-    fn parse(wire: &str) -> Result<Self> {
+    pub(crate) fn parse(wire: &str) -> Result<Self> {
         let input = parse_object(wire, "caller").map_err(|_| Problem::invalid())?;
         let (
             Some(Value::Bool(verified_owner)),
@@ -93,25 +94,25 @@ impl Command {
     /// authorize and audit the mutation before publishing that revision.
     pub fn apply(&self, decisions: &str, actor: &str) -> Result<String> {
         let actor = Actor::parse(actor)?;
+        self.admit(&actor)?;
+        let cards = parse_cards(decisions)?;
+        let change = self.change(&cards, &actor)?;
+        Ok(changed(change.index, change.item))
+    }
+
+    pub(crate) fn apply_as(&self, cards: &[Value], actor: &Actor) -> Result<Change> {
+        self.admit(actor)?;
+        self.change(cards, actor)
+    }
+
+    fn admit(&self, actor: &Actor) -> Result<()> {
         if self.kind == Kind::Choose && !actor.verified_owner {
             return Err(Problem::new(
                 403,
                 "Only the verified owner may choose a decision option",
             ));
         }
-        let cards = parse_cards(decisions)?;
-        let change = self.change(&cards, &actor)?;
-        Ok(changed(change.index, change.item))
-    }
-
-    pub(crate) fn apply_owner(
-        &self,
-        cards: &[Value],
-        id: &str,
-        name: &[u16],
-        at: u64,
-    ) -> Result<Change> {
-        self.change(cards, &Actor::owner(id, name, at))
+        Ok(())
     }
 
     fn change(&self, cards: &[Value], actor: &Actor) -> Result<Change> {
@@ -213,8 +214,12 @@ impl Command {
 }
 
 pub fn keys(wire: &str) -> Result<String> {
+    Ok(encode(&key_fields(&parse_cards(wire)?)?))
+}
+
+pub(crate) fn key_fields(cards: &[Value]) -> Result<Value> {
     let mut keys = Object::default();
-    for card in &parse_cards(wire)? {
+    for card in cards {
         let card = as_object(card).ok_or_else(Problem::invalid)?;
         if cleared(card) {
             continue;
@@ -222,7 +227,7 @@ pub fn keys(wire: &str) -> Result<String> {
         let id = card.get("id").and_then(text).ok_or_else(Problem::invalid)?;
         keys.insert(id.to_vec(), string(&key(card)?));
     }
-    Ok(encode(&Value::Object(keys)))
+    Ok(Value::Object(keys))
 }
 
 /// Project one saved decision and, for the owner, the key that fences its answer.
@@ -244,14 +249,7 @@ pub(crate) fn exact_cards(cards: &[Value], id: &str, revision: f64, owner: bool)
     Ok(encode(&Value::Object(data)))
 }
 
-pub fn apply_card_note(current: &str, note: &str, actor: &str) -> Result<String> {
-    let mut card = parse_object(current, "card")?;
-    let note = schema::note(&parse_object(note, "body")?, true)?;
-    apply_note(&mut card, &note, &Actor::parse(actor)?);
-    Ok(encode(&Value::Object(card)))
-}
-
-fn apply_note(card: &mut Object, note: &Object, actor: &Actor) {
+pub(crate) fn apply_note(card: &mut Object, note: &Object, actor: &Actor) {
     for key in ["summary", "tradeoff"] {
         match note.get(key) {
             Some(Value::Null) => {
@@ -277,6 +275,13 @@ fn apply_note(card: &mut Object, note: &Object, actor: &Actor) {
             card.set("recommendation", Value::Object(recommendation));
         }
         _ => {}
+    }
+}
+
+impl Actor {
+    pub(crate) fn stamp(&self, note: &mut Object) {
+        note.set("updatedAt", self.at.clone());
+        note.set("updatedBy", self.by.clone());
     }
 }
 

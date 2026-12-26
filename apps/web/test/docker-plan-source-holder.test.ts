@@ -15,17 +15,16 @@ afterEach(() => {
 });
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 import { DockerPlanSourceHolder, dockerPlanSourceReadRefusal } from '../src/docker-plan-source-holder.js';
-import { dockerPlanSourceFixture } from './helpers/docker-plan-source-fixture.js';
+import { dockerPlanSourceFixture, PLAN_INIT_LABEL, PLAN_INIT_ROLE, PLAN_SOURCE_READ_LABEL, PLAN_SOURCE_READ_ROLE } from './helpers/docker-plan-source-fixture.js';
 import { dockerPlanJournalFixture } from './helpers/docker-plan-move-fixture.js';
-import { DockerPlanSourceReader, DOCKER_PLAN_INIT_PROGRAM } from '../src/docker-plan-source.js';
+import { DockerPlanSourceReader } from '../src/docker-plan-source.js';
 import { DockerEmployeeContinuationRecord } from '../src/docker-employee-continuation-data.js';
 import { DockerPlanMoveJournalState, assertDockerPlanMoveTransition } from '../src/docker-plan-move-data.js';
 import { dockerContinuationDigest as digest } from '../src/docker-employee-continuation.js';
-import { DOCKER_PLAN_SOURCE_READ_PROGRAM } from '../src/docker-plan-source-native.js';
 import type { DockerEngineCommand } from '../src/docker-engine-command.js';
 import type { PlanMoveDockerJournal } from '../src/plan-move-docker.js';
 const cid = '9'.repeat(64);
-function fixture(imageEnvironment?: readonly string[]) {
+function fixture(imageEnvironment?: readonly string[], initProbeVersion: string | null = 'v1', sourceReadVersion: string | null = 'v1') {
   const src = dockerPlanSourceFixture(false),
     f = dockerPlanJournalFixture(),
     seed = structuredClone(f.state.seed);
@@ -142,6 +141,8 @@ function fixture(imageEnvironment?: readonly string[]) {
               Labels: {
                 'org.reverie.worker-client.manifest': seed.target.workerImage.clientManifestDigest,
                 'synthetic.inherited': 'kept',
+                ...(initProbeVersion !== null ? { [PLAN_INIT_LABEL]: initProbeVersion } : {}),
+                ...(sourceReadVersion !== null ? { [PLAN_SOURCE_READ_LABEL]: sourceReadVersion } : {}),
               },
             },
           },
@@ -183,9 +184,10 @@ function fixture(imageEnvironment?: readonly string[]) {
         if (stopLoss) throw Error('Lost stop response');
         return cid + '\n';
       }
-      if (args.includes(DOCKER_PLAN_INIT_PROGRAM)) return JSON.stringify({ startTicks: ticks });
-      if (args.includes(DOCKER_PLAN_SOURCE_READ_PROGRAM)) {
-        const values = args.slice(args.lastIndexOf('--') + 1),
+      if (args.at(-1) === PLAN_INIT_ROLE)
+        return JSON.stringify({ startTicks: ticks });
+      if (args[4] === PLAN_SOURCE_READ_ROLE) {
+        const values = args.slice(7),
           mode = values[0]!;
         reads.push(mode);
         lastRead = values;
@@ -423,6 +425,37 @@ const selected = {
   nativeId: '12345678-1234-4234-8234-123456789abc',
 };
 describe('same-journal readonly source holder', () => {
+  it('uses the manifest-bound Rust reader and propagates its refusals using only the installed executable', async () => {
+    const f = fixture(undefined, 'v1', 'v1');
+    await f.holder.open(f.record, f.journal);
+    expect((await f.holder.context(f.record, f.journal, selected)).context.conversation?.nativeId).toBe(selected.nativeId);
+    f.readFailure('Source metadata refused: mount');
+    await expect(f.holder.context(f.record, f.journal, selected)).rejects.toThrow('DOCKER_PLAN_SOURCE_READ_MOUNT');
+    const commands = vi.mocked(f.command.run).mock.calls.map(([args]) => args);
+    const reads = commands.filter((args) => args[4] === PLAN_SOURCE_READ_ROLE);
+    expect(reads.map((args) => args[7])).toEqual(['home', 'context', 'context']);
+    expect(reads.every((args) => args[1] === cid && args[6] === f.src.row.workerImage.clientManifestDigest)).toBe(true);
+    expect(commands.some((args) => args.includes('-e'))).toBe(false);
+  });
+  it('uses the native bookends from the qualified holder image', async () => {
+    const f = fixture(undefined, 'v1');
+    await f.holder.open(f.record, f.journal);
+    expect(f.state().sourceReader?.phase).toBe('running');
+    const commands = vi.mocked(f.command.run).mock.calls.map(([args]) => args);
+    const probes = commands.filter((args) => args.includes(PLAN_INIT_ROLE));
+    expect(probes).toHaveLength(6);
+    expect(probes.every((args) => args.at(-3) === cid)).toBe(true);
+    expect(commands.some((args) => args.includes('-e'))).toBe(false);
+  });
+  it.each([
+    [null, 'v1', 'DOCKER_PLAN_INIT_PROBE_UNSUPPORTED'],
+    ['v1', null, 'DOCKER_PLAN_SOURCE_READ_UNSUPPORTED'],
+  ])('requires both native roles before creating the helper', async (init, read, code) => {
+    const f = fixture(undefined, init, read);
+    await expect(f.holder.open(f.record, f.journal)).rejects.toThrow(code);
+    expect(f.effects).toEqual([]);
+    expect(f.reads).toEqual([]);
+  });
   it('reserves every effect before dispatch and closes only its own immutable helper', async () => {
     const f = fixture();
     await f.holder.open(f.record, f.journal);
@@ -821,11 +854,8 @@ describe('named source holder refusals', () => {
   it('names the reason the read program printed for its own refusal', async () => {
     const f = fixture();
     await f.holder.open(f.record, f.journal);
-    // The Engine's message echoes the whole command, program text included, before the program's own stderr.
     f.readFailure(
-      'Command failed: /bin/docker exec ' +
-        DOCKER_PLAN_SOURCE_READ_PROGRAM +
-        '\nSource metadata refused: root-identity\n'
+      'Command failed: /bin/docker exec fixture reverie worker-client plan-source-read\nSource metadata refused: root-identity\n'
     );
     await expect(f.holder.context(f.record, f.journal, selected)).rejects.toMatchObject({
       code: 'DOCKER_PLAN_SOURCE_READ_ROOT_IDENTITY',

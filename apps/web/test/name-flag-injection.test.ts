@@ -15,8 +15,7 @@ import {
   buildInteractiveArgs,
   buildNameCliArgs,
   sanitizeCliSessionName,
-  CLAUDE_NAME_FLAG_MIN_VERSION,
-} from '../src/session-cli-builder.js';
+} from './helpers/direct-claude-launch.js';
 import { buildSpawnCommand } from '../src/tmux-manager.js';
 import { captureClaudeLaunch } from './helpers/capture-claude-launch.js';
 
@@ -62,7 +61,6 @@ describe('buildNameCliArgs version gate', () => {
   it('emits the flag from the minimum version up', () => {
     // 2.1.224 ships cross-session messaging AND is verified (locally, --help)
     // to accept --name; the constant must never drift below it.
-    expect(CLAUDE_NAME_FLAG_MIN_VERSION).toBe('2.1.224');
     expect(buildNameCliArgs('w1-a', '2.1.224')).toEqual(['--name', 'w1-a']);
     expect(buildNameCliArgs('w1-a', '2.1.226')).toEqual(['--name', 'w1-a']);
     expect(buildNameCliArgs('w1-a', '2.2.0')).toEqual(['--name', 'w1-a']);

@@ -105,8 +105,8 @@ function harvestSources(ctx: SessionPort & InfraPort, canSee?: (owner?: string) 
     }
   }
 
-  // Past sessions: the out-of-band snapshot of the unified list. Unscoped on
-  // disk, so every row goes through the same ownership check as a live one,
+  // The in-memory history snapshot is unscoped. Apply the same ownership
+  // check as for a live session:
   // host-wide transcript rows carry no owner and are therefore admin-only in
   // multi-user mode, matching GET /api/sessions/unified.
   for (const item of getHistorySessionIndex().items) {
@@ -124,13 +124,12 @@ function harvestSources(ctx: SessionPort & InfraPort, canSee?: (owner?: string) 
   }
 
   // Events: from the live run-summary trackers, keyed by session id.
-  for (const [sessionId, tracker] of ctx.runSummaryTrackers) {
+  for (const [sessionId, tracker] of ctx.runSummaryTrackers.entries()) {
     const session = ctx.sessions.get(sessionId) as unknown as (SessionLike & { owner?: string }) | undefined;
     if (canSee && !canSee(session?.owner)) continue; // multi-user ownership scope
     const sessionName = session?.name ?? '';
-    const summary = tracker.getSummary();
     // Newest events are most relevant; cap the per-session harvest.
-    const evts = summary.events.slice(-MAX_EVENTS_PER_SESSION);
+    const evts = tracker.getRecentEvents(MAX_EVENTS_PER_SESSION);
     for (const e of evts) {
       events.push({
         sessionId,

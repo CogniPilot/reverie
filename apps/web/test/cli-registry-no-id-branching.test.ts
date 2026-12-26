@@ -94,25 +94,14 @@ const ALLOWED_BRANCHES: Record<string, Allowance> = {
   "web/routes/session-routes.ts::mode === 'pi'": allow(2, 'legacy <Mode>Config plumbing'),
   "web/routes/session-routes.ts::mode === 'grok'": allow(2, 'legacy <Mode>Config plumbing'),
   "web/routes/session-routes.ts::mode === 'deepseek'": allow(2, 'legacy <Mode>Config plumbing'),
-  "web/server.ts::mode === 'gemini'": allow(1, 'legacy <Mode>Config plumbing (session recovery)'),
-  "web/server.ts::mode === 'antigravity'": allow(1, 'legacy <Mode>Config plumbing (session recovery)'),
-  "web/server.ts::mode === 'pi'": allow(1, 'legacy <Mode>Config plumbing (session recovery)'),
-  "web/server.ts::mode === 'grok'": allow(1, 'legacy <Mode>Config plumbing (session recovery)'),
-  "web/server.ts::mode === 'deepseek'": allow(1, 'legacy <Mode>Config plumbing (session recovery)'),
-  "web/server.ts::mode === 'omp'": allow(1, 'legacy <Mode>Config plumbing (session recovery)'),
 
-  // --- Claude's remote/docker command construction ---
+  "session.ts::mode !== 'claude'": allow(1, 'the boxed recovery journal identifies a Claude session'),
+  "session.ts::mode === 'claude'": allow(1, 'the boxed recovery pane proof names that same provider identity'),
+
+  // --- Claude's Docker command construction ---
   "tmux-manager.ts::mode === 'claude'": allow(
-    2,
-    "claude's remote pane command carries per-session permission flags, and its docker form is " +
-      '`--session-id … || resume`; neither fits a static overlays.command string'
-  ),
-  "tmux-manager.ts::mode === 'omp'": allow(
     1,
-    'remote omp respawn needs the pinned/continue --resume override threaded through ' +
-      '(resumeSessionId/ompConfig), which the static overlays.remote.command string has no ' +
-      'room for; the command itself is still rendered through buildSpawnCommandFromRegistry, ' +
-      'the same mode-agnostic engine local/docker spawns use — only the BRANCH is per-mode'
+    "Claude's Docker pane uses the session's ordered launch and resume candidates"
   ),
 
   // --- Per-CLI prose and launch handling not yet generalised ---
@@ -183,9 +172,9 @@ const ID_ALT = IDS.join('|');
  * ⚠️ An earlier version of this guard matched `===` ONLY, and that was not a small gap: the
  * refactor it guards converted the `===` sites and left the negated ones, so 36
  * `mode !== '<id>'` branches survived it — 28 in session-routes.ts alone, including a
- * seven-mode chain auto-enabling Ralph under a comment asking the next person to keep it in
+ * seven-mode chain under a comment asking the next person to keep it in
  * step with a predicate BY HAND, while the sibling quick-start path already read
- * `capabilities.ralph`. A guard that sees half the shapes reports a count measured over the
+ * a capability. A guard that sees half the shapes reports a count measured over the
  * half it happens to catch.
  *
  * `switch`/`case` and `[...].includes(mode)` are here for the same reason: each is a way of
@@ -463,9 +452,9 @@ describe('declared-for-later fields', () => {
 
   it('still catches a read when there is one (anti-vacuity)', () => {
     // The check is only worth having if it fires, so prove it against a field that IS read.
-    // `capabilities.ralph` is live in session-routes; if this ever stops matching, the
+    // `capabilities.workDetect` is live in session.ts; if this ever stops matching, the
     // scanner has drifted and every assertion above is passing vacuously.
-    expect(outside).toMatch(/\.ralph\b/);
+    expect(outside).toMatch(/\.workDetect\b/);
     expect(DECLARED_FOR_LATER.length).toBeGreaterThan(0);
   });
 });

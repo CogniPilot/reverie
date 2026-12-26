@@ -1,6 +1,5 @@
 use crate::{
     args::decimal,
-    data,
     error::{Result, need},
     files::Files,
 };
@@ -62,9 +61,6 @@ struct Storage {
     holder_start_ticks: Option<String>,
     home: Directory,
     nix: Directory,
-}
-fn birth(files: &mut Files) -> Result<u64> {
-    data::process_stat(&files.init_stat()?, 1)
 }
 fn encode(value: &Storage) -> Result<String> {
     serde_json::to_string(value)
@@ -180,19 +176,22 @@ pub(crate) fn observe_reference(files: &mut Files) -> Result<String> {
     .map_err(Into::into)
 }
 pub(crate) fn status(files: &mut Files, expected: u64) -> Result<String> {
-    let before = birth(files)?;
+    let before = files.init_birth()?;
     need(
         expected > 0 && before == expected,
         "BOXED_STORAGE_HOLDER_CHANGED",
     )?;
     let (home, nix) = reference_mounts(files)?;
     let output = encode(&observation(files, home, nix, Some(before))?)?;
-    need(birth(files)? == before, "BOXED_STORAGE_HOLDER_CHANGED")?;
+    need(
+        files.init_birth()? == before,
+        "BOXED_STORAGE_HOLDER_CHANGED",
+    )?;
     Ok(output)
 }
 pub(crate) fn hold(files: &mut Files) -> Result<()> {
     need(std::process::id() == 1, "BOXED_STORAGE_HOLDER_NOT_INIT")?;
-    let start = birth(files)?;
+    let start = files.init_birth()?;
     let (home, nix) = reference_mounts(files)?;
     let output = encode(&observation(files, home, nix, Some(start))?)?;
     let mut stdout = std::io::stdout().lock();

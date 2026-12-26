@@ -148,10 +148,10 @@ export class DockerEmployeeSessionProvider implements DockerContinuationProvider
   /** Only the native actor's original journaled paid intent can enter here.
    * Generic continuation launch remains refused for every v3 row. */
   launchPlanReplacement(proof:unknown,row:DockerEmployeeContinuationRecord,binding:DockerEmployeeBinding,current:()=>void):Promise<void>{
-    requireDockerPlanPaidDispatch(proof,row,binding);
+    const freshClaudeConversation = requireDockerPlanPaidDispatch(proof,row,binding);
     if(row.version!==3||row.phase!=='provider-issued')throw Error('Original plan replacement dispatch required');
     const checked=()=>{current();requireDockerPlanPaidDispatch(proof,row,binding);};
-    return this.#install(row,binding,checked,true);
+    return this.#install(row,binding,checked,true,undefined,freshClaudeConversation);
   }
   attach(
     row: DockerEmployeeContinuationRecord,
@@ -166,7 +166,8 @@ export class DockerEmployeeSessionProvider implements DockerContinuationProvider
     binding: DockerEmployeeBinding,
     current: () => void,
     first: boolean,
-    view?: DockerEmployeeProviderView
+    view?: DockerEmployeeProviderView,
+    freshClaudeConversation?: string,
   ): Promise<void> {
     current();
     if (this.#originals.has(row.request.operationId)) throw Error('Original provider attempt is retained');
@@ -277,7 +278,8 @@ export class DockerEmployeeSessionProvider implements DockerContinuationProvider
             },
             this.observeCodexWorkspace
               ? (workingDir) => this.observeCodexWorkspace!(row, workingDir, currentCandidate)
-              : undefined
+              : undefined,
+            freshClaudeConversation,
           )
         );
       if (!first) {
@@ -286,7 +288,10 @@ export class DockerEmployeeSessionProvider implements DockerContinuationProvider
       }
       if (!reused) await this.ctx.addSession(candidate, undefined, admission);
       currentCandidate();
-      await this.ctx.reapplyPersistedSessionState(candidate, saved, 'before-spawn');
+      const restore = this.ctx.preparePersistedSessionRestore(candidate, saved, {
+        assertCurrent: currentCandidate, target: 'launch',
+      });
+      await restore.beforeSpawn();
       currentCandidate();
       if (first) {
         // The endpoint values are never saved, and a rebuilt record may no
@@ -302,7 +307,7 @@ export class DockerEmployeeSessionProvider implements DockerContinuationProvider
       currentCandidate();
       await candidate.startInteractive();
       currentCandidate();
-      await this.ctx.reapplyPersistedSessionState(candidate, saved, 'after-spawn', { rearmAutoResumeSchedule: false });
+      restore.afterSpawn();
       currentCandidate();
       this.ctx.persistSessionStateNow(candidate);
       currentCandidate();

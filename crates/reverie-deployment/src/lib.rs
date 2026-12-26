@@ -20,14 +20,14 @@ mod test_namespace;
 pub use adoption::{ClaimAdoptionPreview, DeploymentPreviewMode};
 pub use live_accounts::{LiveAccountDispositionPreview, LiveAccountWriterPreview};
 pub use model::{
-    DeploymentPreview, DeploymentProfile, DeploymentStatus, ModelContainerPreview,
-    ReadinessFailure, StoppedBackupEstimate, StoppedBackupPreview,
+    DeploymentPreview, DeploymentProfile, DeploymentStatus, EmployeeReadiness,
+    ModelContainerPreview, ReadinessFailure, StoppedBackupEstimate, StoppedBackupPreview,
 };
 pub use rollout::{
     InitialWebsiteRolloutClosed, InitialWebsiteRolloutError, InitialWebsiteRolloutFailure,
     recover_uninstalled_website_actor, rollout_initial_website, update_uninstalled_website,
 };
-pub use service::{DeploymentService, RETAINED_OPERATIONS};
+pub use service::{DeploymentService, LiveArchivePlacement, RETAINED_OPERATIONS};
 type Result<T> = std::result::Result<T, DeploymentError>;
 fn require(value: bool, code: &'static str) -> Result<()> {
     if value {

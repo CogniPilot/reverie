@@ -1,3 +1,4 @@
+import { WAKE_LINE } from '../helpers/wake-payload.js';
 import { trustedFixtureOwner } from '../helpers/trusted-owner-fixture.js';
 /**
  * Chatroom attachments, reactions and custom emotes: the store and its limits, what is
@@ -10,7 +11,6 @@ import { join } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { createRouteTestHarness } from './_route-test-utils.js';
 import { createMockSession, type MockRouteContext } from '../mocks/index.js';
-import { WAKE_LINE } from '../../src/chatroom-delivery.js';
 import { ChatroomService } from '../../src/chatroom-service.js';
 import { ChatFileStore, safeFileName } from '../../src/chatroom-files.js';
 import { registerChatroomRoutes } from '../../src/web/routes/chatroom-routes.js';

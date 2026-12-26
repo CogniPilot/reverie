@@ -1,16 +1,22 @@
 //! The persisted version-one Board schema and the exact bytes admitted for publication.
 mod access;
+mod author;
 pub mod cards;
-mod decisions;
+pub mod decisions;
+pub mod entries;
+pub mod import;
 pub mod issue;
+pub mod notes;
 mod schema;
 pub mod track;
 mod validation;
 
 use crate::{
-    board_issues::Snapshot,
+    board_attention::{self, RoomObservation},
+    board_issues::{BoardError, Snapshot},
     js_json::{self, Object, Value},
 };
+pub use author::Author;
 use std::fmt;
 use validation::Rule;
 
@@ -71,6 +77,17 @@ pub struct State {
 }
 
 impl State {
+    /// Use the committed Board's checked decisions with the current chat observation.
+    pub fn waiting(&self, rooms: &[RoomObservation], now: f64) -> Result<String, BoardError> {
+        let decisions = self
+            .normalized
+            .get("decisions")
+            .ok_or_else(BoardError::unavailable)?;
+        let mut wire = String::new();
+        js_json::stringify(decisions, &mut wire);
+        board_attention::waiting_from_rooms(rooms, &wire, None, now)
+    }
+
     pub fn parse(wire: &str) -> Checked<Self> {
         let value = js_json::parse(wire, 128).map_err(|_| Invalid::new("Invalid Board JSON"))?;
         let Value::Object(normalized) = Rule::Object(schema::BOARD).check(&value)? else {
@@ -95,15 +112,35 @@ impl State {
         json
     }
 
-    pub fn into_issues(mut self) -> Checked<Snapshot> {
-        let Some(Value::Array(issues)) = self.normalized.remove_named("issues") else {
+    pub fn into_issues(self) -> Checked<Snapshot> {
+        self.split_issues().map(|(snapshot, _)| snapshot)
+    }
+
+    pub fn primary_view(
+        self,
+        company: &str,
+        rooms: &[RoomObservation],
+        known: &crate::board_view::Known,
+        at: f64,
+        structured: bool,
+    ) -> Result<String, BoardError> {
+        let (snapshot, stored) = self.split_issues().map_err(|_| BoardError::unavailable())?;
+        crate::board_view::primary_view(snapshot, stored, company, rooms, known, at, structured)
+    }
+
+    fn split_issues(mut self) -> Checked<(Snapshot, Object)> {
+        let Some(issues) = self.normalized.get_mut("issues") else {
+            return Err(Invalid::new("Missing Board issues"));
+        };
+        let Value::Array(issues) = std::mem::replace(issues, Value::Null) else {
             return Err(Invalid::new("Missing Board issues"));
         };
         let Some(Value::Array(milestones)) = self.normalized.get("milestones") else {
             return Err(Invalid::new("Missing Board milestones"));
         };
-        Snapshot::from_cards(self.rev, issues, milestones)
-            .map_err(|error| Invalid::new(error.message))
+        let snapshot = Snapshot::from_cards(self.rev, issues, milestones)
+            .map_err(|error| Invalid::new(error.message))?;
+        Ok((snapshot, self.normalized))
     }
 }
 

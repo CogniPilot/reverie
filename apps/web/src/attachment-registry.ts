@@ -212,6 +212,8 @@ export function attachmentRecordToEvent(record: AttachmentRecord): AttachmentReg
 
 /** Options for {@link registerExternalAttachment}. */
 export interface RegisterExternalAttachmentOptions {
+  /** A passive terminal request must still be owned by the same listener at publication. */
+  stillCurrent?: () => boolean;
   /**
    * The registering session's working directory. Required to enforce workspace
    * confinement — either when the global mode is enabled
@@ -395,6 +397,9 @@ export async function registerExternalAttachment(
     throw new AttachmentRegistrationError('Attachment path is not a file');
   }
 
+  if (options.stillCurrent && !options.stillCurrent()) {
+    throw new AttachmentRegistrationError('Session changed before attachment registration', 409);
+  }
   const stat = { size: resolved.size, mtimeMs: resolved.mtimeMs };
 
   const existing = attachmentRegistry.findByFilePath(sessionId, resolvedPath);

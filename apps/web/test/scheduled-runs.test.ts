@@ -2,6 +2,7 @@ import { prepareHttpOwner } from './helpers/real-owner-fixture.js';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 describe('Scheduled Runs API', () => {
   let server: WebServer;
   let baseUrl: string;
@@ -11,7 +12,7 @@ describe('Scheduled Runs API', () => {
   beforeAll(async () => {
     const signIn = await prepareHttpOwner();
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
     ownerFetch = await signIn(baseUrl);
   });
@@ -199,7 +200,7 @@ describe('Quick Run API', () => {
   beforeAll(async () => {
     const signIn = await prepareHttpOwner();
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
     ownerFetch = await signIn(baseUrl);
   });

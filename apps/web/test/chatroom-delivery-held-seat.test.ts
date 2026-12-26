@@ -1,3 +1,4 @@
+import { WAKE_LINE } from './helpers/wake-payload.js';
 /**
  * A session with unconfirmed (held) deliveries still gets woken once its pane is idle with a provably empty composer: only the
  * constant wake line is typed, held messages are never typed again, and the hold stays until they are read (the member reads
@@ -5,7 +6,7 @@
  * nothing new becomes uncertain.
  */
 import { describe, expect, it } from 'vitest';
-import { ChatroomDelivery, WAKE_LINE, type DeliverySession } from '../src/chatroom-delivery.js';
+import { ChatroomDelivery, type DeliverySession } from '../src/chatroom-delivery.js';
 
 type Options = Parameters<DeliverySession['writeViaMux']>[1];
 

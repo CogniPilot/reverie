@@ -14,6 +14,10 @@ export function chatOwnerHistory(facts: OfficeHistoryFacts): boolean {
   return nativeOffice().officeChatOwnerHistory(facts);
 }
 
+export function chatHistoryAfter(previous: unknown, latest?: number): number {
+  return nativeOffice().officeChatHistoryAfter(typeof previous === 'number' ? previous : undefined, latest);
+}
+
 function select<T>(messages: readonly T[], indices: readonly number[]): T[] {
   return indices.map(index => {
     const message = messages[index];

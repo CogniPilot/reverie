@@ -12,7 +12,8 @@ const RECALL_POOL: usize = 20;
 const RECALL_RESULTS: usize = 2;
 const OUTCOMES_SHOWN: usize = 3;
 const OPEN_PROMISES: usize = 3;
-const ENTRY_COLUMNS: &str = "j.id, j.employee_id, j.room_id, j.turn_id, j.committed_ms, j.payload_hash, j.payload, j.project,
+const ENTRY_COLUMNS: &str =
+    "j.id, j.employee_id, j.room_id, j.turn_id, j.committed_ms, j.payload, j.project,
     EXISTS(SELECT 1 FROM journal_links l WHERE l.target_id = j.id AND l.kind = 'supersedes')";
 const PRIVATE_ROOM: &str =
     "j.owner = ?1 AND j.employee_id = ?2 AND j.project IS NULL AND (?3 IS NULL OR j.room_id = ?3)";
@@ -223,10 +224,17 @@ struct Entry {
     room_id: String,
     turn_id: String,
     committed_ms: i64,
-    payload_hash: String,
     payload: String,
     project: Option<String>,
     superseded: bool,
+}
+
+struct ReceiptRecord {
+    id: i64,
+    room_id: String,
+    committed_ms: i64,
+    payload_hash: String,
+    payload: String,
 }
 
 impl Entry {
@@ -237,10 +245,9 @@ impl Entry {
             room_id: row.get(2)?,
             turn_id: row.get(3)?,
             committed_ms: row.get(4)?,
-            payload_hash: row.get(5)?,
-            payload: row.get(6)?,
-            project: row.get(7)?,
-            superseded: row.get(8)?,
+            payload: row.get(5)?,
+            project: row.get(6)?,
+            superseded: row.get(7)?,
         })
     }
 }
@@ -405,15 +412,30 @@ impl Read<'_> {
         )
     }
 
-    fn receipt(&self, turn: &str) -> Result<(Vec<Entry>, Vec<Attempt>), Error> {
+    fn receipt(&self, turn: &str) -> Result<(Vec<ReceiptRecord>, Vec<Attempt>), Error> {
         if !super::draft::name(&turn.encode_utf16().collect::<Vec<_>>(), false) {
             return Err(Error::InvalidRead("turn message id required"));
         }
-        let entries = collect(self.db,
-            &format!("SELECT {ENTRY_COLUMNS} FROM journal_entries j WHERE j.owner = ?1 AND j.employee_id = ?2
-             AND (j.turn_id = ?3 OR j.turn_id GLOB ?4) ORDER BY j.id DESC LIMIT 11"),
-            params![self.scope.owner, self.scope.employee_id, turn, format!("{turn}:*")],
-            Entry::read,
+        let entries = collect(
+            self.db,
+            "SELECT id, room_id, committed_ms, payload_hash, payload FROM journal_entries
+             WHERE owner = ?1 AND employee_id = ?2 AND (turn_id = ?3 OR turn_id GLOB ?4)
+             ORDER BY id DESC LIMIT 11",
+            params![
+                self.scope.owner,
+                self.scope.employee_id,
+                turn,
+                format!("{turn}:*")
+            ],
+            |row| {
+                Ok(ReceiptRecord {
+                    id: row.get(0)?,
+                    room_id: row.get(1)?,
+                    committed_ms: row.get(2)?,
+                    payload_hash: row.get(3)?,
+                    payload: row.get(4)?,
+                })
+            },
         )?;
         let attempts = collect(self.db,
             "SELECT at_ms, outcome, gates, entry_id FROM journal_attempts WHERE owner = ? AND employee_id = ? AND turn_id = ?
@@ -498,11 +520,11 @@ impl Read<'_> {
                  AND NOT EXISTS (SELECT 1 FROM journal_links l WHERE l.target_id = j.id AND l.kind = 'supersedes')
                  AND j.id NOT IN (SELECT entry_id FROM journal_imports)
                ORDER BY j.id DESC LIMIT 200)
-             SELECT {ENTRY_COLUMNS}, EXISTS(SELECT 1 FROM journal_entries j WHERE {OPEN} AND j.id = recent.id)
+             SELECT {ENTRY_COLUMNS}, EXISTS(SELECT 1 FROM journal_entries j WHERE {OPEN} AND j.id = recent.id) AS open_promise
                FROM recent JOIN journal_entries j ON j.id = recent.id
                ORDER BY CASE json_extract(j.payload, '$.draft.annotations.importance')
                  WHEN 'keystone' THEN 3 WHEN 'important' THEN 2 WHEN 'notable' THEN 1 ELSE 0 END DESC, j.id DESC LIMIT ?3"),
-            params![self.scope.owner, self.scope.employee_id, limit], |row| Ok((Entry::read(row)?, row.get::<_, bool>(9)?)),
+            params![self.scope.owner, self.scope.employee_id, limit], |row| Ok((Entry::read(row)?, row.get("open_promise")?)),
         )
     }
 

@@ -10,7 +10,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { buildInteractiveArgs } from '../src/session-cli-builder.js';
+import { buildInteractiveArgs } from './helpers/direct-claude-launch.js';
 import { buildSpawnCommand } from '../src/tmux-manager.js';
 
 describe('buildInteractiveArgs permission modes (direct PTY path)', () => {

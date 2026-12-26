@@ -1,5 +1,5 @@
 //! The Board card command shared by the standalone HTTP and paired transports.
-use super::{Draft, State, issue, track};
+use super::{Author, Draft, State, access::IssueAccess, issue, track};
 use crate::{
     board_issues::{BoardError, valid_id},
     js_json::{self, Object, Value},
@@ -67,6 +67,16 @@ impl Command {
         }
     }
 
+    /// Whether `author` may make this change to the card `facts` describes. The service asks
+    /// again after the audit, with the author it observes then.
+    pub fn admit(&self, author: &Author, facts: &CardFacts) -> Result<()> {
+        let access = IssueAccess::observed(author, facts.assigned.as_ref())?;
+        match &self.input {
+            Input::Issue(command) => command.admit(&access),
+            Input::Track(command) => command.admit(&access),
+        }
+    }
+
     /// The paired transport supplies the current card or track and its trusted observations.
     pub fn apply(&self, current: &str, observations: &str) -> Result<String> {
         match &self.input {
@@ -109,6 +119,11 @@ fn skip_detail(kind: Kind, key: &[u16]) -> bool {
     named("ifRev") || (kind == Kind::Create && !named("title") && !named("status"))
 }
 
+/// The assignment of the card a command names, read from the Board before the change.
+pub struct CardFacts {
+    assigned: Option<Value>,
+}
+
 pub struct Prepared {
     pub draft: Draft,
     pub receipt: String,
@@ -136,12 +151,26 @@ impl State {
         Self { rev: 0, normalized }
     }
 
-    /// The service checks the primary owner's current credential around audit and publication.
-    pub fn prepare_owner_card(
+    /// What a card command's authorization reads from the Board it is about to change.
+    pub fn card_facts(&self, id: &str) -> CardFacts {
+        let key = text(id);
+        let assigned = match self.normalized.get("issues") {
+            Some(Value::Array(issues)) => issues.iter().find_map(|card| match card {
+                Value::Object(card) if card.get("id") == Some(&key) => card.get("owner").cloned(),
+                _ => None,
+            }),
+            _ => None,
+        };
+        CardFacts { assigned }
+    }
+
+    /// Authorize and apply a card command for `author`. The service checks the author's
+    /// live credential around the audit and the publication.
+    pub fn prepare_card(
         mut self,
         command: &Command,
         id: &str,
-        name: &[u16],
+        author: &Author,
         at: u64,
         revision: u64,
     ) -> Result<Prepared> {
@@ -151,21 +180,24 @@ impl State {
                 "id: An id is 1-64 letters, digits or _ . : -",
             ));
         }
-        let item = self.change_card(command, id, name, at)?;
-        self.finish_owner_change(
+        command.admit(author, &self.card_facts(id))?;
+        let item = self.change_card(command, id, author, at)?;
+        self.finish_change(
             item,
             command.action(),
             command.audit_detail(id),
+            author,
             at,
             revision,
         )
     }
 
-    pub(super) fn finish_owner_change(
+    pub(super) fn finish_change(
         mut self,
         item: Value,
         action: &str,
         detail: Object,
+        author: &Author,
         at: u64,
         revision: u64,
     ) -> Result<Prepared> {
@@ -175,10 +207,7 @@ impl State {
             BoardError::new(status, error.to_string())
         })?;
         let receipt = format!(r#"{{"rev":{revision},"item":{}}}"#, encode(&item));
-        let mut audit = Object::default();
-        audit.set("at", Value::Number(at as f64));
-        audit.set("action", text(action));
-        audit.set("by", text("owner"));
+        let mut audit = author.audit(at, action);
         for (key, value) in detail.entries() {
             audit.insert(key.clone(), value.clone());
         }
@@ -189,8 +218,14 @@ impl State {
         })
     }
 
-    fn change_card(&mut self, command: &Command, id: &str, name: &[u16], at: u64) -> Result<Value> {
-        let mut observed = issue_observations(&self.normalized, id, at)?;
+    fn change_card(
+        &mut self,
+        command: &Command,
+        id: &str,
+        author: &Author,
+        at: u64,
+    ) -> Result<Value> {
+        let mut observed = issue_observations(&self.normalized, id, author, at)?;
         let Some(Value::Array(issues)) = self.normalized.get_mut("issues") else {
             return Err(BoardError::unavailable());
         };
@@ -205,7 +240,7 @@ impl State {
             Input::Track(command) => {
                 let mut card =
                     prior.ok_or_else(|| BoardError::new(404, format!("No issue {id}")))?;
-                let track = command.apply_card(card.remove_named("track"), name, at)?;
+                let track = command.apply_card(card.remove_named("track"), &author.name, at)?;
                 card.set("track", track);
                 card.set(
                     "updatedAt",
@@ -225,14 +260,14 @@ impl State {
     }
 }
 
-fn issue_observations(board: &Object, id: &str, at: u64) -> Result<Object> {
+fn issue_observations(board: &Object, id: &str, author: &Author, at: u64) -> Result<Object> {
     let Some(Value::Array(milestones)) = board.get("milestones") else {
         return Err(BoardError::unavailable());
     };
     let mut observed = Object::default();
     observed.set("id", text(id));
     observed.set("at", Value::Number(at as f64));
-    observed.set("by", text("owner"));
+    observed.set("by", author.by_value());
     observed.set(
         "milestones",
         Value::Array(milestones.iter().filter_map(key_of).cloned().collect()),

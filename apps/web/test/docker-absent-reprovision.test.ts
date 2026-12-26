@@ -1604,6 +1604,37 @@ describe('replace an unused source', () => {
     await expect(holder.f.service.preview(employeeId, template, holder.f.authority)).rejects.toMatchObject({
       code: 'DOCKER_REPROVISION_HELPER_FOREIGN',
     });
+    // An unnamed holder of an old operation that ended (or never started) holds nothing open: it is accounted for,
+    // exactly as the leftover cleanup removes it. One that runs is still refused.
+    const ended = await reprovisioned();
+    const old = '60000000-0000-4000-8000-0000000000aa',
+      endedId = '6'.repeat(64),
+      named = (id: string, operation: string, running: boolean, status: string) => {
+        ended.f.engine.container(
+          id,
+          {
+            'reverie.box.storage.employee': employeeId,
+            'reverie.box.storage.box': boxId,
+            'reverie.box.storage.operation': operation,
+          },
+          running,
+          '/reverie-boxed-storage-' + dockerContinuationDigest([boxId, 'storage-holder', operation])
+        );
+        const row = ended.f.engine.containers.get(id) as Record<string, Record<string, unknown>>;
+        row.State!.Status = status;
+        if (running) row.State!.Pid = 4242;
+        row.Mounts = [{ Type: 'bind', Source: '/synthetic-home', Destination: '/held', RW: false }] as never;
+      };
+    named(endedId, old, false, 'exited');
+    named('8'.repeat(64), '60000000-0000-4000-8000-0000000000bb', false, 'created');
+    expect(await ended.f.service.preview(employeeId, template, ended.f.authority)).toMatchObject({
+      allowedActions: expect.any(Array),
+    });
+    named('9'.repeat(64), '60000000-0000-4000-8000-0000000000cc', true, 'running');
+    await expect(ended.f.service.preview(employeeId, template, ended.f.authority)).rejects.toMatchObject({
+      code: 'DOCKER_REPROVISION_HELPER_FOREIGN',
+      cause: { foreignHelpers: ['9'.repeat(64)] },
+    });
   });
   it('observes a removal whose reply was lost', async () => {
     const { f, replace, entries } = await reprovisioned();

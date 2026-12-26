@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { workerLaunchCommand, workerPtyCommand, WorkerViewerEndpoint } from '../src/worker-execution.js';
+import { workerLaunchCommand, workerSettings, WorkerViewerEndpoint } from '../src/worker-execution.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 
 afterEach(() => vi.unstubAllEnvs());
 it.each(['viewer', 'broker'] as const)('retains the original trusted %s route without exposing it as serialized authority', kind => {
@@ -52,7 +53,9 @@ it('selects the private viewer only in the attach child, including quoted socket
   expect(process.env.REVERIE_WORKER_SOCKET).toBe('/run/original.sock');
   expect(workerLaunchCommand(command, cwd, 'session')).toMatch(/^exec reverie-worker-exec --session-id/);
   expect(workerLaunchCommand(command, cwd, 'session')).not.toContain('REVERIE_WORKER_SOCKET=');
-  expect(workerPtyCommand('cli', ['--model', 'selected'], cwd, 'session')).toEqual({binary: 'reverie-worker-exec', args: ['--session-id', 'session', '--cwd', cwd, '--command', "'cli' '--model' 'selected'"]});
+  expect(nativeOffice().officeWorkerPtyCommand(workerSettings(), {
+    binary: 'cli', args: ['--model', 'selected'], cwd, sessionId: 'session',
+  })).toEqual({binary: 'reverie-worker-exec', args: ['--session-id', 'session', '--cwd', cwd, '--command', "'cli' '--model' 'selected'"]});
 });
 
 it.each(['', undefined])('preserves the existing attach command when viewer configuration is %s', viewer => {

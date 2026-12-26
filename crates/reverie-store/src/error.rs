@@ -15,6 +15,7 @@ pub enum StoreFault {
     LockBusy,
     LockRebound,
     StoreBound,
+    UnsettledPlanMove,
     TemporaryRebound,
     Io,
 }
@@ -31,6 +32,7 @@ impl StoreFault {
             Self::LockBusy => "STORE_LOCK_BUSY",
             Self::LockRebound => "LOCK_REBOUND",
             Self::StoreBound => "STORE_BOUND",
+            Self::UnsettledPlanMove => "PLAN_MOVE_HISTORY_RETAINED",
             Self::TemporaryRebound => "TEMP_REBOUND_KEEP_RAW",
             Self::Io => "STORE_IO",
         }

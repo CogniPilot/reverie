@@ -1,16 +1,12 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { z } from 'zod';
 import type { ChatMessage } from '../../chatroom-store.js';
 import type { CompanyEmployee } from '../../company-types.js';
 import { EmployeeJournalError, type EmployeeJournalStore } from '../../employee-journal.js';
 import { nativeOffice, type NativeJournalReply } from '../../owner-auth/native-module.js';
-import type { OwnerVerifier } from '../../owner-auth/marks.js';
 import type { SessionPort } from '../ports/session-port.js';
-import { ownerFor } from '../route-helpers.js';
 import { currentEmployeeCaller } from '../employee-caller.js';
 
 export interface EmployeeJournalRouteDeps {
-  verifiedOwner: OwnerVerifier;
   /** Actual caller classification; owner, human and service callers must not become an agent by adding a header. */
   agentSession: (request: FastifyRequest) => string | undefined;
   company: (owner: string | undefined) => { employees: readonly CompanyEmployee[] };
@@ -23,15 +19,14 @@ export interface EmployeeJournalRouteDeps {
    */
   sessionStarted?: (sessionId: string) => void;
   resume?: (sessionId: string, employeeId: string) => {
-    activeCard: { id: string; title: string; status: string } | null;
-    lastRecordedCompletion: { id: string; at: number } | null;
-    boardAvailable: boolean;
-    requests: { roomId: string; messageId: string; state: string }[];
-    pending: number;
+    board?: {
+      activeCard: { id: string; title: string; status: string } | null;
+      lastRecordedCompletion: { id: string; at: number } | null;
+    };
+    summary: { total: number; messages: { roomId: string; messageId: string; state: string; transport?: string }[] };
   };
 }
 
-const OwnerPage = z.object({ before: z.coerce.number().int().positive().optional() }).strict();
 
 const headers = (reply: FastifyReply) => {
   reply.header('Cache-Control', 'no-store');
@@ -46,11 +41,6 @@ const failed = (reply: FastifyReply, error: unknown) => {
   return reply
     .code(safe.status)
     .send({ success: false, error: safe.message, errorCode: safe.code, ...(safe.gates ? { gates: safe.gates } : {}) });
-};
-const parse = <T>(schema: z.ZodType<T>, value: unknown): T => {
-  const parsed = schema.safeParse(value ?? {});
-  if (!parsed.success) throw new EmployeeJournalError(400, 'invalid journal request', 'JOURNAL_INVALID');
-  return parsed.data;
 };
 /**
  * The journal is keyed to the employee the authenticated session belongs to. No request field names
@@ -123,19 +113,6 @@ export function registerEmployeeJournalRoutes(
       });
       if (result.status === 200) deps.sessionStarted?.(self.sessionId);
       return send(reply, result);
-    } catch (error) {
-      return failed(reply, error);
-    }
-  });
-  app.get<{ Params: { id: string } }>('/api/company/employees/:id/journal', options, async (request, reply) => {
-    headers(reply);
-    try {
-      if (!deps.verifiedOwner(request)) throw new EmployeeJournalError(403, 'owner only', 'JOURNAL_UNAVAILABLE');
-      const query = parse(OwnerPage, request.query);
-      const owner = ownerFor(request);
-      if (deps.company(owner).employees.filter((employee) => employee.id === request.params.id).length !== 1)
-        throw new EmployeeJournalError(404, 'no such employee', 'JOURNAL_NOT_FOUND');
-      return { success: true, data: deps.journal().ownerPage(owner ?? '', request.params.id, query.before) };
     } catch (error) {
       return failed(reply, error);
     }

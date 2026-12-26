@@ -63,42 +63,6 @@ export const TRIM_TEXT_TO = parseInt(process.env.REVERIE_TRIM_TEXT_TO || '') || 
 export const MAX_MESSAGES = parseInt(process.env.REVERIE_MAX_MESSAGES || '') || 1000;
 
 // ============================================================================
-// Line Buffer Limits
-// ============================================================================
-
-/**
- * Maximum line buffer size in characters.
- * Prevents unbounded growth for extremely long lines without newlines.
- */
-export const MAX_LINE_BUFFER_SIZE = 64 * 1024; // 64KB
-
-// ============================================================================
-// Respawn Controller Buffer Limits
-// ============================================================================
-
-/**
- * Maximum respawn controller buffer size.
- * Smaller than session buffer since it's only used for idle detection.
- */
-export const MAX_RESPAWN_BUFFER_SIZE = 1 * 1024 * 1024; // 1MB
-
-/**
- * Size to trim respawn buffer to when max is exceeded.
- */
-export const TRIM_RESPAWN_BUFFER_TO = 512 * 1024; // 512KB
-
-// ============================================================================
-// File Peek Limits
-// ============================================================================
-
-/**
- * Maximum bytes to read when peeking at the beginning of a file.
- * Used with `createReadStream({ end })` (inclusive) to read the first 8KB,
- * which is enough to extract metadata from the first few JSONL lines.
- */
-export const FILE_PEEK_BYTES = 8 * 1024 - 1; // 8KB (inclusive end offset)
-
-// ============================================================================
 // Paste-Image Upload Limits
 // ============================================================================
 

@@ -89,12 +89,13 @@ async function diskPermissions() {
   return employee!.permissions;
 }
 async function diskBudget(): Promise<ExpertSettings> {
-  // Import only after createIsolatedOffice has established its owned data root.
-  const [{ dataPath }, { ExpertStateSchema }] = await Promise.all([
+  // Import only after createIsolatedOffice has established its owned data root. The store decodes the saved file
+  // with the canonical schema and keeps no copy of it.
+  const [{ dataPath }, { ExpertStore }] = await Promise.all([
     import('../src/config/instance.js'),
     import('../src/experts.js'),
   ]);
-  return ExpertStateSchema.parse(JSON.parse(await readFile(dataPath('experts.json'), 'utf8'))).settings;
+  return new ExpertStore(dataPath('experts.json')).snapshot().settings;
 }
 async function setBudget(maxHiresPerDay: number, maxActive: number) {
   const before = await budget();
@@ -114,8 +115,10 @@ async function settings(): Promise<Locator> {
   await openCompany();
   await page.getByRole('button', { name: 'Company settings', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Company settings', exact: true });
+  const displayName = dialog.getByLabel('Owner display name', { exact: true });
+  await displayName.waitFor({ state: 'attached' });
   await dialog.getByRole('tab', { name: 'Company', exact: true }).click();
-  await dialog.getByLabel('Owner display name', { exact: true }).waitFor();
+  await displayName.waitFor();
   return dialog;
 }
 async function profile(permissions = false): Promise<Locator> {
@@ -1091,23 +1094,28 @@ it('keeps the profile draft on a genuine request-authentication refusal and rest
   const draft = dialog.getByLabel('Role title', { exact: true });
   await draft.fill('Draft retained during recovery authentication refusal');
   const endpoint = `/api/company/employees/${employees[0].id}/recovery-selection`;
+  await page.setViewportSize({ width: 320, height: 640 });
+  await dialog.getByRole('tab', { name: 'Permissions', exact: true }).click();
+  const panel = dialog.getByRole('region', { name: `Session recovery for ${employees[0].name}`, exact: true });
+  const refresh = panel.getByRole('button', { name: `Refresh recovery status for ${employees[0].name}`, exact: true });
+  await expect.poll(() => refresh.isEnabled()).toBe(true);
+  await expect.poll(() => responses.some((r) => r.method === 'GET' && r.path === endpoint && r.status === 200)).toBe(true);
   let unauthenticatedReads = 0;
   await page.route('**' + endpoint, async (route) => {
     // Exercise the real enforcing owner middleware for this request, while
     // retaining the page's real owner cookie for unrelated background reads.
     const actual = await route.fetch({ headers: { ...route.request().headers(), cookie: '' } });
-    expect(actual.status()).toBe(401);
-    const body = await actual.json();
-    expect(body.errorCode).toBe('UNAUTHORIZED');
-    unauthenticatedReads++;
-    await route.fulfill({ status: actual.status(), contentType: 'application/json', body: JSON.stringify(body) });
+    try {
+      expect(actual.status()).toBe(401);
+      const body = await actual.json();
+      expect(body.errorCode).toBe('UNAUTHORIZED');
+      unauthenticatedReads++;
+      await route.fulfill({ response: actual });
+    } finally {
+      await actual.dispose();
+    }
   });
-  await dialog.getByRole('tab', { name: 'Permissions', exact: true }).click();
-  const panel = dialog.getByRole('region', { name: `Session recovery for ${employees[0].name}`, exact: true });
-  const refresh = panel.getByRole('button', { name: `Refresh recovery status for ${employees[0].name}`, exact: true });
-  await expect.poll(() => refresh.isEnabled()).toBe(true);
   const originalUrl = page.url();
-  await page.setViewportSize({ width: 320, height: 640 });
   await refresh.click();
   const error = panel.getByRole('alert');
   await expect.poll(async () => (await error.textContent())?.includes('Sign in again as the owner')).toBe(true);

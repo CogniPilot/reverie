@@ -38,9 +38,6 @@ export const SSE_PADDING_SIZE = 8 * 1024;
 /** State update debounce — batches expensive toDetailedState() calls (ms) */
 export const STATE_UPDATE_DEBOUNCE_INTERVAL = 500;
 
-/** Sessions list cache TTL — avoids re-serializing on every SSE init (ms) */
-export const SESSIONS_LIST_CACHE_TTL = 1000;
-
 // ============================================================================
 // Scheduled Runs
 // ============================================================================

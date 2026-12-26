@@ -5,11 +5,8 @@
 import type { CreateSessionOptions, RespawnPaneOptions } from '../../src/mux-interface.js';
 
 export async function acknowledgeMuxFixture(options: CreateSessionOptions | RespawnPaneOptions): Promise<void> {
-  if (
-    options.workerAttachOnly ||
-    ('remoteAttachOnly' in options && options.remoteAttachOnly) ||
-    options.remote?.owned === false
-  ) {
+  if (options.remote) throw new Error('Remote SSH sessions are retired');
+  if (options.workerAttachOnly) {
     options.onViewerDispatch?.();
     return;
   }

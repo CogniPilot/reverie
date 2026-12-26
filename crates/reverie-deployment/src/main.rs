@@ -1,6 +1,7 @@
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use reverie_deployment::{
-    DeploymentPreviewMode, DeploymentProfile, DeploymentService, SourceRestore,
+    DeploymentPreviewMode, DeploymentProfile, DeploymentService, DeploymentStatus,
+    LiveArchivePlacement, SourceRestore,
 };
 use std::{num::NonZeroU32, path::PathBuf, process::ExitCode};
 
@@ -62,6 +63,9 @@ enum Action {
         /// Private empty directory for the verified live backup rehearsal.
         #[arg(long)]
         rehearsal_root: PathBuf,
+        /// Retain the live backup archives under the selected rehearsal root.
+        #[arg(long)]
+        archive_on_rehearsal_disk: bool,
         #[arg(long, default_value = "90")]
         cutover_budget_seconds: NonZeroU32,
     },
@@ -84,27 +88,10 @@ enum Action {
     #[command(
         long_about = "Stop the office, capture and verify its console data, rehearse the restore, then swap to the prepared console and check it. The rehearsal directory, the backup destination and the free space for both copies are checked before the office is stopped. Both copies must leave one thirty-second of each filesystem free, at most 64 GiB; when space is short, the backups of older updates are removed first. Once the new console is ready, the backups of older updates are removed as prune-deployments --apply does, keeping those of this update and of the one before it, and the output lists them under backup_retention. If anything fails after the stop and before the new console has ever started, the original office is started again and the output reports both results. With --live-backup the archive, its extraction and their verification are done while the office runs; the office then stops only to read what changed since, apply it to the extracted copy, verify that copy against the stopped data, and swap."
     )]
-    Apply {
-        operation: String,
-        /// Activate a prepared live-account deployment without copying console data.
-        #[arg(long)]
-        skip_backup: bool,
-        /// Existing empty directory you own with mode 0700, for the extracted restore test.
-        #[arg(long, conflicts_with = "skip_backup")]
-        rehearsal_root: Option<PathBuf>,
-        /// Keep a verified gzip archive in the operation and stage the raw tar on the rehearsal disk.
-        #[arg(long, requires = "rehearsal_root")]
-        compress_backup: bool,
-        /// Take and verify the backup while the office runs; stop it only for what changed and the swap.
-        #[arg(long, requires = "rehearsal_root", conflicts_with = "compress_backup")]
-        live_backup: bool,
-        /// One budget from the stop attempt through readiness. Reserve its final third for safe source recovery.
-        #[arg(long, requires = "live_backup")]
-        cutover_budget_seconds: Option<NonZeroU32>,
-    },
+    Apply(ApplyArgs),
     /// Report whether a verified update's backup would fit; change nothing.
     #[command(
-        long_about = "Measure the running office's console data and report the space the archive and the restore rehearsal need against what is free, using the same checks apply runs before it stops the office. Give the same --rehearsal-root and --compress-backup you intend to pass to apply. Nothing is prepared, stopped or written."
+        long_about = "Measure the running office's console data and report the space the archive and the restore rehearsal need against what is free, using the same checks apply runs before it stops the office. Give the same --rehearsal-root and archive placement flags that you intend to use for the rollout. This command reports capacity without preparing a candidate."
     )]
     CheckStorage {
         /// Existing empty directory you own with mode 0700, for the extracted restore test.
@@ -113,6 +100,9 @@ enum Action {
         /// Stage the raw tar on the rehearsal disk as apply --compress-backup would.
         #[arg(long, requires = "rehearsal_root")]
         compress_backup: bool,
+        /// Check the live backup archives and restore rehearsal on the selected disk.
+        #[arg(long, requires = "rehearsal_root", conflicts_with = "compress_backup")]
+        archive_on_rehearsal_disk: bool,
     },
     /// Report or remove the backups of closed, superseded updates.
     #[command(
@@ -156,6 +146,56 @@ enum Action {
     /// Return to the exact retained old console; preserve all data and containers.
     Rollback { operation: String },
 }
+#[derive(Args)]
+struct ApplyArgs {
+    operation: String,
+    /// Activate a prepared live-account deployment without copying console data.
+    #[arg(long)]
+    skip_backup: bool,
+    /// Existing empty directory you own with mode 0700, for the extracted restore test.
+    #[arg(long, conflicts_with = "skip_backup")]
+    rehearsal_root: Option<PathBuf>,
+    /// Keep a verified gzip archive in the operation and stage the raw tar on the rehearsal disk.
+    #[arg(long, requires = "rehearsal_root")]
+    compress_backup: bool,
+    /// Take and verify the backup while the office runs; stop it only for what changed and the swap.
+    #[arg(long, requires = "rehearsal_root", conflicts_with = "compress_backup")]
+    live_backup: bool,
+    /// Retain the live backup archives under the selected rehearsal root.
+    #[arg(long, requires = "live_backup")]
+    archive_on_rehearsal_disk: bool,
+    /// One budget from the stop attempt through readiness. Reserve its final third for safe source recovery.
+    #[arg(long, requires = "live_backup")]
+    cutover_budget_seconds: Option<NonZeroU32>,
+}
+
+impl ApplyArgs {
+    fn run(
+        self,
+        service: &DeploymentService,
+    ) -> Result<DeploymentStatus, reverie_deployment::DeploymentError> {
+        let operation = &self.operation;
+        if self.skip_backup {
+            return service.apply_live_without_backup(operation);
+        }
+        let Some(root) = self.rehearsal_root else {
+            return service.apply(operation);
+        };
+        if self.live_backup {
+            service.apply_with_live_archive(
+                operation,
+                &root,
+                self.cutover_budget_seconds,
+                archive_placement(self.archive_on_rehearsal_disk),
+            )
+        } else if self.compress_backup {
+            service.apply_with_compressed_backup(operation, &root)
+        } else {
+            service.apply_with_rehearsal_root(operation, &root)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args = Arguments::parse();
     let storage = matches!(
@@ -193,7 +233,7 @@ fn main() -> ExitCode {
 fn rollback_command(args: &Arguments) -> Option<Vec<String>> {
     let operation = match &args.action {
         Command::Online(
-            Action::Apply { operation, .. }
+            Action::Apply(ApplyArgs { operation, .. })
             | Action::AwaitEmployee { operation, .. }
             | Action::ActivateRetained { operation, .. }
             | Action::Rollback { operation },
@@ -440,11 +480,13 @@ fn run_action(
             employee,
             rehearsal_root,
             cutover_budget_seconds,
-        } => serde_json::to_value(service.await_employee(
+            archive_on_rehearsal_disk,
+        } => serde_json::to_value(service.await_employee_with_live_archive(
             &operation,
             &employee,
             &rehearsal_root,
             cutover_budget_seconds,
+            archive_placement(archive_on_rehearsal_disk),
         )?)?,
         Action::Confirm { operation } => serde_json::to_value(service.confirm(&operation)?)?,
         Action::RecoverInvalidCreate { operation } => {
@@ -459,32 +501,17 @@ fn run_action(
         } else {
             service.activate_retained(&operation)?
         })?,
-        Action::Apply {
-            operation,
-            skip_backup,
-            rehearsal_root,
-            compress_backup,
-            live_backup,
-            cutover_budget_seconds,
-        } => serde_json::to_value(if skip_backup {
-            service.apply_live_without_backup(&operation)?
-        } else if let Some(root) = rehearsal_root {
-            if let Some(seconds) = cutover_budget_seconds {
-                service.apply_with_live_cutover_budget(&operation, &root, seconds)?
-            } else if live_backup {
-                service.apply_with_live_backup(&operation, &root)?
-            } else if compress_backup {
-                service.apply_with_compressed_backup(&operation, &root)?
-            } else {
-                service.apply_with_rehearsal_root(&operation, &root)?
-            }
-        } else {
-            service.apply(&operation)?
-        })?,
+        Action::Apply(args) => serde_json::to_value(args.run(service)?)?,
         Action::CheckStorage {
             rehearsal_root,
             compress_backup,
-        } => service.check_backup_storage(rehearsal_root.as_deref(), compress_backup)?,
+            archive_on_rehearsal_disk,
+        } => match (rehearsal_root.as_deref(), archive_on_rehearsal_disk) {
+            (Some(root), true) => {
+                service.check_live_backup_storage(root, LiveArchivePlacement::RehearsalDisk)?
+            }
+            (root, _) => service.check_backup_storage(root, compress_backup)?,
+        },
         Action::PruneDeployments { apply, keep } => {
             service.prune_deployments(apply, usize::from(keep))?
         }
@@ -502,6 +529,14 @@ fn run_action(
     };
     Ok(value)
 }
+fn archive_placement(archive_on_rehearsal_disk: bool) -> LiveArchivePlacement {
+    if archive_on_rehearsal_disk {
+        LiveArchivePlacement::RehearsalDisk
+    } else {
+        LiveArchivePlacement::Operation
+    }
+}
+
 fn finish(
     result: Result<serde_json::Value, reverie_deployment::DeploymentError>,
     closed: Result<(), reverie_deployment::DeploymentError>,
@@ -594,7 +629,55 @@ mod tests {
         let args = Arguments::try_parse_from(base.into_iter().chain(live).chain(budget)).unwrap();
         assert!(matches!(
             args.action,
-            Command::Online(Action::Apply { cutover_budget_seconds: Some(seconds), .. }) if seconds.get() == 60
+            Command::Online(Action::Apply(ApplyArgs { cutover_budget_seconds: Some(seconds), .. })) if seconds.get() == 60
+        ));
+    }
+
+    #[test]
+    fn rehearsal_disk_archives_require_the_verified_live_workflow() {
+        let base = ["reverie-deployment", "--root", "/fixture"];
+        let archive = "--archive-on-rehearsal-disk";
+        let selected = ["--rehearsal-root", "/fixture/rehearsal", archive];
+        let apply = base
+            .into_iter()
+            .chain(["apply", "operation"])
+            .chain(selected);
+        assert!(Arguments::try_parse_from(apply.clone()).is_err());
+        let args = Arguments::try_parse_from(apply.chain(["--live-backup"])).unwrap();
+        assert!(matches!(
+            args.action,
+            Command::Online(Action::Apply(ApplyArgs {
+                archive_on_rehearsal_disk: true,
+                live_backup: true,
+                ..
+            }))
+        ));
+
+        let check = base.into_iter().chain(["check-storage"]);
+        assert!(Arguments::try_parse_from(check.clone().chain([archive])).is_err());
+        assert!(
+            Arguments::try_parse_from(check.clone().chain(selected).chain(["--compress-backup"]))
+                .is_err()
+        );
+        let args = Arguments::try_parse_from(check.chain(selected)).unwrap();
+        assert!(matches!(
+            args.action,
+            Command::Online(Action::CheckStorage {
+                archive_on_rehearsal_disk: true,
+                ..
+            })
+        ));
+
+        let canary =
+            base.into_iter()
+                .chain(["await-employee", "operation", "--employee", "employee"]);
+        let args = Arguments::try_parse_from(canary.chain(selected)).unwrap();
+        assert!(matches!(
+            args.action,
+            Command::Online(Action::AwaitEmployee {
+                archive_on_rehearsal_disk: true,
+                ..
+            })
         ));
     }
     #[test]
@@ -669,6 +752,7 @@ mod tests {
             candidate_id: None,
             source_id: "a".repeat(64),
             backup_verified: None,
+            employee_readiness: None,
             diagnostic: None,
             automatic_restore: None,
             external_start: None,

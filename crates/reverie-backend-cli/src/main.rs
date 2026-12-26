@@ -7,7 +7,7 @@ mod owner_account;
 mod owner_credential;
 mod password;
 mod persistent_ids;
-mod plan_report;
+mod terminal_watch;
 
 use clap::{Parser, ValueEnum};
 use reverie_contracts::memory_instance::primary_agent;
@@ -160,13 +160,26 @@ fn main() -> ExitCode {
         Some("--hands-launch") => return hands_launch::entry(raw.collect()),
         Some("--persistent-ids") => return persistent_ids::entry(raw),
         Some("--office") => return office::client_entry(raw),
+        // `reverie agent ...` of a console session: the Node client hands these commands over.
+        Some("--agent") => {
+            let environment = reverie_agent_cli::Environment::new(env::vars_os());
+            return reverie_agent_cli::entry(raw, &environment);
+        }
         Some("--office-chat-read-protocol") if raw.next().is_none() => {
             return reverie_office_cli::chat::protocol_entry();
+        }
+        Some("--office-chat-pins-protocol") if raw.next().is_none() => {
+            return reverie_office_cli::chat::pins_protocol_entry();
+        }
+        Some("--office-chat-notice-protocol") if raw.next().is_none() => {
+            return reverie_office_cli::chat::notice::protocol_entry();
         }
         Some("--office-board-write-protocol") if raw.next().is_none() => {
             return reverie_office_cli::board_write_protocol();
         }
-        Some("--plan-report") if raw.next().is_none() => return plan_report::entry(),
+        Some("--office-journal-brief-protocol") if raw.next().is_none() => {
+            return reverie_office_cli::journal_brief_protocol();
+        }
         Some("--owner-account") => return owner_account::entry(raw.collect()),
         Some("--owner-credential") => return owner_credential::entry(&raw.collect::<Vec<_>>()),
         Some("--password-scrypt") if raw.next().is_none() => return password::entry(),

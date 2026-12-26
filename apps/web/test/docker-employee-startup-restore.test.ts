@@ -1,18 +1,24 @@
-/** Real startup, StateStore/CompanyStore and boxed Runtime; only Docker and PTY
- * physical I/O are controlled. No native/installed/provider acceptance. */
+/** Real startup, StateStore/CompanyStore and boxed Runtime with controlled
+ * Docker, terminal effects and PTY I/O. */
 import assert from 'node:assert/strict';
 import { dockerContinuationDigest } from '../src/docker-employee-continuation.js';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
-import type { FastifyInstance } from 'fastify';
+import { createServer } from 'node:net';
+import type { WebServer as OfficeServer } from '../src/web/server.js';
+import type { TerminalMultiplexer } from '../src/mux-interface.js';
 import { runBoxedStartupNamespace } from './fixtures/boxed-webserver-startup.js';
 import type { DockerEmployeeContinuationRecord } from '../src/docker-employee-continuation-data.js';
 import type { DockerEngineCommand } from '../src/docker-engine-command.js';
 import { DOCKER_UNBOUND_IDENTITY_ARCHIVE_PROGRAM } from '../src/docker-employee-credential-installer.js';
 import type { DockerContinuationTask, DockerContinuationTaskRole } from '../src/docker-continuation-task.js';
 
+import { startBehindFront, throughFront } from './helpers/front.js';
+import { useTerminalOwner } from '../src/rust-front/terminal-owner.js';
+import { FrontAttachment } from '../src/rust-front/terminal-attachments.js';
+import { TerminalLane } from '../src/rust-front/terminals.js';
+import { fakeTerminalOwner } from './helpers/fake-terminal-owner.js';
 const eid = '11111111-1111-4111-8111-111111111111';
 const sid = '22222222-2222-4222-8222-222222222222';
 const oid = '33333333-3333-4333-8333-333333333333';
@@ -21,81 +27,10 @@ const staleEid = '66666666-6666-4666-8666-666666666666';
 const staleSid = '77777777-7777-4777-8777-777777777777';
 const staleOperation = '88888888-8888-4888-8888-888888888888';
 const retiredSid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const trialOperation = 'a'.repeat(32);
 const sourceId = '1'.repeat(64),
   destinationId = '2'.repeat(64);
 
-async function exerciseSignedBoardWrites(app: FastifyInstance, headers: Record<string, string>, ifRev: number) {
-  const foreign = await app.inject({
-    method: 'PATCH', url: '/api/board/issues/i-other', headers,
-    payload: { ifRev, title: 'A foreign edit' },
-  });
-  assert.equal(foreign.statusCode, 403);
-  const reassignment = await app.inject({
-    method: 'PATCH', url: '/api/board/issues/i-selected', headers,
-    payload: { ifRev, owner: staleEid },
-  });
-  assert.equal(reassignment.statusCode, 403);
-  const completed = await app.inject({
-    method: 'PATCH', url: '/api/board/issues/i-selected', headers,
-    payload: { ifRev, status: 'done' },
-  });
-  assert.equal(completed.statusCode, 200, completed.body);
-  assert.equal(completed.json().data.rev, ifRev + 1);
-  assert.equal(typeof completed.json().data.item.doneAt, 'number');
-  const filed = await app.inject({
-    method: 'POST', url: '/api/board/issues', headers,
-    payload: { ifRev: ifRev + 1, status: 'doing', title: 'A request from the attached employee' },
-  });
-  assert.equal(filed.statusCode, 200, filed.body);
-  const { item, rev } = filed.json().data;
-  assert.equal(rev, ifRev + 2);
-  assert.equal(item.requester, eid);
-  assert.equal(item.status, 'triage');
-  return { item, rev };
-}
-
-async function exerciseSignedBoardTrack(app: FastifyInstance, headers: Record<string, string>, ifRev: number) {
-  const head = 'a'.repeat(40);
-  const digest = 'b'.repeat(64);
-  const url = '/api/board/issues/i-selected/track';
-  const payload = { op: 'head', sha: head, ifRev };
-  assert.equal((await app.inject({ method: 'POST', url, payload })).statusCode, 401);
-  const posted = await app.inject({ method: 'POST', url, headers, payload });
-  assert.equal(posted.statusCode, 200, posted.body);
-  assert.equal(posted.json().data.rev, ifRev + 1);
-  const foreign = await app.inject({
-    method: 'POST', url: '/api/board/issues/i-other/track', headers, payload: { ...payload, ifRev: ifRev + 1 },
-  });
-  assert.equal(foreign.statusCode, 403);
-  const review = { op: 'review', head, kind: 'text', verdict: 'GO', bodySha256: digest, ifRev: ifRev + 1 };
-  const forged = await app.inject({ method: 'POST', url, headers, payload: { ...review, by: 'Foreign reviewer' } });
-  assert.equal(forged.statusCode, 400);
-  const approved = await app.inject({ method: 'POST', url, headers, payload: review });
-  assert.equal(approved.statusCode, 200, approved.body);
-  assert.equal(approved.json().data.item.track.reviews[0].by, 'Synthetic');
-  const applied = await app.inject({
-    method: 'POST', url, headers, payload: { op: 'applied', head, bodySha256: digest, ifRev: ifRev + 2 },
-  });
-  assert.equal(applied.statusCode, 200, applied.body);
-  const { item, rev } = applied.json().data;
-  assert.equal(rev, ifRev + 3);
-  assert.equal(item.track.applied[0].approved, true);
-  return { track: item.track, rev };
-}
-
-async function exerciseInstalledBoard(app: FastifyInstance, headers: Record<string, string>, ifRev: number) {
-  const { item, rev: issueRev } = await exerciseSignedBoardWrites(app, headers, ifRev);
-  const { track, rev } = await exerciseSignedBoardTrack(app, headers, issueRev);
-  const { BoardStore } = await import('../src/board-store.js');
-  const reopened = new BoardStore('/fixture/data/board.json');
-  await reopened.init();
-  assert.equal(reopened.rev, rev);
-  assert.equal(reopened.issue('i-selected')?.status, 'done');
-  assert.equal(reopened.issue('i-other')?.title, 'i-other');
-  assert.deepEqual(reopened.issue(item.id), item);
-  assert.deepEqual(reopened.issue('i-selected')?.track, track);
-  assert.equal(reopened.issue('i-other')?.track, undefined);
-}
 const target = 'sha256:' + 'a'.repeat(64),
   sourceImage = 'sha256:' + 'c'.repeat(64);
 const helper = 'sha256:' + 'd'.repeat(64),
@@ -624,6 +559,9 @@ async function seed(scenario: string) {
   publication.claim();
   publication.settle(true);
   await original.stop(false);
+  if (scenario.startsWith('trial-')) {
+    writer.setSession(sid, { ...writer.getSession(sid)!, status: 'idle' });
+  }
   writer.flush();
   if (scenario === 'unknown' || scenario === 'issued-held') {
     writer.setSession(sid, { ...writer.getSession(sid)!, providerDispatchHeld: true });
@@ -782,43 +720,10 @@ async function startup(scenario: string) {
     return result;
   };
   PackagedDockerEngineCommand.prototype.create = physical.create.bind(physical);
-  const require = createRequire(import.meta.url),
-    pty = require('node-pty');
-  const oldSpawn = pty.spawn;
   let ptys = 0,
     spawnAttempts = 0;
   const writes: string[] = [];
   let failWrite = false;
-  pty.spawn = (program: string, args: string[]) => {
-    assert.equal(program, process.execPath);
-    assert.deepEqual(args, [
-      '-e',
-      'if (process.stdin.isTTY) process.stdin.setRawMode(true); process.stdin.pipe(process.stdout);',
-    ]);
-    spawnAttempts++;
-    if (scenario === 'ram-attach-failed') throw Error('Controlled attach transport reply lost');
-    ptys++;
-    let exit: ((event: { exitCode: number; signal: number }) => void) | undefined;
-    return {
-      pid: 2147483647,
-      cols: 80,
-      rows: 24,
-      process: 'tmux',
-      write: (data: string) => {
-        writes.push(data);
-        if (failWrite) throw Error('Controlled physical write reply lost');
-      },
-      resize: noop,
-      pause: noop,
-      resume: noop,
-      onData: () => ({ dispose: noop }),
-      onExit: (fn: typeof exit) => {
-        exit = fn;
-        return { dispose: noop };
-      },
-      kill: () => exit?.({ exitCode: 0, signal: 0 }),
-    };
-  };
   const { PROVIDER_LAUNCH_DISK_KEY } = await import('../src/provider-launch-publication.js');
   const before = JSON.parse(fs.readFileSync('/fixture/data/state.json', 'utf8'))[PROVIDER_LAUNCH_DISK_KEY];
   const { CompanyDockerContinuationStore } = await import('../src/docker-employee-store.js');
@@ -849,21 +754,8 @@ async function startup(scenario: string) {
       },
     });
   }
-  if (scenario === 'attached') {
-    const { BoardStore } = await import('../src/board-store.js');
-    const board = new BoardStore('/fixture/data/board.json');
-    await board.init();
-    await board.update({}, (state) => {
-      for (const [id, owner] of [['i-selected', eid], ['i-other', staleEid]] as const) {
-        state.issues.push({
-          id, owner, title: id, status: 'todo', tags: [], links: [], scale: 'day', createdAt: 1, updatedAt: 1,
-        });
-      }
-    });
-  }
   const { WebServer } = await import('../src/web/server.js');
-  const server = new WebServer(0, false, false, '0.0.0.0');
-  if (scenario === 'attached') {
+  function extendRetiredFixture(server: InstanceType<typeof WebServer>) {
     // Physical enumeration can retain a dead remain-on-exit pane. It must not
     // resurrect an acknowledged old view or erase its saved conversation.
     const mux = (server as unknown as { mux: import('../src/mux-interface.js').TerminalMultiplexer }).mux;
@@ -885,11 +777,62 @@ async function startup(scenario: string) {
       } as import('../src/mux-interface.js').MuxSession,
     ];
   }
+  let server!: InstanceType<typeof WebServer>;
   try {
-    await server.start();
+    const restoreOwner = useTerminalOwner(() => fakeTerminalOwner());
+    try {
+      server = new WebServer(0, false, false, '0.0.0.0');
+    } finally {
+      restoreOwner();
+    }
+    // The fake mux owner's registered panes are local to this fixture. Supply
+    // the native attachment at that mux's effect boundary.
+    const mux = (server as unknown as { mux: import('../src/mux-interface.js').TerminalMultiplexer }).mux;
+    const returnToOffice = scenario === 'ram-offline' ? {
+      attaching: Promise.withResolvers<void>(),
+      release: Promise.withResolvers<void>(),
+    } : undefined;
+    mux.attachClient = async (pane) => {
+      assert.equal(mux.getSession(pane.sessionId), pane);
+      spawnAttempts++;
+      if (scenario === 'ram-attach-failed') throw Error('Controlled attach transport reply lost');
+      if (returnToOffice) {
+        returnToOffice.attaching.resolve();
+        await returnToOffice.release.promise;
+      }
+      ptys++;
+      const lane = new TerminalLane();
+      lane.endAttachment = async () => {};
+      const view = new FrontAttachment(2147483647, ptys, '/dev/pts/2', false, lane, noop, noop);
+      let inputHeld = false;
+      view.confirmClient = () => assert.equal(view.exitConfirmed, false);
+      view.fenceInput = () => { inputHeld = true; };
+      view.inputFence = async () => inputHeld;
+      view.write = (data) => { writes.push(data); };
+      view.writeConfirmed = async (data) => {
+        if (inputHeld) return 'held';
+        view.write(data);
+        if (!failWrite) return true;
+        view.fenceInput();
+        return 'unconfirmed';
+      };
+      return view;
+    };
+    if (scenario === 'attached') extendRetiredFixture(server);
+    if (scenario.startsWith('trial-')) {
+      await exerciseProtectedStartup(server, mux, scenario, () => ptys);
+      assert.equal(physical.mutations, 0, 'The trial only attaches an existing provider');
+      assert.deepEqual(writes, [], 'The trial cannot type into the employee terminal');
+      if (scenario !== 'trial-verified') {
+        console.log(JSON.stringify({ scenario, passed: true, ptys, physicalMutations: physical.mutations }));
+        return;
+      }
+    } else {
+      await startBehindFront(server);
+    }
     const internal = server as unknown as {
       sessions: Map<string, import('../src/session.js').Session>;
-      dockerEmployeeRuntime: { restorationReports: readonly { state: string; sessionId: string; code?: string }[] };
+      dockerEmployeeRuntime: import('../src/docker-employee-runtime.js').DockerEmployeeRuntime;
       store: import('../src/state-store.js').StateStore;
       companyService: import('../src/company-service.js').CompanyService;
       terminalInput: import('../src/web/terminal-input-service.js').TerminalInputService;
@@ -900,7 +843,8 @@ async function startup(scenario: string) {
     };
     assert.equal(JSON.parse(fs.readFileSync('/fixture/data/company.json', 'utf8')).settings[0].autoWakeEnabled, false);
     const app = (server as unknown as { app: import('fastify').FastifyInstance }).app;
-    const enrollment = await app.inject({
+    const enrollmentStarted = performance.now();
+    const enrollment = await throughFront(server, {
       method: 'POST',
       url: '/api/owner/setup',
       headers: { host: 'reverie:3000', origin: 'http://reverie:3000' },
@@ -910,7 +854,9 @@ async function startup(scenario: string) {
         confirmation: 'Azure-river-maple-73!',
       },
     });
-    assert.equal(enrollment.statusCode, 200, 'Only the actual private fixture owner setup may authenticate the read');
+    assert.equal(enrollment.statusCode, 200, `The private fixture owner setup failed after ${
+      Math.round(performance.now() - enrollmentStarted)
+    } ms: ${enrollment.body}`);
     const cookies = enrollment.headers['set-cookie'];
     assert(cookies);
     const cookie = (Array.isArray(cookies) ? cookies : [cookies]).map((value) => value.split(';')[0]).join('; ');
@@ -995,17 +941,44 @@ async function startup(scenario: string) {
         assert.equal(published.statusCode, 200);
         assert.equal(published.json().data.enforcement, 'not-observed');
       } else {
+        assert(returnToOffice);
+        await internal.dockerEmployeeRuntime.restoreExistingViews();
         assert.equal(
           JSON.parse(fs.readFileSync('/fixture/data/docker-resource-revisions/revisions.json', 'utf8')).attempts.length,
           0
         );
-        const entered = await app.inject({
+        const entering = Promise.resolve(app.inject({
           method: 'POST',
           url: '/api/company/employees/' + eid + '/vacation',
           headers: { host: 'reverie:3000', origin: 'http://reverie:3000', cookie },
           payload: { enabled: false },
-        });
+        }));
+        await Promise.race([
+          returnToOffice.attaching.promise,
+          entering.then((response) => {
+            throw Error('Return to office answered before attaching its viewer: ' + response.body);
+          }),
+          new Promise<never>((_, reject) => {
+            const deadline = AbortSignal.timeout(20_000);
+            deadline.addEventListener('abort', () => reject(Error('Return to office did not reach its viewer')), {
+              once: true,
+            });
+          }),
+        ]);
+        const concurrentRestore = internal.dockerEmployeeRuntime.restoreExistingViews();
+        try {
+          assert.equal(
+            internal.dockerEmployeeRuntime.viewRestoringSession(sid), false,
+            'The background restore cannot take a viewer from an admitted owner wake'
+          );
+        } finally {
+          returnToOffice.release.resolve();
+        }
+        const entered = await entering;
+        await concurrentRestore;
         assert.equal(entered.statusCode, 200);
+        assert.equal(entered.json().data.startup.state, 'started', entered.body);
+        assert.equal(spawnAttempts, 1);
       }
     }
     const shouldAttach =
@@ -1018,15 +991,20 @@ async function startup(scenario: string) {
         'ram-later',
         'ram-offline',
         'ram-unsupported',
+        'trial-verified',
       ].includes(scenario) || scenario.startsWith('codex-');
-    if (shouldAttach || scenario === 'ram-attach-failed') {
-      const deadline = performance.now() + 15_000;
+    const shouldHold = !shouldAttach && scenario !== 'desired-off' && !missingInstallerScenario(scenario);
+    if (shouldAttach || shouldHold) {
+      // A preference published after boot waits for the background resource poll before proving its viewer.
+      const deadline = performance.now() + (scenario === 'ram-later' ? 45_000 : 15_000);
       const ready = () => {
         const session = internal.sessions.get(sid);
-        if (scenario === 'ram-attach-failed')
-          return !!session && internal.dockerEmployeeRuntime.restorationReports.some(
+        if (shouldHold) {
+          const held = internal.dockerEmployeeRuntime.restorationReports.some(
             (report) => report.sessionId === sid && report.state === 'held'
           );
+          return held && (scenario !== 'ram-attach-failed' || !!session);
+        }
         return !!session && session.pid !== null && session.dockerContinuationViewCurrent && ptys === 1 &&
           (scenario === 'ram-offline' || scenario === 'retained-ready-missing-installer' ||
             internal.dockerEmployeeRuntime.restorationReports.some(
@@ -1154,8 +1132,7 @@ async function startup(scenario: string) {
     } else {
       assert.equal(session, undefined);
       assert.equal(ptys, 0);
-      if (!['desired-off', 'ram-offline'].includes(scenario) && !missingInstallerScenario(scenario))
-        assert(reports.some((r) => r.sessionId === sid && r.state === 'held'));
+      if (shouldHold) assert(reports.some((r) => r.sessionId === sid && r.state === 'held'));
     }
     assert.equal(writes.length, 0, 'Restoring an existing viewer must not type or replay a draft');
     if (scenario.startsWith('codex-')) {
@@ -1295,7 +1272,7 @@ async function startup(scenario: string) {
         } else {
           failWrite = true;
           assert.equal((await post('uncertain-original', 2)).json().success, false);
-          assert.equal(session.terminalInputHeld, true);
+          assert.equal(await session.attachedInputHeld(), true);
           assert.equal(writes.length, 3);
           failWrite = false;
           assert.equal((await post('uncertain-original', 2)).json().success, false);
@@ -1351,38 +1328,29 @@ async function startup(scenario: string) {
         const headers = { host: 'reverie:3000', 'x-reverie-worker-identity': signed, 'x-reverie-parent-session': sid };
         const journal = await app.inject({ method: 'GET', url: '/api/agent/journal/map', headers });
         assert.equal(journal.statusCode, 200, 'The installed worker can read its journal through the actual live selection');
-        const board = await app.inject({ method: 'GET', url: '/api/board/issues?mine=true&fields=id', headers });
-        assert.equal(board.statusCode, 200, 'The installed worker can scope Board issues to its own employee');
-        assert.deepEqual(board.json().data.issues, [{ id: 'i-selected' }]);
-        const context = await app.inject({ method: 'GET', url: '/api/board/issue-context', headers });
-        assert.equal(context.statusCode, 200, context.body);
-        assert(context.json().data.roster.some((employee: { id: string; name: string }) => employee.id === eid && employee.name === 'Synthetic'));
-        const boardRev = board.json().data.rev;
-        const ownerHeaders = { host: 'reverie:3000', origin: 'http://reverie:3000', cookie };
-        const saved = await app.inject({
-          method: 'PATCH', url: '/api/board/issues/i-selected', headers: ownerHeaders,
-          payload: { ifRev: boardRev, title: 'Updated on the installed Board' },
-        });
-        assert.equal(saved.statusCode, 200, saved.body);
-        const repeated = await app.inject({
-          method: 'PATCH', url: '/api/board/issues/i-selected', headers: ownerHeaders,
-          payload: { ifRev: boardRev, title: 'A stale edit' },
-        });
-        assert.equal(repeated.statusCode, 409);
-        const { BoardStore } = await import('../src/board-store.js');
-        const reopened = new BoardStore('/fixture/data/board.json');
-        await reopened.init();
-        assert.equal(reopened.rev, boardRev + 1);
-        assert.equal(reopened.issue('i-selected')?.title, 'Updated on the installed Board');
-        await exerciseInstalledBoard(app, headers, boardRev + 1);
         const stale = await app.inject({ method: 'GET', url: '/api/agent/journal/map', headers: {
           ...headers, 'x-reverie-parent-session': staleSid,
         } });
         assert.equal(stale.statusCode, 403);
-        const staleBoard = await app.inject({ method: 'GET', url: '/api/board/issues?mine=true', headers: {
+        // The Board's two console reads take the same signed worker as their caller.
+        const capabilities = await app.inject({ method: 'GET', url: '/api/board/capabilities', headers });
+        assert.equal(capabilities.statusCode, 200, capabilities.body);
+        assert.equal(capabilities.json().data.capabilities.identity.employeeId, eid);
+        const staleBoard = await app.inject({ method: 'GET', url: '/api/board/capabilities', headers: {
           ...headers, 'x-reverie-parent-session': staleSid,
         } });
         assert.equal(staleBoard.statusCode, 403);
+        const { clearOwnerStop, recordOwnerStop } = await import('../src/owner-stop-journal.js');
+        const fence = 'b'.repeat(32);
+        recordOwnerStop(sid, { fence, notAfter: Date.now() + 5_000 });
+        try {
+          const held = await app.inject({ method: 'GET', url: '/api/board/capabilities', headers });
+          assert.equal(held.statusCode, 403, 'A new owner stop must fence a previously selected worker');
+        } finally {
+          assert(clearOwnerStop(sid, fence));
+        }
+        const resumed = await app.inject({ method: 'GET', url: '/api/board/capabilities', headers });
+        assert.equal(resumed.statusCode, 200, 'A fresh request can reselect the worker after the stop settles');
       } finally {
         issuer.close();
         key.close();
@@ -1393,12 +1361,11 @@ async function startup(scenario: string) {
     assert.deepEqual(JSON.parse(fs.readFileSync('/fixture/data/state.json', 'utf8'))[PROVIDER_LAUNCH_DISK_KEY], before);
     console.log(JSON.stringify({ scenario, passed: true, ptys, physicalMutations: physical.mutations }));
   } finally {
-    await server.stop();
+    await server?.stop();
     for (const session of (
       server as unknown as { sessions: Map<string, import('../src/session.js').Session> }
-    ).sessions.values())
+    )?.sessions.values() ?? [])
       await session.stop(false);
-    pty.spawn = oldSpawn;
     migrationPrototype.migrateProviderSource = originalMigration;
     if (oldBatchDescriptor) Object.defineProperty(migrationPrototype, 'migrateProviderSources', oldBatchDescriptor);
     else Reflect.deleteProperty(migrationPrototype, 'migrateProviderSources');
@@ -1406,6 +1373,107 @@ async function startup(scenario: string) {
     PackagedDockerEngineCommand.prototype.create = originalCreate;
   }
 }
+
+async function exerciseProtectedStartup(
+  server: OfficeServer,
+  mux: TerminalMultiplexer,
+  scenario: string,
+  attachments: () => number
+) {
+  let accepted = false;
+  let reads = 0;
+  let fleetPasses = 0;
+  let request: unknown;
+  let acceptedAtProof: boolean | undefined;
+  let restoredAtProof: boolean | undefined;
+  const office = server as unknown as {
+    dockerEmployeeRuntime?: import('../src/docker-employee-runtime.js').DockerEmployeeRuntime;
+  };
+  mux.observeProviderPane = async (pane, screen) => {
+    assert.equal(screen, true);
+    assert.equal(mux.getSession(sid), pane);
+    if (!accepted) reads++;
+    const live = { state: 'live' as const, pid: pane.pid };
+    return {
+      before: live,
+      after: live,
+      screen: scenario === 'trial-busy' ? '❯ waiting draft' : '──────────────────\n❯ \n──────────────────',
+    };
+  };
+  const controller = createServer({ allowHalfOpen: true }, socket => {
+    let body = '';
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk) => {
+      body += chunk;
+    });
+    socket.on('end', () => {
+      request = JSON.parse(body);
+      acceptedAtProof = accepted;
+      restoredAtProof = fleetPasses > 0;
+      socket.end(scenario === 'trial-verified' ? 'VERIFIED\n' : 'DENIED\n');
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    controller.once('error', reject);
+    controller.listen(`/run/reverie-control/viewer-${trialOperation}.sock`, resolve);
+  });
+  process.env.REVERIE_WEBSITE_EMPLOYEE_TRIAL = trialOperation;
+  const app = (server as unknown as { app: import('fastify').FastifyInstance }).app;
+  app.addHook('onReady', async () => {
+    const runtime = office.dockerEmployeeRuntime;
+    assert(runtime);
+    const restore = runtime.restoreExistingViews.bind(runtime);
+    runtime.restoreExistingViews = (...args) => {
+      fleetPasses++;
+      return restore(...args);
+    };
+  });
+  const start = () =>
+    startBehindFront({
+      async start(front) {
+        const accepting = front.accepting.bind(front);
+        front.accepting = (listener, target) => {
+          if (listener === 'main') accepted = true;
+          accepting(listener, target);
+        };
+        await server.start(front);
+      },
+    });
+  try {
+    if (scenario === 'trial-verified') {
+      await start();
+      assert.equal(accepted, true);
+      assert.equal(fleetPasses, 1);
+    } else {
+      await assert.rejects(start, scenario === 'trial-busy' ? /lost its idle pane/ : /acknowledgement/);
+      assert.equal(accepted, false);
+      assert.equal(fleetPasses, 0);
+    }
+    assert.equal(attachments(), 1);
+    assert.equal(reads, 1);
+    if (scenario === 'trial-busy') {
+      assert.equal(request, undefined);
+    } else {
+      assert.equal(acceptedAtProof, false);
+      assert.equal(restoredAtProof, false);
+      assert.deepEqual(request, {
+        operation: trialOperation,
+        employeeId: eid,
+        sessionId: sid,
+        sessionGeneration: 1,
+        bindingDigest: dockerContinuationDigest(
+          JSON.parse(fs.readFileSync('/fixture/data/company.json', 'utf8')).employees.find(
+            (employee: { id: string }) => employee.id === eid
+          ).dockerBinding
+        ),
+      });
+    }
+  } finally {
+    delete process.env.REVERIE_WEBSITE_EMPLOYEE_TRIAL;
+    await new Promise<void>((resolve) => controller.close(() => resolve()));
+  }
+}
+
 if (process.argv.includes('--namespace')) {
   const scenario = process.argv.at(-1)!;
   const child = spawnSync(process.execPath, ['--import', 'tsx', import.meta.filename, '--seed', scenario], {
@@ -1445,11 +1513,16 @@ if (process.argv.includes('--namespace')) {
       'ram-absent',
       'ram-unsupported',
       'ram-attach-failed',
-    ])
+      'trial-verified',
+      'trial-refused',
+      'trial-busy',
+    ]) {
+      const timeout = scenario === 'ram-offline' || scenario === 'ram-later' ? 120_000 : 60_000;
       it(
         scenario === 'attached' ? 'attached despite an unrelated canonical migration failure' : scenario,
-        () => runBoxedStartupNamespace('test/docker-employee-startup-restore.test.ts', scenario),
-        60_000
+        () => runBoxedStartupNamespace('test/docker-employee-startup-restore.test.ts', scenario, timeout),
+        timeout
       );
+    }
   });
 }

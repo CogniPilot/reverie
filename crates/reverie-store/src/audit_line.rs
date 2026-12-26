@@ -1,7 +1,7 @@
-//! Append a single framed record under a checked private directory descriptor.
+//! Append framed records under a checked private directory descriptor.
 use crate::{
     error::{Result, StoreError, StoreFault, finalized, need},
-    private_fs::{CloseRole, Directory, close, owned_stamp},
+    private_fs::{CloseRole, Directory, Stamp, close, owned_stamp, private_stamp},
 };
 use std::{
     fs::File,
@@ -9,11 +9,32 @@ use std::{
 };
 
 pub(crate) fn append(directory: &Directory, leaf: &str, line: &[u8]) -> Result<()> {
+    append_checked(directory, leaf, line, owner_written, false)
+}
+
+pub(crate) fn append_private(directory: &Directory, leaf: &str, records: &[u8]) -> Result<()> {
+    // A prior append may have left the file present without a confirmed
+    // directory sync. The plan journal can drop the source rows after success.
+    append_checked(directory, leaf, records, private_stamp, true)
+}
+
+fn owner_written(file: &File) -> Result<Stamp> {
+    let stamp = owned_stamp(file)?;
+    need(stamp.allows_owner_append(), StoreFault::PrivateFile)?;
+    Ok(stamp)
+}
+
+fn append_checked(
+    directory: &Directory,
+    leaf: &str,
+    line: &[u8],
+    check: fn(&File) -> Result<Stamp>,
+    sync_directory: bool,
+) -> Result<()> {
     let new_file = directory.stamp(leaf)?.is_none();
     let mut file = directory.open_append(leaf)?;
     let result = (|| {
-        let stamp = owned_stamp(&file)?;
-        need(stamp.allows_owner_append(), StoreFault::PrivateFile)?;
+        let stamp = check(&file)?;
         let same_entry = || -> Result<bool> {
             Ok(directory
                 .stamp(leaf)?
@@ -26,7 +47,7 @@ pub(crate) fn append(directory: &Directory, leaf: &str, line: &[u8]) -> Result<(
         let length = file.write(line).map_err(StoreError::io)?;
         need(length == line.len(), StoreFault::Io)?;
         file.sync_data().map_err(StoreError::io)?;
-        if new_file {
+        if new_file || sync_directory {
             directory.sync()?;
         }
         need(same_entry()?, StoreFault::FileRebound)

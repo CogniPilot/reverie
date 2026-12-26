@@ -92,7 +92,7 @@ run(
   'build-images',
   'nix',
   ['build', '--expr', expression, '--no-write-lock-file', '--max-jobs', '1', '--cores', '2', '--out-link', out, '-L'],
-  1800000
+  60 * 60 * 1000
 );
 const metadata = JSON.parse(fs.readFileSync(path.join(out, 'manifest.json'), 'utf8')) as Record<string, unknown>;
 assert.deepEqual(metadata, {

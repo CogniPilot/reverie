@@ -18,12 +18,12 @@
  * owner's privilege grant, the workspace still being on disk, and the
  * conversation not already being live because the user resumed it by hand.
  *
- * A rebuilt session comes back attached, idle and disarmed. Respawn controllers
- * and Ralph loops are deliberately not re-armed, and its terminal scrollback is
+ * A rebuilt session comes back attached and idle. Its terminal scrollback is
  * gone, because the pane is new. The banner says so.
  */
 
 import { FastifyInstance } from 'fastify';
+import { SessionCapacityError } from '../../session-capacity.js';
 import { existsSync } from 'node:fs';
 import { ApiErrorCode, createErrorResponse, getErrorMessage } from '../../types.js';
 import { RebootRestoreRequestSchema } from '../schemas.js';
@@ -35,12 +35,12 @@ import {
   isWorkingDirAllowedForUsername,
   sessionCapacityMessage,
 } from '../route-helpers.js';
-import { rebootRestoreRegistry } from '../reboot-restore-registry.js';
+import { rebootRestoreRegistry, type RebootRestoreFlight } from '../reboot-restore-registry.js';
 import {
-  autoRestorableEntries,
   nativeOpenCodeThread,
   nativeCodexThread,
   rejectAlreadyLive,
+  type RebootObservations,
   type RebootRestoreEntry,
   type RebootRestoreRejection,
 } from '../../reboot-restore.js';
@@ -53,8 +53,10 @@ import { agentSkillDir, applyWorkspaceHooks, seedAgentSessionPreamble } from '..
 import { getLifecycleLog } from '../../session-lifecycle-log.js';
 import { STATS_COLLECTION_INTERVAL_MS } from '../../config/server-timing.js';
 import { SseEvent } from '../sse-events.js';
-import type { SessionAttachmentHistoryItem } from '../../types.js';
+import { rebootSessionConfig } from '../../rust-front/session-restore.js';
+import { nativeOffice } from '../../owner-auth/native-module.js';
 import type { SessionPort, EventPort, ConfigPort, InfraPort } from '../ports/index.js';
+import type { PersistedSessionRestore } from '../ports/session-port.js';
 
 type RebootRestoreCtx = SessionPort & EventPort & ConfigPort & InfraPort;
 
@@ -99,26 +101,16 @@ export function registerRebootRestoreRoutes(
     // Take BEFORE the first await: a second click must find nothing to spend.
     // The flight is per owner, because `take()` already guarantees two callers
     // never receive the same entry, so one user's restore need not block another's.
-    if (!rebootRestoreRegistry.beginSpending(owner)) {
+    const flight = rebootRestoreRegistry.begin(owner);
+    if (!flight) {
       return reply.code(409).send(createErrorResponse(ApiErrorCode.CONFLICT, 'A reboot restore is already running'));
     }
-    // Entries nothing built a pane for, returned to the plan on every exit path
-    // including a throw. Without this a failure between here and the loop would
-    // spend the offer and rebuild nothing, and the plan cannot be rebuilt.
-    const unspent = new Set<RebootRestoreEntry>();
-
     try {
-      const taken = rebootRestoreRegistry.take(canAccess, body.sessionIds, owner);
-      for (const entry of taken) unspent.add(entry);
+      const taken = flight.take(canAccess, body.sessionIds);
       if (taken.length === 0) return { restored: [], skipped: [] };
-      return await spendRebootRestore(ctx, taken, unspent, isPersonalSession);
+      return await spendRebootRestore(ctx, taken, isPersonalSession, { flight });
     } finally {
-      // Anything that never became a pane goes back on offer, including after a
-      // throw, so a transient failure costs a retry rather than the whole plan.
-      // Ends the flight: entries still parked for it come back if they are in
-      // `unspent`, and a Dismiss that unparked them meanwhile wins.
-      rebootRestoreRegistry.releaseFlight(owner, [...unspent]);
-      rebootRestoreRegistry.endSpending(owner);
+      flight.finish();
     }
   });
 
@@ -134,14 +126,13 @@ export function registerRebootRestoreRoutes(
  * Rebuild `taken` entries with their saved ids. Shared by the Restore click and the
  * boot-time auto-restore of pinned sessions, so both apply the same checks: already
  * live (by id or open conversation), capacity, workspace present and allowed. Entries
- * that never became a pane stay in `unspent` for the caller to return to the plan.
+ * that never became a pane remain held until the native flight finishes.
  */
 export async function spendRebootRestore(
   ctx: RebootRestoreCtx,
   taken: readonly RebootRestoreEntry[],
-  unspent: Set<RebootRestoreEntry>,
   shouldRestore: (sessionId: string) => boolean,
-  options: { attachOnly?: boolean } = {}
+  options: { attachOnly?: boolean; flight?: RebootRestoreFlight } = {}
 ): Promise<{ restored: ReturnType<typeof toBannerItem>[]; skipped: RebootRestoreRejection[] }> {
   // The plan was built at boot and the board has moved on since. A conversation
   // the user resumed by hand from the Resume list is already on screen, and a
@@ -167,62 +158,49 @@ export async function spendRebootRestore(
         .filter((id): id is string => !!id)
     );
   const { restore, skipped } = rejectAlreadyLive(taken, liveSessionIds(), liveConversationIds());
-  for (const entry of taken) {
-    if (skipped.some((s) => s.sessionId === entry.sessionId)) unspent.delete(entry);
-  }
+  const flight = options.flight;
+  for (const entry of skipped) flight?.consume(entry.sessionId);
 
   const restored: ReturnType<typeof toBannerItem>[] = [];
   const failures: RebootRestoreRejection[] = [...skipped];
   const workspaceHooksEnabled = await ctx.getWorkspaceHooksEnabled();
 
   for (const entry of restore) {
-    // Saved deny-only uncertainty cannot become a fresh launch grant at reboot.
-    // Preserve the offer until the original effect has supported reconciliation.
-    if (entry.state.terminalInputHeld === true || entry.state.providerDispatchHeld === true) {
-      failures.push({sessionId: entry.sessionId, reason: 'operation-unconfirmed'});
+    const ownerCurrent = () => shouldRestore(entry.sessionId);
+    const offerCurrent = () => flight?.current(entry.sessionId) ?? true;
+    const selected = () => ownerCurrent() && offerCurrent();
+    const admit = (observations: RebootObservations) => flight
+      ? flight.admitRebuild(entry.sessionId, observations)
+      : nativeOffice().officeAdmitRebootRequest(JSON.stringify(entry), observations);
+    const owner = ownerCurrent();
+    let admission = admit({ ownerCurrent: owner });
+    if (admission === 'ready') {
+      admission = admit({
+        ownerCurrent: owner,
+        live: { sessions: [...liveSessionIds()], conversations: [...liveConversationIds()] },
+      });
+    }
+    if (admission === 'ready') {
+      admission = nativeOffice().officeRebootWorkspaceAdmission(
+        () => !sessionCapacityMessage(ctx.sessions, entry.owner),
+        () => existsSync(entry.workingDir),
+      );
+    }
+    if (admission !== 'ready') {
+      failures.push({ sessionId: entry.sessionId, reason: admission });
       continue;
     }
-    // The already-live check, re-run against the board as it is NOW. The pass
-    // above decided the batch; this catches a conversation that went live while
-    // an earlier entry in this same batch was starting. Spent rather than
-    // returned to the plan, for the same reason as the batch pass: unlike a
-    // missing workspace or a withdrawn grant, an open conversation is not a
-    // condition that stops being true.
-    const [lateLive] = rejectAlreadyLive([entry], liveSessionIds(), liveConversationIds()).skipped;
-    if (lateLive) {
-      failures.push(lateLive);
-      unspent.delete(entry);
+    const vacancy = ctx.claimSessionVacancy(entry.sessionId);
+    if (!vacancy) {
+      failures.push({ sessionId: entry.sessionId, reason: 'rebuild-failed' });
       continue;
     }
-    // Capacity is re-checked per iteration, because this loop is itself
-    // creating the sessions it counts. The offer can be a day old, so the
-    // board may be fuller now than the plan assumed.
-    const capMsg = sessionCapacityMessage(ctx.sessions, entry.owner);
-    if (capMsg) {
-      failures.push({ sessionId: entry.sessionId, reason: 'capacity-reached' });
-      continue;
-    }
-    // A repo can be deleted between the boot that planned this and the click.
-    if (!existsSync(entry.workingDir)) {
-      failures.push({ sessionId: entry.sessionId, reason: 'workspace-missing' });
-      continue;
-    }
-    // Multi-user workspace separation: the create route confines a non-admin's
-    // workingDir to their own case space, and a grant can be withdrawn between
-    // the session's creation and this restore, so the confinement is re-run
-    // rather than inherited from the record. Keyed on the OWNER, not on the
-    // caller: an admin spending another user's entry must be held to that
-    // user's confinement, and `isWorkingDirAllowed` would wave an admin
-    // through. The same reason the two grant re-checks below read
-    // `saved.owner`.
-    if (!(await isWorkingDirAllowedForUsername(entry.owner, entry.workingDir))) {
-      // Left on offer: a withdrawn grant can be restored, unlike an already-open
-      // conversation, so this is not the permanent kind of refusal.
-      failures.push({ sessionId: entry.sessionId, reason: 'workspace-forbidden' });
-      continue;
-    }
-    let builtSession: Session | undefined;
     try {
+      // The saved owner's workspace grant still applies when another user spends the offer.
+      if (!(await isWorkingDirAllowedForUsername(entry.owner, entry.workingDir))) {
+        failures.push({ sessionId: entry.sessionId, reason: 'workspace-forbidden' });
+        continue;
+      }
       const saved = entry.state;
       const claudeModeConfig = await ctx.getClaudeModeConfig();
       const claudeMode = await resolveClaudeModeForUsername(claudeModeConfig.claudeMode, saved.owner);
@@ -231,122 +209,72 @@ export async function spendRebootRestore(
       // Revalidate the current protocol after awaited grant/config checks and
       // before constructing a session. The retained offer is not launch authority.
       const launch = rebootRestoreLaunchConfig(saved, entry.resumeConversationId);
-      if (!shouldRestore(entry.sessionId))
-        throw new Error('Recovery canceled before session construction');
+      if (!selected() || !vacancy.current())
+        throw new Error('Recovery canceled or the original session vacancy changed');
       const session = new Session({
-        // The old id is reused on purpose: a pinned record, subagent parents,
-        // window states and the lifecycle log all key off it, and the unpinned
-        // record is gone, so there is nothing to collide with.
-        id: saved.id,
+        ...rebootSessionConfig(saved),
+        ...launch,
         workerAttachOnly: options.attachOnly,
-        workingDir: saved.workingDir,
-        mode: saved.mode,
-        name: saved.name,
-        // Without this the constructor re-infers ownership from the name, so a
-        // session the user renamed by hand to something shaped like `w<n>-<case>`
-        // comes back as `placeholder` and auto-naming overwrites their name on
-        // the next prompt. The route persists below, so the loss would go to
-        // disk. `restoreMuxSessions()` passes it for the same reason.
-        nameSource: saved.nameSource,
-        createdAt: saved.createdAt,
         mux: ctx.mux,
         useMux: true,
-        // No `muxSession`: the reboot took the pane with it, so `startInteractive()`
-        // takes its create branch and makes a fresh one.
         claudeMode,
         allowedTools: claudeModeConfig.allowedTools,
-        // Unselected public config fields remain intact; the native codec owns
-        // only the resume projection for this runtime.
-        openCodeConfig: saved.openCodeConfig,
-        ...launch,
-        // Re-resolved against the owner's CURRENT grant, never replayed from the
-        // record: a grant held when the record was written may be gone now.
-        subscriptionProfile: saved.subscriptionProfile,
-        runtimeThreads: saved.runtimeThreads,
         envOverrides,
-        effort: saved.effort,
-        model: saved.model,
-        advisorModel: saved.advisorModel,
-        attachmentHistory:
-          (saved as { __attachmentHistory?: SessionAttachmentHistoryItem[] }).__attachmentHistory ??
-          saved.attachmentHistory,
-        lastSubmitAt: saved.lastSubmitAt,
-        claudeSessionChain: saved.claudeSessionChain,
-        claudeSessionIdPending: saved.claudeSessionIdPending,
-        lastActivityAt: saved.lastActivityAt,
-        owner: saved.owner,
-        parentSessionId: saved.parentSessionId,
       });
 
-      builtSession = session;
-      if (!shouldRestore(entry.sessionId) || ctx.sessions.has(entry.sessionId))
-        throw new Error('Recovery canceled or session replaced before registration');
+      const current = () => vacancy.rebuildCurrent(ownerCurrent(), offerCurrent());
       const assertCurrent = () => {
-        if (!shouldRestore(entry.sessionId) || ctx.sessions.get(entry.sessionId) !== session)
+        if (!current())
           throw new Error('Recovery canceled by current owner intent or session replacement');
       };
-      await ctx.addSession(session);
-      assertCurrent();
-      // Before the listeners, because setupSessionListeners() reads the
-      // image-watcher flag this phase restores; before the spawn, because the
-      // custom-model environment and the nice priority shape the process.
-      await ctx.reapplyPersistedSessionState(session, saved, 'before-spawn');
-      assertCurrent();
-      await ctx.setupSessionListeners(session);
-      assertCurrent();
-      await session.startInteractive();
-      assertCurrent();
-      // The session's own history, applied only once the pane exists: on a
-      // failed start these totals would belong to a session that never ran.
-      // Both halves precede the route's OWN persist, which matters because a
-      // constructed session carries none of this and `toState()` is written
-      // wholesale, so persisting first would replace the fuller record with
-      // the reduced one and drop the pin that keeps it from being pruned. A
-      // listener-driven persist can still land inside the debounce window
-      // while the pane starts; the write below repairs the record.
-      // `rearmAutoResumeSchedule: false`: the saved stamp predates the reboot and
-      // the pane is new, so honouring it would have every restored session type
-      // `continue` into itself about a minute after one click. Auto-resume stays
-      // enabled and re-arms on the next real limit message. This is also what the
-      // module header promises ("comes back attached, idle and disarmed").
-      await ctx.reapplyPersistedSessionState(session, saved, 'after-spawn', {
-        rearmAutoResumeSchedule: false,
+      let restore: PersistedSessionRestore | undefined;
+      const completed = await vacancy.runRebuild(ownerCurrent, offerCurrent, {
+        async register() {
+          await ctx.addSession(session, undefined, selected, vacancy, 'owner');
+        },
+        async prepare() {
+          restore = ctx.preparePersistedSessionRestore(session, saved, { assertCurrent, target: 'launch' });
+          await restore.beforeSpawn();
+        },
+        listen: () => ctx.setupSessionListeners(session),
+        async start() {
+          await session.startInteractive(current);
+        },
+        'restore-history'() {
+          if (!restore) throw new Error('Session rebuild preparation is unavailable');
+          restore.afterSpawn();
+        },
+        persist: () => ctx.persistSessionState(session),
+        async 'install-hooks'() {
+          if (workspaceHooksEnabled && getCli(session.mode)?.capabilities.hooks === 'always') {
+            await applyWorkspaceHooks(session.workingDir, true).catch((err: unknown) =>
+              console.warn(`[reboot-restore] hook install failed for ${session.workingDir}: ${getErrorMessage(err)}`)
+            );
+          }
+        },
+        async 'seed-preamble'() {
+          const skillDir = agentSkillDir(getCli(session.mode)?.capabilities);
+          const skillEnabled = skillDir && (await ctx.getAgentSkillEnabled());
+          assertCurrent();
+          if (skillEnabled) {
+            await seedAgentSessionPreamble(session.id).catch((err: unknown) =>
+              console.warn(`[agent-skill] preamble seed failed for ${session.id}: ${getErrorMessage(err)}`)
+            );
+          }
+        },
+        announce() {
+          getLifecycleLog().log({ event: 'recovered', sessionId: session.id, name: session.name });
+          ctx.broadcast(SseEvent.SessionCreated, ctx.getSessionStateWithRespawn(session));
+        }
       });
-      assertCurrent();
-      ctx.persistSessionState(session);
-
-      // A session without its workspace hooks goes silently blind: no stop or
-      // idle events for respawn, no Approvals Inbox item, no red tab on a
-      // blocking dialog. The boot-time sweep finished hours ago, so the click
-      // path installs them itself. `hooks: 'always'` is the capability that says
-      // this CLI installs Reverie's hooks into the workspace.
-      if (workspaceHooksEnabled && getCli(session.mode)?.capabilities.hooks === 'always') {
-        await applyWorkspaceHooks(session.workingDir, true).catch((err: unknown) =>
-          console.warn(`[reboot-restore] hook install failed for ${session.workingDir}: ${getErrorMessage(err)}`)
-        );
-      }
-
-      // Both create paths seed this; without it a restored claude session's agent
-      // skill falls back to writing out the whole ~150-line §0 preamble. Remote and
-      // docker sessions never reach here (the plan rejects them as
-      // `remote-or-docker`), so the local-only condition is structural.
-      assertCurrent();
-      const skillDir = agentSkillDir(getCli(session.mode)?.capabilities);
-      const skillEnabled = skillDir && (await ctx.getAgentSkillEnabled());
-      assertCurrent();
-      if (skillEnabled) {
-        await seedAgentSessionPreamble(session.id).catch((err: unknown) =>
-          console.warn(`[agent-skill] preamble seed failed for ${session.id}: ${getErrorMessage(err)}`)
-        );
-      }
-
-      assertCurrent();
-      getLifecycleLog().log({ event: 'recovered', sessionId: session.id, name: session.name });
-      // Every other open tab and phone needs this; the clicking tab already has
-      // the response, and the client's handler is an idempotent upsert.
-      ctx.broadcast(SseEvent.SessionCreated, ctx.getSessionStateWithRespawn(session));
+      if (!completed) throw new Error('Recovery canceled by current owner intent or session replacement');
       restored.push(toBannerItem(entry));
+      flight?.consume(entry.sessionId);
     } catch (err) {
+      if (err instanceof SessionCapacityError) {
+        failures.push({ sessionId: entry.sessionId, reason: 'capacity-reached' });
+        continue;
+      }
       // One entry that will not start must not stop the rest of the pass, and
       // must not leave a registered session with no pane behind it: by this
       // point the session is in `ctx.sessions`, holds a tab-layout slot and has
@@ -365,7 +293,7 @@ export async function spendRebootRestore(
       // kill, making the session permanently unrestorable) and delete the
       // workspace's `.reverie-uploads`. This undoes only the construction.
       // Only discard the object this attempt registered, never a replacement with the same id.
-      if (builtSession && ctx.sessions.get(entry.sessionId) === builtSession)
+      if (vacancy.published())
         await ctx
           .discardPartiallyBuiltSession(entry.sessionId)
           .catch((discardErr: unknown) =>
@@ -374,15 +302,19 @@ export async function spendRebootRestore(
       failures.push({ sessionId: entry.sessionId, reason: 'rebuild-failed' });
       // Left on offer: the user can put the binary back and click again.
       continue;
+    } finally {
+      vacancy.release();
     }
-    unspent.delete(entry);
   }
 
   if (restored.length > 0) {
     // A reboot leaves recovery with nothing alive to find, so its own block never
-    // started the stats collector. This clears and re-arms its interval, so it is
-    // safe to call whether or not the collector is already running.
-    ctx.mux.startStatsCollection(STATS_COLLECTION_INTERVAL_MS);
+    // started the stats collector. A start replaces a running interval, so it is
+    // safe to ask whether or not the collector is already running. The restore
+    // never waits for it or fails with it: the Rust terminal owner samples.
+    void ctx.terminals.statsStart(STATS_COLLECTION_INTERVAL_MS).catch((err: unknown) => {
+      console.warn(`[reboot-restore] process statistics did not start: ${getErrorMessage(err)}`);
+    });
   }
 
   return { restored, skipped: failures };
@@ -413,28 +345,28 @@ export async function autoRestorePinnedSessions(
 ): Promise<{ restored: string[]; skipped: RebootRestoreRejection[] }> {
   const eligible = (_owner: string | undefined, sessionId: string) => isPersonalSession(sessionId);
   const byOwner = new Map<string | undefined, string[]>();
-  for (const entry of autoRestorableEntries(rebootRestoreRegistry.list(eligible))) {
+  for (const entry of rebootRestoreRegistry.list(eligible, true)) {
     byOwner.set(entry.owner, [...(byOwner.get(entry.owner) ?? []), entry.sessionId]);
   }
   const restored: string[] = [];
   const skipped: RebootRestoreRejection[] = [];
   for (const [owner, sessionIds] of byOwner) {
-    if (!rebootRestoreRegistry.beginSpending(owner)) continue; // a click is already restoring for this owner
-    const unspent = new Set<RebootRestoreEntry>();
+    const flight = rebootRestoreRegistry.begin(owner);
+    if (!flight) continue; // a click is already restoring for this owner
+    let taken: RebootRestoreEntry[] = [];
     try {
-      const taken = rebootRestoreRegistry.take(eligible, sessionIds, owner);
-      for (const entry of taken) unspent.add(entry);
-      const result = await spendRebootRestore(ctx, taken, unspent, isPersonalSession);
+      taken = flight.take((candidateOwner, id) => candidateOwner === owner && eligible(candidateOwner, id), sessionIds, true);
+      const result = await spendRebootRestore(ctx, taken, isPersonalSession, { flight });
       restored.push(...result.restored.map((item) => item.id));
       skipped.push(...result.skipped);
     } catch (err) {
       // One owner's failure (a settings or grant lookup that throws before any entry's own
       // guard) must not stop the others; what never became a pane goes back on offer.
       console.error(`[reboot-restore] auto-restore pass failed for ${owner ?? 'the single user'}:`, err);
-      skipped.push(...[...unspent].map((entry) => ({ sessionId: entry.sessionId, reason: 'rebuild-failed' as const })));
+      skipped.push(...taken.filter((entry) => flight.current(entry.sessionId))
+        .map((entry) => ({ sessionId: entry.sessionId, reason: 'rebuild-failed' as const })));
     } finally {
-      rebootRestoreRegistry.releaseFlight(owner, [...unspent]);
-      rebootRestoreRegistry.endSpending(owner);
+      flight.finish();
     }
   }
   return { restored, skipped };

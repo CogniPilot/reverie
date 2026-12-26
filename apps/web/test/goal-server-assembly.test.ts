@@ -24,7 +24,7 @@ import {
 } from '../src/goal-server-assembly.js';
 import { registerGoalServiceRoutes } from '../src/web/routes/goal-routes.js';
 import { INACCESSIBLE_GOAL_AUTH } from '../src/goal-access.js';
-import type { SessionManager } from '../src/session-manager.js';
+import type { SessionRegistryReader } from '../src/rest-canonical-metadata.js';
 
 describe('actual canonical Goal server assembly lifecycle', () => {
   let root: string,
@@ -118,7 +118,7 @@ describe('actual canonical Goal server assembly lifecycle', () => {
         },
       },
     } as CompanyServiceDeps);
-  const sessions = { getSession: () => undefined } as Pick<SessionManager, 'getSession'>;
+  const sessions = { getSession: () => undefined } as Pick<SessionRegistryReader, 'getSession'>;
   const retirement = { isRetired: () => false };
   const request = (app: ReturnType<typeof Fastify>) =>
     app.inject({ method: 'GET', url: '/api/goals', headers: { host: 'localhost', cookie: 'reverie_owner=' + token } });
@@ -251,7 +251,7 @@ describe('actual canonical Goal server assembly lifecycle', () => {
       {
         getSession: (id) =>
           id === manager.sessionId
-            ? ({ id, isRunning: () => true } as ReturnType<SessionManager['getSession']>)
+            ? ({ id, isRunning: () => true } as ReturnType<SessionRegistryReader['getSession']>)
             : undefined,
       },
       retirement

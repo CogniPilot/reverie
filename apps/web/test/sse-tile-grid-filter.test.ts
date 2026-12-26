@@ -29,6 +29,7 @@ import { WebServer } from '../src/web/server.js';
 import { TmuxManager } from '../src/tmux-manager.js';
 import { createUser, invalidateUsersCache, setPassword, updateUser } from '../src/user-store.js';
 
+import { startBehindFront } from './helpers/front.js';
 vi.spyOn(TmuxManager, 'isTmuxAvailable').mockReturnValue(true);
 
 const url = (p: string) => `http://localhost:${server.boundPort}${p}`;
@@ -133,7 +134,7 @@ beforeAll(async () => {
     original.entered();
     await original.released;
   });
-  await server.start();
+  await startBehindFront(server);
 });
 
 it('rechecks the original verified credential, role and cookie after a metadata mutation waits', async () => {

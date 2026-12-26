@@ -3,46 +3,10 @@
  * push that tells them. Pushes are batched: at most one per BATCH_MS however many items arrive, and the batch names how many
  * are new. Items present when the server starts are marked as already known, so a restart never buzzes for old cards.
  */
-import { pollIsOpen, USER_RECIPIENT, type ChatRoom } from './chatroom-store.js';
-import type { BoardState } from './board-types.js';
+import type { Waiting } from './board-attention.js';
+export { waitingForOwner, type Waiting, type WaitingItem } from './board-attention.js';
 
 export const BATCH_MS = 10 * 60_000;
-
-export interface WaitingItem {
-  kind: 'decision' | 'poll';
-  /** `d-…` for a decision, `<roomId>:<messageId>` for a poll. */
-  key: string;
-  text: string;
-  at: number;
-  roomId?: string;
-  messageId?: string;
-}
-
-export interface Waiting {
-  count: number;
-  decisions: number;
-  polls: number;
-  items: WaitingItem[];
-}
-
-/** Open decisions plus open polls the owner has not voted on, newest first. */
-export function waitingForOwner(state: Pick<BoardState, 'decisions'>, rooms: readonly ChatRoom[], now: number): Waiting {
-  const items: WaitingItem[] = [];
-  for (const d of state.decisions) {
-    if (!d.clearedAt) items.push({ kind: 'decision', key: d.id, text: d.text, at: d.at });
-  }
-  for (const room of rooms) {
-    if (room.archivedAt) continue;
-    for (const m of room.messages) {
-      if (m.deleted || !m.poll || !pollIsOpen(m.poll, now)) continue;
-      if ((m.poll.votes[USER_RECIPIENT] ?? []).length > 0) continue;
-      items.push({ kind: 'poll', key: `${room.id}:${m.id}`, text: m.poll.question, at: m.at, roomId: room.id, messageId: m.id });
-    }
-  }
-  items.sort((a, b) => b.at - a.at);
-  const decisions = items.filter((i) => i.kind === 'decision').length;
-  return { count: items.length, decisions, polls: items.length - decisions, items };
-}
 
 export interface DecisionAlertDeps {
   waiting: () => Waiting;

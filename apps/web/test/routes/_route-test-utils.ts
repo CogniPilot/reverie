@@ -9,6 +9,7 @@ import fastifyCookie from '@fastify/cookie';
 import { createMockRouteContext, type MockRouteContext } from '../mocks/index.js';
 import { installRouteErrorHandler } from '../../src/web/route-error-handler.js';
 import { MAX_ROUTE_PARAM_LENGTH } from '../../src/web/route-helpers.js';
+import type { LiveSessionMap } from '../../src/rust-front/live-session-map.js';
 
 export interface RouteTestHarness {
   app: FastifyInstance;
@@ -29,7 +30,7 @@ export interface RouteTestHarness {
 export async function createRouteTestHarness(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   registerFn: (app: FastifyInstance, ctx: any) => void,
-  ctxOptions?: { sessionId?: string; authUser?: { username: string; role: 'admin' | 'user' } }
+  ctxOptions?: { sessionId?: string; authUser?: { username: string; role: 'admin' | 'user' }; nativeSessions?: LiveSessionMap }
 ): Promise<RouteTestHarness> {
   const app = Fastify({ logger: false, routerOptions: { maxParamLength: MAX_ROUTE_PARAM_LENGTH } });
 
@@ -43,7 +44,7 @@ export async function createRouteTestHarness(
     });
   }
 
-  const ctx = createMockRouteContext(ctxOptions);
+  const ctx = createMockRouteContext(ctxOptions, ctxOptions?.nativeSessions);
 
   registerFn(app, ctx);
   // Mirror production: structured errors thrown by route helpers (findSessionOrFail,

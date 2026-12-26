@@ -199,6 +199,7 @@ export class WorkerRecoveryAuthentication {
       capacity: 4096,
       maxLifetimeMs: MAX_OPERATION_MS,
       flockExecutable: this.flockExecutable,
+      nativeWorkerRecoveryLock: true,
       authorityNamespace: configFile,
       now: this.now,
       assertPrivateCustody: (scope) => {

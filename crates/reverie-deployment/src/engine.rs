@@ -22,12 +22,19 @@ enum ReplyPolicy {
     Json,
     StopCompatibleTrial,
     PromoteTrialRestart,
-    /// A log stream: its standard output, as text.
-    Stream,
+    Stream(LogChannel),
     AbsentContainer,
     ContainerOrAbsent,
     /// One small text file out of a container's filesystem, or its authenticated 404.
     FileOrAbsent,
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum LogChannel {
+    Output = 1,
+    #[cfg(test)]
+    Error = 2,
 }
 
 pub(super) struct Engine {
@@ -321,8 +328,8 @@ impl Engine {
             _ => success,
         };
         require(accepted, "DEPLOYMENT_ENGINE_REFUSED")?;
-        if matches!(reply, ReplyPolicy::Stream) {
-            return Ok(Value::String(standard_output(&bytes)));
+        if let ReplyPolicy::Stream(channel) = reply {
+            return Ok(Value::String(log_output(&bytes, channel)));
         }
         if matches!(reply, ReplyPolicy::FileOrAbsent) {
             return archived_text(&bytes).map(Value::String);
@@ -486,13 +493,21 @@ impl Engine {
     }
     /// The last lines the container wrote to standard output.
     pub(super) fn output(&self, id: &str) -> Result<String> {
+        self.logs(id, LogChannel::Output, "stdout=1&stderr=0")
+    }
+    #[cfg(test)]
+    pub(super) fn errors(&self, id: &str) -> Result<String> {
+        self.logs(id, LogChannel::Error, "stdout=0&stderr=1")
+    }
+    fn logs(&self, id: &str, channel: LogChannel, streams: &'static str) -> Result<String> {
+        model::cid(id)?;
         let output = self.request_with_policy(
             "GET",
-            &format!("/containers/{id}/logs?stdout=1&stderr=0&tail=64"),
+            &format!("/containers/{id}/logs?{streams}&tail=64"),
             None,
             Duration::from_secs(75),
             0,
-            ReplyPolicy::Stream,
+            ReplyPolicy::Stream(channel),
         )?;
         Ok(output.as_str().unwrap_or_default().to_owned())
     }
@@ -574,7 +589,7 @@ fn trial_restart_response(path: &str, status: hyper::StatusCode, body: &[u8]) ->
     Ok(Value::Bool(false))
 }
 
-fn standard_output(mut bytes: &[u8]) -> String {
+fn log_output(mut bytes: &[u8], channel: LogChannel) -> String {
     let mut output = Vec::new();
     while let Some((header, rest)) = bytes.split_first_chunk::<8>() {
         let length = usize::try_from(u32::from_be_bytes([
@@ -583,7 +598,7 @@ fn standard_output(mut bytes: &[u8]) -> String {
         .unwrap_or(usize::MAX)
         .min(rest.len());
         let (frame, after) = rest.split_at(length);
-        if header[0] == 1 {
+        if header[0] == channel as u8 {
             output.extend_from_slice(frame);
         }
         bytes = after;

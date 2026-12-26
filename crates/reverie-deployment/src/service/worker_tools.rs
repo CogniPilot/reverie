@@ -16,14 +16,14 @@
 //! Both containers are removed afterwards whatever happened. An office that is not boxed makes no laptops and is
 //! not checked.
 use super::*;
+use reverie_contracts::boxed_runtime::CONFIGURATION_PATH as CONFIGURATION;
 #[cfg(test)]
 mod tests;
 
 /// The image label that carries the digest of the worker-tools capsule manifest a laptop image was built with.
-pub(super) const TOOLS_LABEL: &str = "org.reverie.worker-tools.manifest";
+pub(super) use reverie_host::office_worker_images::TOOLS_LABEL;
 /// The environment setting with which an office makes laptops at all.
 const BOXED: &str = "REVERIE_RUNTIME_BACKEND=boxed-docker-v1";
-const CONFIGURATION: &str = "/etc/reverie/boxed-runtime.json";
 const TMUX: &str = "/opt/reverie-worker-tools/bin/tmux";
 /// The locale the office itself gives tmux in a laptop (`DOCKER_PROVIDER_VIEW_PROGRAM`). Without a UTF-8 locale
 /// tmux prints "need UTF-8 locale" and exits before it answers anything, whatever the image carries.

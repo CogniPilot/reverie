@@ -8,6 +8,29 @@ import {
 import { SseEvent } from '../src/web/sse-events.js';
 
 describe('session listener wiring', () => {
+  it('broadcasts each mouse state in order when one terminal chunk enables and disables it', () => {
+    const session = new Session({ workingDir: '/tmp', mode: 'claude' });
+    const broadcast = vi.fn();
+    const deps = {
+      broadcast,
+      getSessionStateWithRespawn: () => session.toState(),
+    } as unknown as Parameters<typeof createSessionListeners>[1];
+    const refs = createSessionListeners(session, deps);
+    session.on('mouseTrackingChanged', refs.mouseTrackingChanged);
+    try {
+      (session as unknown as { _handleTerminalOutput(text: string): void })
+        ._handleTerminalOutput('\x1b[?1002h\x1b[?1002l');
+      expect(broadcast).toHaveBeenCalledTimes(2);
+      expect(broadcast).toHaveBeenNthCalledWith(1, SseEvent.SessionUpdated, {
+        session: expect.objectContaining({ cliMouseTracking: true }),
+      });
+      expect(broadcast.mock.calls[1][1].session.cliMouseTracking).toBeUndefined();
+      expect(session.toState().cliMouseTracking).toBeUndefined();
+    } finally {
+      session.off('mouseTrackingChanged', refs.mouseTrackingChanged);
+    }
+  });
+
   it('forwards the attachment request source through registerAttachment', async () => {
     const session = new Session({ id: 'wiring-attach-source-test', workingDir: '/tmp', mode: 'codex' });
     const registerAttachment = vi.fn(async () => undefined);
@@ -64,6 +87,27 @@ describe('session listener wiring', () => {
 
   /** The listener reads the setting asynchronously; let its promise chain settle. */
   const flush = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+  it('discards an automatic name when the listener is revoked during the settings read', async () => {
+    const session = new Session({ workingDir: '/tmp', name: 'w1-demo' });
+    let allowName!: (enabled: boolean) => void;
+    let current = true;
+    const deps = {
+      isAutoNameEnabled: () => new Promise<boolean>((resolve) => { allowName = resolve; }),
+      updateSessionName: vi.fn(),
+      persistSessionState: vi.fn(),
+      broadcast: vi.fn(),
+    };
+    const refs = createSessionListeners(session, deps as unknown as Parameters<typeof createSessionListeners>[1], () => current);
+    refs.promptSubmitted('Rename after checking the setting');
+    current = false;
+    allowName(true);
+    await flush();
+    expect(session.name).toBe('w1-demo');
+    expect(deps.updateSessionName).not.toHaveBeenCalled();
+    expect(deps.persistSessionState).not.toHaveBeenCalled();
+    expect(deps.broadcast).not.toHaveBeenCalled();
+  });
 
   function autoNameDeps(session: Session, enabled: boolean) {
     const deps = {

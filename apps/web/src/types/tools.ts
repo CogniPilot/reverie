@@ -13,9 +13,8 @@
  * - ActiveBashTool.sessionId links to SessionState.id (session domain)
  * - ImageDetectedEvent.sessionId links to SessionState.id (session domain)
  *
- * Both types are in-memory only (not persisted). Broadcast via SSE events
- * `subagent:tool_call`, `image:detected`, and `attachment:detected`. Parsed by BashToolParser
- * (`src/bash-tool-parser.ts`).
+ * These observations are in-memory. The Office publishes native Bash tool changes
+ * and detected files through the session event stream.
  */
 
 /**
@@ -42,6 +41,27 @@ export interface ActiveBashTool {
   status: ActiveBashToolStatus;
   /** Session ID this tool belongs to */
   sessionId: string;
+}
+
+/** A background task reported by the provider, with child tasks linked by ID. */
+export interface BackgroundTask {
+  id: string;
+  parentId: string | null;
+  description: string;
+  subagentType: string;
+  status: 'running' | 'completed' | 'failed';
+  /** Wall-clock milliseconds since the Unix epoch. */
+  startTime: number;
+  endTime?: number;
+  output?: string;
+  children: string[];
+}
+
+export interface BackgroundTaskStats {
+  total: number;
+  running: number;
+  completed: number;
+  failed: number;
 }
 
 /**

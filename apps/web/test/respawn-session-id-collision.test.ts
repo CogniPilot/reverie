@@ -34,7 +34,6 @@ import { getCli } from '../src/config/cli-registry/registry.js';
 import * as registry from '../src/config/cli-registry/registry.js';
 const originalGetCli = getCli;
 import { buildSpawnCommandFromRegistry } from '../src/session-cli-registry-bridge.js';
-import { claudeTranscriptExists } from '../src/utils/claude-transcript.js';
 import type {
   CreateSessionOptions,
   MuxSession,
@@ -48,6 +47,7 @@ function recordingMux() {
   const registered = new Map<string, MuxSession>();
   const mux = {
     getSession: (id: string) => registered.get(id),
+    killSession: async (id: string) => registered.delete(id),
     registerSession: (subject: MuxSession) => { registered.set(subject.sessionId, subject); },
     isAvailable: () => true,
     muxSessionExists: () => true,
@@ -78,12 +78,13 @@ function failingRespawnMux() {
   const registered = new Map<string, MuxSession>();
   const mux = {
     getSession: (id: string) => registered.get(id),
+    killSession: async (id: string) => registered.delete(id),
     registerSession: (subject: MuxSession) => { registered.set(subject.sessionId, subject); },
     isAvailable: () => true,
     muxSessionExists: () => true,
     isPaneDead: () => true,
     setAttached: () => {},
-    respawnPane: async () => 0,
+    respawnPane: async () => null,
     createSession: async (options: CreateSessionOptions) => {
       calls.push(options);
       await acknowledgeMuxFixture(options);
@@ -109,6 +110,7 @@ function vanishedSessionMux() {
   const registered = new Map<string, MuxSession>();
   const mux = {
     getSession: (id: string) => registered.get(id),
+    killSession: async (id: string) => registered.delete(id),
     registerSession: (subject: MuxSession) => { registered.set(subject.sessionId, subject); },
     isAvailable: () => true,
     muxSessionExists: () => false,
@@ -377,29 +379,6 @@ describe('legacy custom profile: pinning a conversation onto a relaunch', () => 
     }
   });
 
-  it('pins nothing for a remote session, whose conversation lives elsewhere', async () => {
-    // The dead-pane respawn is reached by every session shape, unlike
-    // `restartCli()` whose route refuses remote. A local id pinned onto a
-    // remote pane resolves to nothing there, and the `--session-id` fallback
-    // then collides with the transcript the remote host really does hold.
-    giveTranscript(CONVERSATION);
-    const { mux, calls } = recordingMux();
-    const session = localSession(
-      {
-        remote: { hostId: 'h1', label: 'box', host: 'box', username: 'dev', remotePath: '/tmp' },
-        claudeSessionChain: [CONVERSATION],
-      },
-      mux
-    );
-
-    await session.startInteractive();
-    try {
-      expect(calls[0].resumeSessionId).toBeUndefined();
-    } finally {
-      await session.stop();
-    }
-  });
-
   it('pins nothing for a docker case, whose pane execs into the container', async () => {
     giveTranscript(CONVERSATION);
     const { mux, calls } = recordingMux();
@@ -430,27 +409,6 @@ describe('legacy custom profile: pinning a conversation onto a relaunch', () => 
     expect(calls[0].resumeSessionId).toBeUndefined();
   });
 
-  it('documents that a remote reattach carries no pin', async () => {
-    // `reattachRemote()` re-runs the remote session command, which attaches to
-    // the durable remote tmux with the agent still running inside it.
-    // ⚠️ Documentation, not a regression guard: `reattachRemote()` only runs for
-    // a remote session, and the pin builder refuses remote sessions on its own,
-    // so this would still pass if `reattachRemote()` were switched to the pinned
-    // builder. The builder's remote guard is what the test above pins.
-    giveTranscript(CONVERSATION);
-    const { mux, calls } = recordingMux();
-    const session = localSession(
-      {
-        remote: { hostId: 'h1', label: 'box', host: 'box', username: 'dev', remotePath: '/tmp' },
-        claudeSessionChain: [CONVERSATION],
-      },
-      mux
-    );
-
-    expect(await session.reattachRemote()).toBe(true);
-
-    expect(calls[0].resumeSessionId).toBeUndefined();
-  });
 });
 
 describe('what the pin renders', () => {
@@ -506,7 +464,10 @@ describe('where the transcript lookup reads', () => {
     const before = process.env.CLAUDE_CONFIG_DIR;
     process.env.CLAUDE_CONFIG_DIR = configDir;
     try {
-      expect(await claudeTranscriptExists(CONVERSATION)).toBe(true);
+      const { mux, calls } = recordingMux();
+      const session = localSession({ claudeSessionChain: [CONVERSATION], envOverrides: {} }, mux);
+      expect(await session.restartCli()).toBe(true);
+      expect(calls[0].resumeSessionId).toBe(CONVERSATION);
     } finally {
       if (before === undefined) delete process.env.CLAUDE_CONFIG_DIR;
       else process.env.CLAUDE_CONFIG_DIR = before;
@@ -520,7 +481,10 @@ describe('where the transcript lookup reads', () => {
     const before = process.env.CLAUDE_CONFIG_DIR;
     process.env.CLAUDE_CONFIG_DIR = join(configDir, 'nowhere');
     try {
-      expect(await claudeTranscriptExists(CONVERSATION, configDir)).toBe(true);
+      const { mux, calls } = recordingMux();
+      const session = localSession({ claudeSessionChain: [CONVERSATION] }, mux);
+      expect(await session.restartCli()).toBe(true);
+      expect(calls[0].resumeSessionId).toBe(CONVERSATION);
     } finally {
       if (before === undefined) delete process.env.CLAUDE_CONFIG_DIR;
       else process.env.CLAUDE_CONFIG_DIR = before;

@@ -235,6 +235,16 @@ describe('company crash recovery selection', () => {
     f.state.settings = [CompanySettingsSchema.parse({ crashWakeEmployeeId: 'retired' })];
     expect((await new CompanyWake(f.deps).tick()).awakened).toEqual([]);
   });
+  it('does not fan out one owner selection to another record with the same employee id', async () => {
+    const f = fixture();
+    f.state.employees.push({
+      ...f.root, owner: 'other-owner', sessionId: 'other-session',
+    });
+    f.state.settings = [CompanySettingsSchema.parse({ crashWakeEmployeeId: f.root.id })];
+    expect((await new CompanyWake(f.deps).tick()).awakened).toEqual([]);
+    expect(f.deps.claim).not.toHaveBeenCalled();
+    expect(f.deps.wake).not.toHaveBeenCalled();
+  });
   it('disabled recovery and intentionally stopped experts stay stopped after restart', async () => {
     const f = fixture();
     f.root.desiredRunning = false;

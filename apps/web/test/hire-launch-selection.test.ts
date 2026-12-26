@@ -3,7 +3,7 @@ import * as registry from '../src/config/cli-registry/registry.js';
 import { CliEntrySchema } from '../src/config/cli-registry/schema.js';
 import type { CliEntry } from '../src/config/cli-registry/types.js';
 import { CODEX_REASONING_EFFORTS, EFFORT_LEVELS } from '../src/types/session.js';
-import { buildEffortCliArgs } from '../src/session-cli-builder.js';
+import { buildEffortCliArgs } from './helpers/direct-claude-launch.js';
 import { hireEffortInput, preferredLocalModelHarness } from '../src/utils/hire-launch-selection.js';
 
 const getCli = registry.getCli;

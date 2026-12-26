@@ -75,6 +75,11 @@ impl Command {
         Ok(Self { kind, input })
     }
 
+    /// The owner's answer to a decision, which nobody else gives.
+    pub fn chooses(&self) -> bool {
+        self.kind == Kind::Choose
+    }
+
     pub fn creates(&self) -> bool {
         self.kind == Kind::Add
     }

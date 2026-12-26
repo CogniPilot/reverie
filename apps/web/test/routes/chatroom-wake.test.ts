@@ -11,11 +11,11 @@ import { join } from 'node:path';
 import type { FastifyInstance } from 'fastify';
 import { createRouteTestHarness } from './_route-test-utils.js';
 import { createMockSession, type MockRouteContext } from '../mocks/index.js';
-import { pendingNotices, recordCarried } from '../helpers/wake-payload.js';
+import { pendingNotices, recordCarried, WAKE_LINE } from '../helpers/wake-payload.js';
 import { ChatroomService } from '../../src/chatroom-service.js';
 import { ChatFileStore } from '../../src/chatroom-files.js';
 import { registerChatroomRoutes } from '../../src/web/routes/chatroom-routes.js';
-import { WAKE_LINE, ChatroomDelivery, MAX_PASSIVE_PER_SESSION, PASSIVE_MAX_AGE_MS, buildBriefing, wakeRecipients } from '../../src/chatroom-delivery.js';
+import { ChatroomDelivery, MAX_PASSIVE_PER_SESSION, PASSIVE_MAX_AGE_MS, buildBriefing, wakeRecipients } from '../../src/chatroom-delivery.js';
 import type { ChatMessage, ChatRoom } from '../../src/chatroom-store.js';
 
 const A = '0000002d-0035-4000-8000-000000000047';
@@ -52,6 +52,7 @@ describe('mention-only delivery', () => {
       carried.set(id, recordCarried(s as never, () => service));
       ctx.sessions.set(id, s as never);
     }
+    await service.init();
   });
   afterEach(async () => {
     await service.stop();
@@ -399,6 +400,7 @@ describe('the wake setting of a room', () => {
       carried.set(id, recordCarried(s as never, () => service));
       ctx.sessions.set(id, s as never);
     }
+    await service.init();
   });
   afterEach(async () => {
     await service.stop();

@@ -302,6 +302,32 @@ fn a_generous_count_keeps_everything() {
 }
 
 #[test]
+fn a_live_archive_on_the_rehearsal_disk_follows_its_operation_retention() {
+    namespace(
+        "a_live_archive_on_the_rehearsal_disk_follows_its_operation_retention",
+        || {
+            let h = history();
+            let moved_archive = h.root.join("snapshot");
+            let active_root = private_directory("/tmp/active-live-backup");
+            rehearsal(&h.f.operation, &active_root);
+            let active_archive = active_root.join("snapshot");
+            for archive in [&moved_archive, &active_archive] {
+                fs::create_dir(archive).unwrap();
+                fs::write(archive.join("base.tar"), b"base").unwrap();
+                fs::write(archive.join("delta.tar"), b"delta").unwrap();
+            }
+            let report = h.f.service.prune_deployments(true, 2).unwrap();
+            assert_eq!(report["success"], true);
+            assert!(!moved_archive.exists());
+            assert!(!h.copy.exists());
+            assert!(active_archive.join("base.tar").is_file());
+            assert!(active_archive.join("delta.tar").is_file());
+            h.f.close();
+        },
+    );
+}
+
+#[test]
 fn a_rehearsal_directory_used_again_belongs_to_the_newer_operation() {
     namespace(
         "a_rehearsal_directory_used_again_belongs_to_the_newer_operation",

@@ -1,11 +1,20 @@
 //! Correlate an installed worker publication with the selected employee and terminal.
 use crate::{
+    boxed_provider::MountedHome,
     docker_worker_credential::{WorkerBinding, WorkerOwner},
     js_json,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
+
+mod company;
+mod plan_source;
+pub use company::{
+    CompanyWorkers, ExistingProvider, GoalSubscription, PlanMoveSource, SourceHolds,
+    SourceObservation, Subject,
+};
+pub use plan_source::{PlanSource, PlanSourceScope, PlanSourceStamp, RecordImage};
 
 #[cfg(test)]
 mod tests;
@@ -17,7 +26,7 @@ pub fn digest(wire: &str) -> Result<String, js_json::ParseError> {
     Ok(digest_value(&value))
 }
 
-pub(crate) fn digest_value(value: &js_json::Value) -> String {
+pub fn digest_value(value: &js_json::Value) -> String {
     let mut canonical = String::new();
     js_json::stringify_sorted(value, &mut canonical);
     crate::digest::hex(&Sha256::digest(canonical.as_bytes()).into())
@@ -30,24 +39,42 @@ struct Employee {
     session_id: String,
     session_generation: u64,
     owner: Option<WorkerOwner>,
-    docker_binding: Binding,
+    docker_binding: Option<Binding>,
     desired_running: Option<bool>,
     on_vacation: Option<bool>,
     binding_migration: Option<Box<RawValue>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Binding {
+pub(crate) struct Binding {
     version: u8,
-    operation_id: String,
-    credential_id: String,
-    session_id: String,
-    session_generation: u64,
-    container_id: String,
-    image_id: String,
-    original_digest: String,
-    policy_digest: String,
+    pub(crate) operation_id: String,
+    pub(crate) credential_id: String,
+    pub(crate) session_id: String,
+    pub(crate) session_generation: u64,
+    pub(crate) container_id: String,
+    pub(crate) image_id: String,
+    pub(crate) original_digest: String,
+    pub(crate) policy_digest: String,
+}
+
+/// Data-only binding for a continuation with a selected destination.
+pub fn publication_binding(wire: &str) -> Option<String> {
+    let row: Continuation<'_> = serde_json::from_str(wire).ok()?;
+    let destination: Destination<'_> = serde_json::from_str(row.destination.get()).ok()?;
+    serde_json::to_string(&Binding {
+        version: 1,
+        operation_id: row.request.operation_id,
+        credential_id: row.credential_id,
+        session_id: row.request.session_id,
+        session_generation: row.request.session_generation,
+        container_id: destination.container_id.to_owned(),
+        image_id: destination.image_id.to_owned(),
+        original_digest: digest(row.destination.get()).ok()?,
+        policy_digest: digest(row.policy.get()).ok()?,
+    })
+    .ok()
 }
 
 #[derive(Deserialize)]
@@ -87,12 +114,15 @@ enum Phase {
 struct Destination<'a> {
     container_id: &'a str,
     image_id: &'a str,
+    #[serde(borrow)]
+    home: Option<&'a RawValue>,
 }
 
 /// Exact correlation with a published row, also used for resource accounting.
 pub struct Publication {
     employee: Employee,
     phase: Phase,
+    home: Option<MountedHome>,
 }
 
 impl Publication {
@@ -105,28 +135,39 @@ impl Publication {
         let destination: Destination<'_> = serde_json::from_str(row.destination.get()).ok()?;
         employee
             .docker_binding
+            .as_ref()?
             .matches(&row, &destination)
             .then_some(Self {
                 employee,
                 phase: row.phase,
+                home: destination
+                    .home
+                    .and_then(|home| serde_json::from_str(home.get()).ok())
+                    .filter(MountedHome::valid),
             })
     }
 
     pub fn provider_ready(&self) -> bool {
-        matches!(self.phase, Phase::ProviderIssued | Phase::Ready)
+        self.phase.provider_ready()
     }
 
     pub fn selected_worker(&self) -> Option<SelectedWorker> {
         let employee = &self.employee;
+        if employee.desired_running != Some(true) || employee.on_vacation == Some(true) {
+            return None;
+        }
+        self.primary_worker()
+    }
+
+    fn primary_worker(&self) -> Option<SelectedWorker> {
+        let employee = &self.employee;
         if !self.provider_ready()
             || employee.owner.is_some()
-            || employee.desired_running != Some(true)
-            || employee.on_vacation == Some(true)
             || employee.binding_migration.is_some()
         {
             return None;
         }
-        let binding = &employee.docker_binding;
+        let binding = employee.docker_binding.as_ref()?;
         let identity = WorkerBinding {
             employee_id: employee.id.clone(),
             session_id: binding.session_id.clone(),
@@ -138,8 +179,44 @@ impl Publication {
         identity.valid().then(|| SelectedWorker {
             identity,
             operation: binding.operation_id.clone(),
+            image: binding.image_id.clone(),
+            original_digest: binding.original_digest.clone(),
+            policy_digest: binding.policy_digest.clone(),
+            home: self.home.clone(),
         })
     }
+}
+
+impl Phase {
+    fn provider_ready(&self) -> bool {
+        matches!(self, Self::ProviderIssued | Self::Ready)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PlanSourceInitReadback {
+    start_ticks: String,
+}
+
+/// The installed init probe emits a bounded JSON string, not a JSON number.
+/// Keep its decimal spelling for exact incarnation checks and journal receipts.
+pub fn plan_source_start_ticks(wire: &str) -> Option<String> {
+    if wire.len() > 4096 {
+        return None;
+    }
+    let readback: PlanSourceInitReadback = serde_json::from_str(wire).ok()?;
+    let ticks = readback.start_ticks;
+    valid_plan_start_ticks(&ticks).then_some(ticks)
+}
+
+pub(crate) fn valid_plan_start_ticks(ticks: &str) -> bool {
+    let bytes = ticks.as_bytes();
+    bytes.len() <= 20
+        && bytes
+            .first()
+            .is_some_and(|first| matches!(first, b'1'..=b'9'))
+        && bytes.iter().all(u8::is_ascii_digit)
 }
 
 impl Employee {
@@ -152,6 +229,14 @@ impl Employee {
 }
 
 impl Binding {
+    pub(crate) fn matches_published(&self, wire: &str) -> bool {
+        serde_json::from_str::<Continuation<'_>>(wire).is_ok_and(|row| {
+            row.phase.provider_ready()
+                && serde_json::from_str(row.destination.get())
+                    .is_ok_and(|destination| self.matches(&row, &destination))
+        })
+    }
+
     fn matches(&self, row: &Continuation<'_>, destination: &Destination<'_>) -> bool {
         self.version == 1
             && self.operation_id == row.request.operation_id
@@ -167,9 +252,14 @@ impl Binding {
 
 /// A published worker candidate. An Office transport can identify a restoring
 /// candidate from its binding, and must observe its own terminal to admit it.
+#[derive(PartialEq, Eq)]
 pub struct SelectedWorker {
     identity: WorkerBinding,
     operation: String,
+    image: String,
+    original_digest: String,
+    policy_digest: String,
+    home: Option<MountedHome>,
 }
 
 pub struct Terminal<'a> {
@@ -189,6 +279,18 @@ pub struct Terminal<'a> {
 impl SelectedWorker {
     pub fn binding(&self) -> &WorkerBinding {
         &self.identity
+    }
+
+    pub fn operation(&self) -> &str {
+        &self.operation
+    }
+
+    pub fn image(&self) -> &str {
+        &self.image
+    }
+
+    pub fn home(&self) -> Option<&MountedHome> {
+        self.home.as_ref()
     }
 
     pub fn live(&self, terminal: &Terminal<'_>) -> bool {

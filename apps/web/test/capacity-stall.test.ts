@@ -1,5 +1,15 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CAPACITY_RETRY_PROMPT, CapacityRetry, capacityStallLine, type CapacityRetryEvent } from '../src/capacity-stall.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { nativeOffice, type NativeCapacityRetry } from '../src/owner-auth/native-module.js';
+import { bindCapacityTestClock } from './helpers/capacity-clock.js';
+
+type CapacityRetryEvent =
+  | { kind: 'scheduled'; attempt: number; delayMs: number; line: string }
+  | { kind: 'retried'; attempt: number }
+  | { kind: 'gave-up'; attempts: number; line: string };
+
+function capacityStallLine(screen: string | null, glyph: string): string | null {
+  return nativeOffice().officeCapacityStallLine(screen ?? undefined, glyph) ?? null;
+}
 
 // Rows as `capture-pane -p -e` returned them from codex-cli 0.163.0 after a mock `server_is_overloaded`; synthetic text only.
 const ESC = '\u001b';
@@ -29,14 +39,55 @@ describe('capacityStallLine', () => {
 });
 
 describe('CapacityRetry', () => {
+  let restoreClock: () => void;
+  beforeEach(() => { restoreClock = bindCapacityTestClock(); });
+  afterEach(() => { restoreClock(); });
+
   function harness(start = STALLED) {
     const state = { screen: start as string | null, working: false, stopped: false, sent: [] as string[], events: [] as CapacityRetryEvent[] };
-    const retry = new CapacityRetry({
-      capture: () => state.screen, glyph: () => '›', isWorking: () => state.working, isStopped: () => state.stopped,
-      send: async (prompt) => { state.sent.push(prompt); return true; },
-      onEvent: (event) => state.events.push(event), delaysMs: [1_000, 2_000],
-    });
-    return { state, retry };
+    const policy = new (nativeOffice().OfficeCapacityRetry)([1_000, 2_000]);
+    const observe = (firing: boolean, timer?: number) => {
+      const { stopped, working, screen } = state;
+      const canRead = policy.canObserve(stopped, working, firing, timer);
+      return { stopped, working, glyph: canRead ? '›' : '', screen: canRead ? screen ?? undefined : undefined };
+    };
+    const fire = (timer: number) => {
+      const attempt = policy.fire(observe(true, timer), timer);
+      if (!attempt || !policy.attemptCurrent(attempt.id)) return;
+      state.sent.push(attempt.prompt);
+      if (policy.finishAttempt(attempt.id, true)?.retried) {
+        state.events.push({ kind: 'retried', attempt: attempt.attempt });
+      }
+    };
+    const check = (timer?: number) => {
+      const outcome = policy.check(observe(false, timer), timer);
+      if (!outcome) return;
+      const { line, attempt, deadline } = outcome;
+      if (deadline) {
+        state.events.push({ kind: 'scheduled', attempt, line, delayMs: deadline.delayMs });
+        const { id } = deadline;
+        deadline.listen(() => fire(id));
+      } else {
+        state.events.push({ kind: 'gave-up', attempts: attempt, line });
+      }
+    };
+    return {
+      state, retry: {
+        check,
+        pause: () => {
+          const hold = policy.pause();
+          return () => { if (policy.release(hold)) check(); };
+        },
+        noteOutput: (text: string) => {
+          const deadline = policy.noteOutput(text);
+          if (deadline) {
+            const { id } = deadline;
+            deadline.listen(() => check(id));
+          }
+        },
+        destroy: () => policy.destroy(),
+      },
+    };
   }
 
   it('types continue after the backoff, backs off again on a repeat and gives up after the last delay', async () => {
@@ -46,7 +97,7 @@ describe('CapacityRetry', () => {
     await vi.advanceTimersByTimeAsync(999);
     expect(state.sent).toEqual([]);
     await vi.advanceTimersByTimeAsync(1);
-    expect(state.sent).toEqual([CAPACITY_RETRY_PROMPT]);
+    expect(state.sent).toEqual(['continue']);
     retry.check(); // the retried turn failed the same way
     await vi.advanceTimersByTimeAsync(2_000);
     expect(state.sent).toHaveLength(2);
@@ -104,7 +155,7 @@ describe('CapacityRetry', () => {
     expect(state.sent).toEqual([]);
     late(); // releasing re-arms by itself, without waiting for another turn end
     await vi.advanceTimersByTimeAsync(1_000);
-    expect(state.sent).toEqual([CAPACITY_RETRY_PROMPT]);
+    expect(state.sent).toEqual(['continue']);
     retry.destroy();
   });
 
@@ -118,5 +169,24 @@ describe('CapacityRetry', () => {
     await vi.advanceTimersByTimeAsync(3_000);
     expect(state.events.map((e) => e.kind)).toEqual(['scheduled']);
     retry.destroy();
+  });
+
+  it('refuses stale deadline and write identities even after a move releases its hold', () => {
+    const policy: NativeCapacityRetry = new (nativeOffice().OfficeCapacityRetry)([1_000, 2_000]);
+    const observation = { stopped: false, working: false, screen: STALLED, glyph: '›' };
+    const check = policy.noteOutput(ERROR)!;
+    const deadline = policy.check(observation, check.id)!.deadline!;
+    expect(policy.check(observation, check.id)).toBeNull();
+    expect(policy.fire(observation, check.id)).toBeNull();
+    const attempt = policy.fire(observation, deadline.id)!;
+    expect(policy.attemptCurrent(attempt.id)).toBe(true);
+    expect(policy.fire(observation, deadline.id)).toBeNull();
+    expect(policy.release(policy.pause())).toBe(true);
+    expect(policy.attemptCurrent(attempt.id)).toBe(false);
+    expect(policy.finishAttempt(attempt.id, false)).toEqual({ retried: false, recheck: true });
+    const next = policy.check(observation)!.deadline!;
+    policy.destroy();
+    expect(policy.fire(observation, next.id)).toBeNull();
+    expect(policy.finishAttempt(attempt.id, true)).toBeNull();
   });
 });

@@ -1,6 +1,8 @@
-import { WAKE_LINE, pollSummary } from '../../src/chatroom-delivery.js';
+import { pollSummary } from '../../src/chatroom-delivery.js';
 import type { ChatroomService } from '../../src/chatroom-service.js';
 import type { DeliverySession } from '../../src/chatroom-delivery.js';
+
+export const WAKE_LINE = 'Reverie: new chat messages are waiting. Read them with reverie agent chat read.';
 
 /**
  * What one wake stood for, as the member's own hook payload shows it. Delivery only ever types WAKE_LINE; while that write

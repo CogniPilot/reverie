@@ -8,10 +8,8 @@
 
 export type { SessionPort } from './session-port.js';
 export type { EventPort } from './event-port.js';
-export type { RespawnPort } from './respawn-port.js';
 export type { ConfigPort } from './config-port.js';
 export type { InfraPort, ScheduledRun } from './infra-port.js';
 export type { AuthPort } from './auth-port.js';
-export type { OrchestratorPort } from './orchestrator-port.js';
 export type { CronPort, RoutinesPolicy } from './cron-port.js';
 export type { TabLayoutPort } from './tab-layout-port.js';

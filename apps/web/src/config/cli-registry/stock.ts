@@ -10,6 +10,8 @@
  * @module config/cli-registry/stock
  */
 
+import claudeLaunch from './claude-launch.json' with { type: 'json' };
+import { launchSchema } from './schema.js';
 import type { CliEntry } from './types.js';
 import {THREAD_STATE_BINDINGS} from './profiles.js';
 import { CODEX_REASONING_EFFORTS } from '../../types/session.js';
@@ -48,8 +50,6 @@ function agentDefaults(): Pick<
   | 'privilegedCommandGate'
   | 'startMode'
   | 'stripInkBloat'
-  | 'ralph'
-  | 'respawn'
   | 'effort'
   | 'agentSkillInjection'
   | 'statusLineTelemetry'
@@ -70,8 +70,6 @@ function agentDefaults(): Pick<
     privilegedCommandGate: false,
     startMode: 'interactive',
     stripInkBloat: true,
-    ralph: false,
-    respawn: false,
     effort: false,
     agentSkillInjection: false,
     statusLineTelemetry: false,
@@ -133,85 +131,7 @@ const CLAUDE: CliEntry = {
       docsUrl: 'https://docs.claude.com/claude-code',
     },
   },
-  launch: {
-    chain: 'fallback',
-    resumeSelection: 'claude-transcript',
-    threadStateProfile: 'conversation-chain-v1',
-    effortInput: 'session-effort-v1',
-    dockerCaseSeed: 'session-id-resume-v1',
-    params: {
-      claudeMode: {
-        type: 'enum',
-        values: ['dangerously-skip-permissions', 'auto', 'normal', 'allowedTools'],
-        default: 'dangerously-skip-permissions',
-      },
-      allowedTools: { type: 'token', pattern: 'tool-list' },
-      model: { type: 'token', pattern: 'model-claude' },
-      resumeId: { type: 'token', pattern: 'uuid' },
-      // buildEffortCliArgs carries `ultracode` as a settings JSON blob and every other
-      // level as a plain `--effort <level>` flag — two engine values because the two
-      // shapes are mutually exclusive and neither is user-typed text (both are produced
-      // from the EFFORT_LEVELS allowlist upstream, same as every other engine value).
-      effortLevel: { type: 'engine', source: 'effortLevel' },
-      effortJson: { type: 'engine', source: 'effortSettingsJson' },
-      sessionId: { type: 'engine', source: 'sessionId' },
-      sessionName: { type: 'engine', source: 'sessionName' },
-    },
-    variants: [
-      {
-        id: 'resume',
-        when: { param: 'resumeId', state: 'set' },
-        args: [
-          { lit: 'claude' },
-          { flag: '--dangerously-skip-permissions', when: { param: 'claudeMode', is: 'dangerously-skip-permissions' } },
-          { flag: '--permission-mode', value: 'auto', when: { param: 'claudeMode', is: 'auto' } },
-          {
-            flag: '--allowedTools',
-            valueFrom: 'allowedTools',
-            quote: 'double',
-            when: {
-              allOf: [
-                { param: 'claudeMode', is: 'allowedTools' },
-                { param: 'allowedTools', state: 'set' },
-              ],
-            },
-          },
-          { flag: '--resume', valueFrom: 'resumeId', quote: 'double' },
-          { flag: '--model', valueFrom: 'model', quote: 'double', when: { param: 'model', state: 'set' } },
-          { flag: '--effort', valueFrom: 'effortLevel', quote: 'single', when: { param: 'effortLevel', state: 'set' } },
-          { flag: '--settings', valueFrom: 'effortJson', quote: 'single', when: { param: 'effortJson', state: 'set' } },
-          { flag: '--name', valueFrom: 'sessionName', quote: 'double', when: { capabilityGate: 'nameFlag' } },
-        ],
-      },
-      {
-        id: 'new',
-        args: [
-          { lit: 'claude' },
-          { flag: '--dangerously-skip-permissions', when: { param: 'claudeMode', is: 'dangerously-skip-permissions' } },
-          { flag: '--permission-mode', value: 'auto', when: { param: 'claudeMode', is: 'auto' } },
-          {
-            flag: '--allowedTools',
-            valueFrom: 'allowedTools',
-            quote: 'double',
-            when: {
-              allOf: [
-                { param: 'claudeMode', is: 'allowedTools' },
-                { param: 'allowedTools', state: 'set' },
-              ],
-            },
-          },
-          { flag: '--session-id', valueFrom: 'sessionId', quote: 'double' },
-          { flag: '--model', valueFrom: 'model', quote: 'double', when: { param: 'model', state: 'set' } },
-          { flag: '--effort', valueFrom: 'effortLevel', quote: 'single', when: { param: 'effortLevel', state: 'set' } },
-          { flag: '--settings', valueFrom: 'effortJson', quote: 'single', when: { param: 'effortJson', state: 'set' } },
-          { flag: '--name', valueFrom: 'sessionName', quote: 'double', when: { capabilityGate: 'nameFlag' } },
-        ],
-      },
-    ],
-    // Claude has no `<Mode>Config` object of its own — the bridge synthesizes one from its
-    // discrete top-level spawn fields, under their EXISTING field name `resumeSessionId`.
-    legacyConfigAliases: { resumeId: THREAD_STATE_BINDINGS['conversation-chain-v1'].key },
-  },
+  launch: launchSchema.parse(claudeLaunch) as CliEntry['launch'],
   env: {
     // Claude asks for truecolor, like every CLI here except `shell` and `opencode`.
     // tmux hands the pane TERM=screen, which supports-color reads as 16 colors, and
@@ -246,6 +166,8 @@ const CLAUDE: CliEntry = {
     // above the composer while one is set (code.claude.com/docs/en/goal, since 2.1.139).
     nativeGoal: 'claude-slash-goal',
     composerReader: 'claude-framed-composer',
+    continuationBrief: 'managed-claude-brief',
+    permissionLaunchFields: 'claude-mode',
     // Claude indents its transcript body two columns and puts its own ●/✻/❯ markers
     // in them, so a copy can drop two and paste flush. Claude and codex are the only
     // entries that declare this, because theirs are the only gutters that have been measured.
@@ -311,8 +233,6 @@ const CLAUDE: CliEntry = {
     privilegedCommandGate: false,
     startMode: 'interactive',
     stripInkBloat: true,
-    ralph: true,
-    respawn: true,
     effort: true,
     agentSkillInjection: true,
     agentSkillDir: '.claude/skills',
@@ -446,8 +366,6 @@ const SHELL: CliEntry = {
     privilegedCommandGate: true,
     startMode: 'shell',
     stripInkBloat: false,
-    ralph: false,
-    respawn: false,
     effort: false,
     agentSkillInjection: false,
     statusLineTelemetry: false,
@@ -1667,3 +1585,8 @@ const HANDS: CliEntry = {
 
 /** The full stock catalog, in the order the run menu shows by default. */
 export const STOCK_CLIS: CliEntry[] = [CLAUDE, SHELL, OPENCODE, CODEX, GEMINI, ANTIGRAVITY, PI, GROK, DEEPSEEK, OMP, HANDS];
+
+/** The compiled definition, independent of instance overrides. */
+export function shippedCli(mode: string): CliEntry | undefined {
+  return STOCK_CLIS.find((entry) => entry.id === mode);
+}

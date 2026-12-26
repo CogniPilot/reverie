@@ -22,6 +22,7 @@ import { OWNER_COOKIE } from '../src/owner-auth/policy.js';
 import { CompanyStore } from '../src/company-store.js';
 import { CompanyService } from '../src/company-service.js';
 import { Session } from '../src/session.js';
+import { LiveSessionMap } from '../src/rust-front/live-session-map.js';
 import { WebServer } from '../src/web/server.js';
 import { CASES_DIR } from '../src/web/route-helpers.js';
 import { registerSubscriptionProfileRoutes } from '../src/web/routes/subscription-profile-routes.js';
@@ -493,26 +494,44 @@ describe('private delegated session-create authority', () => {
     expect(admitted()).toBe(false);
   });
 
-  it('refuses the real interactive route when listener setup revokes the consumed start grant', async () => {
+  it.each(['prepare', 'launch'] as const)('refuses the real interactive route when %s revokes the consumed start grant', async (phase) => {
     const routes = new Map<string, (...args: any[]) => any>();
     const registration: any = new Proxy({}, { get: (_target, method) => (url: string, ...args: any[]) => {
       if (method === 'post') routes.set(url, args.at(-1));
     } });
-    const startInteractive = vi.fn(async () => { throw new Error('provider start must not be reached'); });
+    const startInteractive = vi.fn(async () => {
+      if (phase === 'prepare') throw new Error('provider start must not be reached');
+      await Promise.resolve();
+      authorized = false;
+    });
+    const persistSessionState = vi.fn();
+    const broadcast = vi.fn();
     const session = { id: other, owner: undefined, mode: 'codex', isBusy: () => false, startInteractive };
+    const sessions = new LiveSessionMap();
+    sessions.set(other, session as unknown as Session);
     const context: any = {
-      sessions: new Map([[other, session]]), store: { getConfig: () => ({ ralphEnabled: false }) }, mux: {},
-      setupSessionListeners: async () => { await Promise.resolve(); authorized = false; },
+      sessions, captureSessionRegistration: sessions.captureRegistration.bind(sessions),
+      store: { getConfig: () => ({}) }, mux: {},
+      setupSessionListeners: async () => { await Promise.resolve(); if (phase === 'prepare') authorized = false; },
+      persistSessionState, broadcast,
     };
-    registerSessionRoutes(registration, context, { remoteWake: {} as any });
+    registerSessionRoutes(registration, context);
     const req: any = { method: 'POST', url: `/api/sessions/${other}/interactive`, routeOptions: { url: '/api/sessions/:id/interactive' }, params: { id: other }, headers: { 'x-reverie-parent-session': id }, body: undefined };
     await withDelegatedSessionStart({ sessionId: id, owner: undefined, targetSessionId: other, authorized: () => authorized }, async () => {
       expect(claimDelegatedSessionCreate(req, id)).toBe(true);
       expect(consumeDelegatedSessionCreate(req)).toBe(true);
       const result = await routes.get('/api/sessions/:id/interactive')!(req);
-      expect(result).toMatchObject({ success: false, errorCode: 'FORBIDDEN' });
+      expect(result).toMatchObject({
+        success: false,
+        errorCode: 'FORBIDDEN',
+        error: phase === 'prepare'
+          ? 'The delegated start authorization changed'
+          : 'The delegated start outcome requires inspection',
+      });
     });
-    expect(startInteractive).not.toHaveBeenCalled();
+    expect(startInteractive).toHaveBeenCalledTimes(phase === 'prepare' ? 0 : 1);
+    expect(persistSessionState).not.toHaveBeenCalled();
+    expect(broadcast).not.toHaveBeenCalled();
   });
 
   it('keeps the private creation fence bound to one exact payload, request, owner and scope lifetime', async () => {
@@ -520,9 +539,9 @@ describe('private delegated session-create authority', () => {
     expect(sessionCreateAdmission(req)).toBeUndefined();
     let admitted!: () => boolean;
     await withSessionCreateAdmission({ owner: undefined, payload, authorized: () => authorized }, async () => {
-      admitted = sessionCreateAdmission(req)!;
+      admitted = sessionCreateAdmission(req)!.current;
       expect(admitted()).toBe(true);
-      expect(sessionCreateAdmission({ ...req })!()).toBe(false);
+      expect(sessionCreateAdmission({ ...req })!.current()).toBe(false);
       req.body = { ...payload, subscriptionProfileId: 'other' };
       expect(admitted()).toBe(false);
       req.body = payload;
@@ -533,10 +552,10 @@ describe('private delegated session-create authority', () => {
     });
     expect(admitted()).toBe(false);
     await withSessionCreateAdmission({ owner: 'other-owner', payload, authorized: () => true }, async () => {
-      expect(sessionCreateAdmission(req)!()).toBe(false);
+      expect(sessionCreateAdmission(req)!.current()).toBe(false);
     });
     await withSessionCreateAdmission({ owner: undefined, payload, authorized: () => true }, async () => {
-      expect(sessionCreateAdmission({ ...req, url: '/api/settings', routeOptions: { url: '/api/settings' } })!()).toBe(false);
+      expect(sessionCreateAdmission({ ...req, url: '/api/settings', routeOptions: { url: '/api/settings' } })!.current()).toBe(false);
     });
   });
 

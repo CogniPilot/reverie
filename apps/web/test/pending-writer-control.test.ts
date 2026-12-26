@@ -1,13 +1,15 @@
 import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
+import { sessionTerminal } from './helpers/session-terminal.js';
+import { useFakeSubmitTimers, useRealSubmitTimers } from './helpers/submit-verifier-clock.js';
 import {afterEach, expect, it, vi} from 'vitest';
 import {Session} from '../src/session.js';
 const FOOTER='  gpt-6.1-sol high · /owned/fixture';
 let session:Session|undefined;
 let release:((value:boolean)=>void)|undefined;
 let pending:Promise<boolean>|undefined;
-afterEach(async()=>{release?.(false);await pending;if(session){Object.assign(session,{ptyProcess:null,_muxSession:null});await session.stop(false);}vi.useRealTimers();vi.unstubAllEnvs();});
+afterEach(async()=>{release?.(false);await pending;if(session){Object.assign(session,{ptyProcess:null,_muxSession:null});await session.stop(false);}useRealSubmitTimers();vi.unstubAllEnvs();});
 it('a delayed gated Enter cannot spend the claim of a different ordinary write still in flight',async()=>{
- vi.useFakeTimers();vi.stubEnv('REVERIE_WORKER_SOCKET','/owned/inert/no-real-socket');
+ useFakeSubmitTimers();vi.stubEnv('REVERIE_WORKER_SOCKET','/owned/inert/no-real-socket');
  let screen=`›\n${FOOTER}`;const calls:string[]=[];
  const registry = registeredMuxFixture({mode: 'codex', muxName:'reverie-owned-writer',sessionId:'test-session-1',pid:42});
   const mux={ ...registry,capturePaneText:()=>screen,sendInput:vi.fn(async(_id:string,input:string)=>{
@@ -22,9 +24,9 @@ it('a delayed gated Enter cannot spend the claim of a different ordinary write s
  pending=session.writeViaMux('ordinary\r');
  await Promise.resolve();
  expect(release).toBeTypeOf('function');
- expect((session as unknown as {_muxWritesInFlight:number})._muxWritesInFlight).toBe(1);
+ expect(sessionTerminal(session).muxWriting).toBe(true);
  expect(calls).toEqual(['wakeTextAndInitialEnter','ordinaryWritePending']);
  await vi.advanceTimersByTimeAsync(2000);
- expect((session as unknown as {_muxWritesInFlight:number})._muxWritesInFlight).toBe(1);
+ expect(sessionTerminal(session).muxWriting).toBe(true);
  expect(calls).toEqual(['wakeTextAndInitialEnter','ordinaryWritePending']);
 });

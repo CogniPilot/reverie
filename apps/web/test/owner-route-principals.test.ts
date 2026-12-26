@@ -105,7 +105,6 @@ beforeAll(async () => {
       plans: async () => ({ accounts: [{ id: 'synthetic-other-account', sessions: [] }], gpu: { synthetic: true } }),
     } as any,
     undefined,
-    undefined,
     ownerVerifier({ service, ctx })
   );
   const board = new BoardStore(join(dir, 'board.json'));
@@ -320,7 +319,7 @@ it('refuses services at the exact routine middleware gate before any handler run
   }
   expect(routineCalls).toBe(prior + 1);
 });
-it('full owner retains the six operations with real same-origin owner authentication', async () => {
+it('full owner retains the five operations with real same-origin owner authentication', async () => {
   const view = await app.inject({ url: '/api/company', cookies: ownerCookies() });
   expect(view.statusCode).toBe(200);
   expect(view.json().data.canManage).toBe(true);
@@ -328,7 +327,6 @@ it('full owner retains the six operations with real same-origin owner authentica
     { method: 'POST', url: '/api/company/employees/employee/wake', payload: {} },
     { method: 'PUT', url: '/api/company/employees/employee/session', payload: { sessionId: 'synthetic' } },
     { method: 'GET', url: '/api/plans' },
-    { method: 'POST', url: '/api/board/issues', payload: { title: 'Owner fixture', status: 'doing' } },
     { method: 'PUT', url: '/api/chatrooms/room/placement', payload: { workspace: 'Synthetic' } },
     { method: 'POST', url: '/api/system/restart-website', payload: { confirmed: true } },
   ];
@@ -455,7 +453,6 @@ it('local owner boundaries remain strict in log and off policies', async () => {
         ['POST', '/api/company/employees/employee/wake', {}],
         ['PUT', '/api/company/employees/employee/session', { sessionId: 'synthetic' }],
         ['GET', '/api/plans', undefined],
-        ['POST', '/api/board/issues', { title: 'Refused service' }],
         ['PUT', '/api/chatrooms/room/placement', { category: 'Refused' }],
         ['GET', '/api/chatrooms/room', undefined],
         ['POST', '/api/system/restart-website', { confirmed: true }],

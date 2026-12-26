@@ -2,11 +2,22 @@
  * @fileoverview Tab-layout server coordinator lifecycle, ownership, and version tests.
  */
 import { describe, expect, it, vi } from 'vitest';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
+import type { AppliedTabLayout, StaleSessionSweep, StateStore } from '../src/state-store.js';
 import { TabLayoutService } from '../src/tab-layout-service.js';
 import { SseEvent } from '../src/web/sse-events.js';
 import type { TabLayout } from '../src/tab-layout.js';
+import { previewTabLayoutOrder, type TabLayoutPublication } from '../src/tab-layout-persistence.js';
 
-type SessionFact = { id: string; owner?: string; createdAt: number; parentSessionId?: string; pinned?: boolean };
+type SessionFact = {
+  id: string;
+  owner?: string;
+  createdAt: number;
+  parentSessionId?: string;
+  pinned?: boolean;
+  remote?: { host: string };
+  nativePlanRetiredBy?: string;
+};
 
 function createHarness(
   options: {
@@ -25,17 +36,50 @@ function createHarness(
   const live = new Map((options.live ?? []).map((session) => [session.id, session]));
   const order = [...(options.order ?? [])];
   const readWebviews = vi.fn(async () => options.webviews ?? []);
+  const saved = new (nativeOffice().OfficeStateSessions)();
+  const syncSaved = () => {
+    const previous = JSON.parse(saved.sessionsJson()) as Record<string, SessionFact>;
+    for (const id of Object.keys(previous)) {
+      if (!Object.hasOwn(persisted, id)) saved.delete(id);
+    }
+    for (const [id, row] of Object.entries(persisted)) {
+      const wire = JSON.stringify(row);
+      if (saved.get(id) !== wire) saved.set(id, wire);
+    }
+  };
   const store = {
     getTabLayout: vi.fn((owner: string) => layouts[owner] ?? null),
     getTabLayouts: vi.fn(() => ({ ...layouts })),
     getSessions: vi.fn(() => persisted),
+    planStaleSessionCleanup: vi.fn((excluded: ReadonlySet<string>) => {
+      syncSaved();
+      return saved.planStale([...excluded]);
+    }),
+    confirmStaleSessionCleanup: (sweep: StaleSessionSweep, excluded: ReadonlySet<string>) => {
+      syncSaved();
+      return saved.confirmStale(sweep, [...excluded]);
+    },
+    commitStaleSessionCleanup: vi.fn<StateStore['commitStaleSessionCleanup']>((sweep, excluded, layout) => {
+      syncSaved();
+      const tabs = layout ? new (nativeOffice().OfficeTabLayouts)(JSON.stringify(order), JSON.stringify(layouts)) : undefined;
+      const { cleaned, projection } = saved.commitStale(sweep, [...excluded], tabs, layout && {
+        layouts: JSON.stringify(layout.updates),
+        projection: JSON.stringify(layout.publication),
+      });
+      for (const { id } of cleaned) delete persisted[id];
+      if (projection == null) return { cleaned };
+      const applied = JSON.parse(projection) as AppliedTabLayout;
+      Object.assign(layouts, applied.layouts);
+      order.splice(0, order.length, ...applied.sessionOrder);
+      return { cleaned, projection: applied };
+    }),
     getSessionOrder: vi.fn(() => [...order]),
     commitTabLayoutProjection: vi.fn(
-      (updates: Readonly<Record<string, TabLayout>>, project: (latest: readonly string[]) => readonly string[]) => {
-        const projected = [...project([...order])];
+      (updates: Readonly<Record<string, TabLayout>>, publication: TabLayoutPublication) => {
+        const projected = previewTabLayoutOrder(order, publication);
         Object.assign(layouts, structuredClone(updates));
-        order.splice(0, order.length, ...projected);
-        return { layouts: structuredClone(updates), sessionOrder: [...order] };
+        order.splice(0, order.length, ...projected.sessionOrder);
+        return { layouts: structuredClone(updates), ...projected };
       }
     ),
   };
@@ -92,9 +136,8 @@ describe('TabLayoutService', () => {
 
     await expect(h.service.webviewDeleted('@single', 'w1')).resolves.toBeUndefined();
 
-    const cleanup = vi.fn();
-    await expect(h.service.runStaleSessionCleanup(new Set(), cleanup)).rejects.toThrow(/restoration.*failed/i);
-    expect(cleanup).not.toHaveBeenCalled();
+    await expect(h.service.runStaleSessionCleanup(() => [])).rejects.toThrow(/restoration.*failed/i);
+    expect(h.store.planStaleSessionCleanup).not.toHaveBeenCalled();
   });
 
   it('prepares and commits a complete-state session deletion around the resource action', async () => {
@@ -121,19 +164,13 @@ describe('TabLayoutService', () => {
       persisted: [{ id: 'stale', owner: 'alice', createdAt: 1 }],
     });
     h.service.markRestorationComplete();
-    const cleanup = vi.fn(() => {
-      delete h.persisted.stale;
-      return { count: 1, cleaned: [{ id: 'stale', owner: 'alice' }] };
+    h.store.getSessions.mockImplementationOnce(() => {
+      throw new Error('malformed persisted state');
     });
-    h.store.getSessions
-      .mockImplementationOnce(() => h.persisted)
-      .mockImplementationOnce(() => {
-        throw new Error('malformed persisted state');
-      });
 
-    await expect(h.service.runStaleSessionCleanup(new Set(), cleanup)).rejects.toThrow('malformed persisted state');
+    await expect(h.service.runStaleSessionCleanup(() => [])).rejects.toThrow('malformed persisted state');
 
-    expect(cleanup).not.toHaveBeenCalled();
+    expect(h.store.commitStaleSessionCleanup).not.toHaveBeenCalled();
     expect(h.persisted.stale).toBeDefined();
     expect(h.layouts.alice).toEqual(existing([{ kind: 'session', id: 'stale' }]));
     expect(h.store.commitTabLayoutProjection).not.toHaveBeenCalled();
@@ -141,12 +178,14 @@ describe('TabLayoutService', () => {
     expect(h.broadcastSessionOrder).not.toHaveBeenCalled();
   });
 
-  it('bulk-cleans multiple owners once each while preserving pinned stale records', async () => {
+  it('bulk-cleans multiple owners once each and keeps tabs for records protected by the store', async () => {
     const h = createHarness({
       layouts: {
         alice: existing([
           { kind: 'session', id: 'alice-stale' },
           { kind: 'session', id: 'alice-pinned' },
+          { kind: 'session', id: 'alice-remote' },
+          { kind: 'session', id: 'alice-retired' },
         ]),
         bob: existing([{ kind: 'session', id: 'bob-stale' }]),
       },
@@ -154,40 +193,39 @@ describe('TabLayoutService', () => {
         { id: 'bob-stale', owner: 'bob', createdAt: 1 },
         { id: 'alice-stale', owner: 'alice', createdAt: 2 },
         { id: 'alice-pinned', owner: 'alice', createdAt: 3, pinned: true },
+        { id: 'alice-remote', owner: 'alice', createdAt: 4, remote: { host: 'archive' } },
+        { id: 'alice-retired', owner: 'alice', createdAt: 5, nativePlanRetiredBy: 'move' },
       ],
     });
     h.service.markRestorationComplete();
-    const cleanup = vi.fn(() => {
-      delete h.persisted['alice-stale'];
-      delete h.persisted['bob-stale'];
-      return { count: 2 };
-    });
+    const cleaned = await h.service.runStaleSessionCleanup(() => []);
+    expect(cleaned.map(({ id }) => id)).toEqual(['bob-stale', 'alice-stale']);
 
-    await expect(h.service.runStaleSessionCleanup(new Set(), cleanup)).resolves.toEqual({ count: 2 });
-
-    expect(h.layouts.alice.ungrouped).toEqual([{ kind: 'session', id: 'alice-pinned' }]);
+    expect(h.layouts.alice.ungrouped).toEqual([
+      { kind: 'session', id: 'alice-pinned' },
+      { kind: 'session', id: 'alice-remote' },
+      { kind: 'session', id: 'alice-retired' },
+    ]);
     expect(h.layouts.bob.ungrouped).toEqual([]);
     expect(h.layouts.alice.version).toBe(8);
     expect(h.layouts.bob.version).toBe(8);
-    expect(h.store.commitTabLayoutProjection).toHaveBeenCalledTimes(1);
-    expect(Object.keys(h.store.commitTabLayoutProjection.mock.calls[0][0])).toEqual(['alice', 'bob']);
+    expect(h.store.commitStaleSessionCleanup).toHaveBeenCalledTimes(1);
+    expect(Object.keys(h.store.commitStaleSessionCleanup.mock.calls[0][2]!.updates)).toEqual(['alice', 'bob']);
     expect(h.broadcast).toHaveBeenCalledTimes(2);
   });
 
-  it('does not commit a prepared stale layout when asynchronous cleanup rejects', async () => {
+  it('preserves the stale row when Rust refuses the prepared layout publication', async () => {
     const h = createHarness({
       layouts: { alice: existing([{ kind: 'session', id: 'alice-stale' }]) },
       persisted: [{ id: 'alice-stale', owner: 'alice', createdAt: 1 }],
     });
     h.service.markRestorationComplete();
-    const cleanup = vi.fn(async () => {
-      throw new Error('state removal failed');
-    });
+    h.store.getTabLayout.mockReturnValueOnce(existing([{ kind: 'session', id: 'alice-stale' }], 6));
 
-    await expect(h.service.runStaleSessionCleanup(new Set(), cleanup)).rejects.toThrow('state removal failed');
+    await expect(h.service.runStaleSessionCleanup(() => [])).rejects.toThrow(/layout changed before publication/i);
 
+    expect(h.persisted['alice-stale']).toBeDefined();
     expect(h.layouts.alice).toEqual(existing([{ kind: 'session', id: 'alice-stale' }]));
-    expect(h.store.commitTabLayoutProjection).not.toHaveBeenCalled();
     expect(h.broadcast).not.toHaveBeenCalled();
   });
 
@@ -212,22 +250,19 @@ describe('TabLayoutService', () => {
 
     const occupiedOwnerQueue = h.service.get('alice');
     await vi.waitFor(() => expect(h.readWebviews).toHaveBeenCalledOnce());
-    const cleanup = vi.fn((ids: ReadonlySet<string>) => ({ ids: [...ids] }));
-    const pending = h.service.runStaleSessionCleanup(new Set(), cleanup);
+    const pending = h.service.runStaleSessionCleanup(() => []);
 
-    h.persisted['alice-stale'].pinned = true;
+    h.persisted['alice-stale'] = { id: 'alice-stale', owner: 'alice', createdAt: 3 };
     h.persisted['bob-new-stale'] = { id: 'bob-new-stale', owner: 'bob', createdAt: 2 };
     releaseFacts();
 
     await occupiedOwnerQueue;
-    await expect(pending).resolves.toEqual({ ids: [] });
-    expect(cleanup).toHaveBeenCalledTimes(1);
-    expect(cleanup).toHaveBeenCalledWith(new Set());
-    expect(h.persisted['alice-stale']).toBeDefined();
+    await expect(pending).resolves.toEqual([]);
+    expect(h.persisted['alice-stale'].createdAt).toBe(3);
     expect(h.persisted['bob-new-stale']).toBeDefined();
     expect(h.layouts.alice.ungrouped).toEqual([{ kind: 'session', id: 'alice-stale' }]);
     expect(h.layouts.bob.ungrouped).toEqual([{ kind: 'session', id: 'bob-new-stale' }]);
-    expect(h.store.commitTabLayoutProjection).not.toHaveBeenCalled();
+    expect(h.store.commitStaleSessionCleanup).not.toHaveBeenCalled();
   });
 
   it('allows skipped-mode stale cleanup without pruning or versioning layouts', async () => {
@@ -236,13 +271,31 @@ describe('TabLayoutService', () => {
       persisted: [{ id: 'stale', createdAt: 1 }],
     });
     h.service.markRestorationSkipped();
-    const cleanup = vi.fn(() => ({ count: 1 }));
-
-    await expect(h.service.runStaleSessionCleanup(new Set(), cleanup)).resolves.toEqual({ count: 1 });
-
-    expect(cleanup).toHaveBeenCalledOnce();
+    const cleaned = await h.service.runStaleSessionCleanup(() => []);
+    expect(cleaned.map(({ id }) => id)).toEqual(['stale']);
+    expect(h.layouts['@single']).toEqual(existing([{ kind: 'session', id: 'stale' }]));
+    expect(h.store.commitStaleSessionCleanup).toHaveBeenCalledOnce();
     expect(h.store.commitTabLayoutProjection).not.toHaveBeenCalled();
     expect(h.broadcast).not.toHaveBeenCalled();
+  });
+
+  it('protects a stopped employee registered while cleanup waits for webviews', async () => {
+    const h = createHarness({
+      persisted: [{ id: 'employee', owner: 'alice', createdAt: 1 }, { id: 'stale', owner: 'alice', createdAt: 2 }],
+      order: ['employee', 'stale'],
+    });
+    h.service.markRestorationComplete();
+    const employeeIds: string[] = [];
+    h.readWebviews.mockImplementationOnce(async () => {
+      employeeIds.push('employee');
+      return [];
+    });
+
+    const cleaned = await h.service.runStaleSessionCleanup(() => employeeIds);
+
+    expect(cleaned.map(({ id }) => id)).toEqual(['stale']);
+    expect(h.persisted.employee).toBeDefined();
+    expect(h.order).toEqual(['employee']);
   });
 
   it('repairs missing owner refs once while preserving unknown refs', async () => {
@@ -620,7 +673,9 @@ describe('TabLayoutService', () => {
 
     expect(h.layouts.alice).toBeUndefined();
     expect(h.order).toEqual([]);
-    expect(h.store.commitTabLayoutProjection).toHaveBeenCalledExactlyOnceWith({}, expect.any(Function));
+    expect(h.store.commitTabLayoutProjection).toHaveBeenCalledExactlyOnceWith({}, expect.objectContaining({
+      owners: [expect.objectContaining({ owner: 'alice' })],
+    }));
     expect(h.broadcast).not.toHaveBeenCalled();
     expect(h.broadcastSessionOrder).toHaveBeenCalledExactlyOnceWith({
       changedOwnerOrders: { alice: [] },
@@ -687,16 +742,15 @@ describe('TabLayoutService', () => {
       persisted: [{ id: 'stale', owner: 'alice', createdAt: 1 }],
     });
     h.service.markRestorationComplete();
-    const cleanup = vi.fn((ids: ReadonlySet<string>) => {
-      delete h.persisted.stale;
-      return [...ids];
-    });
-
-    await expect(h.service.runStaleSessionCleanup(new Set(), cleanup)).resolves.toEqual(['stale']);
+    const cleaned = await h.service.runStaleSessionCleanup(() => []);
+    expect(cleaned.map(({ id }) => id)).toEqual(['stale']);
 
     expect(h.layouts.alice).toBeUndefined();
     expect(h.order).toEqual([]);
-    expect(h.store.commitTabLayoutProjection).toHaveBeenCalledExactlyOnceWith({}, expect.any(Function));
+    expect(h.store.commitStaleSessionCleanup).toHaveBeenCalledExactlyOnceWith(expect.anything(), new Set(), {
+      updates: {},
+      publication: { owners: [expect.objectContaining({ owner: 'alice' })] },
+    });
     expect(h.broadcast).not.toHaveBeenCalled();
     expect(h.broadcastSessionOrder).toHaveBeenCalledExactlyOnceWith({
       changedOwnerOrders: { alice: [] },

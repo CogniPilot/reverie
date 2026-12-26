@@ -4,6 +4,12 @@ import { CompanyService } from './company-service.js';
 import { lstat } from 'node:fs/promises';
 import { lstatSync } from 'node:fs';
 import { CompanyStore } from './company-store.js';
+import {
+  nativeOffice,
+  type NativeEmployeeRecoveryDispatch,
+  type NativeSessionTerminal,
+  type NativeStoppedEmployeeRecovery,
+} from './owner-auth/native-module.js';
 import { PlanMoves, type PlanViewerReconnectLease } from './plan-move.js';
 import { ResourceOwnerAuthority, type RamEmployeeRecoveryContext } from './resource-owner-authority.js';
 import { Session } from './session.js';
@@ -63,7 +69,6 @@ async function captureRecoveryChannel(
   return Object.freeze({ path: channel, dev: entry.dev, ino: entry.ino, mode: entry.mode, uid: entry.uid });
 }
 
-type Phase = 'staged' | 'armed' | 'observed' | 'held' | 'refused';
 function held(): never {
   throw Error('Original employee recovery admission is unavailable; inspect the retained operation');
 }
@@ -77,11 +82,8 @@ export class EmployeeRecoveryAttempt {
   #component: EmployeeRecoveryAttempt | undefined;
   #componentInitial = false;
   #channel: RecoveryChannel | undefined;
-  #origin: 'admitted' | 'loaded-observe' = 'admitted';
   #lease: PlanViewerReconnectLease | undefined;
-  #phase: Phase = 'staged';
-  #issued = false;
-  #publication: 'unacknowledged' | 'acknowledged' = 'unacknowledged';
+  readonly #dispatch: NativeEmployeeRecoveryDispatch;
   #row: EmployeeRecoveryOperation | undefined;
   #planned: EmployeeRecoveryOperation | undefined;
   #observationPublication: { before: EmployeeRecoveryOperation; attempted: EmployeeRecoveryOperation } | undefined;
@@ -102,6 +104,7 @@ export class EmployeeRecoveryAttempt {
     parent?: EmployeeRecoveryAttempt
   ) {
     if (token !== MINT) held();
+    this.#dispatch = new (nativeOffice().OfficeEmployeeRecoveryDispatch)();
     this.#company = company;
     this.#authority = authority;
     this.#context = context;
@@ -124,7 +127,7 @@ export class EmployeeRecoveryAttempt {
       held();
     ResourceOwnerAuthority.prototype.assertEmployeeRecoveryDomain.call(authority, context, company);
     const subject = (
-      parent && parent.#root().#origin === 'loaded-observe'
+      parent && parent.#root().#dispatch.retainedObservation
         ? CompanyService.prototype.captureLoadedEmployeeRecoverySubject
         : CompanyService.prototype.captureEmployeeRecoverySubject
     ).call(
@@ -139,7 +142,7 @@ export class EmployeeRecoveryAttempt {
     if (!parent) originalChannel = await captureRecoveryChannel(subject, authority, context, channel);
     let component = false;
     if (parent) {
-      if (!observe && parent.#publication !== 'acknowledged') held();
+      if (!parent.#dispatch.allowsContinuation(observe)) held();
       const previous = parent.#context.approval,
         selected = context.approval;
       component =
@@ -153,8 +156,6 @@ export class EmployeeRecoveryAttempt {
       if (
         parent.#company !== company ||
         !parent.#root().#row ||
-        parent.#phase === 'staged' ||
-        parent.#phase === 'refused' ||
         parent.#subject.session !== subject.session ||
         parent.#subject.resourceDigest !== subject.resourceDigest ||
         (!component && recoveryDataDigest(previous) !== recoveryDataDigest(selected)) ||
@@ -181,13 +182,12 @@ export class EmployeeRecoveryAttempt {
       attempt.#assertBase();
       if (!component && parent) {
         attempt.#row = parent.#root().#row;
-        attempt.#publication = parent.#publication;
-        attempt.#phase = 'armed';
+        if (!attempt.#dispatch.armContinuation(parent.#dispatch, observe)) held();
         attempt.assertCurrent();
       }
       return attempt;
     } catch (error) {
-      attempt.#phase = 'refused';
+      attempt.#dispatch.refuseUnissued();
       attempt.#lease?.close();
       if (component && parent && parent.#component === attempt) parent.#component = undefined;
       if (!parent) CompanyService.prototype.releaseUnissuedEmployeeRecovery.call(company, attempt);
@@ -230,10 +230,9 @@ export class EmployeeRecoveryAttempt {
     if (subject.resourceDigest !== row.resourceDigest) held();
     const originalChannel = await captureRecoveryChannel(subject, authority, context, channel);
     const attempt = new EmployeeRecoveryAttempt(MINT, company, authority, context, subject);
-    attempt.#origin = 'loaded-observe';
     attempt.#channel = originalChannel;
     attempt.#row = row;
-    attempt.#phase = 'armed';
+    if (!attempt.#dispatch.armRetainedObservation()) held();
     try {
       attempt.#lease = await PlanMoves.prototype.employeeRecoveryGuard.call(
         plans,
@@ -247,7 +246,7 @@ export class EmployeeRecoveryAttempt {
       CompanyService.prototype.claimRetainedEmployeeRecoveryObservation.call(company, attempt, row);
       return attempt;
     } catch (error) {
-      attempt.#phase = 'refused';
+      attempt.#dispatch.refuseUnissued();
       attempt.#lease?.close();
       throw error;
     }
@@ -255,9 +254,10 @@ export class EmployeeRecoveryAttempt {
   assertLoadedObservation(company: CompanyService, row: EmployeeRecoveryOperation): void {
     this.assertCompany(company);
     if (
-      this.#origin !== 'loaded-observe' ||
+      this.#parent ||
+      !this.#dispatch.retainedObservation ||
       this.#context.stage !== 'employee-recovery-observe' ||
-      this.#phase !== 'armed' ||
+      this.#dispatch.phase !== 'armed' ||
       !this.#row ||
       !sameRecoveryOperation(this.#row, row)
     )
@@ -323,7 +323,7 @@ export class EmployeeRecoveryAttempt {
     if (!root.#row || (!sameRecoveryOperation(root.#row, row) && !observationRead)) held();
   }
   continuationAcknowledged(): boolean {
-    return this.#publication === 'acknowledged';
+    return this.#dispatch.acknowledged;
   }
   assertSession(session: Session): void {
     if (this.#subject.session !== session) held();
@@ -331,15 +331,33 @@ export class EmployeeRecoveryAttempt {
   assertUnusedLaunchRetirement(session: Session): void {
     this.assertSession(session);
     this.assertCurrent();
-    if (this.#root().#origin === 'loaded-observe') held();
+    if (this.#root().#dispatch.retainedObservation) held();
     if (
-      this.#phase !== 'armed' ||
+      this.#dispatch.phase !== 'armed' ||
       (this.#context.stage !== 'employee-recovery-observe' && this.#context.approval.action !== 'reconcile-owned')
     )
       held();
   }
   assertUnissuedRefusal(): void {
-    if (this.#phase !== 'refused' || this.#row || this.#issued) held();
+    if (this.#dispatch.phase !== 'refused' || this.#row || this.#dispatch.issued) held();
+  }
+  retainSessionRecovery(session: Session, terminal: NativeSessionTerminal): boolean {
+    EmployeeRecoveryAttempt.prototype.assertSession.call(this, session);
+    return nativeOffice().OfficeSessionTerminal.prototype.retainEmployeeRecovery.call(terminal, this.#dispatch);
+  }
+  ownsSessionRecovery(session: Session, terminal: NativeSessionTerminal): boolean {
+    EmployeeRecoveryAttempt.prototype.assertSession.call(this, session);
+    return nativeOffice().OfficeSessionTerminal.prototype.ownsEmployeeRecovery.call(terminal, this.#dispatch);
+  }
+  releaseRefusedSessionRecovery(session: Session, terminal: NativeSessionTerminal): boolean {
+    EmployeeRecoveryAttempt.prototype.assertSession.call(this, session);
+    EmployeeRecoveryAttempt.prototype.assertUnissuedRefusal.call(this);
+    return nativeOffice().OfficeSessionTerminal.prototype.releaseRefusedEmployeeRecovery.call(terminal, this.#dispatch);
+  }
+  stoppedSessionRecovery(session: Session, terminal: NativeSessionTerminal, action: NativeStoppedEmployeeRecovery): boolean {
+    EmployeeRecoveryAttempt.prototype.assertSession.call(this, session);
+    const original = action === 'released' ? this.#root() : EmployeeRecoveryAttempt.prototype.stoppedMetadataOwner.call(this);
+    return nativeOffice().OfficeSessionTerminal.prototype.stoppedEmployeeRecovery.call(terminal, original.#dispatch, action);
   }
   observationMetadataOwner(store: CompanyStore): Readonly<{ owner: EmployeeRecoveryAttempt; readOnly: boolean }> {
     if (store !== this.#company.store) held();
@@ -348,12 +366,23 @@ export class EmployeeRecoveryAttempt {
   observationPublication(
     store: CompanyStore
   ): Readonly<{ before: EmployeeRecoveryOperation; attempted: EmployeeRecoveryOperation }> {
-    if (store !== this.#company.store || this.#phase !== 'armed' || !this.#issued || !this.#observationPublication)
+    if (
+      store !== this.#company.store ||
+      this.#dispatch.phase !== 'armed' ||
+      !this.#dispatch.issued ||
+      !this.#observationPublication
+    )
       held();
     return structuredClone(this.#observationPublication);
   }
   publicationRow(store: CompanyStore): EmployeeRecoveryOperation {
-    if (store !== this.#company.store || this.#phase !== 'staged' || !this.#planned || this.#row || this.#issued)
+    if (
+      store !== this.#company.store ||
+      this.#dispatch.phase !== 'staged' ||
+      !this.#planned ||
+      this.#row ||
+      this.#dispatch.issued
+    )
       held();
     return structuredClone(this.#planned);
   }
@@ -363,7 +392,7 @@ export class EmployeeRecoveryAttempt {
     return this.#componentInitial && root.#row ? structuredClone(root.#row) : undefined;
   }
   assertContext(authority: ResourceOwnerAuthority, context: RamEmployeeRecoveryContext): void {
-    if (this.#authority !== authority || this.#context !== context || this.#phase === 'staged') held();
+    if (this.#authority !== authority || this.#context !== context || this.#dispatch.phase === 'staged') held();
     this.assertCurrent();
   }
   #assertChannel(): void {
@@ -403,7 +432,7 @@ export class EmployeeRecoveryAttempt {
       this,
       currentState
     );
-    if (this.#phase !== 'staged') {
+    if (this.#dispatch.phase !== 'staged') {
       const expected = this.#root().#row;
       const rows = currentState.employeeRecoveryOperations;
       const row = rows?.find((value) => value.approval.operationId === this.#root().#context.approval.operationId);
@@ -430,12 +459,12 @@ export class EmployeeRecoveryAttempt {
     }
   }
   assertCurrent(state?: CompanyState): void {
-    if (this.#phase === 'held' || this.#phase === 'refused') held();
+    if (this.#dispatch.phase === 'held' || this.#dispatch.phase === 'refused') held();
     try {
       ResourceOwnerAuthority.prototype.assertRecoveryAuthentication.call(this.#authority, this.#context);
       this.#assertCurrentData(state);
     } catch (error) {
-      if (this.#phase !== 'staged') this.#phase = 'held';
+      if (this.#dispatch.phase !== 'staged') this.#dispatch.hold();
       throw error;
     }
   }
@@ -443,16 +472,16 @@ export class EmployeeRecoveryAttempt {
    * authenticated its queued entry. No await or reentrant callback intervenes. */
   assertStoppedPublicationBinding(store: CompanyStore, state: CompanyState): void {
     this.stoppedMetadataOwner(store);
-    if (this.#phase === 'held' || this.#phase === 'refused') held();
+    if (this.#dispatch.phase === 'held' || this.#dispatch.phase === 'refused') held();
     try {
       this.#assertCurrentData(state);
     } catch (error) {
-      this.#phase = 'held';
+      this.#dispatch.hold();
       throw error;
     }
   }
   async reserve(): Promise<void> {
-    if (this.#phase !== 'staged' || (this.#parent && !this.#componentInitial) || this.#row) held();
+    if (this.#dispatch.phase !== 'staged' || (this.#parent && !this.#componentInitial) || this.#row) held();
     const context = this.#context;
     const root = this.#root();
     const row = EmployeeRecoveryOperation.parse(
@@ -483,7 +512,7 @@ export class EmployeeRecoveryAttempt {
     this.#planned = row;
     const outcome = await CompanyStore.prototype.publishEmployeeRecovery.call(this.#company.store, this);
     if (outcome.state === 'not-issued') {
-      this.#phase = 'refused';
+      this.#dispatch.refuseUnissued();
       this.#lease?.close();
       if (this.#componentInitial) {
         if (this.#parent && this.#parent.#component === this) this.#parent.#component = undefined;
@@ -493,18 +522,17 @@ export class EmployeeRecoveryAttempt {
     if (outcome.state === 'unconfirmed') {
       this.#row = row;
       root.#row = row;
-      this.#phase = 'held';
+      this.#dispatch.hold();
       throw outcome.receipt;
     }
     // The structural outcome is NOT the receipt; only this exact Store's
     // private acknowledgement from its completed actual writer can arm us.
     this.#row = undefined;
     CompanyStore.prototype.consumeEmployeeRecoveryAcknowledgement.call(this.#company.store, this);
-    this.#publication = 'acknowledged';
+    if (!this.#dispatch.acknowledgePublication()) held();
     this.#row = row;
     root.#row = row;
     this.#planned = undefined;
-    this.#phase = 'armed';
     this.assertCurrent();
   }
   /** Actual native response owner only. DATA and history cannot enter this path. */
@@ -590,9 +618,6 @@ export class EmployeeRecoveryAttempt {
     if (store !== this.#company.store || this.#stoppedProjection?.stage !== stage) held();
     return recoveryDataDigest(this.#stoppedProjection.attempted);
   }
-  originalRecoveryOwner(): EmployeeRecoveryAttempt {
-    return this.#root();
-  }
   releasedStoppedFor(company: CompanyService): boolean {
     this.assertCompany(company);
     return (
@@ -603,7 +628,7 @@ export class EmployeeRecoveryAttempt {
     return this.#root().#stoppedInProgress;
   }
   loadedObservationOnly(): boolean {
-    return this.#root().#origin === 'loaded-observe';
+    return this.#root().#dispatch.retainedObservation;
   }
   completedStoppedFor(company: CompanyService): boolean {
     this.assertCompany(company);
@@ -620,23 +645,17 @@ export class EmployeeRecoveryAttempt {
   }
   assertOriginalObservation(authority: ResourceOwnerAuthority, context: RamEmployeeRecoveryContext): void {
     this.assertContext(authority, context);
-    if (context.stage !== 'employee-recovery-observe' || !this.#issued) held();
+    if (context.stage !== 'employee-recovery-observe' || !this.#dispatch.issued) held();
   }
   claimDispatch(authority: ResourceOwnerAuthority, context: RamEmployeeRecoveryContext): void {
     this.assertContext(authority, context);
-    if (
-      this.#phase !== 'armed' ||
-      this.#issued ||
-      (this.#root().#origin === 'loaded-observe' && context.stage !== 'employee-recovery-observe')
-    )
-      held();
-    this.#issued = true;
+    if (!this.#dispatch.claimDispatch(context.stage === 'employee-recovery-observe')) held();
   }
   async retainObservation(value: unknown): Promise<void> {
-    if (this.#phase !== 'armed') held();
+    if (this.#dispatch.phase !== 'armed') held();
     this.assertCurrent();
     const owner = this.#root();
-    if (!this.#issued || !owner.#row) held();
+    if (!this.#dispatch.issued || !owner.#row) held();
     const row = owner.#row,
       observed = EmployeeRecoveryOperation.parse(
         this.#context.approval.parentOperationId !== null
@@ -661,17 +680,17 @@ export class EmployeeRecoveryAttempt {
     const outcome = await CompanyStore.prototype.publishEmployeeRecoveryObservation.call(this.#company.store, this);
     this.#observationPublication = undefined;
     if (outcome.state !== 'committed') {
-      this.#phase = 'held';
+      this.#dispatch.hold();
       throw outcome.state === 'not-issued' ? outcome.cause : outcome.receipt;
     }
     this.#row = observed;
     owner.#row = observed;
-    owner.#phase = 'observed';
-    this.#phase = 'observed';
+    if (!owner.#dispatch.markObserved()) held();
+    if (owner !== this && !this.#dispatch.markObserved()) held();
     this.assertCurrent();
   }
   hold(): void {
-    this.#phase = 'held';
+    this.#dispatch.hold();
     this.#lease?.close();
   }
   closeContinuation(): void {

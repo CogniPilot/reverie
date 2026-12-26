@@ -343,16 +343,12 @@ describe('system-routes', () => {
 
   describe('POST /api/cleanup-state', () => {
     it('cleans up stale session state', async () => {
-      const runStaleSessionCleanup = vi.fn(
-        async (_activeIds: Set<string>, action: (ids: ReadonlySet<string>) => unknown) => action(new Set())
-      );
-      harness.ctx.tabLayouts.runStaleSessionCleanup = runStaleSessionCleanup;
+      vi.mocked(harness.ctx.cleanupStaleSessions).mockResolvedValue(2);
       const res = await harness.app.inject({ method: 'POST', url: '/api/cleanup-state' });
       expect(res.statusCode).toBe(200);
       const body = JSON.parse(res.body);
-      expect(body.cleanedSessions).toBe(0);
-      expect(harness.ctx.store.cleanupSessionsByIds).toHaveBeenCalledWith(new Set());
-      expect(runStaleSessionCleanup).toHaveBeenCalledOnce();
+      expect(body.cleanedSessions).toBe(2);
+      expect(harness.ctx.cleanupStaleSessions).toHaveBeenCalledOnce();
     });
   });
 

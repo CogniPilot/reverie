@@ -52,7 +52,7 @@ import {
   completePlanOfficeOriginal,
   requirePlanOfficeControlClient,
 } from './helpers/plan-office-driver.js';
-import { DockerPlanInitialReceipt } from '../src/docker-plan-install-data.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { dockerPlanJournalFixture } from './helpers/docker-plan-move-fixture.js';
 const sha = 'sha256:' + 'a'.repeat(64),
   sid = '11111111-1111-4111-8111-111111111111',
@@ -129,13 +129,13 @@ it('brackets the actual website native19-field plan protocol with fixed protecte
   const protocol = {
     version: 1,
     purpose: 'reverie-plan-protocol-v1',
-    protocol: 1,
-    receiptFields: Object.keys(DockerPlanInitialReceipt.shape),
+    protocol: 2,
+    receiptFields: nativeOffice().officePlanReceiptFields(),
   };
   const execute = vi.fn((args: string[]) => JSON.stringify(args[4] === 'plan-protocol' ? protocol : readback));
   expect(requirePlanOfficeControlClient(control, manifest, execute)).toEqual({
     ...readback,
-    protocol: 1,
+    protocol: 2,
     readOnly: true,
   });
   expect(execute.mock.calls.map(([args]) => args)).toEqual(
@@ -172,13 +172,13 @@ it.each([
   const protocol = {
     version: 1,
     purpose: 'reverie-plan-protocol-v1',
-    protocol: 1,
-    receiptFields: Object.keys(DockerPlanInitialReceipt.shape),
+    protocol: 2,
+    receiptFields: nativeOffice().officePlanReceiptFields(),
   };
   if (kind === 'wrong-manifest') readback.manifestDigest = 'd'.repeat(64);
   if (kind === 'nonroot') readback.ownerUid = 1000;
   if (kind === 'unknown-field') Object.assign(protocol, { capable: true });
-  if (kind === 'old-protocol') protocol.protocol = 0;
+  if (kind === 'old-protocol') protocol.protocol = 1;
   if (kind === 'missing-field') protocol.receiptFields.pop();
   let statuses = 0;
   expect(() =>

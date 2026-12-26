@@ -45,6 +45,18 @@ class FakeSession implements ModelSession {
   refreshed = 0;
   /** The CLI looks busy for a moment after a /model. */
   busyAfterModel = false;
+  /** The next typed command is left unsent: its Enter is withheld and it stays in the composer. */
+  leaveUnsent = false;
+  /** Lines the office pressed Enter for after they were left unsent. */
+  resubmitted: string[] = [];
+  resubmitStranded(text: string) {
+    if (this.isWorking || this.screen !== frame([], { composer: text })) return false;
+    this.resubmitted.push(text);
+    this.screen = IDLE;
+    const model = /^\/model (\S+)$/.exec(text)?.[1];
+    if (model && this.answers[model]) this.displayModel = { model: this.answers[model] };
+    return true;
+  }
   readScreen() {
     return this.screen;
   }
@@ -57,8 +69,13 @@ class FakeSession implements ModelSession {
   refreshPaneDialog() {
     this.refreshed++;
   }
-  async writeViaMux(data: string, options?: { requireIdle?: boolean; requireEmptyComposer?: boolean }) {
-    this.writes.push({ data, ...(options ? { options } : {}) });
+  async writeViaMux(data: string, options?: { requireIdle?: boolean; requireEmptyComposer?: boolean; onTypedUnsent?: () => void }) {
+    this.writes.push({ data, ...(options ? { options: { requireIdle: options.requireIdle, requireEmptyComposer: options.requireEmptyComposer } } : {}) });
+    if (this.leaveUnsent) {
+      this.screen = frame([], { composer: data.replace(/\r$/, '') });
+      options?.onTypedUnsent?.();
+      return false;
+    }
     if (data === '\x1b') this.screen = this.afterEscape;
     const model = /^\/model (\S+)\r$/.exec(data)?.[1];
     if (model && this.answers[model]) this.displayModel = { model: this.answers[model] };
@@ -173,6 +190,59 @@ describe('choosing a model', () => {
       await h.service.tick();
     }
     expect(typed(h.session)).toEqual(Array(3).fill('/model claude-nonexistent-1\r'));
+    expect(h.service.status(h.employee)).toMatchObject({ state: 'failed' });
+  });
+
+  it('counts a /model left unsent as a try, types nothing else meanwhile, and presses Enter for it once idle (2026-12-19)', async () => {
+    // Before, a line whose Enter was withheld counted as refused: one pane got /model typed 33 times.
+    const h = harness({ fallback: null });
+    h.session.leaveUnsent = true;
+    const first = await h.service.choose(h.employee, { model: 'claude-opus-5-5', effort: 'high' }, 'owner');
+    expect(first.state).toBe('pending');
+    h.session.leaveUnsent = false;
+    // Mid-turn the line waits; nothing is typed beside it.
+    h.session.isWorking = true;
+    h.advance(30_000);
+    await h.service.tick();
+    expect([typed(h.session), h.session.resubmitted]).toEqual([['/model claude-opus-5-5\r'], []]);
+    // Idle with exactly that line in the composer: Enter for it, and the model is applied without typing it again.
+    h.session.isWorking = false;
+    h.advance(30_000);
+    await h.service.tick();
+    expect(h.session.resubmitted).toEqual(['/model claude-opus-5-5']);
+    for (let i = 0; i < 3; i++) {
+      h.advance(30_000);
+      await h.service.tick();
+    }
+    expect(typed(h.session)).toEqual(['/model claude-opus-5-5\r', '/effort high\r']);
+    expect(h.service.status(h.employee).state).toBe('applied');
+  });
+
+  it('leaves a composer alone when the unsent line has words added, and stops for good after its tries', async () => {
+    const h = harness({ fallback: null });
+    h.session.answers = {};
+    h.session.leaveUnsent = true;
+    await h.service.choose(h.employee, { model: 'claude-nonexistent-1' }, 'owner');
+    h.session.leaveUnsent = false;
+    h.session.screen = frame([], { composer: '/model claude-nonexistent-1 and my note' });
+    for (let i = 0; i < 4; i++) {
+      h.advance(30_000);
+      await h.service.tick();
+    }
+    expect([typed(h.session).length, h.session.resubmitted]).toEqual([1, []]);
+    // The person clears the composer; the remaining tries run out, and a relaunch does not start them over.
+    h.session.screen = IDLE;
+    for (let i = 0; i < 6; i++) {
+      h.advance(30_000);
+      await h.service.tick();
+    }
+    expect(typed(h.session)).toEqual(Array(3).fill('/model claude-nonexistent-1\r'));
+    h.session.pid = 43;
+    for (let i = 0; i < 3; i++) {
+      h.advance(30_000);
+      await h.service.tick();
+    }
+    expect(typed(h.session)).toHaveLength(3);
     expect(h.service.status(h.employee)).toMatchObject({ state: 'failed' });
   });
 

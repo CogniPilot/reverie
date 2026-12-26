@@ -21,7 +21,7 @@ in pkgs.rustPlatform.buildRustPackage {
   doCheck = true;
   meta = {
     description = "Native Docker worker-pool controller";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
     mainProgram = "reverie-worker-resource-controller";
   };

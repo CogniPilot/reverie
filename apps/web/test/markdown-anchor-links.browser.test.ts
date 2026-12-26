@@ -14,6 +14,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 const filler = (n: number) =>
   Array.from({ length: n }, (_, i) => `Paragraph ${i} of filler text so the document is taller than the viewer.`).join(
     '\n\n'
@@ -48,7 +49,7 @@ describe('in-document links in the markdown File Viewer', () => {
       ].join('\n')
     );
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     browser = await chromium.launch({ headless: true });
     page = await (await browser.newContext({ viewport: { width: 1100, height: 700 } })).newPage();
     // Reduced motion makes the scroll instant (the code uses behavior 'auto' for it), so the

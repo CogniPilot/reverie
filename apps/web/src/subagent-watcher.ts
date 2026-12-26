@@ -18,8 +18,7 @@
  * Parses JSONL entries: user/assistant messages, tool_use/tool_result blocks, progress events.
  * Tracks per-agent: status, token counts, model, description, tool call count, liveness (PID).
  *
- * @dependencies config/map-limits (MAX_TRACKED_AGENTS, PENDING_TOOL_CALL_TTL_MS),
- *   config/buffer-limits (FILE_PEEK_BYTES), utils (CleanupManager, KeyedDebouncer)
+ * @dependencies Native subagent sources and roster, CleanupManager, KeyedDebouncer
  * @consumedby web/server (SSE broadcast), session (subagent-session correlation)
  * @emits subagent:discovered, subagent:updated, subagent:tool_call, subagent:tool_result,
  *   subagent:progress, subagent:message, subagent:completed
@@ -28,17 +27,17 @@
  */
 
 import { EventEmitter } from 'node:events';
-import { watch, existsSync, FSWatcher } from 'node:fs';
-import { createReadStream } from 'node:fs';
-import { createInterface } from 'node:readline';
 import { homedir } from 'node:os';
 import { join, basename, dirname } from 'node:path';
-import { execFile } from 'node:child_process';
-import { readFile, readdir, stat as statAsync } from 'node:fs/promises';
-import { PENDING_TOOL_CALL_TTL_MS, MAX_PENDING_TOOL_CALLS, MAX_TRACKED_AGENTS } from './config/map-limits.js';
-import { STALE_DATA_MAX_AGE_MS } from './config/server-timing.js';
-import { FILE_PEEK_BYTES } from './config/buffer-limits.js';
 import { CleanupManager, KeyedDebouncer } from './utils/index.js';
+import {
+  nativeOffice,
+  type NativeSubagentDirectoryChange,
+  type NativeSubagentDirectoryWatch,
+  type NativeSubagentFileObservation,
+  type NativeSubagentFileView,
+  type NativeSubagentProcess,
+} from './owner-auth/native-module.js';
 
 // ========== Types ==========
 
@@ -58,7 +57,7 @@ export interface SubagentInfo {
   modelShort?: 'haiku' | 'sonnet' | 'opus'; // Short model identifier
   totalInputTokens?: number; // Running total of input tokens
   totalOutputTokens?: number; // Running total of output tokens
-  pid?: number; // Cached process ID for fast liveness checks
+  pid?: number; // Last observed process ID
 }
 
 export interface SubagentToolCall {
@@ -144,8 +143,6 @@ const POLL_INTERVAL_MS = 1000; // Base poll interval (lightweight checks)
 const FULL_SCAN_EVERY_N_POLLS = 5; // Full directory traversal every 5th poll (5s)
 const LIVENESS_CHECK_MS = 10000; // Check if subagent processes are still alive every 10s
 const FILE_ALIVE_THRESHOLD_MS = 30000; // File mtime within 30s = agent alive (primary check)
-const STALE_COMPLETED_MAX_AGE_MS = STALE_DATA_MAX_AGE_MS; // Remove completed agents older than 1 hour
-const STALE_IDLE_MAX_AGE_MS = 4 * 60 * 60 * 1000; // Remove idle agents older than 4 hours
 const STARTUP_MAX_FILE_AGE_MS = 4 * 60 * 60 * 1000; // Only load files modified in last 4 hours on startup
 
 // Internal Claude Code agent patterns to filter out (not real user-initiated subagents)
@@ -169,21 +166,101 @@ const COMMAND_DISPLAY_LENGTH = 60; // Max length for command display
 const INPUT_TRUNCATE_LENGTH = 100; // Max length for input value truncation
 const FILE_CONTENT_DEBOUNCE_MS = 100; // Debounce delay for file content updates
 
+interface TranscriptSource {
+  agent: string;
+  session: string;
+  generation: number;
+  position: number;
+}
+
+type TranscriptRead = Omit<TranscriptSource, 'position'> & { path: string };
+type TranscriptReadResult = { position: number; more: boolean };
+type ReadTranscript = (
+  path: string,
+  position: number,
+  record: (line: string) => void
+) => Promise<TranscriptReadResult>;
+
+const readTranscriptBatch: ReadTranscript = async (path, position, record) => {
+  const batch = await nativeOffice().officeReadSubagentTranscript(path, position);
+  for (const line of batch.lines) record(line);
+  return { position: batch.position, more: batch.more };
+};
+
+interface SubagentTranscriptViews {
+  history(path: string, limit?: number): Promise<string>;
+  parentDescriptions(path: string): Promise<Array<{ agent: string; description: string }>>;
+  files(path: string): Promise<string[]>;
+  file(path: string, view: NativeSubagentFileView): Promise<NativeSubagentFileObservation>;
+  exists(path: string): Promise<boolean>;
+}
+
+export interface SubagentDirectory {
+  path: string;
+  project: string;
+  session: string;
+}
+
+interface NativeSubagentRow extends SubagentInfo {
+  generation: number;
+}
+
+type SubagentRegistration = Pick<SubagentInfo,
+  'agentId' | 'sessionId' | 'projectHash' | 'filePath' | 'startedAt' | 'lastActivityAt' | 'fileSize' | 'description'
+> & { metadata: boolean };
+
+interface RegisteredSubagent {
+  row: NativeSubagentRow;
+  updated: boolean;
+  retired: NativeSubagentRow[];
+}
+
+function publicSubagent({ generation: _generation, ...info }: NativeSubagentRow): SubagentInfo {
+  return info;
+}
+
+export interface NativeSubagentSources {
+  readonly watched: number;
+  readonly positions: number;
+  watch(directory: string): boolean;
+  unwatch(directory: string): void;
+  source(path: string): TranscriptSource | null | undefined;
+  current(path: string, generation: number): boolean;
+  beginRead(path: string, generation: number): { ticket: number; position: number } | null | undefined;
+  finishRead(path: string, generation: number, ticket: number, position?: number): boolean | null | undefined;
+  recordToolCall(path: string, generation: number, id: string, name: string, now: number): void;
+  takeToolCall(path: string, generation: number, id: string): string | null | undefined;
+  readonly pendingToolCalls: number;
+  readonly agentCount: number;
+  agent(id: string): NativeSubagentRow | null | undefined;
+  agents(): NativeSubagentRow[];
+  registerAgent(request: SubagentRegistration): RegisteredSubagent | null | undefined;
+  removeAgent(id: string, generation: number): NativeSubagentRow | null | undefined;
+  pruneAgents(now: number): NativeSubagentRow[];
+  agentActive(id: string, generation: number): boolean;
+  completeAgent(id: string, generation: number): NativeSubagentRow | null | undefined;
+  observeAgentPid(id: string, generation: number, pid: number): void;
+  observeAgentFile(id: string, generation: number, now: number, size: number): NativeSubagentRow | null | undefined;
+  idleAgent(id: string, generation: number): void;
+  describeAgent(id: string, generation: number, description: string): NativeSubagentRow | null | undefined;
+  observeAgentModel(id: string, generation: number, model: string): NativeSubagentRow | null | undefined;
+  observeAgentUsage(id: string, generation: number, input?: number, output?: number): void;
+  countAgentEntry(id: string, generation: number): void;
+  countAgentToolCall(id: string, generation: number): void;
+  clear(): void;
+}
+
 // ========== SubagentWatcher Class ==========
 
 export class SubagentWatcher extends EventEmitter {
-  private filePositions = new Map<string, number>();
-  private dirWatchers = new Map<string, FSWatcher>();
+  private nativeSources?: NativeSubagentSources;
+  private dirWatchers = new Map<string, NativeSubagentDirectoryWatch>();
   // Per-file debouncer for directory watcher (replaces per-file FSWatchers)
   private fileDeb = new KeyedDebouncer(FILE_CONTENT_DEBOUNCE_MS);
-  private agentInfo = new Map<string, SubagentInfo>();
   private idleDeb = new KeyedDebouncer(IDLE_TIMEOUT_MS);
   private cleanup = new CleanupManager();
   private _isRunning = false;
-  private knownSubagentDirs = new Set<string>();
-  // Map of agentId -> Map of toolUseId -> { toolName, timestamp } (for linking tool_result to tool_call)
-  // Includes timestamp for TTL-based cleanup of orphaned entries
-  private pendingToolCalls = new Map<string, Map<string, { toolName: string; timestamp: number }>>();
+  private directoryScan?: symbol;
   // Guard to prevent concurrent liveness checks (prevents duplicate completed events)
   private _isCheckingLiveness = false;
   // Counter for throttling full directory scans (only scan every FULL_SCAN_EVERY_N_POLLS)
@@ -191,12 +268,27 @@ export class SubagentWatcher extends EventEmitter {
   // Short-lived cache for parsed parent transcript descriptions (TTL: 5s)
   // Key: "{projectHash}/{sessionId}", Value: { descriptions: Map<agentId, description>, timestamp }
   private parentDescriptionCache = new Map<string, { descriptions: Map<string, string>; timestamp: number }>();
-  // Store error handlers for FSWatchers to enable proper cleanup (prevent memory leaks)
-  private dirWatcherErrorHandlers = new Map<string, (error: Error) => void>();
-  // Map filePath → { projectHash, sessionId } for directory watcher file-change handling
-  private fileAgentContext = new Map<string, { projectHash: string; sessionId: string }>();
+  private get sources(): NativeSubagentSources {
+    return this.nativeSources ??= new (nativeOffice().OfficeSubagentSources)();
+  }
 
-  constructor() {
+  constructor(
+    private readonly discoverDirectories: (root: string) => Promise<SubagentDirectory[]> =
+      (root) => nativeOffice().officeDiscoverSubagentDirectories(root),
+    private readonly readTranscript: ReadTranscript = readTranscriptBatch,
+    private readonly transcriptViews: SubagentTranscriptViews = {
+      history: (path, limit) => nativeOffice().officeReadSubagentHistory(path, limit),
+      parentDescriptions: (path) => nativeOffice().officeReadSubagentParentDescriptions(path),
+      files: (path) => nativeOffice().officeListSubagentFiles(path),
+      file: (path, view) => nativeOffice().officeInspectSubagentFile(path, view),
+      exists: (path) => nativeOffice().officeInspectSubagentFile(path, 'facts').then(() => true, () => false),
+    },
+    private readonly scanProcesses: (sessions: string[]) => Promise<NativeSubagentProcess[]> =
+      (sessions) => nativeOffice().officeScanSubagentProcesses(sessions),
+    private readonly watchDirectory: (
+      path: string, listener: (change: NativeSubagentDirectoryChange) => void
+    ) => NativeSubagentDirectoryWatch = (path, listener) => nativeOffice().officeWatchSubagentDirectory(path, listener)
+  ) {
     super();
     this.setMaxListeners(50);
   }
@@ -213,14 +305,9 @@ export class SubagentWatcher extends EventEmitter {
     return INTERNAL_AGENT_PATTERNS.some((pattern) => pattern.test(description));
   }
 
-  /**
-   * Mark a subagent as completed: clear PID, set status, clean up pending tool calls, emit event.
-   */
-  private markSubagentAsCompleted(info: SubagentInfo): void {
-    info.pid = undefined;
-    info.status = 'completed';
-    this.pendingToolCalls.delete(info.agentId);
-    this.emit('subagent:completed', info);
+  private markSubagentAsCompleted(info: NativeSubagentRow): void {
+    const row = this.sources.completeAgent(info.agentId, info.generation);
+    if (row) this.emit('subagent:completed', publicSubagent(row));
   }
 
   /**
@@ -250,20 +337,15 @@ export class SubagentWatcher extends EventEmitter {
    */
   private emitToolResult(
     content: { tool_use_id: string; content?: string | Array<{ type: string; text?: string }>; is_error?: boolean },
-    agentId: string,
-    sessionId: string,
+    scope: TranscriptRead,
     timestamp: string
   ): void {
     const resultContent = this.extractToolResultContent(content.content);
-    const agentPendingCalls = this.pendingToolCalls.get(agentId);
-    const pendingCall = agentPendingCalls?.get(content.tool_use_id);
-    const toolName = pendingCall?.toolName;
-    // Delete after lookup to prevent memory leak
-    agentPendingCalls?.delete(content.tool_use_id);
+    const toolName = this.sources.takeToolCall(scope.path, scope.generation, content.tool_use_id) ?? undefined;
 
     const toolResult: SubagentToolResult = {
-      agentId,
-      sessionId,
+      agentId: scope.agent,
+      sessionId: scope.session,
       timestamp,
       toolUseId: content.tool_use_id,
       tool: toolName,
@@ -272,33 +354,6 @@ export class SubagentWatcher extends EventEmitter {
       isError: content.is_error || false,
     };
     this.emit('subagent:tool_result', toolResult);
-  }
-
-  /**
-   * Find the oldest inactive (non-active) agent for LRU eviction.
-   * Returns the agent ID of the oldest inactive agent, or null if all are active.
-   */
-  private findOldestInactiveAgent(): string | null {
-    let oldestId: string | null = null;
-    let oldestTime = Infinity;
-    for (const [id, existing] of this.agentInfo) {
-      if (existing.status !== 'active' && existing.lastActivityAt < oldestTime) {
-        oldestTime = existing.lastActivityAt;
-        oldestId = id;
-      }
-    }
-    return oldestId;
-  }
-
-  /**
-   * Extract short model identifier from full model name
-   */
-  private extractModelShort(model: string): 'haiku' | 'sonnet' | 'opus' | undefined {
-    const lower = model.toLowerCase();
-    if (lower.includes('haiku')) return 'haiku';
-    if (lower.includes('sonnet')) return 'sonnet';
-    if (lower.includes('opus')) return 'opus';
-    return undefined;
   }
 
   // ========== Public API ==========
@@ -316,7 +371,7 @@ export class SubagentWatcher extends EventEmitter {
 
     // Periodic scan for new subagent directories
     // Full directory traversal only every FULL_SCAN_EVERY_N_POLLS polls (~5s)
-    // FSWatchers handle known directories between full scans
+    // Native subscriptions handle known directories between full scans.
     this.cleanup.setInterval(
       () => {
         this._pollCount++;
@@ -336,10 +391,7 @@ export class SubagentWatcher extends EventEmitter {
    * Start periodic liveness checker
    * Detects when subagent processes have exited but status is still active/idle.
    *
-   * Uses a 3-tier check to minimize cost:
-   *   1. File mtime (stat ~0.3ms/agent) — if transcript modified recently, agent is alive
-   *   2. Cached PID (/proc/{pid}/stat ~0.1ms) — if stored PID still exists, alive
-   *   3. Full pgrep scan (expensive, ~500ms) — only for agents that fail tiers 1+2
+   * Use recent transcript writes first and batch the remaining process observations.
    */
   private startLivenessChecker(): void {
     this.cleanup.setInterval(
@@ -349,38 +401,25 @@ export class SubagentWatcher extends EventEmitter {
         this._isCheckingLiveness = true;
 
         try {
-          // Collect agents that need the expensive pgrep scan
-          const needsFullScan: SubagentInfo[] = [];
+          const needsFullScan: NativeSubagentRow[] = [];
 
-          for (const [_agentId, info] of this.agentInfo) {
+          for (const info of this.sources.agents()) {
             if (info.status !== 'active' && info.status !== 'idle') continue;
-
-            // Tier 1: File mtime check (~0.3ms per agent)
-            if (await this.checkSubagentFileAlive(info)) continue;
-
-            // Tier 2: Cached PID check (~0.1ms per agent)
-            if (info.pid && (await this.checkPidAlive(info.pid))) continue;
-
-            // Tiers 1+2 failed — need expensive scan for this agent
-            needsFullScan.push(info);
+            if (!(await this.checkSubagentFileAlive(info))) needsFullScan.push(info);
           }
 
-          // Tier 3: Full pgrep scan — only if any agents failed cheap checks
           if (needsFullScan.length > 0) {
-            const pidMap = await this.getClaudePids();
-
-            for (const info of needsFullScan) {
-              // Re-check status in case another check completed this agent
-              if (info.status !== 'active' && info.status !== 'idle') continue;
-
-              const alive = this.checkSubagentAliveFromPidMap(info, pidMap);
-              if (!alive) {
-                this.markSubagentAsCompleted(info);
+            await this.withProcesses(needsFullScan, (processes) => {
+              for (const info of needsFullScan) {
+                if (!this.agentStillActive(info)) continue;
+                const current = processes.find((process) => process.matches(info.sessionId));
+                if (current) this.sources.observeAgentPid(info.agentId, info.generation, current.pid);
+                else this.markSubagentAsCompleted(info);
               }
-            }
+            });
           }
 
-          // Periodically clean up stale completed agents (older than 24 hours)
+          // Retire agents and pending tool calls that exceeded native retention.
           this.cleanupStaleAgents();
         } finally {
           this._isCheckingLiveness = false;
@@ -391,92 +430,23 @@ export class SubagentWatcher extends EventEmitter {
     );
   }
 
-  /**
-   * Check if a PID is still alive via /proc/{pid}/stat (single file read, ~0.1ms).
-   */
-  private async checkPidAlive(pid: number): Promise<boolean> {
+  private agentStillActive(info: NativeSubagentRow): boolean {
+    return this.sources.agentActive(info.agentId, info.generation);
+  }
+
+  private async withProcesses(
+    agents: SubagentInfo[],
+    use: (processes: NativeSubagentProcess[]) => void
+  ): Promise<boolean> {
+    const sessions = [...new Set(agents.map((agent) => agent.sessionId))];
+    const processes = await this.scanProcesses(sessions).catch(() => undefined);
+    if (!processes) return false;
     try {
-      await statAsync(`/proc/${pid}`);
+      use(processes);
       return true;
-    } catch {
-      return false;
+    } finally {
+      for (const process of processes) process.close();
     }
-  }
-
-  /**
-   * Run pgrep once and read /proc info for all Claude PIDs in parallel.
-   * Returns a Map of pid -> { environ, cmdline } for subagent processes only.
-   * Excludes main Reverie-managed Claude processes (REVERIE_MUX=1).
-   * Also updates cached PIDs on tracked agents when a match is found.
-   */
-  private async getClaudePids(): Promise<Map<number, { environ: string; cmdline: string }>> {
-    const result = new Map<number, { environ: string; cmdline: string }>();
-    try {
-      const pgrepOutput = await new Promise<string>((resolve, reject) => {
-        execFile('pgrep', ['-f', 'claude'], { encoding: 'utf8' }, (err, stdout) => {
-          if (err) return reject(err);
-          resolve(stdout);
-        });
-      });
-      const pids = pgrepOutput
-        .trim()
-        .split('\n')
-        .filter(Boolean)
-        .map((s) => parseInt(s, 10))
-        .filter((n) => !Number.isNaN(n));
-
-      // Read /proc for all PIDs in parallel
-      await Promise.all(
-        pids.map(async (pid) => {
-          let environ = '';
-          let cmdline = '';
-          try {
-            environ = await readFile(`/proc/${pid}/environ`, 'utf8');
-          } catch {
-            /* skip */
-          }
-          try {
-            cmdline = await readFile(`/proc/${pid}/cmdline`, 'utf8');
-          } catch {
-            /* skip */
-          }
-          // Skip main Reverie-managed Claude processes — only track subagents
-          if (environ.includes('REVERIE_MUX=1')) return;
-          if (environ || cmdline) {
-            result.set(pid, { environ, cmdline });
-          }
-        })
-      );
-
-      // Update cached PIDs on tracked agents
-      for (const [pid, procInfo] of result) {
-        for (const [_agentId, info] of this.agentInfo) {
-          if (info.status !== 'active' && info.status !== 'idle') continue;
-          if (procInfo.environ.includes(info.sessionId) || procInfo.cmdline.includes(info.sessionId)) {
-            info.pid = pid;
-            break; // Each PID belongs to at most one agent
-          }
-        }
-      }
-    } catch {
-      // pgrep returns non-zero if no matches
-    }
-    return result;
-  }
-
-  /**
-   * Check if a subagent is alive using the pre-fetched pid map (no process spawning).
-   */
-  private checkSubagentAliveFromPidMap(
-    info: SubagentInfo,
-    pidMap: Map<number, { environ: string; cmdline: string }>
-  ): boolean {
-    for (const [_pid, procInfo] of pidMap) {
-      if (procInfo.environ.includes(info.sessionId) || procInfo.cmdline.includes(info.sessionId)) {
-        return true;
-      }
-    }
-    return false;
   }
 
   /**
@@ -485,16 +455,11 @@ export class SubagentWatcher extends EventEmitter {
    */
   private async checkSubagentFileAlive(info: SubagentInfo): Promise<boolean> {
     try {
-      const fileStat = await statAsync(info.filePath);
-      const mtime = fileStat.mtime.getTime();
-      const now = Date.now();
-      if (now - mtime < FILE_ALIVE_THRESHOLD_MS) {
-        return true;
-      }
+      const file = await this.transcriptViews.file(info.filePath, 'facts');
+      return Date.now() - file.modifiedAt < FILE_ALIVE_THRESHOLD_MS;
     } catch {
-      // File doesn't exist or can't be read
+      return false;
     }
-    return false;
   }
 
   /**
@@ -509,6 +474,7 @@ export class SubagentWatcher extends EventEmitter {
    */
   stop(): void {
     this._isRunning = false;
+    this.directoryScan = undefined;
 
     // Dispose poll and liveness intervals, then re-create for potential restart
     this.cleanup.dispose();
@@ -516,14 +482,7 @@ export class SubagentWatcher extends EventEmitter {
 
     // Clear file debouncers
     this.fileDeb.dispose();
-    this.fileAgentContext.clear();
-
-    // Remove error handlers before closing watchers to prevent memory leak
-    for (const [dir, handler] of this.dirWatcherErrorHandlers) {
-      const watcher = this.dirWatchers.get(dir);
-      if (watcher) watcher.off('error', handler);
-    }
-    this.dirWatcherErrorHandlers.clear();
+    this.nativeSources?.clear();
 
     for (const watcher of this.dirWatchers.values()) {
       watcher.close();
@@ -533,88 +492,24 @@ export class SubagentWatcher extends EventEmitter {
     this.idleDeb.dispose();
 
     // Clear all state for clean restart
-    this.filePositions.clear();
-    this.agentInfo.clear();
-    this.knownSubagentDirs.clear();
-    this.pendingToolCalls.clear();
     this.parentDescriptionCache.clear();
     this._pollCount = 0;
   }
 
-  /**
-   * Clean up stale agents to prevent unbounded memory growth.
-   * - Completed agents: removed after STALE_COMPLETED_MAX_AGE_MS (1 hour)
-   * - Idle agents: removed after STALE_IDLE_MAX_AGE_MS (4 hours)
-   * Also enforces MAX_TRACKED_AGENTS limit with LRU eviction.
-   * Also cleans up orphaned pending tool calls older than PENDING_TOOL_CALL_TTL_MS.
-   */
-  private cleanupStaleAgents(): void {
-    const now = Date.now();
-    const agentsToDelete = new Set<string>();
-
-    for (const [agentId, info] of this.agentInfo) {
-      const age = now - info.lastActivityAt;
-
-      // Clean up based on status and age
-      if (info.status === 'completed' && age > STALE_COMPLETED_MAX_AGE_MS) {
-        agentsToDelete.add(agentId);
-      } else if (info.status === 'idle' && age > STALE_IDLE_MAX_AGE_MS) {
-        agentsToDelete.add(agentId);
-      }
-    }
-
-    // Enforce max tracked agents limit (LRU eviction)
-    const currentCount = this.agentInfo.size - agentsToDelete.size;
-    if (currentCount > MAX_TRACKED_AGENTS) {
-      // Sort by lastActivityAt (oldest first) and evict oldest completed/idle agents
-      const sortedAgents = Array.from(this.agentInfo.entries())
-        .filter(([id]) => !agentsToDelete.has(id))
-        .filter(([, info]) => info.status !== 'active') // Keep active agents
-        .sort((a, b) => a[1].lastActivityAt - b[1].lastActivityAt);
-
-      const toEvict = currentCount - MAX_TRACKED_AGENTS;
-      for (let i = 0; i < toEvict && i < sortedAgents.length; i++) {
-        agentsToDelete.add(sortedAgents[i][0]);
-      }
-    }
-
-    // Perform cleanup
-    for (const agentId of agentsToDelete) {
-      this.removeAgent(agentId);
-    }
-
-    // Clean up orphaned pending tool calls (older than TTL)
-    // These can accumulate if tool_result is never received (e.g., agent crashed)
-    for (const [agentId, agentCalls] of this.pendingToolCalls) {
-      const idsToDelete: string[] = [];
-      for (const [toolUseId, callInfo] of agentCalls) {
-        if (now - callInfo.timestamp > PENDING_TOOL_CALL_TTL_MS) {
-          idsToDelete.push(toolUseId);
-        }
-      }
-      for (const id of idsToDelete) {
-        agentCalls.delete(id);
-      }
-      // If agent has no more pending calls, remove the agent entry from the map
-      if (agentCalls.size === 0) {
-        this.pendingToolCalls.delete(agentId);
-      }
-    }
+  private cleanupStaleAgents(): number {
+    const retired = this.sources.pruneAgents(Date.now());
+    for (const row of retired) this.cancelAgentCallbacks(row);
+    return retired.length;
   }
 
-  /**
-   * Remove an agent and all its associated resources.
-   */
-  private removeAgent(agentId: string): void {
-    const info = this.agentInfo.get(agentId);
-    if (info) {
-      this.agentInfo.delete(agentId);
-      this.pendingToolCalls.delete(agentId);
-      this.filePositions.delete(info.filePath);
-      this.fileAgentContext.delete(info.filePath);
-      this.fileDeb.cancelKey(info.filePath);
-      this.idleDeb.cancelKey(agentId);
-    }
+  private removeAgent(info: NativeSubagentRow): void {
+    const retired = this.sources.removeAgent(info.agentId, info.generation);
+    if (retired) this.cancelAgentCallbacks(retired);
+  }
+
+  private cancelAgentCallbacks(info: NativeSubagentRow): void {
+    this.fileDeb.cancelKey(info.filePath);
+    this.idleDeb.cancelKey(info.agentId);
   }
 
   /**
@@ -622,9 +517,7 @@ export class SubagentWatcher extends EventEmitter {
    * Returns number of agents removed.
    */
   cleanupNow(): number {
-    const beforeCount = this.agentInfo.size;
-    this.cleanupStaleAgents();
-    return beforeCount - this.agentInfo.size;
+    return this.cleanupStaleAgents();
   }
 
   /**
@@ -632,19 +525,16 @@ export class SubagentWatcher extends EventEmitter {
    * Returns number of agents cleared.
    */
   clearAll(): number {
-    const count = this.agentInfo.size;
-    const agentIds = Array.from(this.agentInfo.keys());
-    for (const agentId of agentIds) {
-      this.removeAgent(agentId);
-    }
-    return count;
+    const rows = this.sources.agents();
+    for (const row of rows) this.removeAgent(row);
+    return rows.length;
   }
 
   /**
    * Get all known subagents
    */
   getSubagents(): SubagentInfo[] {
-    return Array.from(this.agentInfo.values());
+    return this.sources.agents().map(publicSubagent);
   }
 
   /**
@@ -653,14 +543,15 @@ export class SubagentWatcher extends EventEmitter {
    */
   getSubagentsForSession(workingDir: string): SubagentInfo[] {
     const projectHash = this.getProjectHash(workingDir);
-    return Array.from(this.agentInfo.values()).filter((info) => info.projectHash === projectHash);
+    return this.sources.agents().filter((info) => info.projectHash === projectHash).map(publicSubagent);
   }
 
   /**
    * Get a specific subagent's info
    */
   getSubagent(agentId: string): SubagentInfo | undefined {
-    return this.agentInfo.get(agentId);
+    const row = this.sources.agent(agentId);
+    return row ? publicSubagent(row) : undefined;
   }
 
   /**
@@ -668,13 +559,11 @@ export class SubagentWatcher extends EventEmitter {
    * Used to set the short description from TaskTracker when available.
    */
   updateDescription(agentId: string, description: string): boolean {
-    const info = this.agentInfo.get(agentId);
-    if (info) {
-      info.description = description;
-      this.emit('subagent:updated', info);
-      return true;
-    }
-    return false;
+    const current = this.sources.agent(agentId);
+    const row = current && this.sources.describeAgent(agentId, current.generation, description);
+    if (!row) return false;
+    this.emit('subagent:updated', publicSubagent(row));
+    return true;
   }
 
   /**
@@ -698,20 +587,14 @@ export class SubagentWatcher extends EventEmitter {
     knownDirsCount: number;
     filePositionsCount: number;
   } {
-    // Count pending tool calls across all agents
-    let pendingToolCallsCount = 0;
-    for (const agentCalls of this.pendingToolCalls.values()) {
-      pendingToolCallsCount += agentCalls.size;
-    }
-
     return {
-      agentCount: this.agentInfo.size,
+      agentCount: this.sources.agentCount,
       fileDebouncerCount: this.fileDeb.size,
       dirWatcherCount: this.dirWatchers.size,
       idleTimerCount: this.idleDeb.size,
-      pendingToolCallsCount,
-      knownDirsCount: this.knownSubagentDirs.size,
-      filePositionsCount: this.filePositions.size,
+      pendingToolCallsCount: this.sources.pendingToolCalls,
+      knownDirsCount: this.sources.watched,
+      filePositionsCount: this.sources.positions,
     };
   }
 
@@ -720,175 +603,62 @@ export class SubagentWatcher extends EventEmitter {
    */
   getRecentSubagents(minutes: number = 60): SubagentInfo[] {
     const cutoff = Date.now() - minutes * 60 * 1000;
-    return Array.from(this.agentInfo.values())
+    return this.sources.agents()
       .filter((info) => info.lastActivityAt > cutoff)
-      .sort((a, b) => b.lastActivityAt - a.lastActivityAt);
+      .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
+      .map(publicSubagent);
   }
 
   /**
-   * Kill a subagent by its agent ID
-   * Uses cached PID first, falls back to findSubagentProcess if needed.
+   * Stop a subagent by its agent ID.
    */
   async killSubagent(agentId: string): Promise<boolean> {
-    const info = this.agentInfo.get(agentId);
-    if (!info) return false;
-
-    // Already completed, nothing to kill
-    if (info.status === 'completed') return false;
-
-    try {
-      // Always use findSubagentProcess for kill — it verifies environ/cmdline,
-      // preventing PID reuse attacks (cached PID may have been recycled by OS)
-      const pid = await this.findSubagentProcess(info.sessionId);
-      if (pid) {
-        process.kill(pid, 'SIGTERM');
-        this.markSubagentAsCompleted(info);
-        return true;
-      }
-    } catch {
-      // Process may have already exited
-    }
-
-    // Mark as completed even if we couldn't find the process
-    this.markSubagentAsCompleted(info);
-    return true;
+    const info = this.sources.agent(agentId);
+    if (!info || !this.agentStillActive(info)) return false;
+    return this.stopSubagents([info]);
   }
 
   /**
-   * Kill all subagents for a specific Reverie session.
-   * IMPORTANT: Must scope to sessionId to avoid cross-session kills.
-   * All sessions in the same workingDir share a projectHash, so filtering
-   * by workingDir alone would kill subagents belonging to OTHER sessions.
+   * Stop the subagents of the selected session in a shared working directory.
    */
   async killSubagentsForSession(workingDir: string, sessionId?: string): Promise<void> {
-    const targets = this.getSubagentsForSession(workingDir).filter(
-      // Only kill subagents belonging to this specific session
-      (agent) => (agent.status === 'active' || agent.status === 'idle') && (!sessionId || agent.sessionId === sessionId)
+    const project = this.getProjectHash(workingDir);
+    const targets = this.sources.agents().filter(
+      (agent) => agent.projectHash === project && this.agentStillActive(agent) && (!sessionId || agent.sessionId === sessionId),
     );
-    if (targets.length === 0) return;
-
-    // ONE process scan for the lot. This used to call killSubagent() per agent, and
-    // each call ran its own `pgrep -f claude` plus a /proc read per match (~85ms on a
-    // box with ~100 matching processes), so closing a session right after a workflow
-    // paid that once per recently active subagent. The match rules are
-    // findSubagentProcess()'s: getClaudePids() skips REVERIE_MUX=1 processes too.
-    const pidMap = await this.getClaudePids();
-    const signalled = new Set<number>();
-    for (const agent of targets) {
-      // The liveness checker may have completed it while the scan ran.
-      if (agent.status !== 'active' && agent.status !== 'idle') continue;
-      for (const [pid, procInfo] of pidMap) {
-        if (signalled.has(pid)) continue;
-        if (procInfo.environ.includes(agent.sessionId) || procInfo.cmdline.includes(agent.sessionId)) {
-          signalled.add(pid);
-          try {
-            process.kill(pid, 'SIGTERM');
-          } catch {
-            // Process may have already exited
-          }
-          break; // one process per agent, as killSubagent() does
-        }
-      }
-      this.markSubagentAsCompleted(agent);
-    }
+    await this.stopSubagents(targets);
   }
 
-  /**
-   * Find the process ID of a Claude subagent by its session ID.
-   * Searches /proc for claude processes with matching session ID in environment.
-   * Skips main Reverie-managed Claude processes (identified by REVERIE_MUX=1).
-   * Caches the discovered PID on the matching agent info for future fast checks.
-   */
-  private async findSubagentProcess(sessionId: string): Promise<number | null> {
-    try {
-      // Find all claude processes (async to avoid blocking event loop)
-      const pgrepOutput = await new Promise<string>((resolve, reject) => {
-        execFile('pgrep', ['-f', 'claude'], { encoding: 'utf8' }, (err, stdout) => {
-          if (err) return reject(err);
-          resolve(stdout);
-        });
-      });
-      const pids = pgrepOutput.trim().split('\n').filter(Boolean);
+  private async stopSubagents(targets: NativeSubagentRow[]): Promise<boolean> {
+    if (targets.length === 0) return false;
 
-      for (const pidStr of pids) {
-        const pid = parseInt(pidStr, 10);
-        if (Number.isNaN(pid)) continue;
-
-        let environ = '';
-        try {
-          environ = await readFile(`/proc/${pid}/environ`, 'utf8');
-        } catch {
-          // Can't read this process's environ - skip
+    return this.withProcesses(targets, (processes) => {
+      const available = new Set(processes);
+      for (const agent of targets) {
+        if (!this.agentStillActive(agent)) continue;
+        for (const process of available) {
+          if (!process.matches(agent.sessionId)) continue;
+          available.delete(process);
+          process.terminate(agent.sessionId);
+          break;
         }
-
-        // Defense-in-depth: never kill a main Reverie-managed Claude process.
-        // Main processes have REVERIE_MUX=1 in their environment; subagents don't.
-        if (environ.includes('REVERIE_MUX=1')) continue;
-
-        if (environ.includes(sessionId)) {
-          // Cache PID on the matching agent
-          this.cacheAgentPid(sessionId, pid);
-          return pid;
-        }
-
-        try {
-          const cmdline = await readFile(`/proc/${pid}/cmdline`, 'utf8');
-          if (cmdline.includes(sessionId)) {
-            this.cacheAgentPid(sessionId, pid);
-            return pid;
-          }
-        } catch {
-          // Can't read this process's cmdline - skip
-        }
+        this.markSubagentAsCompleted(agent);
       }
-    } catch {
-      // pgrep returns non-zero if no matches
-    }
-    return null;
-  }
-
-  /**
-   * Store a discovered PID on the agent info with matching sessionId.
-   */
-  private cacheAgentPid(sessionId: string, pid: number): void {
-    for (const [_agentId, info] of this.agentInfo) {
-      if (info.sessionId === sessionId && (info.status === 'active' || info.status === 'idle')) {
-        info.pid = pid;
-        return;
-      }
-    }
+    });
   }
 
   /**
    * Get transcript for a subagent (optionally limited to last N entries)
    */
   async getTranscript(agentId: string, limit?: number): Promise<SubagentTranscriptEntry[]> {
-    const info = this.agentInfo.get(agentId);
+    const info = this.sources.agent(agentId);
     if (!info) return [];
 
-    const entries: SubagentTranscriptEntry[] = [];
-
     try {
-      const content = await readFile(info.filePath, 'utf8');
-      const lines = content.split('\n').filter((l) => l.trim());
-
-      for (const line of lines) {
-        try {
-          const entry = JSON.parse(line) as SubagentTranscriptEntry;
-          entries.push(entry);
-        } catch {
-          // Skip malformed lines
-        }
-      }
+      return JSON.parse(await this.transcriptViews.history(info.filePath, limit)) as SubagentTranscriptEntry[];
     } catch {
-      // File read error
+      return [];
     }
-
-    if (limit && limit > 0) {
-      return entries.slice(-limit);
-    }
-
-    return entries;
   }
 
   /**
@@ -1046,45 +816,9 @@ export class SubagentWatcher extends EventEmitter {
     }
 
     try {
-      // The parent session's transcript is at: ~/.claude/projects/{projectHash}/{sessionId}.jsonl
       const transcriptPath = join(CLAUDE_PROJECTS_DIR, projectHash, `${sessionId}.jsonl`);
-      let fileSize: number;
-      try {
-        const fileStat = await statAsync(transcriptPath);
-        fileSize = fileStat.size;
-      } catch {
-        return undefined;
-      }
-
-      // Only read last 16KB — toolUseResult entries are near the end of the transcript
-      const TAIL_BYTES = 16384;
-      const startOffset = Math.max(0, fileSize - TAIL_BYTES);
-      const content = await new Promise<string>((resolve, reject) => {
-        const chunks: string[] = [];
-        const stream = createReadStream(transcriptPath, { start: startOffset, encoding: 'utf8' });
-        stream.on('data', (chunk) => chunks.push(String(chunk)));
-        stream.on('end', () => resolve(chunks.join('')));
-        stream.on('error', reject);
-      });
-      let lines = content.split('\n').filter((l) => l.trim());
-      // If we started mid-file, drop the first partial line
-      if (startOffset > 0 && lines.length > 0) {
-        lines = lines.slice(1);
-      }
-
-      // Parse ALL toolUseResult entries into a Map and cache them
-      const descriptions = new Map<string, string>();
-      for (const line of lines) {
-        try {
-          const entry = JSON.parse(line);
-          if (entry.type === 'user' && entry.toolUseResult?.agentId && entry.toolUseResult?.description) {
-            descriptions.set(entry.toolUseResult.agentId, entry.toolUseResult.description);
-          }
-        } catch {
-          // Skip malformed lines
-        }
-      }
-
+      const found = await this.transcriptViews.parentDescriptions(transcriptPath);
+      const descriptions = new Map(found.map(({ agent, description }) => [agent, description]));
       this.parentDescriptionCache.set(cacheKey, { descriptions, timestamp: Date.now() });
       return descriptions.get(agentId);
     } catch {
@@ -1094,214 +828,89 @@ export class SubagentWatcher extends EventEmitter {
   }
 
   /**
-   * Extract description from agent file by finding first user message
+   * Read the first user text selected by the native transcript view.
    */
   private async extractDescriptionFromFile(filePath: string): Promise<string | undefined> {
     try {
-      // Only read the first 8KB — more than enough for 5 JSONL lines
-      const stream = createReadStream(filePath, { end: FILE_PEEK_BYTES });
-      const rl = createInterface({ input: stream });
-
-      return await new Promise<string | undefined>((resolve) => {
-        let lineCount = 0;
-        let resolved = false;
-        rl.on('line', (line) => {
-          if (resolved || lineCount >= 5) {
-            rl.close();
-            stream.destroy();
-            return;
-          }
-          lineCount++;
-          if (!line.trim()) return;
-          try {
-            const entry = JSON.parse(line);
-            if (entry.type === 'user' && entry.message?.content) {
-              const text = this.extractFirstTextContent(entry.message.content);
-              if (text) {
-                resolved = true;
-                rl.close();
-                stream.destroy();
-                resolve(this.extractSmartTitle(text));
-              }
-            }
-          } catch {
-            // Skip malformed lines
-          }
-        });
-        rl.on('close', () => {
-          if (!resolved) resolve(undefined);
-        });
-        rl.on('error', () => {
-          if (!resolved) resolve(undefined);
-        });
-      });
+      const { text } = await this.transcriptViews.file(filePath, 'opening');
+      return text ? this.extractSmartTitle(text) : undefined;
     } catch {
-      // Failed to read file
+      return undefined;
     }
-    return undefined;
   }
 
-  /**
-   * Scan for all subagent directories (async to avoid blocking event loop)
-   */
+  /** Attach to the flat and workflow directories selected by the native scan. */
   private async scanForSubagents(): Promise<void> {
+    if (!this._isRunning || this.directoryScan) return;
+    const scan = this.directoryScan = Symbol();
     try {
-      await statAsync(CLAUDE_PROJECTS_DIR);
-    } catch {
-      return;
-    }
-
-    try {
-      const projects = await readdir(CLAUDE_PROJECTS_DIR);
-
-      for (const project of projects) {
-        const projectPath = join(CLAUDE_PROJECTS_DIR, project);
-
-        try {
-          const st = await statAsync(projectPath);
-          if (!st.isDirectory()) continue;
-
-          const sessions = await readdir(projectPath);
-
-          for (const session of sessions) {
-            const sessionPath = join(projectPath, session);
-
-            try {
-              const sessionStat = await statAsync(sessionPath);
-              if (!sessionStat.isDirectory()) continue;
-
-              const subagentDir = join(sessionPath, 'subagents');
-              try {
-                await statAsync(subagentDir);
-                await this.watchSubagentDir(subagentDir, project, session);
-                // Workflow agents nest one level deeper under subagents/workflows/{wf}/
-                // (each holds its own agent-{id}.jsonl/.meta.json) — the flat watcher
-                // above never sees them, so discover and watch each workflow dir too.
-                await this.watchWorkflowDirs(subagentDir, project, session);
-              } catch {
-                // subagent dir doesn't exist - skip
-              }
-            } catch {
-              // Skip inaccessible session directories
-            }
-          }
-        } catch {
-          // Skip inaccessible project directories
-        }
+      for (const source of await this.discoverDirectories(CLAUDE_PROJECTS_DIR)) {
+        if (this.directoryScan !== scan) return;
+        await this.watchSubagentDir(source, scan);
       }
-    } catch (error) {
-      this.emit('subagent:error', error as Error);
+    } finally {
+      if (this.directoryScan === scan) this.directoryScan = undefined;
     }
   }
 
   /**
-   * Watch a subagent directory for new and changed files.
-   * Uses a single directory-level fs.watch() instead of per-file watchers.
-   * On Linux, inotify IN_MODIFY fires for content changes within the directory.
+   * Subscribe before listing, so a transcript created during discovery is observed.
    */
-  private async watchSubagentDir(dir: string, projectHash: string, sessionId: string): Promise<void> {
-    if (this.knownSubagentDirs.has(dir)) return;
-    this.knownSubagentDirs.add(dir);
+  private async watchSubagentDir(source: SubagentDirectory, scan: symbol): Promise<void> {
+    const { path } = source;
+    if (this.directoryScan !== scan || !this.sources.watch(path)) return;
 
-    // Register existing files (initial scan - skip old files)
+    let watcher: NativeSubagentDirectoryWatch | undefined;
+    const current = () => watcher !== undefined && this.dirWatchers.get(path) === watcher;
+    const close = () => {
+      this.dirWatchers.delete(path);
+      this.sources.unwatch(path);
+      watcher?.close();
+    };
     try {
-      const files = await readdir(dir);
-      for (const file of files) {
-        if (file.startsWith('agent-') && file.endsWith('.jsonl')) {
-          await this.registerAgentFile(join(dir, file), projectHash, sessionId, true);
-        } else if (file.startsWith('agent-') && file.endsWith('.meta.json')) {
-          // Claude Code (2026-06) writes a `agent-{id}.meta.json` sidecar for TUI
-          // Task subagents and no longer always writes a per-agent `.jsonl` here.
-          await this.registerAgentMeta(join(dir, file), projectHash, sessionId, true);
+      watcher = this.watchDirectory(path, (change) => {
+        if (!current()) return;
+        if (change.error || change.rescan) {
+          close();
+          if (change.error) this.emit('subagent:error', new Error(change.error));
+          return;
         }
-      }
-    } catch {
-      return;
-    }
-
-    // Single directory watcher handles both new files and file content changes
-    try {
-      const watcher = watch(dir, (_eventType, filename) => {
-        // Only agent-{id}.jsonl / agent-{id}.meta.json — ignore siblings like a
-        // workflow dir's journal.jsonl (would otherwise register a bogus "journal" agent).
-        const isAgent = !!filename && filename.startsWith('agent-');
-        const isJsonl = isAgent && filename.endsWith('.jsonl');
-        const isMeta = isAgent && filename.endsWith('.meta.json');
-        if (!isJsonl && !isMeta) return;
-        const filePath = join(dir, filename as string);
-
-        // Debounce 100ms to batch rapid writes
-        this.fileDeb.schedule(filePath, () => {
-          if (!existsSync(filePath)) return;
-
-          if (isMeta) {
-            // Meta sidecar — discovery only (not a transcript; never tail it).
-            if (!this.fileAgentContext.has(filePath)) {
-              this.registerAgentMeta(filePath, projectHash, sessionId).catch(() => {});
-            }
-            return;
-          }
-
-          if (this.fileAgentContext.has(filePath)) {
-            // Known file — handle content change
-            this.handleFileChange(filePath).catch(() => {}); // Ignore - errors logged internally, don't crash watcher callback
-          } else {
-            // New file — register it
-            this.registerAgentFile(filePath, projectHash, sessionId).catch(() => {}); // Ignore - errors logged internally, don't crash watcher callback
-          }
-        });
+        for (const file of change.files) this.queueDirectoryChange(source, file, current);
       });
+      this.dirWatchers.set(path, watcher);
 
-      // Handle watcher errors to prevent unhandled exceptions
-      // Store handler reference for proper cleanup
-      const errorHandler = (error: Error) => {
-        this.emit('subagent:error', error instanceof Error ? error : new Error(String(error)));
-        watcher.close();
-        this.dirWatcherErrorHandlers.delete(dir);
-        this.dirWatchers.delete(dir);
-        this.knownSubagentDirs.delete(dir);
-      };
-      watcher.on('error', errorHandler);
-      this.dirWatcherErrorHandlers.set(dir, errorHandler);
-
-      this.dirWatchers.set(dir, watcher);
+      for (const file of await this.transcriptViews.files(path)) {
+        if (!current() || this.directoryScan !== scan) return;
+        const kind = nativeOffice().officeSubagentFile(file);
+        if (!kind) continue;
+        const filePath = join(path, file);
+        if (kind.metadata) {
+          await this.registerAgentMeta(filePath, source, current, true);
+        } else if (this.sources.source(filePath)) {
+          await this.handleFileChange(filePath);
+        } else {
+          await this.registerAgentFile(filePath, source, current, true);
+        }
+      }
     } catch {
-      // Watch failed
+      if (current() || watcher === undefined) close();
     }
   }
 
-  /**
-   * Discover and watch nested workflow agent directories.
-   *
-   * The Workflow tool runs its subagents under
-   * `subagents/workflows/{workflowId}/agent-{id}.jsonl` (+ `.meta.json`, alongside
-   * a `journal.jsonl` of orchestration events). The flat `subagents/` watcher does
-   * not recurse, and Node's `fs.watch({ recursive: true })` is unsupported on Linux,
-   * so each workflow dir gets its own watcher here. Idempotent via `knownSubagentDirs`
-   * and re-driven by the periodic scan, so newly created workflows are picked up
-   * within one scan cycle (~5s) — the same latency as a new session's `subagents/`.
-   */
-  private async watchWorkflowDirs(subagentDir: string, projectHash: string, sessionId: string): Promise<void> {
-    const workflowsRoot = join(subagentDir, 'workflows');
-    let names: string[];
-    try {
-      names = await readdir(workflowsRoot);
-    } catch {
-      return; // no workflows for this session
-    }
-    for (const name of names) {
-      // Workflow ids are directories (e.g. `wf_<id>`); skip any stray files that
-      // share the root (a workflow id never carries a file extension).
-      if (name.endsWith('.jsonl') || name.endsWith('.json')) continue;
-      const wfDir = join(workflowsRoot, name);
-      try {
-        const st = await statAsync(wfDir);
-        if (!st.isDirectory()) continue;
-        await this.watchSubagentDir(wfDir, projectHash, sessionId);
-      } catch {
-        // workflow dir vanished mid-scan — skip
+  private queueDirectoryChange(source: SubagentDirectory, file: string, current: () => boolean): void {
+    const kind = nativeOffice().officeSubagentFile(file);
+    if (!kind) return;
+    const path = join(source.path, file);
+    this.fileDeb.schedule(path, () => {
+      if (!current()) return;
+      if (kind.metadata) {
+        if (!this.sources.source(path)) this.registerAgentMeta(path, source, current).catch(() => {});
+      } else if (this.sources.source(path)) {
+        this.handleFileChange(path).catch(() => {});
+      } else {
+        this.registerAgentFile(path, source, current).catch(() => {});
       }
-    }
+    });
   }
 
   /**
@@ -1309,81 +918,56 @@ export class SubagentWatcher extends EventEmitter {
    * Tails from last known position, updates info, retries description if missing.
    */
   private async handleFileChange(filePath: string): Promise<void> {
-    const context = this.fileAgentContext.get(filePath);
+    const context = this.sources.source(filePath);
     if (!context) return;
 
-    const agentId = basename(filePath).replace('agent-', '').replace('.jsonl', '');
-    const currentPos = this.filePositions.get(filePath) || 0;
-    const newPos = await this.tailFile(filePath, agentId, context.sessionId, currentPos);
-    this.filePositions.set(filePath, newPos);
+    const agentId = context.agent;
+    await this.tailFile({ path: filePath, agent: agentId, session: context.session, generation: context.generation });
+    if (!this.sources.current(filePath, context.generation)) return;
 
-    // Update info
-    const existingInfo = this.agentInfo.get(agentId);
-    if (existingInfo) {
-      try {
-        const newStat = await statAsync(filePath);
-        existingInfo.lastActivityAt = Date.now();
-        existingInfo.fileSize = newStat.size;
-        existingInfo.status = 'active';
-      } catch {
-        // Stat failed
-      }
-
-      // Retry description extraction if missing (race condition fix)
-      if (!existingInfo.description) {
-        const extractedDescription = await this._resolveDescription(
-          existingInfo.projectHash,
-          existingInfo.sessionId,
-          agentId,
-          filePath
-        );
-        if (extractedDescription) {
-          if (this.isInternalAgent(extractedDescription)) {
-            this.removeAgent(agentId);
-            return;
-          }
-          existingInfo.description = extractedDescription;
-          this.emit('subagent:updated', existingInfo);
-        }
-      }
-
-      // Reset idle timer
-      this.resetIdleTimer(agentId);
+    let info = this.sources.agent(agentId);
+    if (!info || info.generation !== context.generation) return;
+    try {
+      const newStat = await this.transcriptViews.file(filePath, 'facts');
+      const updated = this.sources.observeAgentFile(agentId, context.generation, Date.now(), newStat.size);
+      if (!updated) return;
+      info = updated;
+    } catch {
+      if (!this.sources.current(filePath, context.generation)) return;
     }
+
+    if (!info.description) {
+      const description = await this._resolveDescription(info.projectHash, info.sessionId, agentId, filePath);
+      if (!this.sources.current(filePath, context.generation)) return;
+      if (this.updateObservedDescription(info, description)) return;
+    }
+    this.resetIdleTimer(info);
   }
 
   /**
    * Register a specific agent transcript file (discovery + initial read).
    * Does NOT create a per-file watcher — the directory watcher handles changes.
    * @param filePath Path to the agent transcript file
-   * @param projectHash Claude project hash
-   * @param sessionId Claude session ID
+   * @param directory Original Claude project and session directory
+   * @param current Whether that directory subscription is still installed
    * @param isInitialScan If true, skip files older than STARTUP_MAX_FILE_AGE_MS
    */
   private async registerAgentFile(
     filePath: string,
-    projectHash: string,
-    sessionId: string,
+    directory: SubagentDirectory,
+    current: () => boolean,
     isInitialScan: boolean = false
   ): Promise<void> {
-    if (this.fileAgentContext.has(filePath)) return;
-
-    const agentId = basename(filePath).replace('agent-', '').replace('.jsonl', '');
-
-    // Meta→transcript upgrade: the agent may already be registered from its
-    // `.meta.json` sidecar (discovery-only — nothing to tail). Now that the real
-    // `.jsonl` transcript has appeared, re-point to it and drop the stale sidecar
-    // context, emitting `updated` below rather than a duplicate `discovered`.
-    const priorEntry = this.agentInfo.get(agentId);
-    const isMetaUpgrade = !!priorEntry && priorEntry.filePath.endsWith('.meta.json');
-    if (isMetaUpgrade && priorEntry) {
-      this.fileAgentContext.delete(priorEntry.filePath);
-    }
+    const { project: projectHash, session: sessionId } = directory;
+    if (this.sources.source(filePath)) return;
+    const source = nativeOffice().officeSubagentFile(basename(filePath));
+    if (!source || source.metadata) return;
+    const agentId = source.id;
 
     // Initial info - handle race condition where file may be deleted between discovery and stat
     let fileStat;
     try {
-      fileStat = await statAsync(filePath);
+      fileStat = await this.transcriptViews.file(filePath, 'facts');
     } catch {
       // File was deleted between discovery and stat - skip this agent
       return;
@@ -1391,7 +975,7 @@ export class SubagentWatcher extends EventEmitter {
 
     // On initial scan, skip old files to avoid loading stale historical data
     if (isInitialScan) {
-      const fileAge = Date.now() - fileStat.mtime.getTime();
+      const fileAge = Date.now() - fileStat.modifiedAt;
       if (fileAge > STARTUP_MAX_FILE_AGE_MS) {
         return; // Skip old files on startup
       }
@@ -1405,44 +989,29 @@ export class SubagentWatcher extends EventEmitter {
       return;
     }
 
-    const info: SubagentInfo = {
+    const info: SubagentRegistration = {
       agentId,
       sessionId,
       projectHash,
       filePath,
-      startedAt: fileStat.birthtime.toISOString(),
-      lastActivityAt: fileStat.mtime.getTime(),
-      status: 'active',
-      toolCallCount: 0,
-      entryCount: 0,
+      startedAt: new Date(fileStat.bornAt).toISOString(),
+      lastActivityAt: fileStat.modifiedAt,
       fileSize: fileStat.size,
       description,
+      metadata: false,
     };
 
-    // Enforce MAX_TRACKED_AGENTS during insertion — evict oldest inactive agent
-    if (this.agentInfo.size >= MAX_TRACKED_AGENTS) {
-      const oldestId = this.findOldestInactiveAgent();
-      if (oldestId) {
-        this.removeAgent(oldestId);
-      }
-    }
-
-    // Track file context for directory watcher change handling
-    this.fileAgentContext.set(filePath, { projectHash, sessionId });
-    this.agentInfo.set(agentId, info);
-    this.emit(isMetaUpgrade ? 'subagent:updated' : 'subagent:discovered', info);
+    if (!current()) return;
+    const registered = this.sources.registerAgent(info);
+    if (!registered) return;
+    this.publishRegistration(registered);
 
     // Read existing content
-    this.tailFile(filePath, agentId, sessionId, 0)
-      .then((position) => {
-        this.filePositions.set(filePath, position);
-      })
+    this.tailFile({ path: filePath, agent: agentId, session: sessionId, generation: registered.row.generation })
       .catch((err) => {
         // Log but don't throw - non-critical background operation
         console.warn(`[SubagentWatcher] Failed to read initial content for ${agentId}:`, err);
       });
-
-    this.resetIdleTimer(agentId);
   }
 
   /**
@@ -1466,118 +1035,103 @@ export class SubagentWatcher extends EventEmitter {
    */
   private async registerAgentMeta(
     metaPath: string,
-    projectHash: string,
-    sessionId: string,
+    directory: SubagentDirectory,
+    current: () => boolean,
     isInitialScan: boolean = false
   ): Promise<void> {
-    if (this.fileAgentContext.has(metaPath)) return;
-    const agentId = basename(metaPath).replace('agent-', '').replace('.meta.json', '');
-    if (this.agentInfo.has(agentId)) return;
+    const { project: projectHash, session: sessionId } = directory;
+    if (this.sources.source(metaPath)) return;
+    const source = nativeOffice().officeSubagentFile(basename(metaPath));
+    if (!source?.metadata) return;
+    const agentId = source.id;
+    if (this.sources.agent(agentId)) return;
 
     // Prefer a real transcript if one was written alongside the sidecar.
     const jsonlPath = join(dirname(metaPath), `agent-${agentId}.jsonl`);
-    if (existsSync(jsonlPath)) {
-      await this.registerAgentFile(jsonlPath, projectHash, sessionId, isInitialScan);
+    if (await this.transcriptViews.exists(jsonlPath)) {
+      await this.registerAgentFile(jsonlPath, directory, current, isInitialScan);
       return;
     }
 
     let fileStat;
     try {
-      fileStat = await statAsync(metaPath);
+      fileStat = await this.transcriptViews.file(metaPath, 'sidecar');
     } catch {
       return; // deleted between discovery and stat
     }
-    if (isInitialScan && Date.now() - fileStat.mtime.getTime() > STARTUP_MAX_FILE_AGE_MS) {
+    if (isInitialScan && Date.now() - fileStat.modifiedAt > STARTUP_MAX_FILE_AGE_MS) {
       return; // skip stale historical agents on startup
     }
 
-    let description: string | undefined;
-    try {
-      const meta = JSON.parse(await readFile(metaPath, 'utf8')) as { agentType?: string; description?: string };
-      description = meta.description || meta.agentType;
-    } catch {
-      return; // unreadable / not yet fully written — a later watch event retries
-    }
+    const description = fileStat.text ?? undefined;
     if (this.isInternalAgent(description)) return;
 
-    const info: SubagentInfo = {
+    const info: SubagentRegistration = {
       agentId,
       sessionId,
       projectHash,
       filePath: metaPath,
-      startedAt: fileStat.birthtime.toISOString(),
-      lastActivityAt: fileStat.mtime.getTime(),
-      status: 'active',
-      toolCallCount: 0,
-      entryCount: 0,
+      startedAt: new Date(fileStat.bornAt).toISOString(),
+      lastActivityAt: fileStat.modifiedAt,
       fileSize: fileStat.size,
       description,
+      metadata: true,
     };
 
-    if (this.agentInfo.size >= MAX_TRACKED_AGENTS) {
-      const oldestId = this.findOldestInactiveAgent();
-      if (oldestId) this.removeAgent(oldestId);
-    }
-
-    this.fileAgentContext.set(metaPath, { projectHash, sessionId });
-    this.agentInfo.set(agentId, info);
-    this.emit('subagent:discovered', info);
-    this.resetIdleTimer(agentId);
+    if (!current()) return;
+    const registered = this.sources.registerAgent(info);
+    if (registered) this.publishRegistration(registered);
   }
 
-  /**
-   * Tail a file from a specific position
-   */
-  private async tailFile(filePath: string, agentId: string, sessionId: string, fromPosition: number): Promise<number> {
-    return new Promise((resolve) => {
-      let position = fromPosition;
+  private publishRegistration({ row, updated, retired }: RegisteredSubagent): void {
+    for (const previous of retired) this.cancelAgentCallbacks(previous);
+    this.resetIdleTimer(row);
+    this.emit(updated ? 'subagent:updated' : 'subagent:discovered', publicSubagent(row));
+  }
 
-      const stream = createReadStream(filePath, { start: fromPosition });
-      const rl = createInterface({ input: stream });
+  private async tailFile(scope: TranscriptRead): Promise<void> {
+    const { path, generation } = scope;
+    let again: boolean;
+    do {
+      const claim = this.sources.beginRead(path, generation);
+      if (!claim) return;
+      let batch: TranscriptReadResult | undefined;
+      try {
+        batch = await this.readTranscript(path, claim.position, (line) => this.publishTranscriptLine(scope, line));
+      } finally {
+        const changed = this.sources.finishRead(path, generation, claim.ticket, batch?.position);
+        again = changed != null && (changed || batch?.more === true);
+      }
+    } while (again);
+  }
 
-      rl.on('line', (line) => {
-        const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
-        position += lineBytes; // Always advance past the line
-
-        try {
-          const entry = JSON.parse(line) as SubagentTranscriptEntry;
-          this.processEntry(entry, agentId, sessionId).catch(() => {
-            // processEntry failure is non-critical
-          });
-
-          // Update entry count
-          const info = this.agentInfo.get(agentId);
-          if (info) {
-            info.entryCount++;
-          }
-        } catch {
-          // Malformed JSON line — skip it
-        }
-      });
-
-      rl.on('close', () => {
-        resolve(position);
-      });
-
-      rl.on('error', () => {
-        resolve(position);
-      });
-    });
+  private publishTranscriptLine(scope: TranscriptRead, line: string): void {
+    if (!this.sources.current(scope.path, scope.generation)) return;
+    try {
+      const entry = JSON.parse(line) as SubagentTranscriptEntry;
+      void this.processEntry(entry, scope).catch(() => {});
+      this.sources.countAgentEntry(scope.agent, scope.generation);
+    } catch {
+      // The native cursor advances over malformed complete records.
+    }
   }
 
   /**
    * Process a transcript entry and emit appropriate events
    */
-  private async processEntry(entry: SubagentTranscriptEntry, agentId: string, sessionId: string): Promise<void> {
-    const info = this.agentInfo.get(agentId);
-
-    if (info) {
-      this._processModelInfo(entry, info);
-      this._processTokenInfo(entry, info);
-
-      if (await this._processDescription(entry, agentId, info)) return;
+  private async processEntry(entry: SubagentTranscriptEntry, scope: TranscriptRead): Promise<void> {
+    const { agent: agentId, session: sessionId, generation } = scope;
+    const info = this.sources.agent(agentId);
+    if (!info || info.generation !== generation) return;
+    if (entry.type === 'assistant' && typeof entry.message?.model === 'string') {
+      const updated = this.sources.observeAgentModel(agentId, generation, entry.message.model);
+      if (updated) this.emit('subagent:updated', publicSubagent(updated));
     }
+    const usage = entry.message?.usage;
+    if (usage) this.sources.observeAgentUsage(agentId, generation, usage.input_tokens, usage.output_tokens);
+    if (await this._processDescription(entry, scope, info)) return;
 
+    if (!this.sources.current(scope.path, scope.generation)) return;
     if (entry.type === 'progress' && entry.data) {
       const progress: SubagentProgress = {
         agentId,
@@ -1595,34 +1149,27 @@ export class SubagentWatcher extends EventEmitter {
       };
       this.emit('subagent:progress', progress);
     } else if (entry.type === 'assistant' && entry.message?.content) {
-      this._processAssistantContent(entry, agentId, sessionId);
+      this._processAssistantContent(entry, scope);
     } else if (entry.type === 'user' && entry.message?.content) {
-      this._processUserContent(entry, agentId, sessionId);
+      this._processUserContent(entry, scope);
     }
   }
 
-  private _processModelInfo(entry: SubagentTranscriptEntry, agent: SubagentInfo): void {
-    if (entry.type === 'assistant' && entry.message?.model && !agent.model) {
-      agent.model = entry.message.model;
-      agent.modelShort = this.extractModelShort(entry.message.model);
-      this.emit('subagent:updated', agent);
+  private updateObservedDescription(agent: NativeSubagentRow, description: string | undefined): boolean {
+    if (!description) return false;
+    if (this.isInternalAgent(description)) {
+      this.removeAgent(agent);
+      return true;
     }
-  }
-
-  private _processTokenInfo(entry: SubagentTranscriptEntry, agent: SubagentInfo): void {
-    if (!entry.message?.usage) return;
-    if (entry.message.usage.input_tokens) {
-      agent.totalInputTokens = (agent.totalInputTokens || 0) + entry.message.usage.input_tokens;
-    }
-    if (entry.message.usage.output_tokens) {
-      agent.totalOutputTokens = (agent.totalOutputTokens || 0) + entry.message.usage.output_tokens;
-    }
+    const updated = this.sources.describeAgent(agent.agentId, agent.generation, description);
+    if (updated) this.emit('subagent:updated', publicSubagent(updated));
+    return false;
   }
 
   private async _processDescription(
     entry: SubagentTranscriptEntry,
-    agentId: string,
-    agent: SubagentInfo
+    scope: TranscriptRead,
+    agent: NativeSubagentRow
   ): Promise<boolean> {
     if (agent.description || entry.type !== 'user' || !entry.message?.content) return false;
 
@@ -1630,22 +1177,16 @@ export class SubagentWatcher extends EventEmitter {
     const description = await this._resolveDescription(
       agent.projectHash,
       agent.sessionId,
-      agentId,
+      scope.agent,
       agent.filePath,
       fallbackText
     );
-    if (description) {
-      if (this.isInternalAgent(description)) {
-        this.removeAgent(agentId);
-        return true;
-      }
-      agent.description = description;
-      this.emit('subagent:updated', agent);
-    }
-    return false;
+    if (!this.sources.current(scope.path, scope.generation)) return true;
+    return this.updateObservedDescription(agent, description);
   }
 
-  private _processAssistantContent(entry: SubagentTranscriptEntry, agentId: string, sessionId: string): void {
+  private _processAssistantContent(entry: SubagentTranscriptEntry, scope: TranscriptRead): void {
+    const { agent: agentId, session: sessionId } = scope;
     const messageContent = entry.message!.content;
     if (typeof messageContent === 'string') {
       const text = messageContent.trim();
@@ -1661,23 +1202,10 @@ export class SubagentWatcher extends EventEmitter {
       }
     } else {
       for (const content of messageContent) {
+        if (!this.sources.current(scope.path, scope.generation)) return;
         if (content.type === 'tool_use' && content.name) {
-          // Store toolUseId for linking to results, with timestamp for TTL cleanup
-          if (content.id) {
-            if (!this.pendingToolCalls.has(agentId)) {
-              this.pendingToolCalls.set(agentId, new Map());
-            }
-            const agentCalls = this.pendingToolCalls.get(agentId)!;
-            // Enforce size limit to prevent memory leak from rapid tool calls
-            if (agentCalls.size >= MAX_PENDING_TOOL_CALLS) {
-              // FIFO eviction: delete first (oldest) entry using Map insertion order
-              const firstKey = agentCalls.keys().next().value;
-              if (firstKey !== undefined) agentCalls.delete(firstKey);
-            }
-            agentCalls.set(content.id, {
-              toolName: content.name,
-              timestamp: Date.now(),
-            });
+          if (typeof content.id === 'string' && content.id && typeof content.name === 'string') {
+            this.sources.recordToolCall(scope.path, scope.generation, content.id, content.name, Date.now());
           }
 
           const toolCall: SubagentToolCall = {
@@ -1691,16 +1219,11 @@ export class SubagentWatcher extends EventEmitter {
           };
           this.emit('subagent:tool_call', toolCall);
 
-          // Update tool call count
-          const agentInfo = this.agentInfo.get(agentId);
-          if (agentInfo) {
-            agentInfo.toolCallCount++;
-          }
-        } else if (content.type === 'tool_result' && content.tool_use_id) {
+          this.sources.countAgentToolCall(agentId, scope.generation);
+        } else if (content.type === 'tool_result' && typeof content.tool_use_id === 'string' && content.tool_use_id) {
           this.emitToolResult(
             { tool_use_id: content.tool_use_id, content: content.content, is_error: content.is_error },
-            agentId,
-            sessionId,
+            scope,
             entry.timestamp
           );
         } else if (content.type === 'text' && content.text) {
@@ -1720,7 +1243,8 @@ export class SubagentWatcher extends EventEmitter {
     }
   }
 
-  private _processUserContent(entry: SubagentTranscriptEntry, agentId: string, sessionId: string): void {
+  private _processUserContent(entry: SubagentTranscriptEntry, scope: TranscriptRead): void {
+    const { agent: agentId, session: sessionId } = scope;
     const messageContent = entry.message!.content;
     if (typeof messageContent === 'string') {
       const userText = messageContent.trim();
@@ -1737,11 +1261,11 @@ export class SubagentWatcher extends EventEmitter {
     } else {
       // Check for tool_result blocks in user messages (common pattern)
       for (const content of messageContent) {
-        if (content.type === 'tool_result' && content.tool_use_id) {
+        if (!this.sources.current(scope.path, scope.generation)) return;
+        if (content.type === 'tool_result' && typeof content.tool_use_id === 'string' && content.tool_use_id) {
           this.emitToolResult(
             { tool_use_id: content.tool_use_id, content: content.content, is_error: content.is_error },
-            agentId,
-            sessionId,
+            scope,
             entry.timestamp
           );
         } else if (content.type === 'text' && content.text) {
@@ -1795,14 +1319,9 @@ export class SubagentWatcher extends EventEmitter {
   /**
    * Reset idle timer for an agent
    */
-  private resetIdleTimer(agentId: string): void {
-    this.idleDeb.schedule(agentId, () => {
-      const info = this.agentInfo.get(agentId);
-      if (!info) return;
-      if (info.status === 'active') {
-        info.status = 'idle';
-      }
-    });
+  private resetIdleTimer({ agentId, generation }: NativeSubagentRow): void {
+    if (!this.sources.agentActive(agentId, generation)) return;
+    this.idleDeb.schedule(agentId, () => this.sources.idleAgent(agentId, generation));
   }
 
   /**

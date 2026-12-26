@@ -162,6 +162,8 @@ describe('hook-event-routes', () => {
 
     it('records a /clear successor in the chain and persists it, without duplicating a repeat', async () => {
       const session = harness.ctx._session;
+      const originalResetCount = session.contextReset.count;
+      const tracker = harness.ctx.runSummaryTrackers.open(harness.ctx._sessionId, 'Hook fixture');
       const submit = async (conversationId: string) =>
         harness.app.inject({
           method: 'POST',
@@ -179,6 +181,8 @@ describe('hook-event-routes', () => {
 
       expect(session.claudeSessionChain).toEqual(['conv-1', 'conv-2']);
       expect(session.claudeSessionId).toBe('conv-2');
+      expect(session.contextReset.count).toBe(originalResetCount + 2);
+      expect(tracker.getRecentEvents().map((event) => event.metadata?.session_id)).toEqual(['conv-1', 'conv-2']);
       // `/clear` emits no completion event, so the successor is lost on restart
       // unless the hook itself persists it.
       expect(harness.ctx.persistSessionState).toHaveBeenCalledTimes(2);
@@ -244,72 +248,19 @@ describe('hook-event-routes', () => {
       expect(body.success).toBe(false);
     });
 
-    it('signals respawn controller on stop event', async () => {
-      const mockController = {
-        signalStopHook: vi.fn(),
-        signalElicitation: vi.fn(),
-        signalIdlePrompt: vi.fn(),
-      };
-      harness.ctx.respawnControllers.set(harness.ctx._sessionId, mockController as never);
-
+    it('rejects non-object callback data before publishing the event', async () => {
       const res = await harness.app.inject({
         method: 'POST',
         url: '/api/hook-event',
-        payload: {
-          event: 'stop',
-          sessionId: harness.ctx._sessionId,
-          data: null,
-        },
+        payload: { event: 'stop', sessionId: harness.ctx._sessionId, data: [] },
       });
-      expect(res.statusCode).toBe(200);
-      expect(mockController.signalStopHook).toHaveBeenCalled();
-    });
-
-    it('signals respawn controller on elicitation_dialog event', async () => {
-      const mockController = {
-        signalStopHook: vi.fn(),
-        signalElicitation: vi.fn(),
-        signalIdlePrompt: vi.fn(),
-      };
-      harness.ctx.respawnControllers.set(harness.ctx._sessionId, mockController as never);
-
-      const res = await harness.app.inject({
-        method: 'POST',
-        url: '/api/hook-event',
-        payload: {
-          event: 'elicitation_dialog',
-          sessionId: harness.ctx._sessionId,
-          data: null,
-        },
-      });
-      expect(res.statusCode).toBe(200);
-      expect(mockController.signalElicitation).toHaveBeenCalled();
-    });
-
-    it('signals respawn controller on idle_prompt event', async () => {
-      const mockController = {
-        signalStopHook: vi.fn(),
-        signalElicitation: vi.fn(),
-        signalIdlePrompt: vi.fn(),
-      };
-      harness.ctx.respawnControllers.set(harness.ctx._sessionId, mockController as never);
-
-      const res = await harness.app.inject({
-        method: 'POST',
-        url: '/api/hook-event',
-        payload: {
-          event: 'idle_prompt',
-          sessionId: harness.ctx._sessionId,
-          data: null,
-        },
-      });
-      expect(res.statusCode).toBe(200);
-      expect(mockController.signalIdlePrompt).toHaveBeenCalled();
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toMatchObject({ success: false, errorCode: 'INVALID_INPUT' });
+      expect(harness.ctx.broadcast).not.toHaveBeenCalled();
     });
 
     it('records hook event in run summary tracker', async () => {
-      const mockTracker = { recordHookEvent: vi.fn() };
-      harness.ctx.runSummaryTrackers.set(harness.ctx._sessionId, mockTracker as never);
+      const tracker = harness.ctx.runSummaryTrackers.open(harness.ctx._sessionId, 'Hook fixture');
 
       const res = await harness.app.inject({
         method: 'POST',
@@ -321,7 +272,13 @@ describe('hook-event-routes', () => {
         },
       });
       expect(res.statusCode).toBe(200);
-      expect(mockTracker.recordHookEvent).toHaveBeenCalledWith('stop', expect.any(Object));
+      expect(tracker.getRecentEvents(1)).toMatchObject([{
+        type: 'hook_event',
+        severity: 'warning',
+        title: 'Hook: stop',
+        details: 'Tool: bash',
+        metadata: { eventType: 'stop', tool_name: 'bash' },
+      }]);
     });
 
     it('starts transcript watcher when transcript_path is provided', async () => {

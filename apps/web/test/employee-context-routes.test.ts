@@ -10,6 +10,7 @@ import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { bootstrap, issueServiceToken } from '../src/owner-auth/admin.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { callerOf, OWNER_COOKIE, SERVICE_HEADER } from '../src/owner-auth/policy.js';
 import { ownerVerifier } from '../src/owner-auth/marks.js';
 import { EmployeeSchema, type CompanyEmployee } from '../src/company-types.js';
@@ -31,7 +32,7 @@ describe('current and harness-reported employee context routes', () => {
       sessionId: SID, sessionGeneration: 1, createdAt: 1, desiredRunning: true, coreBeliefs: ['Personal fixture block'] });
     core = ['Company fixture block']; clock = 1000; session = { id: SID, owner: undefined, pid: 123 };
     const ctx = { sessions: new Map([[SID, session]]) } as unknown as SessionPort;
-    app = Fastify(); await app.register(cookie); registerOwnerRoutes(app, service, false);
+    app = Fastify(); await app.register(cookie); registerOwnerRoutes(app, service); registerConsoleSignIn(app, service, false);
     registerEmployeeContextRoutes(app, ctx, { verifiedOwner: ownerVerifier({ service, ctx }),
       agentSession: request => { const caller = callerOf(request, { service, ctx }); return caller.kind === 'agent' ? caller.session : undefined; },
       company: () => ({ employees: [employee], settings: { coreBeliefs: core } }), now: () => clock });

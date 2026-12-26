@@ -18,12 +18,11 @@ import { registerAuthMiddleware } from '../src/web/middleware/auth.js';
 import { getHookSecret, HOOK_SECRET_HEADER } from '../src/config/hook-secret.js';
 import { getDataDir } from '../src/config/instance.js';
 import { readDockerCases, writeDockerCases } from '../src/docker-hosts.js';
+import * as dockerHosts from '../src/docker-hosts.js';
 import { mergeUnifiedSessions } from '../src/services/unified-session-service.js';
 import { createMockRouteContext } from './mocks/index.js';
 import { trustedFixtureOwner } from './helpers/trusted-owner-fixture.js';
 import * as registry from '../src/config/cli-registry/registry.js';
-import * as remoteHosts from '../src/remote-hosts.js';
-import { buildRemoteLaunchCommand } from '../src/tmux-manager.js';
 import type { MuxSession, TerminalMultiplexer } from '../src/mux-interface.js';
 import type { SessionDocker } from '../src/types.js';
 const originalGetCli = registry.getCli;
@@ -82,7 +81,6 @@ beforeEach(async () => {
   publicationStore = new StateStore(join(homedir(), 'launch-intent-' + randomUUID() + '.json'));
   process.env.REVERIE_PASSWORD = 'owned-hook-fixture'; process.env.REVERIE_USERNAME = 'admin';
   config = join(homedir(), '.claude'); cwd = join(homedir(), 'owned-work'); mkdirSync(cwd, { recursive: true });
-  vi.spyOn(remoteHosts, 'probeRemoteCliVersion').mockResolvedValue('owned-fixture-version');
   generation = undefined; sessions = []; ctx = createMockRouteContext(); app = Fastify(); await app.register(fastifyCookie);
   authState = registerAuthMiddleware(app, false);
   registerSessionRoutes(app, ctx, { verifiedOwner: trustedFixtureOwner }); registerHookEventRoutes(app, ctx);
@@ -169,6 +167,24 @@ describe('actual runtime selection remains unknown until its existing authentica
     expect(s.claudeSessionIdPending).toBe(false);
     undo(); expect(s.claudeSessionIdPending).toBe(true); expect(s.claudeSessionId).toBeNull();
   });
+  it('drops a pending version probe even when the original runtime is restored', async () => {
+    let finishProbe!: (version: string) => void;
+    const probe = vi.spyOn(dockerHosts, 'probeDockerCliVersion').mockImplementation(
+      () => new Promise(resolve => { finishProbe = resolve; }),
+    );
+    const s = await session(false, { docker: dockerFixture() });
+    await s.startInteractive();
+    await vi.waitFor(() => expect(probe).toHaveBeenCalledWith(expect.any(Object), 'claude'), { timeout: 4500 });
+    const reports = vi.fn();
+    s.on('cliInfoUpdated', reports);
+    const rollback = s.configureRuntime({ mode: 'codex', sourceKey: 'fixture', env: {} });
+    rollback();
+    expect(s.mode).toBe('claude');
+    finishProbe('2.1.27');
+    await Promise.resolve();
+    expect(s.toState().cliVersion).toBeUndefined();
+    expect(reports).not.toHaveBeenCalled();
+  });
   it('does not treat a matching in-flight hook as settled launch proof; a current post-settlement report adopts it', async () => {
     const s = await session(true, {}, async () => {
       expect((await hook(SEED, getHookSecret())).statusCode).toBe(200);
@@ -183,6 +199,13 @@ describe('actual runtime selection remains unknown until its existing authentica
     const s = await session(false); s.adoptClaudeSessionId(TAIL, { firstHand: true });
     await s.startInteractive(); expect(s.claudeSessionId).toBe(TAIL); expect(s.claudeSessionIdIsFirstHand).toBe(true);
     expect(s.claudeSessionIdPending).toBe(false);
+  });
+  it('uses the saved conversation tail after attaching a live pane to a new Office session object', async () => {
+    const s = await session(false);
+    await s.startInteractive();
+    expect(s.claudeSessionId).toBe(TAIL);
+    expect(s.claudeSessionIdIsFirstHand).toBe(false);
+    expect(s.toState().claudeSessionChain).toEqual([TAIL]);
   });
   it('carries unknown selection through persistence and an ordinary live attachment', async () => {
     const s = await session(); await s.startInteractive(); const saved = s.toState(); await s.stop();
@@ -224,46 +247,26 @@ describe('actual runtime selection remains unknown until its existing authentica
 });
 
 
-describe('SSH transport lifecycle preserves remote attribution', () => {
-  const CURRENT = '00000014-0014-4014-8014-000000000014';
-  function remote(owned: boolean) {
-    return { hostId: 'owned-host', label: 'Owned fixture', host: 'fixture.invalid', username: 'fixture',
-      remotePath: '/workspace', owned, remoteSessionName: 'owned-existing-remote' };
-  }
-  for (const owned of [false, true]) {
-    for (const action of ['reattachRemote', 'restartCli', 'startInteractive'] as const) {
-      it(`preserves first-hand current ID across ${action} (owned=${owned})`, async () => {
-        const s = await session(action === 'startInteractive', { remote: remote(owned) });
-        s.adoptClaudeSessionId(CURRENT, { firstHand: true });
-        const result = await s[action]();
-        if (action !== 'startInteractive') expect(result).toBe(true);
-        expect(s.claudeSessionId).toBe(CURRENT); expect(s.claudeSessionIdIsFirstHand).toBe(true);
-        expect(s.claudeSessionIdPending).toBe(false); expect(s.claudeSessionChain).toEqual([TAIL, CURRENT]);
-      });
-    }
-    it(`preserves CURRENT instead of SEED when the local SSH mux vanished (owned=${owned})`, async () => {
-      const m = mux(); m.muxSessionExists = () => false;
-      const s = await session(true, { remote: remote(owned), mux: m });
-      s.adoptClaudeSessionId(CURRENT, { firstHand: true });
-      await s.startInteractive(); expect(m.createSession).toHaveBeenCalledOnce();
-      expect(s.claudeSessionId).toBe(CURRENT); expect(s.claudeSessionId).not.toBe(SEED);
-      expect(s.claudeSessionIdIsFirstHand).toBe(true); expect(s.claudeSessionIdPending).toBe(false);
-    });
-    it(`does not restore a local-launch pending flag onto SSH transport (owned=${owned})`, async () => {
-      const s = await session(false, { remote: remote(owned), claudeSessionIdPending: true });
-      expect(s.claudeSessionIdPending).toBe(false); expect(s.claudeSessionId).toBe(TAIL);
-      await s.startInteractive(); expect(s.claudeSessionId).toBe(TAIL); expect(s.claudeSessionIdPending).toBe(false);
-    });
-  }
-  it('keeps fresh owned remote attach-or-create and its provisional intent, without a new refusal', async () => {
-    const r = remote(true); const m = mux();
-    const s = await session(false, { remote: r, mux: m, muxSession: undefined, claudeSessionChain: [] });
-    await s.startInteractive(); expect(m.createSession).toHaveBeenCalledOnce();
-    expect(s.claudeSessionId).toBe(SEED); expect(s.claudeSessionIdIsFirstHand).toBe(false);
-    expect(s.claudeSessionIdPending).toBe(false); // existing intent, NOT actual remote selected-ID proof
-    const command = buildRemoteLaunchCommand({ mode: 'claude', remote: r, sessionId: SID,
-      resumeSessionId: SEED, claudeResumeCandidates: [TAIL, SEED, SID] });
-    expect(command).toContain('new-session -A'); expect(command).toContain('reverie-backend --claude-launch');
-    expect(command).toContain(SEED); // real remote creation still uses the actual-namespace selector
+describe('archived SSH sessions preserve remote attribution', () => {
+  const current = '00000014-0014-4014-8014-000000000014';
+
+  it.each([true, false])('retains conversation evidence without restarting an archived session (owned=%s)', async (owned) => {
+    const selectedMux = mux();
+    const remote = { hostId: 'archived', label: 'Archived', host: 'fixture.invalid',
+      username: 'fixture', remotePath: '/workspace', owned, remoteSessionName: 'existing-session' };
+    const s = await session(true, { remote, mux: selectedMux, claudeSessionIdPending: true });
+    expect(s.claudeSessionIdPending).toBe(false);
+    s.adoptClaudeSessionId(current, { firstHand: true });
+
+    await expect(s.startInteractive()).rejects.toThrow('Remote SSH sessions are retired');
+    await expect(s.startShell()).rejects.toThrow('Remote SSH sessions are retired');
+    await expect(s.runPrompt('never launch')).rejects.toThrow('Remote SSH sessions are retired');
+    expect(await s.restartCli()).toBe(false);
+    expect(selectedMux.createSession).not.toHaveBeenCalled();
+    expect(selectedMux.respawnPane).not.toHaveBeenCalled();
+    expect(s.claudeSessionId).toBe(current);
+    expect(s.claudeSessionIdIsFirstHand).toBe(true);
+    expect(s.claudeSessionChain).toEqual([TAIL, current]);
+    expect(s.toPersistedState().remote).toMatchObject(remote);
   });
 });

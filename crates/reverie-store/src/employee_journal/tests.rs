@@ -30,6 +30,68 @@ fn read(room: &str, message: &str) -> Result<Option<VisibleMessage>, Error> {
 }
 
 #[test]
+fn agent_receipt_uses_the_same_wire_read_and_scopes_existing_entries() {
+    use reverie_core::office_access::employee::{Employee, Request, Session, Workspace};
+    let actor = |employee| {
+        let session = "11111111-1111-4111-8111-111111111111";
+        Request {
+            session: Some(session),
+            parent: Some(session),
+            owner: Some("owner"),
+            service_present: false,
+            workspace: Workspace::Shared,
+        }
+        .admit(
+            Session {
+                id: session,
+                owner: Some("owner"),
+                exited: false,
+                pid: Some(4.0),
+            },
+            std::iter::once(Employee {
+                id: employee,
+                session,
+                owner: Some("owner"),
+                stopped: false,
+                vacation: false,
+                migrating: false,
+            }),
+        )
+        .unwrap()
+        .1
+    };
+    let holder = fixture_directory();
+    let file = holder.join("journal.sqlite");
+    let current = actor("employee");
+    let absent = Journal::agent_receipt(&file, &current, "m".to_owned(), NOW).unwrap();
+    assert_eq!(absent.status, 200);
+    assert!(absent.body.contains("not_found"));
+    assert!(!file.exists());
+    let store = Journal::open(&file).unwrap();
+    assert!(matches!(
+        store.save(request(), read).unwrap(),
+        SaveReply::Committed(_)
+    ));
+    let before = std::fs::read(&file).unwrap();
+    let request = super::AgentRequest::decode(r#"{"operation":"receipt","input":{"turnId":"m"}}"#)
+        .ok()
+        .unwrap();
+    let installed = store
+        .agent(&current, &request, NOW, |_, _| {
+            panic!("receipt consulted chat")
+        })
+        .unwrap();
+    let standalone = Journal::agent_receipt(&file, &current, "m".to_owned(), NOW).unwrap();
+    assert_eq!(standalone.status, installed.status);
+    assert_eq!(standalone.body, installed.body);
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    let foreign = Journal::agent_receipt(&file, &actor("another"), "m".to_owned(), NOW).unwrap();
+    assert_eq!(foreign.body, absent.body);
+    drop(store);
+    std::fs::remove_dir_all(holder).unwrap();
+}
+
+#[test]
 fn reopens_a_legacy_receipt_and_replays_the_original_id_with_lone_surrogate() {
     let holder = fixture_directory();
     let file = holder.join("journal.sqlite");

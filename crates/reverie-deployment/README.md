@@ -45,6 +45,12 @@ inspect `reverie-deployment --root ROOT status OPERATION_ID` and the operation's
 failure to start the backup. Only the normal deployment result establishes
 readiness. Existing rollback limits apply.
 
+Deployment status reports `employee_readiness: ONE_SEAT_VERIFIED` when
+the ready receipt includes the protected candidate's verified employee trial
+on its original boot. Earlier releases may report `PENDING_ONE_SEAT_TRIAL`.
+The field is omitted when a historical receipt lacks an observation and
+after the original Office is restored.
+
 ## Image and device compatibility
 
 The existing GPU image has one fixed entrypoint ABI: `tini -g -s --`, the
@@ -184,7 +190,7 @@ anything:
   updated as before.
 
 `reverie-deployment --root ROOT check-storage [--rehearsal-root DIR]
-[--compress-backup]` runs the same storage checks at any time, including before
+[--compress-backup | --archive-on-rehearsal-disk]` runs the same storage checks at any time, including before
 preview, and changes nothing.
 
 ## The laptop image of the new office
@@ -245,6 +251,20 @@ stop, stopped-data delta, container swap and candidate readiness. The final
 twenty seconds are reserved for recovery of the original office. Both
 phases use the original clock for Engine calls and readiness checks.
 
+The running backup can copy recently written files into the base archive.
+After the stop, the updater reads those files again and compares them with
+the verified extraction. It adds entries that differ to the delta and checks
+the final restored tree against the stopped Office.
+
+For a separately provisioned backup disk, add `--archive-on-rehearsal-disk`
+to `apply --live-backup` or `await-employee`. Use the same flag and
+`--rehearsal-root DIR` with `check-storage` before preparing the rollout.
+The selected disk must accommodate both copies and its free-space reserve.
+Keep the directory available as durable backup storage. The base archive,
+delta archive and removal list go under `DIR/snapshot`, beside the verified
+extraction under `DIR/rehearsal`. The operation records the directory identity
+and archive paths for recovery and retention.
+
 Before the stop, images that offer `boot-check` also run the real website
 with temporary data, a private loopback listener and no host mounts or network
 grants. The updater checks the HTTP routes and the Rust-front process tree,
@@ -288,6 +308,16 @@ policy `no`. After observing readiness, the updater restores a planned
 `unless-stopped` policy with one journaled update before publishing the
 ready receipt. If the trial fails before readiness, recovery confirms one
 short stop and the same stopped process epoch before starting the original.
+
+Compatible boxed images that offer the employee trial require the bounded
+live-backup workflow. Before accepting requests or restoring the rest of the
+employee viewers, the candidate Office chooses one idle employee with no
+open plan move. It attaches that employee's existing viewer and verifies the
+live pane and empty composer without sending input. The updater verifies the
+proof from the prepared candidate's own Office process and binds it to the
+current container boot. A failed or missing proof enters the same bounded
+return to the original Office.
+
 A missing acknowledgment blocks further effects, including from a fresh
 invocation. Both profiles assume
 the deployment service controls lifecycle mutations through the handover.

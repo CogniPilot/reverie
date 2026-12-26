@@ -13,6 +13,7 @@ import {
   readPlanOfficeStartupDiagnostic,
   projectPlanOfficeStartupDiagnostic,
   readPlanOfficeBuildDiagnostic,
+  readPlanOfficeBuildDiagnosticFile,
   projectPlanOfficeBuildDiagnostic,
   projectPlanOfficeNixDiagnostic,
 } from './helpers/plan-office-startup-diagnostic.js';
@@ -31,6 +32,7 @@ import {
   planOfficeCiFailureDiagnostic,
   readPlanOfficeCiFailureState,
   requirePlanOfficeCiTeamAcceptance,
+  spawnPlanOfficeCiChild,
 } from '../scripts/plan-office-ci.mjs';
 const instance = 'a'.repeat(32),
   namespace = planOfficeCiNamespace(instance);
@@ -459,6 +461,47 @@ it.each(['fixture-image', 'other-derivation'] as const)(
     expect(JSON.stringify(result)).not.toMatch(/HOSTILE_AUTH_TOKEN|\/nix\/store|tar\.gz|\.drv/);
   }
 );
+it('spools build logs beyond the pipe limit and retains the first builder failure in closed diagnostics', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-office-build-log-'));
+  const file = path.join(root, 'build.stderr');
+  const token = 'PRIVATE_BUILD_TEXT';
+  const drv = '/nix/store/' + 'c'.repeat(32) + '-reverie-ci-plan-office-runtime.drv';
+  const first = nixRecord({ action: 'msg', level: 0, msg: `builder for '${drv}' failed with exit code 1.\n${token}` });
+  const last = nixRecord({ action: 'msg', level: 0, msg: `Cannot build '${drv}'.\nReason: 1 dependency failed.` });
+  try {
+    const result = spawnPlanOfficeCiChild(
+      process.execPath,
+      [
+        '-e',
+        `const fs = require('node:fs');
+        fs.writeSync(2, process.argv[1]);
+        const line = Buffer.alloc(256 * 1024 + 32, 'x');
+        line[line.length - 1] = 10;
+        for (let index = 0; index < 129; index++) fs.writeSync(2, line);
+        fs.writeSync(2, process.argv[2]);
+        fs.writeSync(2, process.argv[1].trimEnd());
+        process.exitCode = 1;`,
+        first,
+        last,
+      ],
+      { encoding: 'utf8', maxBuffer: 32 * 1024 ** 2, timeout: 10000 },
+      file
+    );
+    expect(result.error).toBeUndefined();
+    expect(result.signal).toBeNull();
+    expect(result.status).toBe(1);
+    expect(result.stderr).toBeNull();
+    expect(fs.statSync(file).size).toBeGreaterThan(32 * 1024 ** 2);
+    expect(fs.statSync(file).mode & 0o077).toBe(0);
+    const diagnostic = readPlanOfficeBuildDiagnosticFile(file, instance);
+    expect(diagnostic).toEqual(readPlanOfficeBuildDiagnostic(first + last, instance));
+    expect(diagnostic?.firstBuilder?.component).toBe('fixture-runtime');
+    expect(JSON.stringify(diagnostic)).not.toContain(token);
+  } finally {
+    fs.unlinkSync(file);
+    fs.rmdirSync(root);
+  }
+});
 it('ignores ordinary logs, warnings, malformed or oversized records instead of inferring a Nix failure', () => {
   const msg = { action: 'msg', level: 0, msg: 'HOSTILE_AUTH_TOKEN' };
   for (const raw of [
@@ -711,8 +754,14 @@ it('requires every supported scenario on PR/main and permits closed quoted manua
     on: {
       workflow_dispatch: { inputs: { plan_office_scenario: { type: string; default: string; options: string[] } } };
     };
-    jobs: { image: { steps: Array<{ run?: string; env?: Record<string, string> }> } };
+    concurrency: { group: string };
+    jobs: {
+      'plan-office': { steps: Array<{ run?: string; env?: Record<string, string> }> };
+      'publish-image': { needs: string[] };
+      'release-assets': { needs: string[] };
+    };
   };
+  expect(workflow.concurrency.group).toContain("github.event_name == 'workflow_dispatch' && format('-{0}', github.sha)");
   const input = workflow.on.workflow_dispatch.inputs.plan_office_scenario;
   expect(input.type).toBe('choice');
   expect(input.default).toBe('all');
@@ -723,16 +772,19 @@ it('requires every supported scenario on PR/main and permits closed quoted manua
     'self-owner-force',
     'self-agent-force',
     'team-plan-move',
+    'self-provider-recovery',
   ]);
   expect(planOfficeCiSelections(['--ci', '--scenario', 'all'], env, 'linux', 'x64')).toEqual(PLAN_OFFICE_CI_SCENARIOS);
   for (const choice of PLAN_OFFICE_CI_SCENARIOS)
     expect(planOfficeCiSelections(['--ci', '--scenario', choice], env, 'linux', 'x64')).toEqual([choice]);
-  const office = workflow.jobs.image.steps.find((step) => step.run?.includes('scripts/plan-office-ci.mts'))!;
+  const office = workflow.jobs['plan-office'].steps.find((step) => step.run?.includes('scripts/plan-office-ci.mts'))!;
   expect(office.env?.PLAN_OFFICE_SCENARIO).toBe(
     "${{ github.event_name == 'workflow_dispatch' && inputs.plan_office_scenario || 'all' }}"
   );
   expect(office.run).toContain('--ci --scenario "$PLAN_OFFICE_SCENARIO"');
   expect(office.run).not.toContain('${{');
+  for (const release of ['publish-image', 'release-assets'] as const)
+    expect(workflow.jobs[release].needs).toEqual(expect.arrayContaining(['image', 'plan-office']));
   for (const hostile of [
     '$(touch /tmp/forbidden)',
     'ordinary-self; echo leaked',
@@ -741,7 +793,7 @@ it('requires every supported scenario on PR/main and permits closed quoted manua
   ])
     expect(() => planOfficeCiSelections(['--ci', '--scenario', hostile], env, 'linux', 'x64')).toThrow();
 });
-it('awaits each isolated scenario before the next and runs all five once without changing the hosted environment', async () => {
+it('awaits each isolated scenario and runs each once without changing the hosted environment', async () => {
   let entered!: () => void, release!: () => void;
   const paused = new Promise<void>((resolve) => {
     entered = resolve;
@@ -998,6 +1050,85 @@ it('projects only bounded owned observations/canonical phases and preserves an a
     expect(JSON.stringify(projected)).not.toContain(token);
     expect(projected.operations.some((record) => record.phase === 'completed')).toBe(false);
     expect(readPlanOfficeCiFailureState(root, 'foreign-secret')).toEqual([]);
+  } finally {
+    fs.rmSync(root, { recursive: true });
+  }
+});
+it('keeps the original fixed refusal and the last move milestone after automatic closure', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-office-ci-closed-move-'));
+  const id = '33333333-3333-4333-8333-333333333333';
+  const reason = 'The employee did not yield before the deadline';
+  const closure = "Closed by the office on the owner's standing rule (company setting supervisorAutoRepair), because it could " +
+    'not be finished. It had stopped with: ';
+  try {
+    fs.mkdirSync(path.join(root, 'data'), { mode: 0o700 });
+    fs.writeFileSync(path.join(root, 'data/plan-moves.json'), JSON.stringify([{
+      id, employeeId, phase: 'failed', error: closure + reason,
+      dockerReplacement: {
+        purpose: 'docker-plan-replacement-v1', seed: { credential: 'PRIVATE_TOKEN' },
+        sourceStop: { phase: 'closed', hidden: 'PRIVATE_TOKEN' },
+      },
+    }]), { mode: 0o600 });
+    fs.writeFileSync(path.join(root, 'status-' + id + '-4.json'), JSON.stringify({
+      id, employeeId, phase: 'recovery-required', movePhase: 'checking',
+      error: closure + reason + ' PRIVATE_TOKEN',
+    }), { mode: 0o600 });
+    const report = planOfficeCiFailureDiagnostic(
+      { status: 1, signal: null },
+      readPlanOfficeCiFailureState(root, employeeId),
+    );
+    expect(report.operations).toEqual([
+      { kind: 'request-status', id, employeeId, phase: 'recovery-required', movePhase: 'checking', supervisorClosed: true },
+      { kind: 'canonical-move', id, employeeId, phase: 'failed', errorCode: 'uncoded',
+        supervisorClosed: true, failureReason: 'source-idle-deadline', moveMilestone: 'source-stopped' },
+    ]);
+    expect(JSON.stringify(report)).not.toMatch(/PRIVATE_TOKEN|did not yield|standing rule/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+it('reports exact target launch and recovery phases without publishing fixture files or rendered errors', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-office-ci-provider-recovery-'));
+  const id = '11111111-1111-4111-8111-111111111111';
+  const sessionId = '22222222-2222-4222-8222-222222222222';
+  const operationId = '33333333-3333-4333-8333-333333333333';
+  const markerId = '44444444-4444-4444-8444-444444444444';
+  const fixture = 'workers/' + employeeId + '/home/.fixture';
+  const token = 'PRIVATE_PROVIDER_TEXT';
+  const move = {
+    id, employeeId, newSession: sessionId, phase: 'recovery-required',
+    error: `${token} is waiting at its account menu. That choice is the owner's, so the office has not answered it.`,
+    dockerReplacement: {
+      purpose: 'docker-plan-replacement-v1', seed: {}, work: { phase: 'ready' },
+      paidDispatch: { phase: 'issued', sessionId, operationId }, handoff: { phase: 'issued' },
+    },
+  };
+  const write = (file: string, value: unknown) =>
+    fs.writeFileSync(path.join(root, file), JSON.stringify(value), { mode: 0o600 });
+  try {
+    fs.mkdirSync(path.join(root, 'data'), { mode: 0o700 });
+    fs.mkdirSync(path.join(root, fixture), { mode: 0o700, recursive: true });
+    write('data/plan-moves.json', [move]);
+    write('data/state.json', { sessions: { [sessionId]: {
+      id: sessionId, status: 'idle',
+      docker: { continuation: { employeeId, operationId } },
+      private: token,
+    } } });
+    const journal = 'data/boxed-provider-recovery-' + sessionId + '.json';
+    write(journal, { version: 1, session: sessionId, continuation: operationId, phase: 'startIssued', private: token });
+    const marker = fixture + '/plan-recovery-launch-' + sessionId + '-';
+    write(marker + markerId + '.json', { version: 1, session: sessionId, launch: 'resume-decision', private: token });
+    write(marker + operationId + '.json', { version: 1, session: operationId, launch: 'other-resume' });
+    write(marker + sessionId + '.json', { version: 1, session: sessionId, launch: token });
+    const project = () => planOfficeCiFailureDiagnostic({ status: 1 }, readPlanOfficeCiFailureState(root, employeeId));
+    expect(project().operations).toEqual([{
+      kind: 'canonical-move', id, employeeId, newSession: sessionId, phase: 'recovery-required',
+      errorCode: 'uncoded', failureReason: 'target-owner-decision', moveMilestone: 'handoff-issued',
+      providerLaunches: ['resume-decision'], providerRecovery: 'startIssued', providerRecoverySavedState: 'idle',
+    }]);
+    expect(JSON.stringify(project())).not.toContain(token);
+    write(journal, { version: 1, session: sessionId, continuation: markerId, phase: 'finished' });
+    expect(project().operations[0]).not.toHaveProperty('providerRecovery');
   } finally {
     fs.rmSync(root, { recursive: true });
   }
@@ -1813,6 +1944,53 @@ it('requires both the ordinary-self result and separate real HMAC/physical-compl
   ])
     expect(() => requirePlanOfficeCiAcceptance(result, { ...proof, ...change }, root, employeeId)).toThrow();
   expect(() => requirePlanOfficeCiAcceptance(result, undefined, root, employeeId)).toThrow();
+});
+it('requires the same interrupted recovery, restarted control and settled worker before publishing recovery acceptance', () => {
+  const root = '/private/owned/office-' + instance;
+  const move = '22222222-2222-4222-8222-222222222222',
+    session = '33333333-3333-4333-8333-333333333333',
+    original = '44444444-4444-4444-8444-444444444444',
+    fresh = '55555555-5555-4555-8555-555555555555',
+    operation = '66666666-6666-4666-8666-666666666666',
+    control = 'a'.repeat(64), source = 'b'.repeat(64), worker = 'c'.repeat(64);
+  const result = {
+    status: 0, evidence: root, acceptedScenario: 'self-provider-recovery',
+    baselineReady: true, planMovesAccepted: true, providerRecoveryAccepted: true,
+    controlId: control, forceAccepted: false, refreshReuseAccepted: false,
+  };
+  const proof = {
+    id: move, employeeId, newSession: session, nativeThreadId: original, targetOperationId: operation,
+    sessionGeneration: 5, sourceContainerId: source, targetContainerId: worker,
+    fromAccount: 'ci-plan-a', toAccount: 'ci-plan-b', realCapsuleHmac: true, originalOnly: true,
+  };
+  const restart = {
+    control, previous: '2026-01-01T00:00:00Z', restarted: '2026-01-01T00:15:01Z',
+    phase: 'stopped', observedForMs: 900_500,
+  };
+  const completion = {
+    id: move, employeeId, sessionId: session, control, originalConversation: original,
+    freshConversation: fresh, originalWorker: worker, physicalReceipt: 'physical-move-' + move,
+  };
+  const physical = {
+    sourceId: source, targetId: worker, operationId: operation, sessionId: session,
+    sessionGeneration: 6, nativeThreadId: fresh, sourceStopped: true, actualCallbacksAndConsumingCloses: true,
+    handoffTurnId: '77777777-7777-4777-8777-777777777777',
+  };
+  const accept = (evidence?: { restart: unknown; completion: unknown; physical: unknown }) =>
+    requirePlanOfficeCiAcceptance(result, proof, root, employeeId, 'self-provider-recovery', undefined, evidence);
+  expect(accept({ restart, completion, physical })).toMatchObject({
+    providerRecoveryAccepted: true, officeReentryAccepted: true, ordinarySelfAccepted: false,
+  });
+  expect(() => accept()).toThrow();
+  for (const change of [
+    { restart: { ...restart, phase: 'finished' } },
+    { restart: { ...restart, observedForMs: 899_999 } },
+    { restart: { ...restart, restarted: restart.previous } },
+    { completion: { ...completion, freshConversation: original } },
+    { completion: { ...completion, originalWorker: source } },
+    { physical: { ...physical, operationId: session } },
+    { physical: { ...physical, actualCallbacksAndConsumingCloses: false } },
+  ]) expect(() => accept({ restart, completion, physical, ...change })).toThrow();
 });
 it.each([
   { mode: 'single', args: ['--ci'] },

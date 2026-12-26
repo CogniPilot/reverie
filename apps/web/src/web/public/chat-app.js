@@ -1641,16 +1641,20 @@ function caStatsView(stats) {
   const gb = (mb) => `${(Number(mb) / 1024).toFixed(1)} GB`;
   const s = stats || {};
   const cpu = pct(s.cpu);
-  // The owner alone can read the employees' CPU limit; with it the readout says what they may use and opens the control.
+  // The host load opens the employee CPU control for an owner, but measures the whole machine.
   const limit = caCpuLimitView(s.cpuCeiling);
+  let cpuTitle = `Host CPU load ${cpu}%`;
+  if (limit) {
+    cpuTitle += limit.enforced === null
+      ? '. Employee CPU limit unverified'
+      : `. Employee CPU limit ${caCpuLimitText(limit.enforced, limit.pool)}`;
+  }
   if (cpu !== null)
     out.push({
       key: 'cpu',
-      label: 'CPU',
+      label: 'HOST CPU',
       value: cpu,
-      title: limit
-        ? `CPU load ${cpu}%. Employees may use ${caCpuLimitText(limit.enforced ?? limit.chosen, limit.pool)}`
-        : `CPU load ${cpu}%`,
+      title: cpuTitle,
       level: level(cpu),
       ...(limit ? { limit } : {}),
     });
@@ -2123,12 +2127,6 @@ class ReverieChatApp {
         chip.setAttribute('aria-label', item.title);
         const bar = this.el('span', 'ca-stat-bar');
         bar.style.setProperty('--v', `${item.value}%`);
-        const cap = item.limit ? (item.limit.enforced ?? item.limit.chosen) : 0;
-        if (item.limit && cap < item.limit.pool) {
-          // A mark on the bar where the employees' limit is.
-          chip.classList.add('has-limit');
-          bar.style.setProperty('--limit', `${Math.round((cap / item.limit.pool) * 100)}%`);
-        }
         chip.append(
           this.el('span', 'ca-stat-label', item.label),
           this.el('span', 'ca-stat-value', item.text ?? `${item.value}%`),
@@ -2215,7 +2213,7 @@ class ReverieChatApp {
       this.el(
         'p',
         'ca-dialog-note',
-        'How much of this machine’s CPU all employees may use together. Lower it while you work on this computer and set it back to all CPUs when you leave. It takes effect at once and no employee is restarted. It limits their total CPU time; it does not keep them off particular CPUs.'
+        'This limit covers only the CPU time used by employee laptops. The sidebar shows whole-host load, including other processes. Changes apply without restarting employees.'
       ),
       range,
       value,
@@ -16176,6 +16174,17 @@ class ReverieChatApp {
     }
     const top = feed.scrollTop;
     const pinned = feed.scrollHeight - top - feed.clientHeight < 40;
+    // A redraw (the room poll, a new message) rebuilds the edit box: carry its focus and caret across, so typing goes on.
+    const active = this.doc.activeElement;
+    const editing =
+      active?.classList?.contains('ca-edit-input') && feed.contains(active)
+        ? {
+            start: active.selectionStart,
+            end: active.selectionEnd,
+            direction: active.selectionDirection,
+            scroll: active.scrollTop,
+          }
+        : null;
     feed.replaceChildren();
     const messages = (history || this.room)?.messages || [];
     this._readMarkAt = this.serverFeatures.unread && !history ? Number(this.room?.userReadAt) || 0 : 0;
@@ -16194,6 +16203,19 @@ class ReverieChatApp {
     }
     for (const item of caFeedItems(messages, this._readMarkAt)) feed.append(this.feedNode(item));
     this.app._chatPendingDraw?.();
+    const editor = editing && this._editing ? this.msgEl(this._editing.id)?.querySelector('.ca-edit-input') : null;
+    if (editor) {
+      editor.focus({ preventScroll: true });
+      editor.setSelectionRange(editing.start, editing.end, editing.direction);
+      editor.scrollTop = editing.scroll;
+      // The person is typing in place: leave the feed where it is rather than jumping to the newest message.
+      feed.scrollTop = top;
+      this._feedStick = pinned;
+      this.renderSelectBar?.();
+      this.renderJumpBar();
+      this.markReadSoon();
+      return;
+    }
     feed.scrollTop = keepScroll && !pinned ? top : feed.scrollHeight;
     this._feedStick = !(keepScroll && !pinned);
     this.renderSelectBar?.();
@@ -16326,11 +16348,9 @@ class ReverieChatApp {
         this.app._chatHistoryChanged({
           action: 'history-cleared',
           roomId,
-          viewerId: this.humanSelf?.id || 'owner',
+          viewerId: res.data.historyViewerId,
           historyAfter: res.data.historyAfter,
         });
-        if (this.roomId === roomId)
-          await this.app._applyChatRoom(roomId, res.data, { quiet: true, switched: false, redraw: true });
         dlg.close();
         await this.refreshRooms({ keepRoom: true });
         this.toast('History cleared from your view on every device', 'info');

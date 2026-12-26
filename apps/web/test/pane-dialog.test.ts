@@ -3,8 +3,9 @@
  * on the user (auto-mode setup, trust dialog, login), but never an ordinary
  * composer or a running turn.
  */
-import { describe, expect, it } from 'vitest';
-import { paneDialogFooter } from '../src/session-activity.js';
+import { describe, expect, it, vi } from 'vitest';
+import { nativeOffice, type NativeSessionTerminal } from '../src/owner-auth/native-module.js';
+import { Session } from '../src/session.js';
 
 const RULE = '─'.repeat(120);
 
@@ -57,6 +58,12 @@ const WORKING = [
   '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
 ].join('\n');
 
+function paneDialogFooter(text: string | null): string | null {
+  const watch = new (nativeOffice().OfficePaneDialogWatch)();
+  watch.completeCapture(watch.beginCapture()!, text ?? undefined, false);
+  return watch.footer ?? null;
+}
+
 describe('paneDialogFooter', () => {
   it('finds the auto-mode usage panel footer under its border and notice', () => {
     expect(paneDialogFooter(AUTO_MODE_PANEL)).toBe('←/→ to change usage · Enter to continue · Esc to cancel');
@@ -101,4 +108,54 @@ describe('paneDialogFooter', () => {
   it('keeps the footer short enough for a tooltip', () => {
     expect(paneDialogFooter(`Esc to cancel ${'x'.repeat(400)}`)!.length).toBe(160);
   });
+});
+
+it('uses native periodic and after-input deadlines for dialog refresh', () => {
+  const watch = new (nativeOffice().OfficePaneDialogWatch)();
+  const scan = watch.scheduleScan()!;
+  expect(scan.delayMs).toBe(30_000);
+  expect(watch.scheduleScan() ?? undefined).toBeUndefined();
+  expect(watch.scheduleAfterInput() ?? undefined).toBeUndefined();
+  watch.completeCapture(watch.beginCapture()!, TRUST_DIALOG, false);
+  const recheck = watch.scheduleAfterInput()!;
+  expect(recheck.delayMs).toBe(1_000);
+  expect(watch.scheduleAfterInput() ?? undefined).toBeUndefined();
+  const whileWorking = watch.poll(scan.id, true)!;
+  expect(whileWorking.capture ?? undefined).toBeUndefined();
+  expect(whileWorking.next?.delayMs).toBe(30_000);
+  const idle = watch.poll(recheck.id, false)!;
+  expect(idle.capture).toBeDefined();
+  expect(watch.completeCapture(idle.capture!, IDLE_COMPOSER, false)).toBe(true);
+  expect(watch.footer ?? null).toBeNull();
+  watch.stop();
+  expect(watch.poll(whileWorking.next!.id, false) ?? undefined).toBeUndefined();
+});
+
+it('publishes current dialog evidence and ignores a capture invalidated by terminal reset', async () => {
+  let completeOldCapture!: (frame: string) => void;
+  const oldCapture = new Promise<string>((resolve) => { completeOldCapture = resolve; });
+  const capturePaneTextAsync = vi.fn<() => Promise<string>>().mockReturnValueOnce(oldCapture).mockResolvedValue(TRUST_DIALOG);
+  const session = new Session({
+    workingDir: '/tmp',
+    mode: 'claude',
+    mux: { isAvailable: () => true, capturePaneTextAsync },
+    muxSession: { muxName: 'reverie-test', sessionId: 'test', createdAt: Date.now() },
+  } as ConstructorParameters<typeof Session>[0]);
+  const runtime = session as unknown as { terminalState: NativeSessionTerminal; _resetBuffers(): void };
+  const reads = vi.spyOn(runtime.terminalState, 'awaitPaneScreenRead');
+  const changed = vi.fn();
+  session.on('paneDialogChanged', changed);
+  session.refreshPaneDialog();
+  expect(capturePaneTextAsync).toHaveBeenCalledOnce();
+  const oldRead = reads.mock.results[0]?.value;
+  runtime._resetBuffers();
+  completeOldCapture(AUTO_MODE_PANEL);
+  await expect(oldRead).resolves.toBeUndefined();
+  expect(session.paneDialog).toBeNull();
+  expect(changed).not.toHaveBeenCalled();
+  session.refreshPaneDialog();
+  const currentRead = reads.mock.results[1]?.value;
+  await expect(currentRead).resolves.toBe(TRUST_DIALOG);
+  expect(session.paneDialog).toBe('Enter to confirm · Esc to cancel');
+  expect(changed).toHaveBeenCalledOnce();
 });

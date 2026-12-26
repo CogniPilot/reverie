@@ -24,7 +24,7 @@ export function nativeThreadProfile(mode: string | undefined): Readonly<NativeTh
 }
 export function observedStockThreadProtocol(mode: string) {
   const pair = resolvedStockProtocol(mode);
-  const permission = mode === 'claude' ? pair?.shipped.launch.params.claudeMode : undefined;
+  const permission = pair?.shipped.launch.params.claudeMode;
   return {
     profile: profileOf(pair)?.name,
     reboot: policyOf(pair),

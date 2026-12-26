@@ -13,6 +13,8 @@ import { escalationNotifier } from '../src/supervisor-escalation-office.js';
 import { CompanyService, type CompanyServiceDeps } from '../src/company-service.js';
 import { EmployeeSchema } from '../src/company-types.js';
 import type { SupervisorActionResult, SupervisorAuditEntry, SupervisorReport } from '../src/employee-supervisor.js';
+import { OWNER_DECISION_SCREEN } from '../src/employee-supervisor-policy.js';
+import type { NativeCrossAccountCopyStep } from '../src/owner-auth/native-module.js';
 import {
   SupervisorEscalations,
   typeEscalationKey,
@@ -157,7 +159,8 @@ function office(options: { state?: EscalationState; idle?: Set<string> } = {}) {
       w.rebuilds.push(id);
       return w.rebuildResult;
     },
-    input: async (sessionId, key) => {
+    input: async (sessionId, key, current) => {
+      if (!current()) return { outcome: 'refused' };
       w.inputs.push(`${sessionId}:${key}`);
       return { outcome: 'done' };
     },
@@ -635,16 +638,93 @@ describe('an escalation, start to finish', () => {
 });
 
 describe('what the agent may do', () => {
+  it('grants one step for the observed Copy selection on the original employee binding', async () => {
+    const f = office();
+    f.w.reports.set(STUCK, report(STUCK, {
+      code: OWNER_DECISION_SCREEN, condition: 'needs-owner', needsHuman: 'A provider decision is waiting.',
+    }));
+    let step: NativeCrossAccountCopyStep = {
+      screen: 'claude-cross-account-resume', label: 'Copy the conversation', selection: 'exitclaudecode', key: '\x1b[B',
+    };
+    const writes: string[] = [];
+    f.ports.captureCopyDecision = sessionId => {
+      expect(sessionId).toBe('session-' + STUCK);
+      return {
+        read: () => step,
+        press: async (accepted, current) => {
+          if (!current()) return 'refused';
+          writes.push(accepted.selection);
+          return 'written';
+        },
+      };
+    };
+    await f.tick(5);
+    const id = f.open()!.id;
+    const first = f.escalations.read(id, f.agent).decision!;
+    expect(first).toMatchObject({ prompt: 'Copy the conversation', choice: 'copy' });
+    expect(f.escalations.read(id, { kind: 'owner' }).decision).toBeUndefined();
+    const restarted = new SupervisorEscalations(f.ports);
+    expect(restarted.read(id, f.agent).decision).toBeUndefined();
+    expect(await restarted.copyDecision(id, f.agent, first.decisionId)).toMatchObject({ outcome: 'refused' });
+
+    step = { ...step, selection: 'changelogin' };
+    expect(await f.escalations.copyDecision(id, f.agent, first.decisionId)).toMatchObject({ outcome: 'refused' });
+    expect(writes).toEqual([]);
+    const second = f.escalations.read(id, f.agent).decision!;
+    expect(second.decisionId).not.toBe(first.decisionId);
+    expect(await f.escalations.copyDecision(id, f.agent, second.decisionId)).toMatchObject({ outcome: 'done' });
+    expect(await f.escalations.copyDecision(id, f.agent, second.decisionId)).toMatchObject({ outcome: 'refused' });
+    expect(f.escalations.read(id, f.agent).decision).toBeUndefined();
+
+    step = { ...step, selection: 'copyto', key: '\r' };
+    const confirm = f.escalations.read(id, f.agent).decision!;
+    const target = f.w.employees[0]!;
+    f.w.employees[0] = { ...target, sessionGeneration: target.sessionGeneration + 1 };
+    expect(await f.escalations.copyDecision(id, f.agent, confirm.decisionId)).toMatchObject({ outcome: 'refused' });
+    expect(writes).toEqual(['changelogin']);
+    expect(f.w.audits.map(row => row.action)).toContain('supervisor_escalation_decision_copy');
+  });
+
+  it('rechecks the decision grant after the write has been queued', async () => {
+    const f = office();
+    f.w.reports.set(STUCK, report(STUCK, {
+      code: OWNER_DECISION_SCREEN, condition: 'needs-owner', needsHuman: 'A provider decision is waiting.',
+    }));
+    let release = () => {};
+    const queued = new Promise<void>(resolve => { release = resolve; });
+    let actions = 0;
+    f.ports.captureCopyDecision = () => ({
+      read: () => ({
+        screen: 'claude-cross-account-resume', label: 'Copy the conversation', selection: 'copyto', key: '\r',
+      }),
+      press: async (_step, current) => {
+        await queued;
+        if (!current()) return 'refused';
+        actions++;
+        return 'written';
+      },
+    });
+    await f.tick(5);
+    const id = f.open()!.id;
+    const decision = f.escalations.read(id, f.agent).decision!;
+    const issued = f.escalations.copyDecision(id, f.agent, decision.decisionId);
+    expect((await f.escalations.copyDecision(id, f.agent, decision.decisionId)).outcome).toBe('refused');
+    await f.escalations.close(id, { kind: 'owner' }, 'fixed', 'Resolved at the console');
+    release();
+    expect((await issued).outcome).toBe('refused');
+    expect(actions).toBe(0);
+  });
+
   it('has compact or escape typed, and asks for the supervisor rebuild, recording each', async () => {
     const f = office();
     await f.tick(30);
     const id = f.open()!.id;
     expect(f.escalations.typing()).toBeUndefined();
     const input = f.ports.input;
-    f.ports.input = async (sessionId, key) => {
+    f.ports.input = async (sessionId, key, current) => {
       // An office restart now would cut the key off.
       expect(f.escalations.typing()).toBe('a key an escalation asked for that is being typed');
-      return input(sessionId, key);
+      return input(sessionId, key, current);
     };
     expect(await f.escalations.input(id, f.agent, 'compact')).toEqual({ outcome: 'done' });
     expect(f.escalations.typing()).toBeUndefined();
@@ -668,6 +748,21 @@ describe('what the agent may do', () => {
     await expect(f.escalations.input(id, other, 'compact')).rejects.toMatchObject({ code: 'ESCALATION_NOT_GRANTED' });
     await expect(f.escalations.rebuild(id, { kind: 'owner' })).rejects.toMatchObject({ code: 'ESCALATION_AGENT_ONLY' });
     expect(f.escalations.read(id, { kind: 'owner' }).brief).toContain('Burt');
+  });
+
+  it.each(['expired', 'successor'])('refuses a key when the prepared grant becomes %s', async (change) => {
+    const f = office();
+    await f.tick(30);
+    const escalation = f.open()!;
+    const input = f.ports.input;
+    f.ports.input = async (sessionId, key, current) => {
+      await Promise.resolve();
+      if (change === 'expired') f.w.now = escalation.deadlineAt;
+      else f.w.employees[0] = { ...f.w.employees[0]!, sessionGeneration: 2 };
+      return input(sessionId, key, current);
+    };
+    expect(await f.escalations.input(escalation.id, f.agent, 'compact')).toEqual({ outcome: 'refused' });
+    expect(f.w.inputs).toEqual([]);
   });
 
   it('acts on nobody who is healthy again: no key, no rebuild and no plan move while the escalation waits', async () => {
@@ -1042,6 +1137,7 @@ describe('the brief', () => {
 });
 
 describe('typing a key', () => {
+  const granted = () => true;
   const terminal = (screen: string, patch: Partial<EscalationTerminal> = {}) => {
     const written: Array<[string, unknown]> = [];
     const value: EscalationTerminal = {
@@ -1062,39 +1158,57 @@ describe('typing a key', () => {
 
   it('types /compact only at an idle, empty composer, with the write itself gated', async () => {
     const idle = terminal(IDLE);
-    expect(await typeEscalationKey(idle.value, 'compact', glyph)).toEqual({ outcome: 'done' });
-    expect(idle.written).toEqual([['/compact\r', { requireIdle: true, requireEmptyComposer: true }]]);
+    expect(await typeEscalationKey(idle.value, 'compact', glyph, granted)).toEqual({ outcome: 'done' });
+    expect(idle.written).toEqual([['/compact\r', { requireIdle: true, requireEmptyComposer: true, admitted: granted }]]);
     const draft = terminal(DRAFT);
-    expect(await typeEscalationKey(draft.value, 'compact', glyph)).toMatchObject({ outcome: 'busy' });
+    expect(await typeEscalationKey(draft.value, 'compact', glyph, granted)).toMatchObject({ outcome: 'busy' });
     const working = terminal(IDLE, { isWorking: true });
-    expect(await typeEscalationKey(working.value, 'compact', glyph)).toMatchObject({ outcome: 'busy' });
+    expect(await typeEscalationKey(working.value, 'compact', glyph, granted)).toMatchObject({ outcome: 'busy' });
     const held = terminal(IDLE, { terminalInputHeld: true });
-    expect(await typeEscalationKey(held.value, 'compact', glyph)).toMatchObject({ outcome: 'refused' });
-    expect(await typeEscalationKey(undefined, 'compact', glyph)).toMatchObject({ outcome: 'refused' });
+    expect(await typeEscalationKey(held.value, 'compact', glyph, granted)).toMatchObject({ outcome: 'refused' });
+    expect(await typeEscalationKey(undefined, 'compact', glyph, granted)).toMatchObject({ outcome: 'refused' });
     expect([...draft.written, ...working.written, ...held.written]).toEqual([]);
   });
 
   it('types on an attached laptop whose new launch is fenced, and never while input to its agent is held', async () => {
     // An attached laptop keeps its launch fence (`providerDispatchHeld`) once the office verified its agent in place.
     const attached = terminal(IDLE, { providerDispatchHeld: true } as Partial<EscalationTerminal>);
-    expect(await typeEscalationKey(attached.value, 'compact', glyph)).toEqual({ outcome: 'done' });
+    expect(await typeEscalationKey(attached.value, 'compact', glyph, granted)).toEqual({ outcome: 'done' });
     const menu = terminal(MENU, { providerDispatchHeld: true } as Partial<EscalationTerminal>);
-    expect(await typeEscalationKey(menu.value, 'escape', glyph)).toEqual({ outcome: 'done' });
+    expect(await typeEscalationKey(menu.value, 'escape', glyph, granted)).toEqual({ outcome: 'done' });
     const held = terminal(IDLE, { providerInputHeld: true });
-    expect(await typeEscalationKey(held.value, 'compact', glyph)).toMatchObject({ outcome: 'refused' });
+    expect(await typeEscalationKey(held.value, 'compact', glyph, granted)).toMatchObject({ outcome: 'refused' });
     expect(held.written).toEqual([]);
   });
 
   it('sends Escape only while a menu or limit prompt is up and no turn runs', async () => {
     const plain = terminal(IDLE);
-    expect(await typeEscalationKey(plain.value, 'escape', glyph)).toMatchObject({ outcome: 'refused' });
+    expect(await typeEscalationKey(plain.value, 'escape', glyph, granted)).toMatchObject({ outcome: 'refused' });
     expect(plain.written).toEqual([]);
     const menu = terminal(MENU);
-    expect(await typeEscalationKey(menu.value, 'escape', glyph)).toEqual({ outcome: 'done' });
-    expect(menu.written).toEqual([['\x1b', undefined]]);
+    expect(await typeEscalationKey(menu.value, 'escape', glyph, granted)).toEqual({ outcome: 'done' });
+    expect(menu.written).toEqual([['\x1b', { admitted: expect.any(Function) }]]);
     const turn = terminal(MENU, { isWorking: true });
-    expect(await typeEscalationKey(turn.value, 'escape', glyph)).toMatchObject({ outcome: 'busy' });
+    expect(await typeEscalationKey(turn.value, 'escape', glyph, granted)).toMatchObject({ outcome: 'busy' });
     expect(turn.written).toEqual([]);
+  });
+
+  it('refuses Escape at a cross-account decision, including one shown after the first read', async () => {
+    const decision = [
+      'This session belongs to another account.',
+      ' ❯ 1. Exit Claude Code',
+      '   2. Change login',
+      '   3. Copy to new account and continue',
+    ].join('\n');
+    const parked = terminal(decision);
+    expect(await typeEscalationKey(parked.value, 'escape', glyph, granted)).toMatchObject({ outcome: 'refused' });
+    expect(parked.written).toEqual([]);
+    let reads = 0;
+    const changed = terminal(MENU, {
+      readScreen: () => reads++ === 0 ? MENU : decision,
+      writeViaMux: async (_data, options) => options?.admitted?.() === true,
+    });
+    expect(await typeEscalationKey(changed.value, 'escape', glyph, granted)).toMatchObject({ outcome: 'busy' });
   });
 });
 

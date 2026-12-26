@@ -22,17 +22,17 @@ import { buildMentionFeed, readMentionHistory, type MentionCursor, type MentionF
 export const STALE_MIN_AGE_MS = 72 * 60 * 60 * 1000;
 
 import { ChatroomNoticeState, noticeDigest, type NoticeAttention, type NoticeRecipient, type NoticeSource } from './chatroom-notice-state.js';
-import { nativeOffice, type ChatHistoryRequest, type ExactReadBinding, type NativeChatCursors, type OfficeChatCursor } from './owner-auth/native-module.js';
+import { nativeOffice, type ChatHistoryRequest, type ExactReadBinding, type NativeChatCursors, type NativeRoomRetirement, type OfficeChatCursor } from './owner-auth/native-module.js';
 import { DEFAULT_EMPLOYEE_ALERT_MODE, EmployeeAlertModes, type AlertMode, type AlertState } from './employee-alert-mode.js';
 import { isOwnerMark } from './owner-auth/marks.js';
-import { chmodSync, constants as fsConstants, copyFileSync, existsSync, promises as fs, renameSync, statSync } from 'node:fs';
+import { chmodSync, constants as fsConstants, copyFileSync, existsSync, renameSync, statSync } from 'node:fs';
 import { StoreHold } from './held-store.js';
 import { dirname, join, resolve } from 'node:path';
 import {
   ChatroomError,
   ChatroomStore,
   replyTargets,
-  MAX_MESSAGES_PER_ROOM,
+  chatWindowSize,
   accentHue,
   isDm,
   isPublicRoom,
@@ -53,12 +53,15 @@ import {
   type ChatRole,
   type ChatRoom,
   type ChatSender,
+  type RetiredSession,
 } from './chatroom-store.js';
 import { PendingDeliveryStore } from './chatroom-pending-delivery.js';
 import { ChatArchive, zoneWeek } from './chat-archive.js';
 import { ChatDb, ChatDbRefusal, ChatDbSyncError, importLegacy, readArchive, type JournalLine } from './chat-db.js';
 import { sharedAttachmentPath } from './shared-attachments.js';
 import { ChatroomDelivery, buildBriefing, paneAcceptsChat, modePollsChat, roomLabel, senderLabel, wakeRecipients, isAddressedVoiceTurn, renderForRecipient, DELIVERY_WAIT_TEXT, replyHintFor, pollSummary, attachmentLabels, type DeliverySession, type DeliveryWaitReason } from './chatroom-delivery.js';
+import { deliverySelection as selectChatDelivery, phonePolicy } from './chatroom-delivery-policy.js';
+import { chatHistoryAfter } from './chat-window.js';
 import { quoteForPane, quotedCutPoint, QUOTE_CLOSE } from './pane-quote.js';
 import { messageWithEmployeeIdentity, stampEmployeeSender, type ChatIdentityLookup } from './chat-message-identity.js';
 
@@ -105,34 +108,7 @@ function attentionRecipients(room: ChatRoom, message: ChatMessage): string[] {
   return message.to.filter((id) => id !== USER_RECIPIENT && room.members.some((m) => m.sessionId === id));
 }
 
-function phoneAlertAllows(
-  mode: AlertMode,
-  message: ChatMessage | undefined,
-  name: string,
-  unique: boolean,
-  sessionId?: string
-): boolean {
-  if (mode === 'ring') return true;
-  if (!message) return false;
-  const owner = message.from.kind === 'user' && isOwnerMark(message.from.mark);
-  if (owner && mode === 'vibrate') return true;
-  const direct = unique && textMentions(message.text, name);
-  // Silent: only the owner's direct @mention or his @everyone. Vibrate: a direct @mention from anyone.
-  if (owner) return direct || textMentions(message.text, 'everyone');
-  // A bot or office post addressed to this one member (an assignment check-in, a plan move request it must approve)
-  // is direct contact, like a mention. Without the office's own posts here, an employee on the default Vibrate never
-  // received its plan move request, which then expired unseen.
-  const addressed =
-    !!sessionId &&
-    (message.from.kind === 'bot' || message.from.kind === 'system') &&
-    Array.isArray(message.to) &&
-    message.to.length === 1 &&
-    message.to[0] === sessionId;
-  return mode === 'vibrate' && (direct || addressed);
-}
-
 export interface ChatroomServiceDeps {
-  wakeReferences?: boolean;
   file: string;
   employeeOf?: (sessionId: string) => string | undefined;
   /** The pronouns on a member's employee record (owner-set), shown with the member in every room view. */
@@ -248,16 +224,7 @@ function focusSignature(focus: ReadonlyMap<string, Pick<ChatMemberView, 'focus' 
   return focus.size ? JSON.stringify([...focus].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : '';
 }
 
-/** A session replaced by its successor after a plan switch: out of every room, hidden, and kept only to roll back to (or to forget). */
-export interface RetiredSession {
-  sessionId: string;
-  name: string;
-  successorId: string;
-  at: number;
-  owner?: string;
-  /** Where it was, so Restore can put it back with the same role, goal and settings. */
-  rooms: Array<{ roomId: string; roomName: string; member: ChatMember }>;
-}
+export type { RetiredSession } from './chatroom-store.js';
 
 export interface ChatRoomView {
   id: string;
@@ -402,11 +369,7 @@ export class ChatroomService {
   private stopping = false;
 
   constructor(private readonly deps: ChatroomServiceDeps) {
-    this.alertModes = new EmployeeAlertModes(
-      deps.file ? join(dirname(deps.file), 'employee-alert-modes.json') : undefined,
-      () => this.now(),
-      deps.file ? join(dirname(deps.file), 'employee-alert-preferences.json') : undefined
-    );
+    this.alertModes = new EmployeeAlertModes(deps.file ? resolve(dirname(deps.file)) : undefined, () => this.now());
     this.notices = new ChatroomNoticeState(deps.file ? join(dirname(deps.file), 'chat-notice-state.json') : undefined);
     this.chatHold = new StoreHold(deps.database ? 'chat.db' : 'chatrooms.json', 'chat', () => this.openChat(), {
       firstRetryMs: deps.reopenFirstMs ?? 60_000,
@@ -418,7 +381,6 @@ export class ChatroomService {
     this.seen = new Cursors(root && join(root, 'chat-last-seen.json'));
     this.digestCursors = new Cursors(root && join(root, 'chat-digest-cursor.json'), true);
     this.delivery = new ChatroomDelivery({
-      wakeReferences: deps.wakeReferences,
       getSession: deps.getSession,
       // A session whose deliveries from before the restart still wait for its terminal is not gone either: what is
       // posted to it meanwhile is kept, not forgotten with everything it is owed.
@@ -428,8 +390,8 @@ export class ChatroomService {
         try { this.exactVisibleMessage(sessionId, roomId, messageId); return true; }
         catch { return false; }
       },
-      forceWake: (sessionId, roomId, messageId) => this.phoneForcesWake(sessionId, roomId, messageId),
-      allowFragment: (sessionId, roomId, messageId) => this.alertAllows(sessionId, roomId, messageId),
+      forceWake: (sessionId, roomId, messageId) => this.deliveryAlert(sessionId, roomId, messageId).forcesWake,
+      allowFragment: (sessionId, roomId, messageId) => this.deliveryAlert(sessionId, roomId, messageId).allows,
       now: deps.now,
       isReady: () => this.deliveryReady,
       pendingStore: () => this.pendingStore,
@@ -656,6 +618,14 @@ export class ChatroomService {
       if (!employeeIds.has(id)) employeeIds.set(id, employeeOf(id));
       return employeeIds.get(id);
     };
+    const names = new Map<string, string>();
+    const nameOf = (id: string) => {
+      const known = names.get(id);
+      if (known !== undefined) return known;
+      const name = this.nameOf(id);
+      names.set(id, name);
+      return name;
+    };
     const employeeId = identity.employeeOf?.(sessionId);
     const recipient: NoticeRecipient = { owner: session.owner ?? null,
       kind: employeeId ? 'employee' : 'session', id: employeeId ?? sessionId };
@@ -673,9 +643,9 @@ export class ChatroomService {
     for (const room of rooms) {
       if (scoped && room.id !== scoped.roomId) continue;
       if (room.archivedAt || room.owner !== session.owner || (isDm(room) && !room.dm.includes(sessionId))) continue;
-      const name = this.nameOf(sessionId);
+      const name = nameOf(sessionId);
       const uniquelyNamed =
-        room.members.filter((m) => this.nameOf(m.sessionId).toLowerCase() === name.toLowerCase()).length === 1;
+        room.members.filter((m) => nameOf(m.sessionId).toLowerCase() === name.toLowerCase()).length === 1;
       const history = freshOnly || (select && !select.humans) ? undefined : this.db?.noticeHistory(room.id, budget,
         select ? select.cursor ?? { at: select.before, id: '' } : historyPage?.before);
       if (history && !history.complete) {
@@ -707,6 +677,7 @@ export class ChatroomService {
               ownerNames.some((n) => textMentions(m.text, n))) answer = m.id;
         }
       }
+      const alert = phonePolicy(mode, room, sessionId, nameOf);
       const seen = this.seen.get(sessionId, room.id);
       const seenIndex = seen ? messages.findIndex((m) => m.id === seen.messageId) : -1;
       // One indexed scan, including current validated retirement mappings; no name-only inheritance.
@@ -733,7 +704,7 @@ export class ChatroomService {
           (message.from.kind === 'agent' &&
             (message.from.sessionId === sessionId || (employeeId && message.from.employeeId === employeeId))) ||
           !attentionRecipients(room, message).includes(sessionId) ||
-          !phoneAlertAllows(mode, message, name, uniquelyNamed, sessionId)
+          !alert(message).allows
         )
           continue;
         const key = `${room.id}\0${message.id}`;
@@ -767,7 +738,7 @@ export class ChatroomService {
           continue;
         const senderId = message.from.kind === 'agent' ? message.from.sessionId : undefined;
         const coordinator = senderId && room.members.some((m) => m.sessionId === senderId && m.role === 'coordinator');
-        const replyHint = replyHintFor(room, message, sessionId, this.nameOf);
+        const replyHint = replyHintFor(room, message, sessionId, nameOf);
         const priority = owner && direct ? 6 : isDm(room) ? 5 : direct ? 4 : owner ? 3 : coordinator ? 2 : 1;
         candidates.push({
           priority,
@@ -823,12 +794,10 @@ export class ChatroomService {
   private noticeSource(sessionId: string, roomId: string, messageId: string): ChatMessage {
     const message = this.exactVisibleMessage(sessionId, roomId, messageId);
     const room = this.store.require(roomId);
-    const mode = this.effectiveAlertMode(sessionId);
-    const name = this.nameOf(sessionId);
-    const unique = room.members.filter(m => this.nameOf(m.sessionId).toLowerCase() === name.toLowerCase()).length === 1;
+    const alert = phonePolicy(this.effectiveAlertMode(sessionId), room, sessionId, this.nameOf);
     if (room.archivedAt || (isDm(room) && !room.dm.includes(sessionId)) ||
         !attentionRecipients(room, message).includes(sessionId) ||
-        !phoneAlertAllows(mode, message, name, unique, sessionId)) {
+        !alert(message).allows) {
       throw new ChatroomError('No eligible notice for this recipient', 'NOT_FOUND');
     }
     return message;
@@ -1050,6 +1019,8 @@ export class ChatroomService {
   }
 
   private retired: RetiredSession[] = [];
+  private retiredRevision?: string;
+  private retiredPending?: { wire: string; sessions: RetiredSession[] };
 
   private depsWithIdentity(): ChatIdentityLookup {
     return { getSession: (sessionId) => this.deps.getSession(sessionId), employeeOf: this.deps.employeeOf, retired: this.retired };
@@ -1078,25 +1049,45 @@ export class ChatroomService {
   }
 
   private get retiredFile(): string {
-    return `${this.deps.file}.retired.json`;
+    return resolve(`${this.deps.file}.retired.json`);
   }
 
-  private async loadRetired(): Promise<void> {
+  private loadRetired(): void {
     try {
-      const parsed = JSON.parse(await fs.readFile(this.retiredFile, 'utf-8')) as unknown;
-      this.retired = Array.isArray(parsed)
-        ? parsed.filter((r): r is RetiredSession => !!r && typeof (r as RetiredSession).sessionId === 'string' && Array.isArray((r as RetiredSession).rooms))
-        : [];
+      this.acceptRetirement(nativeOffice().officeReadChatRetirement(this.retiredFile) ?? undefined);
     } catch {
       this.retired = [];
     }
   }
 
-  private async saveRetired(): Promise<void> {
-    await fs.mkdir(dirname(this.retiredFile), { recursive: true });
-    const tmp = `${this.retiredFile}.${process.pid}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(this.retired), { mode: 0o600 });
-    await fs.rename(tmp, this.retiredFile);
+  private acceptRetirement(wire?: string): void {
+    const parsed = JSON.parse(wire ?? '[]') as unknown;
+    this.retiredRevision = wire;
+    this.retired = Array.isArray(parsed)
+      ? parsed.filter((r): r is RetiredSession => !!r && typeof (r as RetiredSession).sessionId === 'string' && Array.isArray((r as RetiredSession).rooms))
+      : [];
+  }
+
+  private publishRetirement(next: { wire: string; sessions: RetiredSession[] }): void {
+    const problem = nativeOffice().officePublishChatRetirement(this.retiredFile, next.wire, this.retiredRevision);
+    if (problem) {
+      if (problem.uncertain) this.retiredPending = next;
+      const message = this.retiredPending
+        ? 'The office is checking whether it saved the retired sessions'
+        : 'The office could not save the retired sessions';
+      throw new ChatroomError(message, 'UNAVAILABLE');
+    }
+    this.retiredRevision = next.wire;
+    this.retired = next.sessions;
+    this.retiredPending = undefined;
+  }
+
+  private settleRetirement(): void {
+    if (this.retiredPending) this.publishRetirement(this.retiredPending);
+    if (!this.db) return;
+    const now = this.now();
+    const wire = this.db.recoverRetirement(this.archive, this.retiredFile, zoneWeek(now, this.deps.timeZone?.(undefined)), now);
+    this.acceptRetirement(wire);
   }
 
   /** The sessions retired by a plan switch that this owner may see (newest first). */
@@ -1110,10 +1101,10 @@ export class ChatroomService {
 
   /** Forget a retired session (it is not a rollback any more). Returns whether it was there. */
   async forgetRetired(sessionId: string): Promise<boolean> {
-    const before = this.retired.length;
-    this.retired = this.retired.filter((r) => r.sessionId !== sessionId);
-    if (this.retired.length === before) return false;
-    await this.saveRetired();
+    this.settleRetirement();
+    const sessions = this.retired.filter((r) => r.sessionId !== sessionId);
+    if (sessions.length === this.retired.length) return false;
+    this.publishRetirement({ wire: JSON.stringify(sessions), sessions });
     this.deps.retiredChanged?.([sessionId]);
     return true;
   }
@@ -1124,7 +1115,7 @@ export class ChatroomService {
    * is tried again by itself and the rest of the office starts.
    */
   async init(): Promise<void> {
-    await this.loadRetired();
+    this.loadRetired();
     this.store = new ChatroomStore([], (roomId, messageId) => this.historicalMessage(roomId, messageId));
     await this.seen.load();
     await this.digestCursors.load();
@@ -1237,7 +1228,7 @@ export class ChatroomService {
         await this.recoverJournal();
         if (this.stopping) return;
         // A transaction with an uncertain receipt may have committed.
-        this.store.reset(this.db!.loadRooms(MAX_MESSAGES_PER_ROOM));
+        this.store.reset(this.db!.loadRooms(chatWindowSize()));
         this.reopen.archive = false;
       }
     } catch (error) {
@@ -1446,7 +1437,11 @@ export class ChatroomService {
         continue;
       }
       if (entry.state === 'uncertain' || !message) {
-        pending.state([entry.id], 'uncertain');
+        if (entry.state === 'queued') {
+          const claim = pending.claim(entry.sessionId, [entry.id]);
+          if (!claim) throw new Error('The pending delivery ledger is busy during recovery');
+          if (claim.staleIds) continue;
+        }
         this.delivery.holdForInspection(entry.sessionId, [{ roomId: entry.roomId, messageId: entry.messageId }]);
         uncertain.set(entry.roomId, (uncertain.get(entry.roomId) ?? 0) + 1);
         continue;
@@ -1496,7 +1491,14 @@ export class ChatroomService {
       throw err;
     }
     await this.voidOrphans();
-    return this.stopping ? [] : this.db.loadRooms(MAX_MESSAGES_PER_ROOM);
+    if (!this.stopping && !this.writesClosed) {
+      try {
+        this.settleRetirement();
+      } catch (error) {
+        console.warn('[chatroom] room retirement recovery is held:', error);
+      }
+    }
+    return this.stopping ? [] : this.db.loadRooms(chatWindowSize());
   }
 
   /** The owner alert; never throws (an alert must not change what happens next). */
@@ -1576,7 +1578,11 @@ export class ChatroomService {
    * Publish a change in memory after the native commit. An unresolved receipt
    * holds writes until journal recovery finishes.
    */
-  private syncDatabase(roomId?: string, messages?: readonly ChatMessage[]): void {
+  private syncDatabase(
+    touched?: string | ReadonlySet<string>,
+    messages?: readonly ChatMessage[],
+    retirement?: NativeRoomRetirement,
+  ): boolean {
     const now = this.now();
     const db = this.db!;
     if (this.writesClosed) {
@@ -1584,13 +1590,16 @@ export class ChatroomService {
       throw new ChatroomError(`Chat is read-only for now: ${this.writesClosed}`, 'UNAVAILABLE');
     }
     const timeZone = this.deps.timeZone?.(undefined);
+    const roomId = typeof touched === 'string' ? touched : undefined;
+    const selected = typeof touched === 'string' ? new Set([touched]) : touched;
+    let retirementPending;
     try {
-      db.sync(this.store.list(), MAX_MESSAGES_PER_ROOM, {
+      retirementPending = db.sync(this.store.list(), chatWindowSize(), {
         archive: this.archive,
         at: now,
         defaultWeek: zoneWeek(now, timeZone),
         weekFor: (owner) => zoneWeek(now, this.deps.timeZone?.(owner)),
-      }, roomId ? new Set([roomId]) : undefined, roomId && messages ? { roomId, messages } : undefined);
+      }, selected, roomId && messages ? { roomId, messages } : undefined, retirement);
     } catch (err) {
       this.store.reset(db.committed());
       if (err instanceof ChatDbSyncError && err.held) {
@@ -1600,9 +1609,11 @@ export class ChatroomService {
         throw new ChatroomError('Chat is read-only while the office checks whether that change was saved.', 'UNAVAILABLE');
       }
       console.error('[chatroom] chat database commit failed; the change was undone in memory:', err);
+      if (retirement) throw new ChatroomError('The office could not save the room handoff', 'UNAVAILABLE');
       throw new ChatroomError('The chat database could not save that change, so nothing was kept. Try again.', 'UNAVAILABLE');
     }
     void this.archive.sweep(now, timeZone).catch((err) => console.warn('[chat-archive] gzip of ended weeks failed (kept as plain files):', err));
+    return retirementPending;
   }
 
   /** Messages whose author was already told how car mode played them (see playbackNotice), oldest first. */
@@ -1765,25 +1776,23 @@ export class ChatroomService {
     return result;
   }
 
-  private phoneForcesWake(sessionId: string, roomId: string, messageId?: string): boolean {
-    const message = this.store.get(roomId)?.messages.find((m) => m.id === messageId);
-    const mode = this.effectiveAlertMode(sessionId);
-    if (message?.from.kind === 'user' && isOwnerMark(message.from.mark) && mode !== 'silent') return true;
-    return (mode === 'vibrate' || mode === 'silent') && this.alertAllows(sessionId, roomId, messageId);
+  private deliveryAlert(sessionId: string, roomId: string, messageId?: string) {
+    const room = this.store.get(roomId);
+    const message = room?.messages.find(item => item.id === messageId);
+    return phonePolicy(this.effectiveAlertMode(sessionId), room, sessionId, this.nameOf)(message);
   }
 
   /** One canonical room/member selection for pane delivery and polling phones. */
   private deliverySelection(room: ChatRoom, message: ChatMessage, pollingPhones = false) {
     const context = this.withReplyContext(room, message.replyTo);
-    const recipients = messageRecipients(room, message).filter(id =>
-      room.members.some(member => member.sessionId === id && (!member.postOnly ||
-        (pollingPhones && modePollsChat(this.deps.getSession(id)?.mode)))));
-    const awake = wakeRecipients(context, message, recipients, this.nameOf, process.env, id => {
+    return selectChatDelivery(context, message, this.nameOf, id => {
       const session = this.deps.getSession(id);
-      return !!session && session.pid !== null && (paneAcceptsChat(session.mode) ||
-        (pollingPhones && modePollsChat(session.mode)));
-    });
-    return { recipients, awake };
+      return {
+        running: !!session && session.pid !== null,
+        paneAcceptsChat: paneAcceptsChat(session?.mode),
+        pollsChat: modePollsChat(session?.mode),
+      };
+    }, pollingPhones);
   }
 
   /** Canonical wake/action eligibility; this never restricts ordinary room history reads. */
@@ -1796,18 +1805,8 @@ export class ChatroomService {
     if (!message || message.deleted || message.voice ||
       !Array.isArray(message.phoneWakes) || !message.phoneWakes.includes(sessionId)) return false;
     const { recipients, awake } = this.deliverySelection(room, message, true);
-    return recipients.includes(sessionId) && this.alertAllows(sessionId, roomId, messageId) &&
-      (awake.has(sessionId) || this.phoneForcesWake(sessionId, roomId, messageId));
-  }
-
-  private alertAllows(sessionId: string, roomId: string, messageId?: string): boolean {
-    const mode = this.effectiveAlertMode(sessionId);
-    if (mode === 'ring') return phoneAlertAllows(mode, undefined, '', false);
-    const room = this.store.get(roomId);
-    const message = room?.messages.find((m) => m.id === messageId);
-    const name = this.nameOf(sessionId);
-    const unique = room?.members.filter((m) => this.nameOf(m.sessionId).toLowerCase() === name.toLowerCase()).length === 1;
-    return phoneAlertAllows(mode, message, name, unique, sessionId);
+    const alert = this.deliveryAlert(sessionId, roomId, messageId);
+    return recipients.includes(sessionId) && alert.allows && (awake.has(sessionId) || alert.forcesWake);
   }
 
   private memberViews(room: ChatRoom): ChatMemberView[] {
@@ -1943,9 +1942,9 @@ export class ChatroomService {
   // ─── Mutations ────────────────────────────────────────────────────────────
 
   /** A view preference, never a deletion or an agent read/delivery cursor. */
-  ownerHistoryAfter(room: ChatRoom, viewerId: string): number {
-    const value = Object.hasOwn(room.ownerHistoryAfter ?? {}, viewerId) ? room.ownerHistoryAfter![viewerId] : -1;
-    return Number.isSafeInteger(value) && value >= -1 ? value : -1;
+  ownerHistoryAfter(room: ChatRoom, viewerId: string, latest?: number): number {
+    const value = Object.hasOwn(room.ownerHistoryAfter ?? {}, viewerId) ? room.ownerHistoryAfter![viewerId] : undefined;
+    return chatHistoryAfter(value, latest);
   }
 
   ownerView(room: ChatRoom, viewerId: string, options: { since?: number; limit?: number } = {}): ChatRoomView {
@@ -1970,7 +1969,7 @@ export class ChatroomService {
       if (!room || !isDm(room) || !room.dm.includes(USER_RECIPIENT))
         throw new ChatroomError('Only your direct-message history can be cleared', 'INVALID_INPUT');
       const before = room.ownerHistoryAfter;
-      const after = Math.max(this.ownerHistoryAfter(room, viewerId), room.messages.at(-1)?.at ?? -1);
+      const after = this.ownerHistoryAfter(room, viewerId, room.messages.at(-1)?.at);
       room.ownerHistoryAfter = { ...before, [viewerId]: after };
       try {
         if (this.db) this.syncDatabase(roomId);
@@ -2046,65 +2045,44 @@ export class ChatroomService {
   }
 
   /**
-   * Move a replaced session's place in every room to its successor (see `ChatroomStore.replaceMember`). The new member is briefed in each
-   * room, the old one's undelivered lines are dropped, each room says so, and the move is logged. The caller has already decided it
-   * may happen (the owner, or proof that both sessions are one mind).
+   * Transfer the caller's admitted rooms in one chat write. Preserve the
+   * original seats for restore, then announce the move and brief the successor.
    */
   async replaceSession(oldId: string, newId: string, by: string, canTouch: (room: ChatRoom) => boolean): Promise<Array<{ id: string; name: string }>> {
-    if (oldId === newId) throw new ChatroomError('That is the same session', 'INVALID_INPUT');
-    const candidates = this.store.list().filter((r) => canTouch(r));
-    // What the old session had, kept so Restore can put it back exactly.
-    const snapshot = candidates
-      .map((r) => ({ room: r, member: r.members.find((m) => m.sessionId === oldId) }))
-      .filter((x): x is { room: ChatRoom; member: ChatMember } => !!x.member)
-      .map((x) => ({ roomId: x.room.id, roomName: x.room.name, member: structuredClone(x.member), owner: x.room.owner }));
-    const oldName = this.nameOf(oldId);
-    // All or nothing: if anything after the seats move throws (a room's notice, the retired record), every touched room gets its old
-    // members and DM pair back, so a person is never left half in one session and half in the other.
-    const before = candidates
-      .filter((r) => r.members.some((m) => m.sessionId === oldId))
-      .map((r) => ({ room: r, members: structuredClone(r.members), dm: r.dm ? [...r.dm] : undefined }));
-    const retiredBefore = this.retired;
-    let moved: ChatRoom[] = [];
-    try {
-      moved = this.store.replaceMember(oldId, newId, candidates);
-      for (const room of moved) this.changed(room, 'updated');
-      if (moved.length) {
-        // One badge per person: the old session is retired (and, if the new one was itself retired, it is back).
-        this.retired = this.retired.filter((r) => r.sessionId !== newId && r.sessionId !== oldId);
-        this.retired.push({ sessionId: oldId, name: oldName, successorId: newId, at: this.now(), owner: snapshot[0]?.owner, rooms: snapshot.map(({ roomId, roomName, member }) => ({ roomId, roomName, member })) });
-        await this.saveRetired();
-      }
-    } catch (error) {
-      this.retired = retiredBefore;
-      for (const { room, members, dm } of before) {
-        room.members = members;
-        if (dm) room.dm = dm;
-        try { this.changed(room, 'updated'); } catch { /* the rollback must finish for every room */ }
-      }
-      throw error;
+    if (!this.db || this.chatHeld) {
+      throw new ChatroomError('Room handoffs require the Office chat database', 'UNAVAILABLE');
     }
-    if (moved.length) {
-      // Committed: only now are the old session's undelivered lines dropped (each is a copy of a room line).
-      for (const room of moved) this.delivery.dropRoom(room.id, oldId);
-      // The notices wait for the commit, so the history never says a move happened that was rolled back. A notice that fails now
-      // must not undo the move.
-      for (const room of moved) {
-        try {
-          const member = room.members.find((m) => m.sessionId === newId);
-          this.system(room, `${this.nameOf(newId)} moved to a new session`);
-          if (member && !member.postOnly) this.brief(room, member);
-        } catch (error) {
-          console.warn(`[chatroom] move notice for ${room.id} failed: ${error instanceof Error ? error.message : String(error)}`);
-        }
-      }
-      this.deps.retiredChanged?.([oldId, newId]);
-      // Committed: a failed audit line is reported, never a reason to put the seats back on a session that is already running.
+    this.settleRetirement();
+    const plan = this.store.prepareSessionHandoff({
+      member: oldId, successor: newId, name: this.nameOf(oldId), now: this.now(),
+      rooms: this.store.list().filter(canTouch), retired: this.retired,
+    });
+    if (!plan) return [];
+    const moved = plan.rooms.map(({ id }) => this.store.require(id));
+    const ids = new Set(moved.map((room) => room.id));
+    const wire = JSON.stringify(plan.retired);
+    this.store.applySessionHandoff(plan);
+    const pending = this.syncDatabase(ids, undefined, { file: this.retiredFile, expected: this.retiredRevision, wire });
+    if (pending) {
+      throw new ChatroomError('The room transfer is saved and the retirement receipt needs recovery', 'UNAVAILABLE');
+    }
+    this.acceptRetirement(wire);
+    for (const room of moved) this.delivery.dropRoom(room.id, oldId);
+    for (const room of moved) {
       try {
-        await this.audit({ action: 'replace-session', by, from: oldId, to: newId, rooms: moved.map((r) => r.id) });
+        this.deps.broadcast(ChatroomChanged, { owner: room.owner ?? '@single', roomId: room.id, action: 'updated' });
+        const member = room.members.find((m) => m.sessionId === newId);
+        this.system(room, `${this.nameOf(newId)} moved to a new session`);
+        if (member && !member.postOnly) this.brief(room, member);
       } catch (error) {
-        console.warn(`[chatroom] replace-session audit failed: ${error instanceof Error ? error.message : String(error)}`);
+        console.warn(`[chatroom] move notice for ${room.id} failed: ${error instanceof Error ? error.message : String(error)}`);
       }
+    }
+    this.deps.retiredChanged?.([oldId, newId]);
+    try {
+      await this.audit({ action: 'replace-session', by, from: oldId, to: newId, rooms: [...ids] });
+    } catch (error) {
+      console.warn(`[chatroom] replace-session audit failed: ${error instanceof Error ? error.message : String(error)}`);
     }
     return moved.map((r) => ({ id: r.id, name: r.name }));
   }
@@ -2300,9 +2278,10 @@ export class ChatroomService {
     if (this.adminPhoneWakeEnabled) {
       const phoneSelection = this.deliverySelection(deliveryRoom, message, true);
       // Muted/non-delivered traffic stays discarded even if the phone is unmuted before its next scan.
-      message.phoneWakes = deliver && !message.voice ? phoneSelection.recipients.filter(id =>
-        this.alertAllows(id, roomId, message.id) &&
-        (phoneSelection.awake.has(id) || this.phoneForcesWake(id, roomId, message.id))) : [];
+      message.phoneWakes = deliver && !message.voice ? phoneSelection.recipients.filter(id => {
+        const alert = this.deliveryAlert(id, roomId, message.id);
+        return alert.allows && (phoneSelection.awake.has(id) || alert.forcesWake);
+      }) : [];
     } else delete message.phoneWakes;
     // Persisted before it is shown or delivered: with the database, committed before anyone sees it.
     this.schedulePersist(room.id, [message]);
@@ -2926,7 +2905,10 @@ export class ChatroomService {
       this.store.reset([]);
       throw new ChatroomError(`Chat is held: ${this.chatHeld}`, 'UNAVAILABLE');
     }
-    if (this.db) return this.syncDatabase(roomId, messages);
+    if (this.db) {
+      this.syncDatabase(roomId, messages);
+      return;
+    }
     if (this.persistTimer) return;
     this.persistTimer = setTimeout(() => {
       this.persistTimer = undefined;
@@ -2942,7 +2924,10 @@ export class ChatroomService {
   /** Archive what the rooms hold past the cap, drop it, then write the rooms file. */
   private async save(): Promise<void> {
     if (this.chatHeld) return;
-    if (this.db) return this.syncDatabase();
+    if (this.db) {
+      this.syncDatabase();
+      return;
+    }
     await this.archiveOverflow();
     await saveChatrooms(this.deps.file, this.store.toJSON());
   }

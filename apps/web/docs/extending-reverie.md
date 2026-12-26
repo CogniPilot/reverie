@@ -156,8 +156,8 @@ for (;;) {
 
 ## Seam 3: HTTP API and CLI
 
-Around 200 handlers across 21 route files cover sessions, cases, files, cron,
-respawn, Ralph, the orchestrator, search, and admin. Each route module carries an
+Around 200 handlers cover sessions, cases, files, cron,
+search, and admin. Each route module carries an
 `@fileoverview` describing its endpoints.
 
 If the caller is an agent running _inside_ a Reverie session, install the packaged
@@ -238,7 +238,7 @@ numbers, reversed them, and highlights `No, exit` by default, so a blind `\r` qu
 the CLI and the pane is dead seconds after the spawn. Read the `❯` marker off the
 rendered pane (`GET .../terminal?full=1`), send `ESC [ B` while it sits on `No, exit`,
 re-read, and confirm only once the marker is on `Yes, I trust this folder`. Reverie's
-own auto-accept (`trustDialogNextKey()` in `src/session-trust-dialog.ts`) does exactly
+native first-run scan in `crates/reverie-pane-activity/src/first_run.rs` does exactly
 this, inside a 90 s startup window and a 6-keystroke cap.
 
 A worked orchestration: start a worker, get it ready, prompt it, wait, clean up.
@@ -338,8 +338,7 @@ For shell scripting, the `reverie` CLI is the same surface without the HTTP
 plumbing:
 
 ```
-reverie session start|stop|list|logs     reverie task add|list|status|remove|clear
-reverie ralph start|stop|status|reset    reverie users add|passwd|list
+reverie session list                     reverie users add|passwd|list
 reverie status | list | attach <path>    reverie doctor
 ```
 

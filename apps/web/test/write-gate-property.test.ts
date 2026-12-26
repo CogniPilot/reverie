@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { setPaneWorking } from './helpers/session-terminal.js';
 import { Session } from '../src/session.js';
 import { typeAndSubmit, writeGateActive } from '../src/submit-settle.js';
 
@@ -43,12 +44,11 @@ async function run(seed: number): Promise<string[]> {
   let lastArmed: Kind | null = null;
   let release: (() => void) | undefined;
   const s = (): Record<string, unknown> => session as unknown as Record<string, unknown>;
-  const retry = (): { paused: boolean } => s()._capacityRetry as { paused: boolean };
   const check = (key: string, call: number, kind: Kind | null): void => {
     const others = [...active].filter((c) => c !== call).length;
     if (others > 0) violations.push(`seed ${seed}: gated ${key} while ${others} other write(s) in flight`);
     if (kind === 'wake' && session!.isWorking) violations.push(`seed ${seed}: wake ${key} into a busy session`);
-    if (kind === 'capacity' && retry().paused) violations.push(`seed ${seed}: capacity ${key} while a plan move holds the composer`);
+    if (kind === 'capacity' && session!.composerHeldByMove) violations.push(`seed ${seed}: capacity ${key} while a plan move holds the composer`);
   };
   const kindOf = (text: string): Kind | null => (text.startsWith('wake#') ? 'wake' : text.startsWith('cont#') ? 'capacity' : null);
   const delay = (max: number) => new Promise((resolve) => setTimeout(resolve, Math.floor(rand() * max)));
@@ -95,9 +95,9 @@ async function run(seed: number): Promise<string[]> {
     const op = pick(['wake', 'capacity', 'ordinary', 'busy', 'hold', 'clear', 'time', 'time']);
     if (op === 'wake') track(session.writeViaMux(`wake#${step}\r`, { requireEmptyComposer: true, requireIdle: true }), 'wake');
     else if (op === 'capacity')
-      track(session.writeViaMux(`cont#${step}\r`, { requireEmptyComposer: true, capacityRetry: true, writeGate: () => !retry().paused }), 'capacity');
+      track(session.writeViaMux(`cont#${step}\r`, { requireEmptyComposer: true, capacityRetry: true, writeGate: () => session?.composerHeldByMove === false }), 'capacity');
     else if (op === 'ordinary') track(session.writeViaMux(`note#${step}\r`), null);
-    else if (op === 'busy') Object.assign(session, { _isWorking: !session.isWorking });
+    else if (op === 'busy') setPaneWorking(session, !session.isWorking);
     else if (op === 'hold') {
       if (release) { release(); release = undefined; } else release = session.pauseCapacityRetry();
     } else if (op === 'clear') screen = `›\n${FOOTER}`;

@@ -9,7 +9,6 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { SessionState } from '../src/types.js';
 import {
-  autoRestorableEntries,
   initStartedAtFromProc,
   looksLikeHostReboot,
   nativeOpenCodeThread,
@@ -18,6 +17,7 @@ import {
   rejectAlreadyLive,
 } from '../src/reboot-restore.js';
 import { StateStore } from '../src/state-store.js';
+import { RebootRestoreRegistry } from '../src/web/reboot-restore-registry.js';
 
 const HOUR = 60 * 60 * 1000;
 const NOW = 1_760_000_000_000;
@@ -125,13 +125,17 @@ describe('only pinned, unintentionally ended sessions come back on their own', (
     };
     const plan = planRebootRestore(['crashed', 'killedBySignal', 'healthy'], persisted, () => true);
     expect(plan.restore.map((e) => e.sessionId)).toEqual(['crashed', 'killedBySignal', 'healthy']); // offered
-    expect(autoRestorableEntries(plan.restore).map((e) => e.sessionId)).toEqual(['healthy']); // not automatic
+    const registry = new RebootRestoreRegistry();
+    registry.set(plan.restore);
+    expect(registry.list(() => true, true).map((e) => e.sessionId)).toEqual(['healthy']);
   });
 
   it('auto-restores pinned entries only; the rest stay an offer', () => {
     const persisted = { p: record({ id: 'p', pinned: true }), u: record({ id: 'u' }) };
     const plan = planRebootRestore(['p', 'u'], persisted, () => true);
-    expect(autoRestorableEntries(plan.restore).map((e) => e.sessionId)).toEqual(['p']);
+    const registry = new RebootRestoreRegistry();
+    registry.set(plan.restore);
+    expect(registry.list(() => true, true).map((e) => e.sessionId)).toEqual(['p']);
   });
 
   it('refuses a duplicate: the id, the Claude conversation or the OpenCode thread is already live', () => {
@@ -159,7 +163,8 @@ describe('pruning is deferred for persistent sessions', () => {
     const store = new StateStore(join(dir, 'state.json'));
     store.setSession('pinned', record({ id: 'pinned', pinned: true }));
     store.setSession('loose', record({ id: 'loose' }));
-    store.cleanupStaleSessions(new Set()); // nothing alive after the restart
+    const excluded = new Set<string>(); // nothing alive after the restart
+    store.commitStaleSessionCleanup(store.planStaleSessionCleanup(excluded), excluded);
     expect(store.getSession('pinned')?.pinned).toBe(true);
     expect(store.getSession('loose')).toBeNull(); // the unpinned one is pruned
     // ...and what survives is still planned for the same-id rebuild.

@@ -1,24 +1,113 @@
 /**
- * @fileoverview Tests for BashToolParser
- *
- * Tests the terminal output parser that detects Bash tool invocations,
- * extracts file paths, and tracks tool lifecycle (start/completion).
+ * Native Bash tool observations, path hints and Office publication.
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { BashToolParser } from '../src/bash-tool-parser.js';
+import { EventEmitter } from 'node:events';
+import { nativeOffice, type NativeBashObserver } from '../src/owner-auth/native-module.js';
+import { Session } from '../src/session.js';
+import type { ActiveBashTool } from '../src/types/tools.js';
 
-describe('BashToolParser', () => {
+class BashToolParser extends EventEmitter<{
+  toolStart: [ActiveBashTool];
+  toolEnd: [ActiveBashTool];
+  toolsUpdate: [ActiveBashTool[]];
+}> {
+  readonly sessionId: string;
+  readonly #observer: NativeBashObserver;
+
+  constructor({ sessionId, workingDir = process.cwd(), enabled }: { sessionId: string; workingDir?: string; enabled?: boolean }) {
+    super();
+    this.sessionId = sessionId;
+    this.#observer = new (nativeOffice().OfficeBashObserver)(sessionId, workingDir, process.env.HOME || '/home/user', enabled);
+  }
+
+  get enabled() { return this.#observer.enabled; }
+  get activeTools() { return this.#observer.tools(); }
+  get workingDir() { return this.#observer.workingDir; }
+  setWorkingDir(path: string) { this.#observer.workingDir = path; }
+  normalizePath(path: string) { return this.#observer.normalize(path); }
+  isPathInWorkingDir(path: string) { return this.#observer.inside(path); }
+  pathsAreEquivalent(left: string, right: string) { return this.#observer.equivalent(left, right); }
+  deduplicatePaths(paths: string[]) { return this.#observer.deduplicate(paths); }
+  isFilePathTracked(path: string) { return this.#observer.tracks(path); }
+  getTrackedPaths() { return this.#observer.tracked(); }
+  enable() { this.#observer.enabled = true; }
+  disable() { this.#observer.enabled = false; }
+  reset() { this.#observer.clear(); }
+  destroy() { this.#observer.stop(); }
+
+  processTerminalData(data: string): void {
+    for (const tool of this.#observer.feed(data, false, Date.now(), performance.now())) {
+      this.emit(tool.status === 'completed' ? 'toolEnd' : 'toolStart', tool);
+    }
+    this.watch();
+  }
+
+  private watch(): void {
+    const deadline = this.#observer.nextDeadline(performance.now());
+    if (!deadline) return;
+    const { id } = deadline;
+    deadline.listen(() => {
+      const tools = this.#observer.finishDeadline(id, performance.now());
+      if (tools) this.emit('toolsUpdate', tools);
+      this.watch();
+    });
+  }
+}
+
+describe('Native Bash tool observations', () => {
   let parser: BashToolParser;
 
   beforeEach(() => {
     vi.useFakeTimers();
+    const prototype: NativeBashObserver = nativeOffice().OfficeBashObserver.prototype;
+    const next = prototype.nextDeadline;
+    vi.spyOn(prototype, 'nextDeadline').mockImplementation(function (this: NativeBashObserver, monotonic) {
+      const deadline = next.call(this, monotonic);
+      if (!deadline) return;
+      return {
+        id: deadline.id,
+        delayMs: deadline.delayMs,
+        listen: (onElapsed) => { setTimeout(onElapsed, deadline.delayMs); },
+      };
+    });
     parser = new BashToolParser({ sessionId: 'test-session' });
   });
 
   afterEach(() => {
     parser.destroy();
+    vi.restoreAllMocks();
     vi.useRealTimers();
+  });
+
+  it('publishes tools from the actual session and drops a queued update when that session closes', () => {
+    const session = new Session({ id: 'office-tool-session', workingDir: '/tmp', mode: 'claude' });
+    const sessionInternals = session as unknown as {
+      _processExpensiveParsers(data: string): void;
+      cleanupTrackerListeners(): void;
+    };
+    const started = vi.fn();
+    const updated = vi.fn();
+    session.on('bashToolStart', started);
+    session.on('bashToolsUpdate', updated);
+    try {
+      sessionInternals._processExpensiveParsers('● Bash(tail -f /var/log/live.log)\n');
+      expect(started).toHaveBeenCalledWith(expect.objectContaining({
+        sessionId: session.id,
+        filePaths: ['/var/log/live.log'],
+      }));
+      vi.advanceTimersByTime(50);
+      expect(updated).toHaveBeenCalledWith(session.activeTools);
+      sessionInternals._processExpensiveParsers('● Bash(tail -f /var/log/before-close.log)\n');
+      updated.mockClear();
+      sessionInternals.cleanupTrackerListeners();
+      vi.advanceTimersByTime(50);
+      expect(updated).not.toHaveBeenCalled();
+      expect(session.activeTools).toEqual([]);
+    } finally {
+      sessionInternals.cleanupTrackerListeners();
+    }
   });
 
   // ========== Constructor & Accessors ==========
@@ -439,6 +528,13 @@ describe('BashToolParser', () => {
 
       parser.processTerminalData('log/syslog)\n');
       expect(handler).toHaveBeenCalledTimes(1);
+    });
+
+    it('preserves original UTF-16 in a path after split ANSI output', () => {
+      const path = '/var/log/a\uD800.log';
+      parser.processTerminalData('\x1b[1');
+      parser.processTerminalData(`m● Bash(cat ${path})\x1b[0m\n`);
+      expect(parser.activeTools[0]?.filePaths).toEqual([path]);
     });
 
     it('should handle multiple lines in one chunk', () => {

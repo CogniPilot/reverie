@@ -19,6 +19,7 @@ export interface GeneratedArtifactRegistrationOptions {
   sessionId: string;
   filePath: string;
   sessionWorkingDir: string;
+  stillCurrent?: () => boolean;
   /** Remote (SSH) case: the path lives on the remote host (see attachment-registry). */
   remote?: SessionRemote;
 }
@@ -41,6 +42,7 @@ export async function registerGeneratedArtifactAttachment(
     sessionWorkingDir: options.sessionWorkingDir,
     forceWorkspaceConfinement,
     remote: options.remote,
+    stillCurrent: options.stillCurrent,
   });
 }
 

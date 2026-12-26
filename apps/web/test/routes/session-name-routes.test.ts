@@ -80,7 +80,7 @@ describe('PUT /api/sessions/:id/name', () => {
     expect(res.json()).toMatchObject({ name: 'my window' });
     expect(session.name).toBe('my window');
     expect(session.nameSource).toBe('manual');
-    expect(session.applyAutoName('w1-demo: fix it')).toBe(false);
+    expect(session.applyAutoName('fix it')).toBe(false);
     expect(session.name).toBe('my window');
 
     expect(updateSessionName).toHaveBeenCalledWith(session.id, 'my window');

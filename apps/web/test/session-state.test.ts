@@ -5,7 +5,48 @@
  * and state persistence patterns.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { LiveSessionMap } from '../src/rust-front/live-session-map.js';
+import { SessionCapacityError } from '../src/session-capacity.js';
+import type { Session } from '../src/session.js';
+
+it('keeps live session object identity and Map iteration across registration changes', () => {
+  const live = new LiveSessionMap();
+  const first = { id: 'first' } as Session;
+  const second = { id: 'second' } as Session;
+  const updatedSecond = { id: 'second' } as Session;
+  live.set(first.id, first).set(second.id, second);
+  const entries = live.entries();
+  expect(entries.next().value?.[1]).toBe(first);
+  expect(live.delete(first.id)).toBe(true);
+  live.set(second.id, updatedSecond).set(first.id, first);
+  expect(live.get(second.id)).toBe(updatedSecond);
+  expect(entries.next().value?.[1]).toBe(updatedSecond);
+  expect(entries.next().value?.[1]).toBe(first);
+  expect(entries.next().done).toBe(true);
+});
+
+it('checks the current owner capacity when the native map publishes a new session', () => {
+  vi.stubEnv('REVERIE_MULTIUSER', '1');
+  vi.stubEnv('REVERIE_MAX_SESSIONS_PER_USER', '1');
+  try {
+    const live = new LiveSessionMap();
+    const first = { id: 'first', owner: 'owner' } as Session;
+    const next = { id: 'next', owner: 'owner' } as Session;
+    const another = { id: 'another', owner: 'other' } as Session;
+    const firstSlot = live.claimVacancy(first.id)!;
+    const nextSlot = live.claimVacancy(next.id)!;
+    expect(firstSlot.publish(first, 'owner')).toBe(true);
+    expect(() => nextSlot.publish(next, 'owner')).toThrow(SessionCapacityError);
+    expect(live.has(next.id)).toBe(false);
+    expect(nextSlot.current()).toBe(true);
+    expect(live.claimVacancy(another.id)!.publish(another, 'owner')).toBe(true);
+    expect(live.delete(first.id)).toBe(true);
+    expect(nextSlot.publish(next, 'owner')).toBe(true);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
 
 describe('Session State Management', () => {
   describe('Session Mode Validation', () => {

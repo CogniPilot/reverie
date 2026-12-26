@@ -21,13 +21,22 @@ socket. Set `REVERIE_INSTANCE`, `REVERIE_DATA_DIR`, `REVERIE_TMUX_SOCKET` and
 `REVERIE_PORT` for an isolated deployment. Set `REVERIE_CASES_PATH` to choose a
 workspace root. Environment variables use the `REVERIE_*` prefix.
 
-For console development, use Node 22 or newer:
+For console development, use Node 22 or newer. The console serves only behind
+the Rust front, so build that first, from the repository root:
 
 ```sh
+cargo build -p reverie-front
+cd apps/web
 npm ci
 npm run build
 node dist/index.js web
 ```
+
+`reverie web` becomes `reverie-front`, which owns the sockets and TLS and runs
+the console as its child. An installed package names its front in
+`REVERIE_NATIVE_FRONT_BIN`. A checkout uses the newer of `target/release` and
+`target/debug` in its Cargo workspace (`CARGO_TARGET_DIR` is honoured). With no
+front binary the command says what to build and exits 78 without serving.
 
 Every permanent expert uses the same employee and memory model. Positions such as
 CTO and COO are role labels. They grant no authority automatically: the owner

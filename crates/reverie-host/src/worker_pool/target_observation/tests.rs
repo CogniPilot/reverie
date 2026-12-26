@@ -1,11 +1,7 @@
 //! Original native query custody and DATA checks, not an OS/pool grant.
 use super::{PoolTargetObservation, PoolTargetObservationError, PoolTargetPhase, WorkerPoolPolicy};
 use crate::{engine_metadata::EngineFault, worker_runtime::WorkerRuntime};
-use std::{
-    fs,
-    sync::atomic::Ordering,
-    time::{Duration, Instant},
-};
+use std::{fs, sync::atomic::Ordering, time::Instant};
 mod fixture;
 use fixture::*;
 mod repository;
@@ -133,7 +129,9 @@ fn foreign_runtime_changed_policy_and_expiry_refuse_before_any_new_native_read()
 fn successful_round_does_not_renew_deadline_and_late_first_stop_cancels_forward_reads() {
     for stop in [false, true] {
         let fixture = Fixture::new();
-        let ceiling = Instant::now() + Duration::from_millis(300);
+        // Give the first three real engine fixture processes the usual test
+        // budget. The expiry branch still waits for this original deadline.
+        let ceiling = end();
         let mut owner =
             PoolTargetObservation::capture(&fixture.runtime, &fixture.policy, ceiling).unwrap();
         let first = owner.observe(&fixture.runtime, &fixture.policy);

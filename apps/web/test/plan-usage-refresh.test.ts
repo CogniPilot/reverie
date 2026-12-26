@@ -1,80 +1,64 @@
-/**
- * The five-minute plan usage refresh records one usage sample per plan every time, so the Plans history fills while
- * nobody has the page open. A read that never returns or a profile file that cannot be read must not skip the sample,
- * and must not leave the refresh stuck so that no later refresh runs.
- */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { refreshPlanUsage } from '../src/plan-usage-refresh.js';
+import { readSubscriptionProfiles } from '../src/subscription-profiles.js';
+import type { SubscriptionUsageReader } from '../src/subscription-usage.js';
+import { WebServer } from '../src/web/server.js';
 
-afterEach(() => vi.useRealTimers());
+vi.mock('../src/subscription-profiles.js', async (original) => ({
+  ...await original<typeof import('../src/subscription-profiles.js')>(),
+  readSubscriptionProfiles: vi.fn(),
+}));
 
-describe('plan usage refresh', () => {
-  it('keeps every reading and then samples', async () => {
-    const kept: string[] = [];
-    const sample = vi.fn(async () => {});
-    await refreshPlanUsage({
-      profiles: async () => ['a', 'b', 'c', 'd'],
-      read: async (p) => `reading-${p}`,
-      keep: (r) => kept.push(r),
-      sample,
-    });
-    expect(kept).toEqual(['reading-a', 'reading-b', 'reading-c', 'reading-d']);
-    expect(sample).toHaveBeenCalledTimes(1);
+const profiles = vi.mocked(readSubscriptionProfiles);
+const complete = { readings: [], failed: 0, timedOut: false };
+
+afterEach(() => {
+  profiles.mockReset();
+  vi.restoreAllMocks();
+});
+
+function scheduledRefresh() {
+  const refresh = vi.fn<SubscriptionUsageReader['refresh']>().mockResolvedValue(complete);
+  const rows = vi.fn(async () => {});
+  const broadcast = vi.fn();
+  const server = Object.assign(Object.create(WebServer.prototype), {
+    subscriptionRefreshInFlight: false,
+    subscriptionUsageReader: { refresh },
+    planService: { rows },
+    broadcast,
+  }) as { refreshSubscriptionPlanUsage(): Promise<void> };
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  return { run: () => server.refreshSubscriptionPlanUsage(), refresh, rows, broadcast };
+}
+
+describe('scheduled plan history sampling', () => {
+  it('samples once after a partial native batch and accepts the next tick', async () => {
+    profiles.mockResolvedValue([]);
+    const { run, refresh, rows, broadcast } = scheduledRefresh();
+    let release!: (batch: typeof complete) => void;
+    refresh.mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    const pending = run();
+    await run();
+    expect(rows).not.toHaveBeenCalled();
+    release({ ...complete, timedOut: true });
+    await pending;
+    expect(rows).toHaveBeenCalledOnce();
+    expect(broadcast).toHaveBeenCalledOnce();
+
+    await run();
+    expect(rows).toHaveBeenCalledTimes(2);
+    expect(refresh).toHaveBeenCalledTimes(2);
   });
 
-  it('samples once the deadline passes when a provider read never returns, and resolves', async () => {
-    vi.useFakeTimers();
-    const sample = vi.fn(async () => {});
-    const log = vi.fn();
-    const done = refreshPlanUsage({
-      profiles: async () => ['fast', 'stuck'],
-      read: (p) => (p === 'stuck' ? new Promise<string>(() => {}) : Promise.resolve(p)),
-      keep: () => {},
-      sample,
-      log,
-      deadlineMs: 1000,
-    });
-    await vi.advanceTimersByTimeAsync(999);
-    expect(sample).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1);
-    await done;
-    expect(sample).toHaveBeenCalledTimes(1);
-    expect(log.mock.calls[0]![0]).toContain('did not all arrive');
-  });
-
-  it('samples when the profiles cannot be read or a read throws, and never rejects', async () => {
-    for (const ports of [
-      {
-        profiles: async () => {
-          throw new Error('profile file unreadable');
-        },
-        read: async (p: string) => p,
-      },
-      {
-        profiles: async () => ['x'],
-        read: async () => {
-          throw new Error('provider failed');
-        },
-      },
-    ]) {
-      const sample = vi.fn(async () => {});
-      const log = vi.fn();
-      await expect(refreshPlanUsage({ ...ports, keep: () => {}, sample, log })).resolves.toBeUndefined();
-      expect(sample).toHaveBeenCalledTimes(1);
-      expect(log.mock.calls[0]![0]).toContain('failed');
-    }
-  });
-
-  it('never rejects when the sample itself fails', async () => {
-    await expect(
-      refreshPlanUsage({
-        profiles: async () => [],
-        read: async () => 0,
-        keep: () => {},
-        sample: async () => {
-          throw new Error('x');
-        },
-      })
-    ).resolves.toBeUndefined();
+  it('attempts history sampling after catalogue or native refresh failures even if a write fails', async () => {
+    profiles.mockRejectedValueOnce(new Error('catalogue unavailable')).mockResolvedValue([]);
+    const { run, refresh, rows } = scheduledRefresh();
+    refresh.mockRejectedValueOnce(new Error('provider refresh unavailable'));
+    rows.mockRejectedValueOnce(new Error('history save unavailable'));
+    await expect(run()).resolves.toBeUndefined();
+    expect(rows).toHaveBeenCalledOnce();
+    expect(refresh).not.toHaveBeenCalled();
+    await expect(run()).resolves.toBeUndefined();
+    expect(rows).toHaveBeenCalledTimes(2);
+    expect(refresh).toHaveBeenCalledOnce();
   });
 });

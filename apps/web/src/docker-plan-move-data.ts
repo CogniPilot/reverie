@@ -1,12 +1,9 @@
-import { allowedEphemeralTransition } from './docker-ephemeral-data.js';
 /** Private PlanMoves journal DATA. None of these references mint effect authority.
  * An actor epoch fences publishers; it never changes an already-issued task. */
 import { z } from 'zod';
-import { createHash } from 'node:crypto';
-import { allowedDockerTaskTransition } from './docker-continuation-task.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 import { containsHandoffControls } from './text-controls.js';
 import {
-  DockerEmployeeContinuationPhase,
   DockerEmployeeBinding,
   DockerEmployeeContinuationRecord,
   DockerEmployeePlanReplacementWorkRecord,
@@ -116,35 +113,7 @@ export const DockerPlanMoveSeed = z
     requestDigest: digest,
   })
   .strict()
-  .refine((seed) => {
-    const row = seed.source.record,
-      binding = seed.source.binding,
-      target = seed.target,
-      destination = row.destination;
-    return (
-      ['provider-issued', 'ready'].includes(row.phase) &&
-      (!seed.returnToOffice || seed.forceBusy) &&
-      (seed.forceBusy ||
-        (seed.source.observation.kind === 'running' && seed.source.observation.provider.kind === 'observed')) &&
-      (target.accountSource.kind === 'canonical' ||
-        target.accountSource.originalCanonicalSnapshotDigest === target.accountSnapshotDigest) &&
-      !!destination &&
-      binding.operationId === row.request.operationId &&
-      binding.sessionId === row.request.sessionId &&
-      binding.sessionGeneration === row.request.sessionGeneration &&
-      binding.credentialId === row.credentialId &&
-      binding.containerId === destination.containerId &&
-      binding.imageId === destination.imageId &&
-      binding.originalDigest === dockerContinuationDigest(destination) &&
-      binding.policyDigest === dockerContinuationDigest(row.policy) &&
-      (row.version === 1 || seed.source.providerSourceDigest === row.providerSourceDigest) &&
-      target.sessionId !== binding.sessionId &&
-      target.sessionGeneration === binding.sessionGeneration + 1 &&
-      target.operationId !== binding.operationId &&
-      target.credentialId !== binding.credentialId &&
-      target.workerImage.sourceImageId === destination.imageId
-    );
-  });
+  .refine((seed) => nativeOffice().officePlanMoveSeedScope(JSON.stringify(seed)));
 export type DockerPlanMoveSeed = z.infer<typeof DockerPlanMoveSeed>;
 const sourceStopBase = {
   epoch: uuid,
@@ -162,9 +131,7 @@ export const DockerPlanMoveSourceStop = z.discriminatedUnion('phase', [
 export type DockerPlanMoveSourceStop = z.infer<typeof DockerPlanMoveSourceStop>;
 /** Exact bytes submitted by the shared guarded recovery-prompt writer. */
 export function dockerPlanMoveHandoffDigest(text: string): string {
-  return createHash('sha256')
-    .update(text.replace(/[\r\n]+/g, ' ') + '\r')
-    .digest('hex');
+  return nativeOffice().officePlanMoveHandoffDigest(text);
 }
 export const DockerPlanMoveJournalState = z
   .object({
@@ -303,113 +270,10 @@ export type DockerPlanMoveJournalState = z.infer<typeof DockerPlanMoveJournalSta
 export function assertDockerPlanMoveTransition(
   before: DockerPlanMoveJournalState,
   next: DockerPlanMoveJournalState
-): void {
-  DockerPlanMoveJournalState.parse(before);
-  DockerPlanMoveJournalState.parse(next);
-  const unchanged = (left: unknown, right: unknown) => isEqual(left, right);
-  if (before.epoch !== next.epoch || !unchanged(before.seed, next.seed))
-    throw Error('Docker plan actor or immutable seed changed');
-  if (before.material && (!next.material || !unchanged(before.material, next.material)))
-    throw Error('Resolved Docker plan material changed');
-  if (before.work && !before.material && next.material)
-    throw Error('Historical Docker work cannot acquire replacement material');
-  if (!before.work && next.work && !next.material) throw Error('New Docker work requires its resolved material');
-  if (before.sourceStop?.phase === 'closed') {
-    if (!unchanged(before.sourceStop, next.sourceStop)) throw Error('Docker plan source closure regressed');
-  } else if (before.sourceStop) {
-    if (!next.sourceStop) throw Error('Docker plan source closure disappeared');
-    const { phase: _oldPhase, ...oldStop } = before.sourceStop;
-    const { phase: _newPhase, ...newStop } = next.sourceStop;
-    if ('terminalStateDigest' in newStop) delete (newStop as Partial<typeof newStop>).terminalStateDigest;
-    if (!unchanged(oldStop, newStop)) throw Error('Docker plan source closure changed');
-  }
-  const oldReader = before.sourceReader,
-    reader = next.sourceReader;
-  if (!oldReader && reader && reader.phase !== 'create-issued')
-    throw Error('Source reader requires its original create intent');
-  if (oldReader) {
-    if (
-      !reader ||
-      oldReader.name !== reader.name ||
-      oldReader.imageId !== reader.imageId ||
-      oldReader.configurationDigest !== reader.configurationDigest ||
-      ('containerId' in oldReader &&
-        oldReader.containerId !== undefined &&
-        (!('containerId' in reader) || oldReader.containerId !== reader.containerId)) ||
-      ('init' in oldReader &&
-        oldReader.init !== undefined &&
-        (!('init' in reader) || !unchanged(oldReader.init, reader.init)))
-    )
-      throw Error('Source reader immutable scope changed');
-    const transitions: Record<DockerPlanMoveSourceReader['phase'], readonly DockerPlanMoveSourceReader['phase'][]> = {
-      'create-issued': ['created', 'closed'],
-      created: ['start-issued', 'running', 'closed'],
-      'start-issued': ['running', 'closed'],
-      running: ['close-issued', 'closed'],
-      'close-issued': ['closed'],
-      closed: [],
-    };
-    if (!unchanged(oldReader, reader) && !transitions[oldReader.phase].includes(reader.phase))
-      throw Error('Source reader cursor changed');
-  }
-  if (!before.handoff && next.handoff?.phase === 'submitted')
-    throw Error('Docker plan handoff requires its original input intent');
-  for (const field of ['paidDispatch', 'companyPublication', 'handoff'] as const) {
-    if (!before[field]) continue;
-    if (!next[field]) throw Error('Docker plan publication changed');
-    if (
-      field === 'companyPublication' &&
-      before.companyPublication?.phase === 'issued' &&
-      next.companyPublication?.phase === 'published' &&
-      before.companyPublication.digest === next.companyPublication.digest
-    )
-      continue;
-    if (
-      field === 'handoff' &&
-      before.handoff?.phase === 'issued' &&
-      next.handoff?.phase === 'submitted' &&
-      before.handoff.digest === next.handoff.digest
-    )
-      continue;
-    if (!unchanged(before[field], next[field])) throw Error('Docker plan publication changed');
-  }
-  if (!before.work) return;
-  if (!next.work) throw Error('Docker plan native work disappeared');
-  const {
-    phase: oldPhase,
-    tasks: oldTasks = [],
-    pool: oldPool,
-    destination: oldDestination,
-    ephemeralRestoration: oldEphemeral,
-    ...oldWork
-  } = before.work;
-  const {
-    phase: newPhase,
-    tasks: newTasks = [],
-    pool: newPool,
-    destination: newDestination,
-    ephemeralRestoration: newEphemeral,
-    ...newWork
-  } = next.work;
-  if (
-    !unchanged(oldEphemeral ?? null, newEphemeral ?? null) &&
-    (before.paidDispatch || !newEphemeral || !allowedEphemeralTransition(oldEphemeral, newEphemeral))
-  )
-    throw Error('Docker plan ephemeral task changed');
-  const phases = DockerEmployeeContinuationPhase.options;
-  if (
-    !unchanged(oldWork, newWork) ||
-    phases.indexOf(newPhase) < phases.indexOf(oldPhase) ||
-    (oldPool && !unchanged(oldPool, newPool)) ||
-    (oldDestination && !unchanged(oldDestination, newDestination))
-  )
-    throw Error('Docker plan native work changed');
-  for (const oldTask of oldTasks) {
-    const task = newTasks.find((item) => item.role === oldTask.role);
-    if (!task || (!unchanged(oldTask, task) && !allowedDockerTaskTransition(oldTask, task)))
-      throw Error('Docker plan native task changed');
-  }
-  for (const task of newTasks)
-    if (!oldTasks.some((item) => item.role === task.role) && task.phase !== 'create-issued')
-      throw Error('Docker plan native task requires its original intent');
+): { original: DockerPlanMoveJournalState; checked: DockerPlanMoveJournalState } {
+  const original = DockerPlanMoveJournalState.parse(before);
+  const checked = DockerPlanMoveJournalState.parse(next);
+  const error = nativeOffice().officePlanMoveTransition(JSON.stringify(original), JSON.stringify(checked));
+  if (error) throw Error(error);
+  return { original, checked };
 }

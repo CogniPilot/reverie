@@ -137,7 +137,7 @@ beforeEach(async () => {
     discardPartiallyBuiltSession: vi.fn(async () => {
       throw new Error('DISCARD_FORBIDDEN');
     }),
-    reapplyPersistedSessionState: vi.fn(),
+    preparePersistedSessionRestore: vi.fn(() => ({ beforeSpawn: async () => {}, afterSpawn: () => {} })),
     getSessionStateWithRespawn: vi.fn(),
   };
 });

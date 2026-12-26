@@ -1,23 +1,26 @@
 import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
+import { useFakeSubmitTimers, useRealSubmitTimers } from './helpers/submit-verifier-clock.js';
 import { expect, it, vi } from 'vitest';
 import { Session } from '../src/session.js';
 import { typeIntoOpencode } from '../src/opencode-input.js';
 
 it.each(['before-verifier', 'inside-opencode'] as const)('retains the agent move gate through an OpenCode delayed verifier Enter: %s', async (holdAt) => {
-  vi.useFakeTimers();
+  useFakeSubmitTimers();
   const keys: string[] = [];
   let composer = '', verifying = false;
+  let verifierWrites = 0;
   let release: (() => void) | undefined;
   const screen = () => `┃ ${composer}\n────────────────────`;
   const registry = registeredMuxFixture({mode: 'opencode',  muxName: 'reverie-owned-review', sessionId: 'test-session-1', pid: 42 });
   const mux = { ...registry, capturePaneText: screen,
     sendInput: async (_id: string, data: string) => {
+      if (verifying) verifierWrites++;
       const outcome = await typeIntoOpencode({ capture: screen,
         sleep: async () => { if (verifying && holdAt === 'inside-opencode' && !release) release = session.pauseCapacityRetry(); },
-        tmux: async (args: string[]) => {
-          if (args.includes('-l')) { composer += args.at(-1)!; keys.push('text'); }
-          if (args.at(-1) === 'Enter') keys.push(verifying ? 'lateVerifierEnter' : 'initialEnter');
-        } }, { target: 'reverie-owned-review', text: data.replace(/[\r\n]/g, ''), enter: data.includes('\r'),
+        write: async (command) => {
+          if (command.kind === 'literal') { composer += command.text; keys.push('text'); }
+          if (command.kind === 'enter') keys.push(verifying ? 'lateVerifierEnter' : 'initialEnter');
+        } }, { text: data.replace(/[\r\n]/g, ''), enter: data.includes('\r'),
           paste: false, buffer: 'owned', confirm: { glyph: '┃' } });
       return outcome !== 'not-written';
     } };
@@ -30,10 +33,10 @@ it.each(['before-verifier', 'inside-opencode'] as const)('retains the agent move
     if (holdAt === 'before-verifier') release = session.pauseCapacityRetry();
     await vi.advanceTimersByTimeAsync(2100);
     expect(session.composerHeldByMove).toBe(true);
-    console.log(JSON.stringify({ holdAt, held: session.composerHeldByMove, syntheticKeys: keys }));
+    expect(verifierWrites).toBe(holdAt === 'inside-opencode' ? 1 : 0);
     expect(keys).toEqual(['text', 'initialEnter', 'initialEnter']);
   } finally {
     release?.(); Object.assign(session, { ptyProcess: null, _muxSession: null }); await session.stop(false);
-    vi.useRealTimers();
+    useRealSubmitTimers();
   }
 });

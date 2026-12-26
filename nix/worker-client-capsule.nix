@@ -5,6 +5,12 @@ let
   node = pkgs.nodejs-slim_22;
   entry = import ./worker-client-entry.nix { inherit pkgs src; };
   bundle = import ./worker-client-bundle.nix { inherit pkgs src; };
+  # The bundled client shares code with the office that calls the office's native module; a laptop has no office
+  # backend to find it beside, so the capsule carries its own copy (apps/web/src/owner-auth/native-module.ts).
+  backend = import ./backend-cli.nix { inherit pkgs src; };
+  hooks = pkgs.runCommand "reverie-boxed-claude-hooks.json" {} ''
+    ${entry}/bin/reverie-worker-client-entry worker-client hook-settings > "$out"
+  '';
   notices = pkgs.runCommand "reverie-worker-client-notices" {
     nativeBuildInputs = [ pkgs.gnutar pkgs.xz ];
   } ''
@@ -28,6 +34,6 @@ in pkgs.runCommand "reverie-worker-client-capsule" {
 } ''
   reverie-worker-client-capsule \
     --node ${node}/bin/node --entry ${entry}/bin/reverie-worker-client-entry --bundle ${bundle}/agent.mjs --legal ${bundle}/agent.mjs.LEGAL.txt \
-    --hooks ${bundle}/claude-hooks.json --notices ${notices} --closure ${closure}/store-paths \
+    --hooks ${hooks} --office-module ${backend}/lib/owner-sessions.node --notices ${notices} --closure ${closure}/store-paths \
     --patchelf ${pkgs.patchelf}/bin/patchelf --readelf ${pkgs.binutils}/bin/readelf --output "$out"
 ''

@@ -150,11 +150,5 @@ fn local_timestamp(value: &str, clock: &str, zone: Option<&str>) -> Result<Times
         .to_zoned(jiff::tz::TimeZone::UTC)
         .map_err(|_| BAD_TIME)?
         .timestamp();
-    let first = offset_wall(utc, zone.to_offset(utc))?;
-    offset_wall(utc, zone.to_offset(first))
-}
-
-fn offset_wall(wall: Timestamp, offset: jiff::tz::Offset) -> Result<Timestamp> {
-    wall.checked_sub(jiff::SignedDuration::from_secs(i64::from(offset.seconds())))
-        .map_err(|_| BAD_TIME)
+    reverie_time_zone::board_wall_time(utc, &zone).map_err(|_| BAD_TIME)
 }

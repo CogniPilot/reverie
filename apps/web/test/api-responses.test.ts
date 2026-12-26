@@ -204,58 +204,6 @@ describe('API Response Structures', () => {
     });
   });
 
-  describe('RalphLoopState Structure', () => {
-    interface RalphLoopState {
-      status: 'stopped' | 'running' | 'paused';
-      startedAt: number | null;
-      minDurationMs: number | null;
-      tasksCompleted: number;
-      tasksGenerated: number;
-      lastCheckAt: number | null;
-    }
-
-    it('should validate stopped state', () => {
-      const state: RalphLoopState = {
-        status: 'stopped',
-        startedAt: null,
-        minDurationMs: null,
-        tasksCompleted: 0,
-        tasksGenerated: 0,
-        lastCheckAt: null,
-      };
-
-      expect(state.status).toBe('stopped');
-      expect(state.startedAt).toBeNull();
-    });
-
-    it('should validate running state', () => {
-      const state: RalphLoopState = {
-        status: 'running',
-        startedAt: Date.now() - 3600000,
-        minDurationMs: 14400000, // 4 hours
-        tasksCompleted: 10,
-        tasksGenerated: 5,
-        lastCheckAt: Date.now(),
-      };
-
-      expect(state.status).toBe('running');
-      expect(state.startedAt).not.toBeNull();
-    });
-
-    it('should validate paused state', () => {
-      const state: RalphLoopState = {
-        status: 'paused',
-        startedAt: Date.now() - 1800000,
-        minDurationMs: 7200000,
-        tasksCompleted: 5,
-        tasksGenerated: 2,
-        lastCheckAt: Date.now() - 600000,
-      };
-
-      expect(state.status).toBe('paused');
-    });
-  });
-
   describe('Request Validation', () => {
     describe('CreateSessionRequest', () => {
       const validateCreateSession = (req: { workingDir?: string }): { valid: boolean; error?: string } => {

@@ -37,7 +37,7 @@ vi.mock('../../src/session.js', () => ({
 const { autoRestorePinnedSessions, autoRestorePinnedIfEnabled } = await import('../../src/web/routes/reboot-restore-routes.js');
 const { rebootRestoreRegistry } = await import('../../src/web/reboot-restore-registry.js');
 const { planRebootRestore } = await import('../../src/reboot-restore.js');
-const { createMockRouteContext } = await import('../mocks/index.js');
+const { createMockRebootRestoreContext } = await import('../mocks/index.js');
 type SessionState = import('../../src/types.js').SessionState;
 
 const WORKSPACE = process.cwd();
@@ -69,7 +69,7 @@ afterEach(() => {
 
 describe('autoRestorePinnedSessions', () => {
   it('leaves the original offer intact when an employee takes a pinned session during startup', async () => {
-    const ctx = createMockRouteContext();
+    const ctx = createMockRebootRestoreContext();
     let personal = true;
     ctx.getWorkspaceHooksEnabled.mockImplementationOnce(async () => {
       personal = false;
@@ -83,7 +83,7 @@ describe('autoRestorePinnedSessions', () => {
     expect(rebootRestoreRegistry.list(() => true).map(e => e.sessionId)).toEqual(['adopted']);
   });
   it('revalidates changed restore policy before constructing a provider or losing its retained offer', async () => {
-    const ctx = createMockRouteContext();
+    const ctx = createMockRebootRestoreContext();
     offer([record({id:'policy-changed',mode:'codex',pinned:true,codexConfig:{resumeSessionId:'native-thread'}})]);
     const path=registryFilePath();mkdirSync(dirname(path),{recursive:true});
     writeFileSync(path,JSON.stringify({schemaVersion:1,clis:{codex:{capabilities:{rebootRestore:'native-required'}}}}),{mode:0o600});
@@ -94,7 +94,7 @@ describe('autoRestorePinnedSessions', () => {
     expect(rebootRestoreRegistry.list(()=>true).map(entry=>entry.sessionId)).toEqual(['policy-changed']);
   });
   it('rebuilds pinned sessions under their saved ids and leaves unpinned ones on offer', async () => {
-    const ctx = createMockRouteContext();
+    const ctx = createMockRebootRestoreContext();
     offer([
       record({ id: 'agent-a', pinned: true, claudeSessionChain: ['conv-a'] }),
       record({
@@ -117,7 +117,7 @@ describe('autoRestorePinnedSessions', () => {
   });
 
   it('never duplicates: a live id or a live OpenCode thread is skipped, not rebuilt', async () => {
-    const ctx = createMockRouteContext();
+    const ctx = createMockRebootRestoreContext();
     ctx.sessions.set('agent-a', { id: 'agent-a', claudeSessionId: null } as never);
     ctx.sessions.set('other', { id: 'other', claudeSessionId: null } as never);
     ctx.store.getSession.mockImplementation((id: string) =>
@@ -137,11 +137,12 @@ describe('autoRestorePinnedSessions', () => {
   });
 
   it('does not interleave with a restore click already running for that owner', async () => {
-    const ctx = createMockRouteContext();
+    const ctx = createMockRebootRestoreContext();
     offer([record({ id: 'agent-a', pinned: true })]);
-    expect(rebootRestoreRegistry.beginSpending(undefined)).toBe(true); // the click holds the flight
+    const flight = rebootRestoreRegistry.begin(); // the click holds the flight
+    expect(flight).toBeDefined();
     const result = await autoRestorePinnedSessions(ctx as never, () => true);
-    rebootRestoreRegistry.endSpending(undefined);
+    flight!.finish();
     expect(result.restored).toEqual([]);
     expect(built).toEqual([]);
     expect(rebootRestoreRegistry.list(() => true).map((e) => e.sessionId)).toEqual(['agent-a']); // still on offer
@@ -150,18 +151,18 @@ describe('autoRestorePinnedSessions', () => {
   it('is off unless the owner set rebootRestoreAutoPinned to exactly true', async () => {
     for (const settings of [{}, { rebootRestoreAutoPinned: false }, { rebootRestoreAutoPinned: 'true' }]) {
       offer([record({ id: 'agent-a', pinned: true })]);
-      expect(await autoRestorePinnedIfEnabled(settings, createMockRouteContext() as never, () => true)).toBeNull();
+      expect(await autoRestorePinnedIfEnabled(settings, createMockRebootRestoreContext() as never, () => true)).toBeNull();
       expect(built).toEqual([]);
       expect(rebootRestoreRegistry.list(() => true).map((e) => e.sessionId)).toEqual(['agent-a']);
       rebootRestoreRegistry.reset();
     }
     offer([record({ id: 'agent-a', pinned: true })]);
-    const on = await autoRestorePinnedIfEnabled({ rebootRestoreAutoPinned: true }, createMockRouteContext() as never, () => true);
+    const on = await autoRestorePinnedIfEnabled({ rebootRestoreAutoPinned: true }, createMockRebootRestoreContext() as never, () => true);
     expect(on?.restored).toEqual(['agent-a']);
   });
 
   it("keeps restoring other owners when one owner's pass throws, returning its entries to the offer", async () => {
-    const ctx = createMockRouteContext();
+    const ctx = createMockRebootRestoreContext();
     let calls = 0;
     ctx.getWorkspaceHooksEnabled = (async () => {
       calls += 1;
@@ -179,7 +180,7 @@ describe('autoRestorePinnedSessions', () => {
 
 describe('a session switched off OpenCode (POST /api/sessions/:id/mode)', () => {
   it('keeps its OpenCode config through a restore, so switching back resumes the same thread', async () => {
-    const ctx = createMockRouteContext();
+    const ctx = createMockRebootRestoreContext();
     offer([record({ id: 'switched', pinned: true, mode: 'claude', openCodeConfig: { continueSession: 'ses_kept' } })]);
     const result = await autoRestorePinnedSessions(ctx as never, () => true);
     expect(result.restored).toEqual(['switched']);

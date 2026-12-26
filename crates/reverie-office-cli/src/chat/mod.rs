@@ -1,15 +1,20 @@
 //! Shared chat read workflow for the native CLI and existing agent transports.
+mod delivery;
 mod discovery;
+pub mod notice;
 mod presentation;
 mod protocol;
+mod send;
 #[cfg(test)]
 mod tests;
 mod wire;
 
 use clap::Args;
+pub(super) use delivery::report as delivery_report;
 pub use presentation::render;
-pub use protocol::protocol_entry;
+pub use protocol::{pins_protocol_entry, protocol_entry};
 use reverie_contracts::js_json::{self, Object, Value};
+pub(super) use send::{Say, clear_history, open_direct, say};
 use std::fmt::Write as _;
 pub use wire::output_json;
 
@@ -36,6 +41,9 @@ pub struct Options {
     /// Use the shared human Office channels and their recent history.
     #[arg(long, conflicts_with_all = ["unread", "message"])]
     pub shared_office: bool,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub pins: bool,
     /// Maximum number of messages in a history page.
     #[arg(short = 'n', long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..))]
     pub limit: u32,
@@ -59,11 +67,34 @@ impl Default for Options {
             room: None,
             unread: false,
             shared_office: false,
+            pins: false,
             limit: 30,
             message: None,
             part: None,
             acknowledge: false,
             json: false,
+        }
+    }
+}
+
+#[derive(Args)]
+pub struct PinOptions {
+    /// Channel name or ID.
+    #[arg(value_name = "ROOM", conflicts_with = "room")]
+    target: Option<String>,
+    /// Channel name or ID, or the room last addressed to this employee.
+    #[arg(short = 'r', long, value_name = "ROOM")]
+    room: Option<String>,
+}
+
+impl PinOptions {
+    pub(super) fn read(self, human: bool) -> Options {
+        Options {
+            target: self.target,
+            room: self.room,
+            pins: true,
+            shared_office: human,
+            ..Options::default()
         }
     }
 }
@@ -79,16 +110,18 @@ impl Options {
 
 pub struct Request {
     pub path: String,
-    pub query: Option<(&'static str, String)>,
+    pub query: Vec<(&'static str, String)>,
     pub body: Option<String>,
 }
 
 impl Request {
     pub fn suffix(&self) -> String {
-        self.query.as_ref().map_or_else(
-            || self.path.clone(),
-            |(key, value)| format!("{}?{key}={}", self.path, escape_component(value)),
-        )
+        let mut path = self.path.clone();
+        for (index, (key, value)) in self.query.iter().enumerate() {
+            let delimiter = if index == 0 { '?' } else { '&' };
+            let _ = write!(path, "{delimiter}{key}={}", escape_component(value));
+        }
+        path
     }
 }
 
@@ -97,6 +130,7 @@ pub struct View {
     pub members: Value,
     pub data: Value,
     pub exact: bool,
+    pub pins: bool,
     pub part: Option<u32>,
 }
 
@@ -135,7 +169,11 @@ impl ReadFlow {
             .as_deref()
             .is_some_and(|id| !segment_allowed(id));
         let message = options.message.is_some();
-        let error = if options.shared_office && (options.unread || message) {
+        let error = if options.pins
+            && (options.unread || message || options.acknowledge || options.part.is_some())
+        {
+            Some("Pins are a separate read of the selected channel")
+        } else if options.shared_office && (options.unread || message) {
             Some("Shared Office reads show recent channel history")
         } else if options.unread && message {
             Some("Choose either --unread or --message")
@@ -155,17 +193,7 @@ impl ReadFlow {
         } else {
             (
                 Phase::Directory,
-                Event::Request(Request {
-                    path: if options.shared_office {
-                        "/api/office/rooms"
-                    } else {
-                        "/api/v1/chatrooms"
-                    }
-                    .to_owned(),
-                    query: (!options.shared_office && options.selector().is_none())
-                        .then(|| ("member", "self".to_owned())),
-                    body: None,
-                }),
+                Event::Request(directory_request(options.shared_office, options.selector())),
             )
         };
         (Self { options, phase }, event)
@@ -182,6 +210,7 @@ impl ReadFlow {
                 }
             }
             Phase::History(room) => match data {
+                Ok(data) if self.options.pins => self.pins(room, data),
                 Ok(data) if self.options.shared_office => self.shared_history(room, data),
                 Ok(data) if self.options.message.is_some() => self.exact(room, data),
                 Ok(data) if wire::messages(&data).is_some() => self.display(room, data, None),
@@ -197,7 +226,9 @@ impl ReadFlow {
                         acknowledged: true,
                     }
                 } else {
-                    failed("Acknowledgement not confirmed; inspect delivery-status before retrying")
+                    failed(
+                        "Acknowledgement unconfirmed. Run reverie chat delivery-status before retrying.",
+                    )
                 }
             }
             _ => failed("Unexpected Office chat response"),
@@ -206,21 +237,25 @@ impl ReadFlow {
 
     fn request_history(&mut self, room: discovery::Room) -> Event {
         let id = escape_component(&room.id);
-        let request = if self.options.shared_office {
+        let request = if self.options.pins {
+            let root = if self.options.shared_office {
+                "/api/office/rooms"
+            } else {
+                "/api/v1/chatrooms"
+            };
+            Request {
+                path: format!("{root}/{id}/pins"),
+                query: Vec::new(),
+                body: None,
+            }
+        } else if self.options.shared_office {
             Request {
                 path: format!("/api/office/rooms/{id}"),
-                query: None,
+                query: Vec::new(),
                 body: None,
             }
         } else if let Some(message) = self.options.message.as_deref() {
-            Request {
-                path: format!(
-                    "/api/v1/chatrooms/{id}/messages/{}",
-                    escape_component(message)
-                ),
-                query: None,
-                body: None,
-            }
+            exact_request(&room.id, message)
         } else {
             Request {
                 path: format!(
@@ -231,12 +266,20 @@ impl ReadFlow {
                         "messages"
                     }
                 ),
-                query: Some(("limit", self.options.limit.to_string())),
+                query: vec![("limit", self.options.limit.to_string())],
                 body: None,
             }
         };
         self.phase = Phase::History(room);
         Event::Request(request)
+    }
+
+    fn pins(&mut self, room: discovery::Room, data: Object) -> Event {
+        if wire::pins_match(&data, &room.id) {
+            self.display(room, data, None)
+        } else {
+            failed("The pinned-message response did not match the selected channel")
+        }
     }
 
     fn shared_history(&mut self, room: discovery::Room, mut data: Object) -> Event {
@@ -296,6 +339,7 @@ impl ReadFlow {
             members: room.members,
             data: Value::Object(data),
             exact: self.options.message.is_some(),
+            pins: self.options.pins,
             part: self.options.part,
         })
     }
@@ -310,7 +354,7 @@ impl ReadFlow {
                 self.phase = Phase::Acknowledging(ack.id);
                 Event::Request(Request {
                     path: ack.path,
-                    query: None,
+                    query: Vec::new(),
                     body: Some(body),
                 })
             }
@@ -327,6 +371,34 @@ fn failed(error: impl Into<String>) -> Event {
     Event::Done {
         error: Some(error.into()),
         acknowledged: false,
+    }
+}
+
+fn directory_request(shared: bool, selector: Option<&str>) -> Request {
+    Request {
+        path: if shared {
+            "/api/office/rooms"
+        } else {
+            "/api/v1/chatrooms"
+        }
+        .to_owned(),
+        query: (!shared && selector.is_none())
+            .then(|| ("member", "self".to_owned()))
+            .into_iter()
+            .collect(),
+        body: None,
+    }
+}
+
+fn exact_request(room: &str, message: &str) -> Request {
+    Request {
+        path: format!(
+            "/api/v1/chatrooms/{}/messages/{}",
+            escape_component(room),
+            escape_component(message)
+        ),
+        query: Vec::new(),
+        body: None,
     }
 }
 

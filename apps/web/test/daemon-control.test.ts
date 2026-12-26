@@ -134,6 +134,16 @@ describe('looksLikeReverieWeb', () => {
     expect(looksLikeReverieWeb('aireverie web --host 0.0.0.0')).toBe(true);
   });
 
+  it('matches the front the command becomes, which keeps the pid the daemon recorded', () => {
+    expect(
+      looksLikeReverieWeb(
+        '/nix/store/x-front/bin/reverie-front --node /nix/store/x-node/bin/node --entrypoint /app/dist/index.js ' +
+          '--data-dir /data --tls-cert /data/certs/server.crt --tls-key /data/certs/server.key -- web --host 0.0.0.0 --port 3000'
+      )
+    ).toBe(true);
+    expect(looksLikeReverieWeb('/repo/target/debug/reverie-front --node node --entrypoint /repo/apps/web/src/index.ts -- web')).toBe(true);
+  });
+
   it('rejects anything that inherited a recycled pid', () => {
     expect(looksLikeReverieWeb(null)).toBe(false);
     expect(looksLikeReverieWeb('')).toBe(false);

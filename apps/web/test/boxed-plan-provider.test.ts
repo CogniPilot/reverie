@@ -9,7 +9,7 @@ import {
   type PlanProviderFixturePorts,
   type PlanProviderFixtureReport,
 } from './helpers/boxed-plan-provider.js';
-import { workerHookSettings } from '../src/worker-client-callback.js';
+import { boxedClaudeHookSettings } from '../src/owner-auth/native-module.js';
 import { getCli } from '../src/config/cli-registry/registry.js';
 import { recoveryComposerReady } from '../src/company-recovery-prompt.js';
 const eid = '11111111-1111-4111-8111-111111111111',
@@ -54,11 +54,15 @@ function fixture() {
   };
   let approve = reply({ success: true, phase: 'executing' }),
     list = reply({ success: true, requests: [{ id: 'request-1', phase: 'pending', toAccount: 'plan-b' }] }),
+    wake = reply(''),
+    chatContext = reply(''),
     closeFails = false;
   const ports: PlanProviderFixturePorts = {
     cli: async (args) => {
       calls.push([...args]);
       trace.push(args.join(' '));
+      if (args[1] === 'chat-wake') return wake;
+      if (args[1] === 'chat-context') return chatContext;
       if (args[0] === 'worker-callback') return reply('');
       if (args[0] === 'plans') return reply([{ id: 'plan-a', sessions: [{ id: sid }] }]);
       if (args[1] === 'capabilities') return reply({ identity: { kind: 'agent', sessionId: sid } });
@@ -89,7 +93,7 @@ function fixture() {
       output.push(text);
     },
   };
-  const provider = new BoxedPlanProviderFixture(contract, identity, ports, workerHookSettings());
+  const provider = new BoxedPlanProviderFixture(contract, identity, ports, boxedClaudeHookSettings());
   return {
     provider,
     ports,
@@ -107,6 +111,8 @@ function fixture() {
     setApproval: (value: FixtureCliReply) => {
       approve = value;
     },
+    setWake: (value: FixtureCliReply) => { wake = value; },
+    setChatContext: (value: FixtureCliReply) => { chatContext = value; },
     failClose: () => {
       closeFails = true;
     },
@@ -114,9 +120,9 @@ function fixture() {
   };
 }
 it('requires the actual generated Stop and PromptSubmitted callbacks before fixture launch', () => {
-  requirePlanFixtureHooks(workerHookSettings());
-  const wrong = structuredClone(workerHookSettings());
-  wrong.hooks.Stop[0]!.hooks[0]!.command = 'arbitrary shell';
+  requirePlanFixtureHooks(boxedClaudeHookSettings());
+  const wrong = structuredClone(boxedClaudeHookSettings());
+  wrong.hooks.Stop![0]!.hooks[0]!.command = 'arbitrary shell';
   expect(() => requirePlanFixtureHooks(wrong)).toThrow();
   expect(() => requirePlanFixtureHooks({ hooks: {} })).toThrow();
 });
@@ -129,8 +135,31 @@ it('boots with real CLI identity and Stop but defers account reads until the bou
   ]);
   expect(f.trace.slice(-2)).toEqual(['receipt-close', 'stdout']);
   expect(f.reports[0]!.accountId).toBeNull();
-  expect(f.output[0]).toMatch(/^BCPLAN_[a-f0-9]{64}\nBCPLAN_TURN_[a-f0-9]{64}\nshift\+tab to cycle permissions\n❯ $/);
+  expect(f.output[0]).toMatch(/^BCPLAN_[a-f0-9]{64}\nBCPLAN_TURN_[a-f0-9]{64}\n⏵⏵ shift\+tab to cycle permissions\n❯ $/);
   expect(f.output[0]).toContain(planFixtureTurnBarrier(f.reports[0]!) + '\n');
+});
+it('keeps the recovering fixture alive across an admission refusal before its only Stop hook', async () => {
+  const f = fixture();
+  let holdObserved = false;
+  const provider = new BoxedPlanProviderFixture(contract, identity, {
+    ...f.ports,
+    cli: async (args, input) => {
+      if (!holdObserved) {
+        holdObserved = true;
+        expect(args).toEqual(['agent', 'capabilities', '--json']);
+        expect(f.output).toHaveLength(0);
+        return { exitCode: 1, signal: null, stdout: '', stderr: 'Fixture Office admission held' };
+      }
+      return f.ports.cli(args, input);
+    },
+  }, boxedClaudeHookSettings());
+  await provider.start(true);
+  expect(holdObserved).toBe(true);
+  expect(f.calls).toEqual([
+    ['agent', 'capabilities', '--json'],
+    ['worker-callback', 'hook-event', '--event', 'stop'],
+  ]);
+  expect(f.reports).toHaveLength(1);
 });
 it('renders the real Claude composer readiness contract after Stop and receipt close on startup and each turn', async () => {
   const f = fixture();
@@ -181,6 +210,30 @@ it('approves one exact own pending request then yields through the actual Stop c
   expect(f.trace).toContain('refresh:plan-a');
   expect(f.trace.slice(-2)).toEqual(['receipt-close', 'stdout']);
 });
+it('honors the managed Stop wake and reads native prompt context before approving', async () => {
+  const f = fixture();
+  const signal = new AbortController().signal;
+  await f.provider.start();
+  expect(await f.provider.waitForChatWake(signal)).toBe(false);
+  f.setWake({ ...reply(''), exitCode: 2, stderr: 'unrelated failure' });
+  await expect(f.provider.waitForChatWake(signal)).rejects.toThrow('wake unconfirmed');
+  f.setWake({
+    ...reply(''), exitCode: 2,
+    stderr: 'Reverie: new chat messages are waiting. Read them with reverie agent chat read.\n',
+  });
+  expect(await f.provider.waitForChatWake(signal)).toBe(true);
+  expect((await f.provider.turn(undefined, true))?.state).toBe('idle');
+  expect(f.calls.some((args) => args[2] === 'approve')).toBe(false);
+  f.setChatContext(reply({
+    hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: 'Synthetic received chat' },
+  }));
+  expect(await f.provider.waitForChatWake(signal)).toBe(true);
+  expect((await f.provider.turn(undefined, true))?.state).toBe('approval-returned');
+  expect(f.calls.filter((args) => args[2] === 'approve')).toHaveLength(1);
+  expect(f.trace.lastIndexOf('worker-callback chat-context UserPromptSubmit')).toBeLessThan(
+    f.trace.indexOf('agent plan-move list --json')
+  );
+});
 it('never repeats unknown approval, including a later SDK process sharing the durable intent', async () => {
   const f = fixture();
   f.setApproval({
@@ -190,7 +243,7 @@ it('never repeats unknown approval, including a later SDK process sharing the du
     stderr: 'private token',
   });
   expect((await f.provider.turn())!.state).toBe('unknown');
-  const restored = new BoxedPlanProviderFixture(contract, identity, f.ports, workerHookSettings());
+  const restored = new BoxedPlanProviderFixture(contract, identity, f.ports, boxedClaudeHookSettings());
   expect((await restored.turn())!.state).toBe('already-attempted');
   expect(f.calls.filter((args) => args[2] === 'approve')).toHaveLength(1);
   expect(JSON.stringify(f.reports)).not.toMatch(/private nonce|private token/);
@@ -223,7 +276,7 @@ it('rejects foreign employee/session/account and ambiguous or malformed pending 
 });
 it('exhaustion disables cooperation without bypassing any plan or native fence', async () => {
   const f = fixture(),
-    exhausted = new BoxedPlanProviderFixture({ ...contract, exhausted: true }, identity, f.ports, workerHookSettings());
+    exhausted = new BoxedPlanProviderFixture({ ...contract, exhausted: true }, identity, f.ports, boxedClaudeHookSettings());
   expect((await exhausted.turn())!.state).toBe('cooperation-disabled');
   expect(f.calls.some((args) => args[2] === 'approve')).toBe(false);
 });
@@ -235,7 +288,7 @@ it('keeps unexpected denied team requests from reaching target approval until th
     { ...contract, approvalAllowlistOnly: true },
     identity,
     f.ports,
-    workerHookSettings()
+    boxedClaudeHookSettings()
   );
   expect((await provider.turn())!.state).toBe('cooperation-disabled');
   expect(allow).toHaveBeenCalledWith('request-1');
@@ -259,7 +312,7 @@ it('rechecks a revoked approval through real CLI refusal after the model pause',
     { ...contract, pauseBeforeApproval: true },
     identity,
     f.ports,
-    workerHookSettings()
+    boxedClaudeHookSettings()
   );
   expect((await paused.turn())!.state).toBe('unknown');
   expect(f.calls.filter((args) => args[2] === 'approve')).toHaveLength(1);
@@ -269,7 +322,7 @@ it('refuses malformed contract and foreign startup identity without writes', () 
   expect(() => PlanProviderFixtureContract.parse({ ...contract, environment: { ANY: 'override' } })).toThrow();
   expect(
     () =>
-      new BoxedPlanProviderFixture(contract, { ...identity, sessionId: 'short' }, fixture().ports, workerHookSettings())
+      new BoxedPlanProviderFixture(contract, { ...identity, sessionId: 'short' }, fixture().ports, boxedClaudeHookSettings())
   ).toThrow();
 });
 

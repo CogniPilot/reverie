@@ -162,14 +162,15 @@ it.each(['owner', 'mode'] as const)(
     const admitted = captureLaunchProtocolAdmission('codex');
     bindInitialLaunchAdmission(session, admitted);
     expect(initialLaunchAdmitted(session)).toBe(true);
-    if (field === 'owner') session.owner = 'another-owner';
-    else session.setMode('opencode');
-    expect(initialLaunchAdmitted(session)).toBe(false);
-    if (field === 'owner') session.owner = 'original-owner';
-    else {
+    if (field === 'owner') {
+      session.owner = 'another-owner';
+      session.owner = 'original-owner';
+    } else {
+      session.setMode('opencode');
+      expect(initialLaunchAdmitted(session)).toBe(false);
       expect(() => session.setMode('codex')).toThrow('Initial launch protocol changed');
       // Even an out-of-band restoration of the original bytes cannot revive the observed old intent.
-      Object.assign(session, { _mode: 'codex' });
+      vi.spyOn(session, 'mode', 'get').mockReturnValue('codex');
     }
     expect(initialLaunchAdmitted(session)).toBe(false);
     expect(() => bindInitialLaunchAdmission(session, () => true)).toThrow('already bound');

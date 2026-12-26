@@ -192,6 +192,7 @@ fn a_file_written_during_a_return_keeps_its_pin_but_not_during_an_update() {
         || {
             fs::create_dir("/run/bound").unwrap();
             fs::write("/run/bound/file", "before").unwrap();
+            fs::set_permissions("/run/bound/file", fs::Permissions::from_mode(0o640)).unwrap();
             let source = serde_json::json!({"Mounts":[
                 {"Type":"bind","Source":"/run/bound/file","Destination":"/file","RW":true}
             ]});

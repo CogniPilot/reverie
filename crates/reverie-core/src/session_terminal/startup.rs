@@ -1,0 +1,185 @@
+//! Select an initial terminal launch or recovery using the live session state.
+
+use super::{PanePlacement, SessionTerminal};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum SessionStartKind {
+    Interactive,
+    Shell,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionLaunchRoute {
+    Mux,
+    Direct,
+    RetainedPane,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionStartRefusal {
+    Changed,
+    BoxedMuxRequired,
+    LocalMuxRequired,
+    Closing,
+    OwnerStopHeld,
+    RespawnBlocked,
+    Running,
+}
+
+pub struct SessionStartObservation {
+    pub admitted: bool,
+    pub mux: bool,
+    pub mux_requested: bool,
+    pub pane: bool,
+    pub client: bool,
+    pub owner_stop: bool,
+    pub boxed_continuation: bool,
+    pub resource_replacement: bool,
+}
+
+impl SessionTerminal {
+    pub fn session_start_route(
+        &self,
+        kind: SessionStartKind,
+        observation: &SessionStartObservation,
+    ) -> Result<SessionLaunchRoute, SessionStartRefusal> {
+        use SessionStartRefusal::{BoxedMuxRequired, Changed, Closing, LocalMuxRequired, Running};
+        let interactive = kind == SessionStartKind::Interactive;
+        let missing_boxed_mux = observation.boxed_continuation && !observation.mux;
+        if interactive && missing_boxed_mux {
+            return Err(BoxedMuxRequired);
+        }
+        if !observation.admitted || self.stopped() {
+            return Err(Changed);
+        }
+        if missing_boxed_mux {
+            return Err(BoxedMuxRequired);
+        }
+        if observation.resource_replacement
+            && (!observation.mux
+                || matches!(
+                    self.placement,
+                    PanePlacement::Remote | PanePlacement::Docker
+                ))
+        {
+            return Err(LocalMuxRequired);
+        }
+        if !interactive && observation.client {
+            return Err(Running);
+        }
+        if self.closing() {
+            return Err(Closing);
+        }
+        if interactive {
+            self.admit_interactive_start(observation)?;
+        }
+        if observation.mux_requested && !observation.mux {
+            return Err(Changed);
+        }
+        if observation.client {
+            Ok(SessionLaunchRoute::RetainedPane)
+        } else if observation.mux {
+            Ok(SessionLaunchRoute::Mux)
+        } else {
+            Ok(SessionLaunchRoute::Direct)
+        }
+    }
+
+    fn admit_interactive_start(
+        &self,
+        observation: &SessionStartObservation,
+    ) -> Result<(), SessionStartRefusal> {
+        let has_pane = observation.mux && observation.pane;
+        if observation.owner_stop && (!has_pane || observation.client) {
+            return Err(SessionStartRefusal::OwnerStopHeld);
+        }
+        if self.respawn_blocked() {
+            return Err(SessionStartRefusal::RespawnBlocked);
+        }
+        if observation.client && (!self.can_observe_exit(has_pane) || self.lifecycle_in_flight()) {
+            return Err(SessionStartRefusal::Running);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn observation() -> SessionStartObservation {
+        SessionStartObservation {
+            admitted: true,
+            mux: true,
+            mux_requested: true,
+            pane: true,
+            client: false,
+            owner_stop: false,
+            boxed_continuation: false,
+            resource_replacement: false,
+        }
+    }
+
+    #[test]
+    fn a_retained_client_only_recovers_through_its_local_pane() {
+        let mut local = SessionTerminal::new(PanePlacement::Local, false, false, false);
+        let boxed = SessionTerminal::new(PanePlacement::Docker, false, true, false);
+        let existing = SessionStartObservation {
+            client: true,
+            ..observation()
+        };
+        assert_eq!(
+            local.session_start_route(SessionStartKind::Interactive, &existing),
+            Ok(SessionLaunchRoute::RetainedPane)
+        );
+        for terminal in [&local, &boxed] {
+            assert_eq!(
+                terminal.session_start_route(SessionStartKind::Shell, &existing),
+                Err(SessionStartRefusal::Running)
+            );
+        }
+        assert_eq!(
+            boxed.session_start_route(SessionStartKind::Interactive, &existing),
+            Err(SessionStartRefusal::Running)
+        );
+        assert!(local.begin_lifecycle().is_some());
+        assert_eq!(
+            local.session_start_route(SessionStartKind::Interactive, &existing),
+            Err(SessionStartRefusal::Running)
+        );
+    }
+
+    #[test]
+    fn a_held_start_only_enters_mux_inspection_for_an_existing_pane() {
+        let terminal = SessionTerminal::new(PanePlacement::Local, false, false, false);
+        let mut observed = SessionStartObservation {
+            owner_stop: true,
+            ..observation()
+        };
+        assert_eq!(
+            terminal.session_start_route(SessionStartKind::Interactive, &observed),
+            Ok(SessionLaunchRoute::Mux)
+        );
+        observed.mux = false;
+        assert_eq!(
+            terminal.session_start_route(SessionStartKind::Interactive, &observed),
+            Err(SessionStartRefusal::OwnerStopHeld)
+        );
+        observed.owner_stop = false;
+        observed.resource_replacement = true;
+        assert_eq!(
+            terminal.session_start_route(SessionStartKind::Interactive, &observed),
+            Err(SessionStartRefusal::LocalMuxRequired)
+        );
+        observed.resource_replacement = false;
+        assert_eq!(
+            terminal.session_start_route(SessionStartKind::Shell, &observed),
+            Err(SessionStartRefusal::Changed)
+        );
+        observed.mux_requested = false;
+        assert_eq!(
+            terminal.session_start_route(SessionStartKind::Shell, &observed),
+            Ok(SessionLaunchRoute::Direct)
+        );
+    }
+}

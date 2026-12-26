@@ -4,6 +4,7 @@ mod create;
 mod created;
 mod helpers;
 mod network;
+pub mod office_command;
 mod pane;
 mod protected;
 mod request;

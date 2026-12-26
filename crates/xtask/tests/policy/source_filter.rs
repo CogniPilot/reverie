@@ -96,7 +96,18 @@ impl Nix {
 }
 
 fn pinned_input(root: &Path) -> Option<PathBuf> {
-    let expression = format!("(builtins.getFlake (toString ({ROOT}))).inputs.nixpkgs.outPath");
+    // Resolve the direct GitHub pin without snapshotting the checkout under audit.
+    // Keep flake resolution for other input types and follows references.
+    let expression = format!(
+        r#"let
+            repo = {ROOT};
+            lock = builtins.fromJSON (builtins.readFile (repo + "/flake.lock"));
+            node = (builtins.getAttr lock.root lock.nodes).inputs.nixpkgs;
+            locked = if builtins.isString node then (builtins.getAttr node lock.nodes).locked or {{}} else {{}};
+        in if (locked.type or "") == "github" && locked ? narHash
+           then (builtins.fetchTree locked).outPath
+           else (builtins.getFlake (toString repo)).inputs.nixpkgs.outPath"#,
+    );
     let mut command = nix();
     command
         .args([

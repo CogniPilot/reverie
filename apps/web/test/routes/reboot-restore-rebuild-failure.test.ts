@@ -4,7 +4,7 @@
  * The other route test file deliberately uses workspaces that do not exist, so it
  * never reaches `new Session()`. This one mocks the `Session` module so the route
  * runs its whole construction path — `addSession`, `setupSessionListeners`,
- * `reapplyPersistedSessionState`, `startInteractive` — and then throws.
+ * prepares the saved session, starts it and then throws.
  *
  * The mock is the only way in. Driven against a real server, `startInteractive()`
  * does not throw for either obvious cause: the CLI resolver finds its binary by
@@ -56,7 +56,8 @@ const { registerRebootRestoreRoutes } = await import('../../src/web/routes/reboo
 const { rebootRestoreRegistry } = await import('../../src/web/reboot-restore-registry.js');
 const { installRouteErrorHandler } = await import('../../src/web/route-error-handler.js');
 const { httpStatusForErrorCode } = await import('../../src/types.js');
-const { createMockRouteContext } = await import('../mocks/index.js');
+const { SessionCapacityError } = await import('../../src/session-capacity.js');
+const { createMockRebootRestoreContext } = await import('../mocks/index.js');
 type ApiErrorCode = import('../../src/types.js').ApiErrorCode;
 type RebootRestoreEntry = import('../../src/reboot-restore.js').RebootRestoreEntry;
 type SessionState = import('../../src/types.js').SessionState;
@@ -85,7 +86,7 @@ function offerEntry(sessionId: string, owner?: string): RebootRestoreEntry {
   };
 }
 
-async function createHarness(ctx: ReturnType<typeof createMockRouteContext>): Promise<FastifyInstance> {
+async function createHarness(ctx: ReturnType<typeof createMockRebootRestoreContext>): Promise<FastifyInstance> {
   const app = Fastify({ logger: false });
   await app.register(fastifyCookie);
   registerRebootRestoreRoutes(app, ctx as never, () => true);
@@ -121,7 +122,7 @@ describe('a rebuild that fails after the session is registered', () => {
   it('reports why it failed rather than blaming the workspace', async () => {
     startShouldThrow = true;
     rebootRestoreRegistry.set([offerEntry('a')]);
-    const ctx = createMockRouteContext({ workspaceHooksEnabled: false });
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
     const app = await createHarness(ctx);
 
     const res = (await app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} })).json().data;
@@ -134,7 +135,7 @@ describe('a rebuild that fails after the session is registered', () => {
   it('does not leave a registered session with no pane behind it', async () => {
     startShouldThrow = true;
     rebootRestoreRegistry.set([offerEntry('a')]);
-    const ctx = createMockRouteContext({ workspaceHooksEnabled: false });
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
     const app = await createHarness(ctx);
 
     await app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} });
@@ -152,7 +153,7 @@ describe('a rebuild that fails after the session is registered', () => {
   it('keeps the entry on offer, so the user can fix the PATH and click again', async () => {
     startShouldThrow = true;
     rebootRestoreRegistry.set([offerEntry('a')]);
-    const ctx = createMockRouteContext({ workspaceHooksEnabled: false });
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
     const app = await createHarness(ctx);
 
     await app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} });
@@ -160,12 +161,32 @@ describe('a rebuild that fails after the session is registered', () => {
     expect(left.sessions.map((s: { id: string }) => s.id)).toEqual(['a']);
     await app.close();
   });
+
+  it('keeps the offer when another registration briefly uses the original slot', async () => {
+    rebootRestoreRegistry.set([offerEntry('a')]);
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
+    ctx.getClaudeModeConfig.mockImplementationOnce(async () => {
+      ctx.sessions.set('a', { ...ctx._session, id: 'a' });
+      ctx.sessions.delete('a');
+      return {};
+    });
+    const app = await createHarness(ctx);
+    try {
+      const request = () => app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} });
+      expect((await request()).json().data.skipped).toEqual([{ sessionId: 'a', reason: 'rebuild-failed' }]);
+      expect(ctx.addSession).not.toHaveBeenCalled();
+      expect((await request()).json().data.restored).toMatchObject([{ id: 'a' }]);
+      expect(ctx.addSession).toHaveBeenCalledOnce();
+    } finally {
+      await app.close();
+    }
+  });
 });
 
 describe('a rebuild that succeeds', () => {
   it('re-applies the persisted state before the record is written again', async () => {
     rebootRestoreRegistry.set([offerEntry('a')]);
-    const ctx = createMockRouteContext({ workspaceHooksEnabled: false });
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
     const app = await createHarness(ctx);
 
     const res = (await app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} })).json().data;
@@ -173,8 +194,9 @@ describe('a rebuild that succeeds', () => {
     // A session built from a record carries none of the pin, token totals or
     // custom-model selection, so persisting it first would replace the fuller
     // record with the reduced one.
-    expect(ctx.reapplyPersistedSessionState).toHaveBeenCalled();
-    const reapplyOrder = (ctx.reapplyPersistedSessionState as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0];
+    expect(ctx.preparePersistedSessionRestore).toHaveBeenCalledOnce();
+    const restore = ctx.preparePersistedSessionRestore.mock.results[0].value;
+    const reapplyOrder = restore.afterSpawn.mock.invocationCallOrder[0];
     const persistOrder = (ctx.persistSessionState as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0];
     expect(reapplyOrder).toBeLessThan(persistOrder);
     await app.close();
@@ -182,12 +204,11 @@ describe('a rebuild that succeeds', () => {
 
   it('shapes the pane before it spawns, and restores the history after', async () => {
     rebootRestoreRegistry.set([offerEntry('a')]);
-    const ctx = createMockRouteContext({ workspaceHooksEnabled: false });
-    (ctx.reapplyPersistedSessionState as ReturnType<typeof vi.fn>).mockImplementation(
-      async (_s: unknown, _saved: unknown, phase: string) => {
-        callOrder.push(`reapply:${phase}`);
-      }
-    );
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
+    ctx.preparePersistedSessionRestore.mockImplementation(() => ({
+      beforeSpawn: vi.fn(async () => { callOrder.push('reapply:before-spawn'); }),
+      afterSpawn: vi.fn(() => { callOrder.push('reapply:after-spawn'); }),
+    }));
     (ctx.setupSessionListeners as ReturnType<typeof vi.fn>).mockImplementation(async () => {
       callOrder.push('setupSessionListeners');
     });
@@ -210,7 +231,7 @@ describe('a rebuild that succeeds', () => {
 
   it('tells every other board about the rebuilt session', async () => {
     rebootRestoreRegistry.set([offerEntry('a')]);
-    const ctx = createMockRouteContext({ workspaceHooksEnabled: false });
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
     const app = await createHarness(ctx);
 
     await app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} });
@@ -220,7 +241,7 @@ describe('a rebuild that succeeds', () => {
 
   it('spends the entry, so it is no longer on offer', async () => {
     rebootRestoreRegistry.set([offerEntry('a')]);
-    const ctx = createMockRouteContext({ workspaceHooksEnabled: false });
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
     const app = await createHarness(ctx);
 
     await app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} });
@@ -231,9 +252,26 @@ describe('a rebuild that succeeds', () => {
 });
 
 describe('the session caps', () => {
+  it('preserves a capacity refusal when the native driver reaches registration', async () => {
+    rebootRestoreRegistry.set([offerEntry('a')]);
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
+    ctx.addSession.mockRejectedValueOnce(new SessionCapacityError({
+      atGlobalCap: true, atUserCap: false, globalLimit: 50,
+    }));
+    const app = await createHarness(ctx);
+    try {
+      const response = await app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} });
+      expect(response.json().data).toEqual({ restored: [], skipped: [{ sessionId: 'a', reason: 'capacity-reached' }] });
+      expect(ctx.setupSessionListeners).not.toHaveBeenCalled();
+      expect(rebootRestoreRegistry.list(() => true).map(entry => entry.sessionId)).toEqual(['a']);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('counts the sessions it is itself creating, not just the ones it started with', async () => {
     rebootRestoreRegistry.set([offerEntry('a'), offerEntry('b')]);
-    const ctx = createMockRouteContext({ workspaceHooksEnabled: false });
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
     // One seat short of the documented maximum of 50, counting the session the
     // mock context seeds. A check that ran once before the loop would restore
     // BOTH entries; only a per-iteration check refuses the second.
@@ -254,7 +292,7 @@ describe('the session caps', () => {
 
   it('refuses every entry when the board is already at the cap', async () => {
     rebootRestoreRegistry.set([offerEntry('a'), offerEntry('b')]);
-    const ctx = createMockRouteContext({ workspaceHooksEnabled: false });
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
     for (let i = 0; i < 50; i += 1) {
       ctx.sessions.set(`filler-${i}`, { id: `filler-${i}`, owner: undefined } as never);
     }
@@ -270,7 +308,7 @@ describe('the session caps', () => {
 describe('a failure before any entry is considered', () => {
   it('returns the whole plan rather than spending it', async () => {
     rebootRestoreRegistry.set([offerEntry('a'), offerEntry('b')]);
-    const ctx = createMockRouteContext({ workspaceHooksEnabled: false });
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
     (ctx.getWorkspaceHooksEnabled as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('settings unreadable'));
     const app = await createHarness(ctx);
 
@@ -286,13 +324,14 @@ describe('a failure before any entry is considered', () => {
 
   it('releases the single flight, so the next click is not refused', async () => {
     rebootRestoreRegistry.set([offerEntry('a')]);
-    const ctx = createMockRouteContext({ workspaceHooksEnabled: false });
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
     (ctx.getWorkspaceHooksEnabled as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('settings unreadable'));
     const app = await createHarness(ctx);
 
     await app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} });
-    expect(rebootRestoreRegistry.beginSpending(undefined)).toBe(true);
-    rebootRestoreRegistry.endSpending(undefined);
+    const next = rebootRestoreRegistry.begin();
+    expect(next).toBeDefined();
+    next!.finish();
     await app.close();
   });
 });
@@ -303,30 +342,33 @@ describe('a dismiss that lands while a restore is running', () => {
     rebootRestoreRegistry.set([theirs]);
     // An admin may spend another user's entries, so the caller doing the restore
     // and the owner of what is being restored are different people.
-    const taken = rebootRestoreRegistry.take(() => true, undefined, 'admin');
+    const flight = rebootRestoreRegistry.begin('admin')!;
+    const taken = flight.take(() => true);
     expect(taken.map((e) => e.sessionId)).toEqual(['theirs']);
 
     // Bob dismisses his own banner. Nothing of his is in the plan any more, and
     // the restore is running under a different name than his.
     rebootRestoreRegistry.clear((owner) => owner === 'bob');
-    rebootRestoreRegistry.releaseFlight('admin', taken);
+    expect(flight.current('theirs')).toBe(false);
+    flight.finish();
 
     expect(rebootRestoreRegistry.list(() => true)).toEqual([]);
   });
 
   it('wins when an admin dismisses everything mid-restore', async () => {
     rebootRestoreRegistry.set([offerEntry('theirs', 'bob')]);
-    const taken = rebootRestoreRegistry.take(() => true, undefined, 'admin');
+    const flight = rebootRestoreRegistry.begin('admin')!;
+    expect(flight.take(() => true)).toHaveLength(1);
 
     rebootRestoreRegistry.clear(() => true);
-    rebootRestoreRegistry.releaseFlight('admin', taken);
+    flight.finish();
 
     expect(rebootRestoreRegistry.list(() => true)).toEqual([]);
   });
 
   it('wins, rather than being undone when the route hands its entries back', async () => {
     rebootRestoreRegistry.set([offerEntry('a')]);
-    const ctx = createMockRouteContext({ workspaceHooksEnabled: false });
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
     // The user clicks Dismiss while the restore is between its take and its
     // return. Driven through the ROUTE, so removing the generation argument from
     // the route would make this fail.
@@ -343,16 +385,35 @@ describe('a dismiss that lands while a restore is running', () => {
     await app.close();
   });
 
+  it('withdraws launch authority if an entry is dismissed during listener setup', async () => {
+    rebootRestoreRegistry.set([offerEntry('a')]);
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
+    ctx.setupSessionListeners.mockImplementationOnce(async () => {
+      expect(rebootRestoreRegistry.clear(() => true)).toBe(1);
+    });
+    const app = await createHarness(ctx);
+    try {
+      const response = await app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} });
+      expect(response.json().data.restored).toEqual([]);
+      expect(callOrder).not.toContain('startInteractive');
+      expect(ctx.discardPartiallyBuiltSession).toHaveBeenCalledWith('a');
+      expect(rebootRestoreRegistry.list(() => true)).toEqual([]);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('reaches an in-flight restore the dismisser can see, even once its entries are taken', async () => {
     const mine = offerEntry('mine', 'alice');
     rebootRestoreRegistry.set([mine]);
-    const taken = rebootRestoreRegistry.take((owner) => owner === 'alice', undefined, 'alice');
+    const flight = rebootRestoreRegistry.begin('alice')!;
+    const taken = flight.take((owner) => owner === 'alice');
     expect(taken).toHaveLength(1);
 
     // The plan is empty now, so the dismiss has nothing of Alice's left in the
     // plan; it has to reach the entry the restore is holding.
     rebootRestoreRegistry.clear((owner) => owner === 'alice');
-    rebootRestoreRegistry.releaseFlight('alice', taken);
+    flight.finish();
 
     expect(rebootRestoreRegistry.list(() => true)).toEqual([]);
   });
@@ -363,7 +424,8 @@ describe('a dismiss that lands while a restore is running', () => {
     rebootRestoreRegistry.set([mine, theirs]);
 
     // Bob is mid-restore, holding his own entry.
-    const bobsTaken = rebootRestoreRegistry.take((owner) => owner === 'bob', undefined, 'bob');
+    const flight = rebootRestoreRegistry.begin('bob')!;
+    const bobsTaken = flight.take((owner) => owner === 'bob');
     expect(bobsTaken.map((e) => e.sessionId)).toEqual(['theirs']);
 
     // Alice dismisses her own banner meanwhile.
@@ -371,7 +433,7 @@ describe('a dismiss that lands while a restore is running', () => {
 
     // Bob's restore finishes and hands his entry back. Alice's dismiss covered
     // her entries, not his, so his offer survives.
-    rebootRestoreRegistry.releaseFlight('bob', bobsTaken);
+    flight.finish();
     expect(rebootRestoreRegistry.list(() => true).map((e) => e.sessionId)).toEqual(['theirs']);
   });
 });

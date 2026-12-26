@@ -36,6 +36,7 @@ describe('last delivery in the room list', () => {
       s.name = name;
       ctx.sessions.set(id, s as never);
     }
+    await service.init();
   });
   afterEach(async () => {
     await service.stop();

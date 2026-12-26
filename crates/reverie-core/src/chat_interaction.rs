@@ -1,6 +1,9 @@
 //! Poll and message interaction rules, independent of transport and storage.
 use crate::chat_message::{lowercase, trim, whitespace};
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    hash::Hash,
+};
 
 pub const MAX_PINS: usize = 10;
 pub const MAX_REACTION_KINDS: usize = 20;
@@ -95,6 +98,17 @@ fn poll_options(labels: &[&[u16]]) -> Result<Vec<OptionLabel>, Refusal> {
 
 pub fn poll_open(closed: bool, expires: Option<f64>, now: f64) -> bool {
     !closed && !expires.is_some_and(|expiry| now >= expiry)
+}
+
+/// Count the selections supplied by the caller, keyed by option ID.
+pub fn tally_votes<'a, T: Eq + Hash + ?Sized + 'a>(
+    votes: impl IntoIterator<Item = &'a T>,
+) -> HashMap<&'a T, usize> {
+    let mut totals = HashMap::new();
+    for vote in votes {
+        *totals.entry(vote).or_insert(0) += 1;
+    }
+    totals
 }
 
 pub fn choices<'a>(

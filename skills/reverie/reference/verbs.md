@@ -507,10 +507,10 @@ turn), and both better than diffing terminal samples:
 "${CURL[@]}" "$API/api/v1/sessions/$SID/active-tools" | jq '.data.tools'
 
 # The server's own timeline for the session. Note the shape: .data.summary, with
-# .events[] (typed: state_stuck, error, warning, token_milestone, idle_detected,
+# .events[] (typed: error, warning, token_milestone, idle_detected,
 # working_detected, auto_compact, hook_event, …) and .stats (totalTimeActiveMs,
-# totalTimeIdleMs, errorCount, lastIdleAt, lastWorkingAt, …). A `state_stuck` event
-# is the server having already concluded the session is wedged.
+# totalTimeIdleMs, errorCount, lastIdleAt, lastWorkingAt, …). The server no longer
+# records a stuck event: judge a wedged session from lastWorkingAt and the terminal.
 "${CURL[@]}" "$API/api/v1/sessions/$SID/run-summary" | jq '.data.summary.events[-5:], .data.summary.stats'
 ```
 
@@ -579,10 +579,6 @@ To recover by hand instead, wait out the reset yourself and
 sending the ESC payload `{"input":"\u001b"}` then `{"input":"continue\r"}`
 ([§5.7](#57-interrupt-without-destroying)), which is exactly what the toggle would
 have done on time.
-
-⚠️ **Respawn and Ralph are not the remedy**, they are the opposite: a respawn cycle
-runs `/clear` and wipes the paused conversation. They are also outside the unprompted
-allowlist in §4.
 
 ### 5.9 Big input via the workspace
 

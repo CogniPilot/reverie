@@ -5,7 +5,6 @@
 export { registerPushRoutes } from './push-routes.js';
 export { registerTeamRoutes } from './team-routes.js';
 export { registerTeammatePaneRoutes } from './teammate-pane-routes.js';
-export { registerMuxRoutes } from './mux-routes.js';
 export { registerFileRoutes } from './file-routes.js';
 export { registerHtmlViewRoutes } from './html-view-routes.js';
 export { registerStatusPageRoutes } from './status-page-routes.js';
@@ -21,10 +20,6 @@ export { profileEnvSources, registerAgentProfileRoutes } from './agent-profile-r
 export { registerStatusTelemetryRoutes } from './status-telemetry-routes.js';
 export { registerCaseRoutes } from './case-routes.js';
 export { registerSessionRoutes } from './session-routes.js';
-export { registerRespawnRoutes } from './respawn-routes.js';
-export { registerRalphRoutes } from './ralph-routes.js';
-export { registerPlanRoutes } from './plan-routes.js';
-export { registerOrchestratorRoutes } from './orchestrator-routes.js';
 export { registerClipboardRoutes } from './clipboard-routes.js';
 export { registerBoardPageRoutes } from './board-page-routes.js';
 export { registerPlansPageRoutes } from './plans-page-routes.js';

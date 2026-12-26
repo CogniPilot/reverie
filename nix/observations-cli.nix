@@ -18,7 +18,7 @@ pkgs.rustPlatform.buildRustPackage {
   REVERIE_SYSTEMCTL = "${pkgs.systemd}/bin/systemctl";
   meta = {
     description = "Native host resource collector, USER observations, resource history reader, collector state initializer and prune receipts";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
     mainProgram = "reverie-resource-history";
   };

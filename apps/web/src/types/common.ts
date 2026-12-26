@@ -5,7 +5,6 @@
  *
  * Key exports:
  * - Disposable — interface for objects requiring explicit cleanup (timers, watchers)
- * - BufferConfig — size-limited storage config (terminal: 2MB, text: 1MB)
  * - CleanupRegistration / CleanupResourceType — entries for the centralized CleanupManager
  * - NiceConfig / DEFAULT_NICE_CONFIG — process priority settings for `nice`/`ionice`
  * - ProcessStats — memory/CPU/child-count snapshot for resource monitoring
@@ -21,19 +20,6 @@ export interface Disposable {
   dispose(): void;
   /** Whether this object has been disposed */
   readonly isDisposed: boolean;
-}
-
-/**
- * Configuration for buffer accumulator instances.
- * Used for terminal buffers, text output, and other size-limited string storage.
- */
-export interface BufferConfig {
-  /** Maximum buffer size in bytes before trimming */
-  maxSize: number;
-  /** Size to trim to when maxSize is exceeded */
-  trimSize: number;
-  /** Optional callback invoked when buffer is trimmed */
-  onTrim?: (trimmedBytes: number) => void;
 }
 
 /**

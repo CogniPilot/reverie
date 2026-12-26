@@ -3,7 +3,7 @@
  *
  * The `/api/hook-event` localhost bypass let tunnel traffic (cloudflared
  * --url http://127.0.0.1:port) reach the loopback origin with req.ip ===
- * 127.0.0.1 and drive respawn/Ralph signals unauthenticated. The fix gates
+ * 127.0.0.1 and drive session hook signals unauthenticated. The fix gates
  * the bypass behind a shared hook secret. COD-91 makes that requirement
  * UNCONDITIONAL — the loopback bypass requires the secret whether or not a
  * managed tunnel is running, because Reverie can't detect a user's own loopback
@@ -28,6 +28,7 @@ import { TunnelManager } from '../src/tunnel-manager.js';
 import { getHookSecret, HOOK_SECRET_HEADER } from '../src/config/hook-secret.js';
 import { AUTH_FAILURE_MAX } from '../src/config/auth-config.js';
 
+import { startBehindFront } from './helpers/front.js';
 const TEST_USER = 'admin';
 const TEST_PASS = 'cod54-test-password';
 
@@ -56,7 +57,7 @@ describe('COD-54 hook-event auth — tunnel running requires secret', () => {
     // Force the middleware's tunnel check to report "running".
     isRunningSpy = vi.spyOn(TunnelManager.prototype, 'isRunning').mockReturnValue(true);
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 
@@ -95,7 +96,7 @@ describe('COD-91 hook-event auth — tunnel down ALSO requires the secret', () =
     // Tunnel NOT running — loopback-only normal prod case.
     isRunningSpy = vi.spyOn(TunnelManager.prototype, 'isRunning').mockReturnValue(false);
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 
@@ -128,7 +129,7 @@ describe('COD-54 hook-event auth — rate limiting', () => {
     // Tunnel running so unauthorized (no-secret) hook POSTs are rejected and counted.
     isRunningSpy = vi.spyOn(TunnelManager.prototype, 'isRunning').mockReturnValue(true);
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 
@@ -182,9 +183,9 @@ describe('COD-54 secret delivery — generated hooks + session env present the s
   });
 
   it('session env builders export REVERIE_HOOK_SECRET_FILE (path only, never the value)', async () => {
-    const { buildClaudeEnv, buildShellEnv } = await import('../src/session-cli-builder.js');
-    const claudeEnv = buildClaudeEnv('test-session');
-    const shellEnv = buildShellEnv('test-session');
+    const { directClaudeEnvironment, directShellEnvironment } = await import('../src/config/cli-registry/startup.js');
+    const claudeEnv = directClaudeEnvironment('test-session');
+    const shellEnv = directShellEnvironment('test-session');
     expect(claudeEnv.REVERIE_HOOK_SECRET_FILE).toMatch(/hook-secret$/);
     expect(shellEnv.REVERIE_HOOK_SECRET_FILE).toMatch(/hook-secret$/);
     expect(JSON.stringify(claudeEnv)).not.toContain(getHookSecret());

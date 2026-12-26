@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Session, isAltScreenStripMode, isMuxAltScreenOnlyStripMode, isMuxMouseStripMode } from '../src/session.js';
 import { STOCK_CLIS } from '../src/config/cli-registry/stock.js';
-import { stripReplayBuffer } from '../src/web/routes/session-routes.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 
 type SessionInternals = {
   _handleTerminalOutput(data: string): void;
@@ -332,7 +332,7 @@ describe('stripped mouse-tracking state', () => {
  * The decision table in `CliCapabilities.altScreen`'s JSDoc, pinned for every stock CLI
  * with and without tmux, on both halves of the parity triangle that can drift apart: the
  * live stream (`_handleTerminalOutput`) and the replay of a stored buffer
- * (`stripReplayBuffer`, session-routes.ts). The frontend half reads only the published
+ * (the Rust terminal replay). The frontend half reads only the published
  * `cliMouseTracking`, so the last column is what keeps it right.
  */
 describe('strip decision table: live stream = replay, for every stock CLI', () => {
@@ -355,12 +355,17 @@ describe('strip decision table: live stream = replay, for every stock CLI', () =
 
   for (const entry of STOCK_CLIS) {
     for (const useMux of [true, false]) {
-      it(`${entry.id} (${entry.capabilities.altScreen}, ${useMux ? 'tmux' : 'direct PTY'})`, () => {
+      it(`${entry.id} (${entry.capabilities.altScreen}, ${useMux ? 'tmux' : 'direct PTY'})`, async () => {
         const want = expected(entry.capabilities.altScreen, useMux);
         const session = new Session({ workingDir: '/tmp', mode: entry.id, useMux });
         handleOutput(session, input);
         expect(session.terminalBuffer).toBe(want.out);
-        expect(stripReplayBuffer(input, entry.id, useMux)).toBe(want.out);
+        const request = new (nativeOffice().OfficeTerminalReplay)({}, 1000, 0);
+        const replay = await request.compose({
+          recording: input, usesMux: useMux, alternateScreen: entry.capabilities.altScreen,
+          remote: false, collapseRedraws: false,
+        });
+        expect(replay.terminalBuffer).toBe(want.out);
         expect(Boolean(session.toState().cliMouseTracking)).toBe(want.tracking);
       });
     }

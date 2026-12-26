@@ -319,7 +319,6 @@ describe('a #session=<id> link that is still waiting', () => {
     const app = make([]);
     app.terminal = { clear: vi.fn() };
     app.showWelcome = vi.fn();
-    app.renderRalphStatePanel = vi.fn();
     app._urlSessionId = 'later';
     app._selectUrlSession();
     app.goHome();

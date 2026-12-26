@@ -22,7 +22,7 @@ in pkgs.rustPlatform.buildRustPackage {
   '';
   meta = {
     description = "Build-time fixed Docker worker API client capsule";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
   };
 }

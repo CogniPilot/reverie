@@ -1,4 +1,4 @@
-import {withCanonicalStateLock} from './canonical-state-lock.js';
+import { withCanonicalStateLock, withPlanMoveFileLock } from './canonical-state-lock.js';
 import fs from 'node:fs/promises';
 import { readFileSync, lstatSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -55,6 +55,43 @@ async function writeCanonicalState(
   }
 }
 
+interface CompanyWrite {
+  read(): Promise<string>;
+  publish(data: string, current: () => void | Promise<void>, issued: () => void): Promise<void>;
+}
+
+function withCompanyWrite<T>(
+  file: string,
+  planMove: boolean,
+  apply: (effect: CompanyWrite) => Promise<T>
+): Promise<T> {
+  if (!planMove) {
+    return withCanonicalStateLock(file, () => apply({
+      read: () => fs.readFile(file, 'utf8'),
+      publish: (data, current, issued) => writeCanonicalState(file, data, current, issued),
+    }));
+  }
+  return withPlanMoveFileLock(file, async (lock) => {
+    const revision = await lock.readCompany();
+    const installed = revision.wire();
+    if (installed == null) throw Error('Canonical company state is required to publish a plan move');
+    return apply({
+      read: () => Promise.resolve(installed),
+      publish: async (data, current, issued) => {
+        const draft = await revision.prepare(data);
+        try {
+          const validation = current();
+          if (validation !== undefined) await validation;
+          await draft.publish(lock);
+        } finally {
+          if (draft.issued()) issued();
+          await draft.discard();
+        }
+      },
+    });
+  });
+}
+
 /** Only this module can issue an uncertain publication receipt for an actual writer attempt. */
 class CompanyPublicationUnconfirmed extends Error {
   #store: CompanyStore;
@@ -73,6 +110,15 @@ export type CompanyUpdateOutcome<T> =
   | { readonly state: 'committed'; readonly value: T }
   | { readonly state: 'not-issued'; readonly cause: unknown }
   | { readonly state: 'unconfirmed'; readonly receipt: CompanyPublicationUnconfirmed };
+
+type CompanyPublicationScope =
+  | { kind: 'pool'; record: DockerPoolObservationRecord; beforeDigest: string }
+  | { kind: 'plan-move' };
+
+function confirmedCompanyWrite<T>(outcome: CompanyUpdateOutcome<T>): T {
+  if (outcome.state === 'committed') return outcome.value;
+  throw outcome.state === 'not-issued' ? outcome.cause : outcome.receipt;
+}
 
 /** Cross-process lock covers reload, validation, CAS and durable rename. The kernel releases it on process death. */
 /** Canonical byte budget for service authority (serviceGrants plus serviceGrantRevocations), enforced at every commit. */
@@ -112,7 +158,7 @@ export class CompanyStore {
       if (dockerPoolMetadataDigest(state)!==beforeDigest)
         throw new DockerEmployeeContinuationError('DOCKER_POOL_CANONICAL_CHANGED');
       return structuredClone(record);
-    },current,undefined,undefined,undefined,undefined,{record,beforeDigest});
+    },current,undefined,undefined,undefined,undefined,{kind:'pool',record,beforeDigest});
   }
   #unconfirmedRecoveryObservation?: {
     owner: EmployeeRecoveryAttempt; before: string; attempted: string; receipt: CompanyPublicationUnconfirmed;
@@ -519,10 +565,12 @@ export class CompanyStore {
     validateAuthority: () => void | Promise<void> = () => {},
     beforeSave?: (result: T) => void | Promise<void>
   ): Promise<T> {
-    return this.updateOutcome(mutate, validateAuthority, beforeSave).then((outcome) => {
-      if (outcome.state === 'committed') return outcome.value;
-      throw outcome.state === 'not-issued' ? outcome.cause : outcome.receipt;
-    });
+    return this.updateOutcome(mutate, validateAuthority, beforeSave).then(confirmedCompanyWrite);
+  }
+
+  updatePlanMove(mutate: (state: CompanyState) => void, current: () => void): Promise<void> {
+    return this.#updateOutcome(mutate, current, undefined, undefined, undefined, undefined, { kind: 'plan-move' })
+      .then(confirmedCompanyWrite);
   }
 
   /** The current call's closed writer outcome; a recycled exception never supplies publication authority. */
@@ -577,8 +625,9 @@ export class CompanyStore {
     recovery?: { attempt: EmployeeRecoveryAttempt; digest: string },
     observation?: EmployeeRecoveryAttempt,
     stopped?: { attempt: EmployeeRecoveryAttempt; stage: 'intent' | 'terminal'; digest: string },
-    pool?: {record:DockerPoolObservationRecord;beforeDigest:string}
+    scope?: CompanyPublicationScope
   ): Promise<CompanyUpdateOutcome<T>> {
+    const pool = scope?.kind === 'pool' ? scope : undefined;
     if (this.queued >= 128)
       return Promise.resolve({ state: 'not-issued', cause: new Error('Canonical company transaction queue is full') });
     this.queued++;
@@ -602,12 +651,12 @@ export class CompanyStore {
         };
         try {
           writable();
-          const value = await this.locked(async () => {
+          const value = await withCompanyWrite(this.file, scope?.kind === 'plan-move', async (effect) => {
             writable();
             let current: CompanyState;
             let unknown: UnknownKey[] = [];
             try {
-              ({ value: current, unknown } = readCompanyState(await fs.readFile(this.file, 'utf8')));
+              ({ value: current, unknown } = readCompanyState(await effect.read()));
             } catch (error) {
               if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || this.existed) throw error;
               current = structuredClone(this.state);
@@ -658,7 +707,7 @@ export class CompanyStore {
             }
             const serialized = JSON.stringify(await this.#keepingUnknownKeys(current, unknown));
             if (observation || stopped) observationAttempted = JSON.stringify(CompanyStateSchema.parse(current));
-            await writeCanonicalState(this.file, serialized, validateAuthority, () => {
+            await effect.publish(serialized, validateAuthority, () => {
               issued = true;
             });
             this.state = current;

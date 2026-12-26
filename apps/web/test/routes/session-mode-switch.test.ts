@@ -12,11 +12,8 @@ vi.mock('../../src/session-lifecycle-log.js', async (orig) => {
   const actual = await orig<typeof import('../../src/session-lifecycle-log.js')>();
   return { ...actual, getLifecycleLog: () => ({ log, query: async () => [] }) };
 });
+/** The terminal owner's reads of the old pane tree and of which of it outlived the restart. */
 const tree = { snapshot: vi.fn(() => [] as { pid: number; startTime: number }[]), left: vi.fn(() => [] as { pid: number; startTime: number }[]) };
-vi.mock('../../src/pane-survivors.js', () => ({
-  snapshotPaneTree: (pid: unknown) => tree.snapshot(pid as never),
-  survivors: (t: unknown) => tree.left(t as never),
-}));
 const disabled = new Set<string>();
 vi.mock('../../src/config/cli-registry/registry.js', async (orig) => {
   const actual = await orig<typeof import('../../src/config/cli-registry/registry.js')>();
@@ -31,6 +28,7 @@ vi.mock('../../src/config/cli-registry/registry.js', async (orig) => {
 
 import { createRouteTestHarness, type RouteTestHarness } from './_route-test-utils.js';
 import { registerSessionRoutes } from '../../src/web/routes/session-routes.js';
+import { LiveSessionMap } from '../../src/rust-front/live-session-map.js';
 
 const url = '/api/sessions/test-session-1/mode';
 
@@ -43,11 +41,18 @@ describe('POST /api/sessions/:id/mode', () => {
     tree.snapshot.mockReset().mockReturnValue([{ pid: 100, startTime: 7 }, { pid: 101, startTime: 8 }]);
     tree.left.mockReset().mockReturnValue([]);
     disabled.clear();
-    h = await createRouteTestHarness((app, ctx) => registerSessionRoutes(app, ctx, { verifiedOwner: trustedFixtureOwner }));
+    h = await createRouteTestHarness((app, ctx) => registerSessionRoutes(app, ctx, { verifiedOwner: trustedFixtureOwner }), {
+      nativeSessions: new LiveSessionMap(),
+    });
+    Object.assign(h.ctx.mux, {
+      paneTree: async (pid: number) => tree.snapshot(pid as never),
+      survivors: async (t: unknown) => tree.left(t as never),
+    });
     h.ctx._session.mode = 'opencode';
     h.ctx._session.pinned = true;
     muxPid = 100;
-    (h.ctx.mux.getSession as ReturnType<typeof vi.fn>).mockImplementation(() => ({ pid: muxPid }));
+    const record = { get pid() { return muxPid; } };
+    (h.ctx.mux.getSession as ReturnType<typeof vi.fn>).mockReturnValue(record);
     h.ctx._session.restartCli.mockImplementation(async () => {
       muxPid = 200;
       return true;
@@ -80,7 +85,7 @@ describe('POST /api/sessions/:id/mode', () => {
     expect(log.mock.calls.map((c) => c[0].reason)).toEqual(['requested', 'switched']);
     expect(log.mock.calls[0][0]).toMatchObject({ event: 'mode_set', mode: 'opencode', extra: { from: 'opencode', to: 'claude', by: 'owner', oldPid: 100 } });
     // The audit line is written before anything changes.
-    expect(log.mock.invocationCallOrder[0]).toBeLessThan(h.ctx._session.setMode.mock.invocationCallOrder[0]);
+    expect(log.mock.invocationCallOrder[0]).toBeLessThan(h.ctx._session.publishModeSelection.mock.invocationCallOrder[0]);
     expect(log.mock.calls[1][0]).toMatchObject({ mode: 'claude', extra: { newPid: 200, survivors: [] } });
   });
 
@@ -131,6 +136,51 @@ describe('POST /api/sessions/:id/mode', () => {
     (h.ctx.mux.getSession as ReturnType<typeof vi.fn>).mockImplementation(() => null);
     expect((await post({ mode: 'claude' })).statusCode).toBe(409);
     untouched();
+  });
+
+  it('refuses to switch after the original registration was removed and reinserted during pane inspection', async () => {
+    tree.snapshot.mockImplementationOnce(() => {
+      const original = h.ctx._session;
+      h.ctx.sessions.delete(original.id);
+      h.ctx.sessions.set(original.id, original);
+      return [];
+    });
+    expect((await post({ mode: 'claude' })).statusCode).toBe(409);
+    untouched();
+  });
+
+  it('refuses an inspected mode that was replaced and selected again before dispatch', async () => {
+    tree.snapshot.mockImplementationOnce(() => {
+      h.ctx._session.setMode('shell');
+      h.ctx._session.setMode('opencode');
+      return [];
+    });
+    expect((await post({ mode: 'claude' })).statusCode).toBe(409);
+    untouched();
+  });
+
+  it('refuses a source reselected by an observer after the switch was admitted', async () => {
+    log.mockImplementationOnce(() => {
+      h.ctx._session.setMode('shell');
+      h.ctx._session.setMode('opencode');
+    });
+    expect((await post({ mode: 'claude' })).statusCode).toBe(409);
+    expect(h.ctx._session.mode).toBe('opencode');
+    expect(h.ctx._session.restartCli).not.toHaveBeenCalled();
+    expect(h.ctx.mux.updateSessionMode).not.toHaveBeenCalled();
+  });
+
+  it('leaves a newly selected runtime in place when the old restart reports failure', async () => {
+    h.ctx._session.restartCli.mockImplementation(async () => {
+      h.ctx._session.setMode('shell');
+      h.ctx._session.setMode('claude');
+      return false;
+    });
+    expect((await post({ mode: 'claude' })).statusCode).toBe(409);
+    expect(h.ctx._session.mode).toBe('claude');
+    expect(h.ctx._session.publishModeSelection).not.toHaveBeenCalledWith('opencode');
+    expect(h.ctx.mux.updateSessionMode).toHaveBeenCalledTimes(1);
+    expect(h.ctx.persistSessionState).not.toHaveBeenCalled();
   });
 
   it('a restart that fails or throws puts the old mode back on the session and the mux record', async () => {

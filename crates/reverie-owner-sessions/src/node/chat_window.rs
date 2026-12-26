@@ -1,14 +1,17 @@
 //! Recent chat policies over a projection of the Office's live room window.
+use super::main_state::OfficeMainStateProblem;
 use napi::bindgen_prelude::{Function, Utf16String};
 use napi_derive::napi;
 use reverie_contracts::{chat_message, chat_post, chat_room, js_json};
 use reverie_core::chat_interaction::{ordered_pins, poll_open};
 use reverie_core::chat_room::{avatar_url, normalize_icon};
 use reverie_core::chat_window::{
-    Cursor, Message, OwnerHistory, RoomAccess, Sender, crossing, recent_indices, room_access,
-    unread_page,
+    Cursor, MAX_MESSAGES_PER_ROOM, Message, OwnerHistory, RoomAccess, Sender, crossing,
+    owner_history_after, recent_indices, room_access, unread_page,
 };
 use reverie_core::ids::NativeOperationId;
+use reverie_store::chat_retired;
+use std::path::Path;
 
 #[napi(object)]
 pub struct OfficePreparedPost {
@@ -22,6 +25,23 @@ pub fn office_chat_room_command(request: String) -> napi::Result<String> {
 }
 
 #[napi]
+pub fn office_read_chat_retirement(path: String) -> napi::Result<Option<String>> {
+    chat_retired::read_wire(Path::new(&path))
+        .map_err(|error| napi::Error::from_reason(error.code()))
+}
+
+#[napi]
+pub fn office_publish_chat_retirement(
+    path: String,
+    wire: String,
+    expected: Option<String>,
+) -> Option<OfficeMainStateProblem> {
+    chat_retired::publish(Path::new(&path), expected.as_deref(), &wire)
+        .err()
+        .map(Into::into)
+}
+
+#[napi]
 pub fn office_chat_interaction(request: String) -> napi::Result<String> {
     chat_message::interaction_command(&request)
         .map_err(|error| napi::Error::from_reason(error.to_string()))
@@ -30,6 +50,11 @@ pub fn office_chat_interaction(request: String) -> napi::Result<String> {
 #[napi]
 pub fn office_chat_poll_open(closed: bool, expires: Option<f64>, now: f64) -> bool {
     poll_open(closed, expires, now)
+}
+
+#[napi]
+pub fn office_chat_window_size() -> u32 {
+    MAX_MESSAGES_PER_ROOM
 }
 
 #[napi]
@@ -131,6 +156,12 @@ pub fn office_chat_owner_history(facts: OfficeHistoryFacts) -> bool {
         personal_dm: facts.personal_dm,
     }
     .enabled()
+}
+
+#[napi]
+pub fn office_chat_history_after(previous: Option<f64>, latest: Option<f64>) -> napi::Result<f64> {
+    owner_history_after(previous, latest)
+        .ok_or_else(|| napi::Error::from_reason("Invalid committed chat timestamp"))
 }
 
 fn positions(indices: Vec<usize>) -> napi::Result<Vec<u32>> {

@@ -6,7 +6,7 @@ in
 pkgs.runCommand "reverie-deployment-0.1.0" {
   meta = {
     description = "Registered console deployment preview, verified snapshot, apply and rollback API";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
     mainProgram = "reverie-deployment";
   };

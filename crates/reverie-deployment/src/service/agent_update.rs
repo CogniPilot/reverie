@@ -45,6 +45,23 @@ impl DeploymentService {
         root: &Path,
         seconds: NonZeroU32,
     ) -> Result<DeploymentStatus> {
+        self.await_employee_with_live_archive(
+            id,
+            employee,
+            root,
+            seconds,
+            LiveArchivePlacement::Operation,
+        )
+    }
+
+    pub fn await_employee_with_live_archive(
+        &self,
+        id: &str,
+        employee: &str,
+        root: &Path,
+        seconds: NonZeroU32,
+        archive: LiveArchivePlacement,
+    ) -> Result<DeploymentStatus> {
         let operation = self.effect_operation(id)?;
         self.claimed(&operation)?;
         require(!operation.record_present("employee-accepted")?, USED)?;
@@ -54,9 +71,18 @@ impl DeploymentService {
                 && operation.plan.live_account_writers.is_none(),
             DENIED,
         )?;
+        let source = self.source_current(&operation, true)?;
+        let control = self.control_bind(&source, DENIED)?;
+        let listener = ControlListener::bind(control.join(format!("update-{id}.sock")))?;
+        let outcome = self.wait_for_request(&listener.listener, &operation, employee);
+        drop(listener);
+        outcome?;
+        self.apply_with_live_archive(id, root, Some(seconds), archive)
+    }
+
+    pub(super) fn control_bind(&self, source: &Value, refused: &'static str) -> Result<PathBuf> {
         let control = self.installation.root.join("runtime/control");
         installation::private(&control, true)?;
-        let source = self.source_current(&operation, true)?;
         require(
             control.canonicalize()? == control
                 && source["Mounts"].as_array().is_some_and(|mounts| {
@@ -66,21 +92,9 @@ impl DeploymentService {
                             && m["Source"].as_str() == control.to_str()
                     })
                 }),
-            DENIED,
+            refused,
         )?;
-        let path = control.join(format!("update-{id}.sock"));
-        let listener = UnixListener::bind(&path)?;
-        let identity = std::fs::symlink_metadata(&path)?;
-        let outcome = self.wait_for_request(&listener, &operation, employee);
-        drop(listener);
-        // Never unlink another listener, even if the office replaced the name.
-        if std::fs::symlink_metadata(&path)
-            .is_ok_and(|m| m.ino() == identity.ino() && m.dev() == identity.dev())
-        {
-            let _ = std::fs::remove_file(path);
-        }
-        outcome?;
-        self.apply_with_live_cutover_budget(id, root, seconds)
+        Ok(control)
     }
 
     fn wait_for_request(
@@ -90,7 +104,6 @@ impl DeploymentService {
         employee: &str,
     ) -> Result<()> {
         let end = Instant::now() + Duration::from_secs(300);
-        listener.set_nonblocking(true)?;
         while Instant::now() < end {
             let (mut stream, _) = match listener.accept() {
                 Ok(pair) => pair,
@@ -134,16 +147,54 @@ impl DeploymentService {
         )?;
         self.verify_front_child(&op.plan.preview.source_id, true, Some(peer.pid()))?;
         stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-        read_request(stream, end.min(Instant::now() + Duration::from_secs(1)))
+        read_control_request(
+            stream,
+            end.min(Instant::now() + Duration::from_secs(1)),
+            DENIED,
+        )
     }
 }
 
-fn read_request(stream: &mut UnixStream, deadline: Instant) -> Result<Request> {
+pub(super) struct ControlListener {
+    pub(super) listener: UnixListener,
+    path: PathBuf,
+    identity: std::fs::Metadata,
+}
+
+impl ControlListener {
+    pub(super) fn bind(path: PathBuf) -> Result<Self> {
+        let listener = UnixListener::bind(&path)?;
+        let identity = std::fs::symlink_metadata(&path)?;
+        let control = Self {
+            listener,
+            path,
+            identity,
+        };
+        control.listener.set_nonblocking(true)?;
+        Ok(control)
+    }
+}
+
+impl Drop for ControlListener {
+    fn drop(&mut self) {
+        if std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|m| m.ino() == self.identity.ino() && m.dev() == self.identity.dev())
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub(super) fn read_control_request<T: serde::de::DeserializeOwned>(
+    stream: &mut UnixStream,
+    deadline: Instant,
+    refused: &'static str,
+) -> Result<T> {
     let mut bytes = [0; 1025];
     let mut size = 0;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        require(!remaining.is_zero() && size < bytes.len(), DENIED)?;
+        require(!remaining.is_zero() && size < bytes.len(), refused)?;
         stream.set_read_timeout(Some(remaining))?;
         let count = stream.read(&mut bytes[size..])?;
         if count == 0 {
@@ -162,15 +213,20 @@ mod tests {
         let body = br#"{"employee":"e","session":"s","generation":1,"image":"i","operation":"o"}"#;
         let (mut receiver, mut sender) = UnixStream::pair().unwrap();
         sender.write_all(body).unwrap();
-        assert!(read_request(&mut receiver, Instant::now()).is_err());
+        assert!(read_control_request::<Request>(&mut receiver, Instant::now(), DENIED).is_err());
         sender.shutdown(std::net::Shutdown::Write).unwrap();
         let end = Instant::now() + Duration::from_secs(2);
-        assert_eq!(read_request(&mut receiver, end).unwrap().operation, "o");
+        assert_eq!(
+            read_control_request::<Request>(&mut receiver, end, DENIED)
+                .unwrap()
+                .operation,
+            "o"
+        );
         for malformed in [body.repeat(2), [body.as_slice(), &[b' '; 1024]].concat()] {
             let (mut receiver, mut sender) = UnixStream::pair().unwrap();
             sender.write_all(&malformed).unwrap();
             drop(sender);
-            assert!(read_request(&mut receiver, end).is_err());
+            assert!(read_control_request::<Request>(&mut receiver, end, DENIED).is_err());
         }
     }
 

@@ -42,18 +42,12 @@ import { FastifyInstance } from 'fastify';
 import type { WebSocket } from 'ws';
 import type { EventPort } from '../ports/event-port.js';
 import type { SessionPort } from '../ports/session-port.js';
-import { MAX_INPUT_LENGTH } from '../../config/terminal-limits.js';
 import { isAllowedRequestHost, isAllowedRequestOrigin, type HostPolicy } from '../network-auth-policy.js';
-import { WsConnectionRegistry } from '../ws-connection-registry.js';
+import { nativeOffice } from '../../owner-auth/native-module.js';
+import { terminalReadsInFront } from '../../rust-front/terminal-reads.js';
+import { terminalConnections } from '../../rust-front/terminal-connections.js';
 import { canAccessOwned, getAuthUser } from '../route-helpers.js';
 import { browserInputNeedsReload, INPUT_PROTOCOL_QUERY, INPUT_RELOAD_MESSAGE } from '../browser-input-protocol.js';
-
-/** Micro-batch interval for terminal output (ms). Short enough for low latency,
- *  long enough to group Ink's rapid cursor-up redraw sequences into single frames. */
-const WS_BATCH_INTERVAL_MS = 8;
-
-/** Flush immediately when batch exceeds this size (bytes) for responsiveness. */
-const WS_BATCH_FLUSH_THRESHOLD = 16384;
 
 /** How often to ping each WebSocket client (ms). Detects stale connections that
  *  TCP keepalive won't catch for minutes, especially through tunnels/proxies. */
@@ -61,30 +55,21 @@ const WS_PING_INTERVAL_MS = 30_000;
 
 /** If pong isn't received within this window after a ping, terminate the socket. */
 const WS_PONG_TIMEOUT_MS = 10_000;
+const RAW_OUTPUT_PREFIX = 'reverie-terminal-output\0';
+const DISPLAY_GRANT_PREFIX = 'reverie-terminal-display\0';
+const RESIZE_PREFIX = 'reverie-terminal-resize\0';
 
-/** DEC 2026 synchronized update markers. Wrapping output in these tells xterm.js
- *  to buffer all content and render atomically in a single frame — eliminates
- *  flicker from cursor-up redraws that Ink sends without its own sync markers
- *  (DA capability negotiation fails through the PTY→server→WS proxy chain). */
-const DEC_2026_START = '\x1b[?2026h';
-const DEC_2026_END = '\x1b[?2026l';
-
-/** Max concurrent WS connections per session. Prevents listener/bandwidth multiplication. */
-const MAX_WS_PER_SESSION = 5;
 /** Bound only deferred input. Ordinary raw keystrokes have no queue or await. */
 const MAX_WS_INPUT_QUEUE_SLOTS = 256;
 const MAX_WS_INPUT_QUEUE_BYTES = 1024 * 1024;
 
-/**
- * Track live WS connections per session, keyed by clientId (COD-137).
- * Replaces a bare counter that over-counted across the async-close gap on
- * reconnect (spurious 4008). A same-`cid` reconnect supersedes its own socket
- * (reclaims the slot) instead of consuming a new one; cid-less upgrades are
- * admitted anonymously up to the cap. See ws-connection-registry.ts.
- */
-const sessionWsRegistry = new WsConnectionRegistry<WebSocket>(MAX_WS_PER_SESSION);
-
 export function registerWsRoutes(app: FastifyInstance, ctx: SessionPort & Pick<EventPort, 'broadcast'>, getHostPolicy: () => HostPolicy): void {
+  const native = nativeOffice();
+  const connections = terminalConnections();
+  const sockets = new Map<string, WebSocket>();
+  const connectionCount = (id: string) => {
+    try { return connections.count(id); } catch { return undefined; }
+  };
   app.get<{ Params: { id: string }; Querystring: { cid?: string } }>(
     '/ws/sessions/:id/terminal',
     { websocket: true },
@@ -127,62 +112,80 @@ export function registerWsRoutes(app: FastifyInstance, ctx: SessionPort & Pick<E
       // reconnect reclaims its own slot (registry evicts the stale socket), so a
       // drop+reconnect burst can no longer over-count across the async-close gap
       // and trip a spurious 4008. cid-less upgrades are admitted anonymously.
-      const cid = typeof req.query?.cid === 'string' && req.query.cid.length > 0 ? req.query.cid : null;
-      const { admitted, evictedSocket } = sessionWsRegistry.register(id, cid, socket);
-      if (!admitted) {
+      const cid = typeof req.query?.cid === 'string' ? req.query.cid : undefined;
+      let admission: ReturnType<typeof connections.register>;
+      try {
+        admission = connections.register(id, cid);
+      } catch {
+        socket.close(1013, 'Terminal connection admission is unavailable');
+        return;
+      }
+      if (!admission) {
         console.warn('[ws] terminal rejected: too many connections', {
           sessionId: id,
-          wsCount: sessionWsRegistry.liveCount(id),
+          wsCount: connectionCount(id),
         });
         socket.close(4008, 'Too many connections');
         return;
       }
-      if (evictedSocket) {
+      sockets.set(admission.id, socket);
+      if (admission.replaced !== undefined) {
+        const evictedSocket = sockets.get(admission.replaced);
+        sockets.delete(admission.replaced);
+        session.releaseDesktopSizing(admission.replaced);
         // Same client reconnected; retire the stale socket so it doesn't linger.
         console.info('[ws] terminal superseded by reconnect', { sessionId: id });
         try {
-          evictedSocket.close(4010, 'Superseded by reconnect');
+          evictedSocket?.close(4010, 'Superseded by reconnect');
         } catch {
           /* socket may already be closing */
         }
       }
-      console.info('[ws] terminal open', { sessionId: id, wsCount: sessionWsRegistry.liveCount(id) });
+      console.info('[ws] terminal open', { sessionId: id, wsCount: connectionCount(id) });
 
       // Eagerly free the slot on error/terminate — don't wait for the async
       // 'close' (idempotent with the 'close' handler below). This is what kills
       // the reconnect over-count: the slot is released the instant the socket dies.
       let inputActive = true;
+      const unregister = () => {
+        try { connections.unregister(id, admission.id); }
+        catch { /* The console and its terminal registry share a lifetime. */ }
+        sockets.delete(admission.id);
+        session.releaseDesktopSizing(admission.id);
+      };
       const originalOwner = session.owner;
-      const currentInput = () => inputActive && socket.readyState === 1 && ctx.sessions.get(id) === session
-        && session.owner === originalOwner && canAccessOwned(getAuthUser(req), originalOwner);
+      const currentSession = () => ctx.sessions.get(id) === session && session.owner === originalOwner
+        && canAccessOwned(getAuthUser(req), originalOwner);
+      const canSendOutput = () => socket.readyState === 1 && currentSession();
+      const currentInput = () => inputActive && canSendOutput();
       socket.on('error', () => {
         inputActive = false;
-        sessionWsRegistry.unregister(id, socket);
+        unregister();
       });
 
-      // Per-connection micro-batch state
-      let batchChunks: string[] = [];
-      let batchSize = 0;
+      const batch = new native.OfficeTerminalOutputBatch();
+      const frontBatchesOutput = terminalReadsInFront() && req.headers['x-reverie-terminal-output'] === 'utf16le';
+      let nativeDisplay: number | undefined;
+      if (frontBatchesOutput && canSendOutput()) {
+        try {
+          nativeDisplay = session.prepareFrontTerminalDisplay?.();
+          if (nativeDisplay !== undefined)
+            socket.send(Buffer.from(DISPLAY_GRANT_PREFIX + nativeDisplay, 'ascii'));
+        } catch {
+          // The private socket can still carry the same output while the grant is unavailable.
+          nativeDisplay = undefined;
+        }
+      }
       let batchTimer: ReturnType<typeof setTimeout> | null = null;
 
       const flushBatch = () => {
         batchTimer = null;
-        if (batchChunks.length === 0 || socket.readyState !== 1) {
-          batchChunks = [];
-          batchSize = 0;
-          return;
-        }
-        const data = batchChunks.join('');
-        batchChunks = [];
-        batchSize = 0;
-        socket.send(`{"t":"o","d":${JSON.stringify(DEC_2026_START + data + DEC_2026_END)}}`);
+        const frame = batch.flush();
+        if (frame && canSendOutput()) socket.send(frame);
       };
 
-      // Per-connection desktop sizing claim — registered on the first
-      // desktop-typed resize and released on socket close, so Session.resize()
-      // can ignore small-viewport resizes only while a desktop is actually
-      // connected (see Session._desktopSizeClaims).
-      const sizingToken = Symbol('ws-desktop-sizing');
+      // Rust holds the sizing claim by connection id. Input restores a desktop's size only
+      // when that connection has declared a desktop viewport.
       let holdsDesktopClaim = false;
 
       let inputTail: Promise<void> | undefined;
@@ -192,8 +195,9 @@ export function registerWsRoutes(app: FastifyInstance, ctx: SessionPort & Pick<E
       // (@fastify/websocket requirement to avoid dropped messages).
       socket.on('message', (raw) => {
         try {
-          const msg = JSON.parse(String(raw));
-          if (msg.t === 'i' && typeof msg.d === 'string') {
+          const msg = native.officeParseBrowserTerminalFrame(String(raw));
+          if (!msg) return;
+          if (msg.kind !== 'resize') {
             if (browserInputNeedsReload(req, (req.query as Record<string, unknown>)[INPUT_PROTOCOL_QUERY])) {
               // No positive/negative delivery ACK: this original tag may have
               // been issued by an older process. Keep saved input quarantined.
@@ -202,25 +206,24 @@ export function registerWsRoutes(app: FastifyInstance, ctx: SessionPort & Pick<E
               }
               return;
             }
-            if (msg.d.length > MAX_INPUT_LENGTH) {
+            if (msg.kind === 'too-large') {
               // Refused for good, so say so: a silent return left the frame
               // unACKed and the client redelivered it every few seconds forever
               // (issue #484). A client that predates `err` reads this as a plain
               // ACK and drops the frame, which is also the right outcome.
-              if (Number.isInteger(msg.seq) && socket.readyState === 1) {
-                socket.send(`{"t":"ia","seq":${msg.seq as number},"err":"too_large","max":${MAX_INPUT_LENGTH}}`);
+              if (msg.seq !== undefined && socket.readyState === 1) {
+                socket.send(`{"t":"ia","seq":${msg.seq},"err":"too_large","max":${msg.max}}`);
               }
               return;
             }
-            const cid = typeof msg.cid === 'string' && msg.cid.length <= 128 ? msg.cid : undefined;
-            const seq = Number.isSafeInteger(msg.seq) && msg.seq >= 0 ? msg.seq as number : undefined;
+            const { seq } = msg;
             const answer = (state: 'confirmed' | 'held' | 'unconfirmed') => {
               if (socket.readyState !== 1 || (seq === undefined && state === 'confirmed')) return;
               try {socket.send(JSON.stringify(seq === undefined ? {t: 'ie', [state]: true}
                 : {t: 'ia', seq, [state]: true}));}
               catch { /* Original receipt remains authoritative when its ACK is lost. */ }
             };
-            if ((msg.cid !== undefined && cid === undefined) || (msg.seq !== undefined && seq === undefined)) {
+            if (msg.kind === 'held') {
               answer('held'); return;
             }
             const typedUnsent = () => {
@@ -228,16 +231,14 @@ export function registerWsRoutes(app: FastifyInstance, ctx: SessionPort & Pick<E
               try {socket.send(JSON.stringify(seq === undefined ? {t: 'ie', typedUnsent: true, delivered: false}
                 : {t: 'ia', seq, typedUnsent: true, delivered: false}));} catch { /* retained text is never replayed */ }
             };
-            const useMux = msg.useMux === undefined ? undefined : msg.useMux;
-            if (useMux !== undefined && typeof useMux !== 'boolean') {answer('held'); return;}
-            const data = msg.d as string;
+            const { data, clientId, useMux } = msg;
             const bytes = Buffer.byteLength(data, 'utf8');
             const retryKnownNone = (reason: 'capacity' | 'unavailable') => {
               if (socket.readyState !== 1) return;
               try {socket.send(JSON.stringify({t: 'ir', ...(seq === undefined ? {} : {seq}), retryable: true, reason}));} catch { /* no input was issued */ }
             };
             const capacityAvailable = () => !inputTail || (queuedInputSlots < MAX_WS_INPUT_QUEUE_SLOTS && queuedInputBytes + bytes <= MAX_WS_INPUT_QUEUE_BYTES);
-            const admission = ctx.terminalInput.begin(session, {input: data, clientId: cid, seq, useMux}, currentInput, capacityAvailable,
+            const admission = ctx.terminalInput.begin(session, {input: data, clientId, seq, useMux}, currentInput, capacityAvailable,
               () => ctx.sessions.get(id) === session && session.id === id && session.owner === originalOwner && canAccessOwned(getAuthUser(req), originalOwner));
             if (admission.state === 'duplicate') {answer('confirmed'); return;}
             if (admission.state === 'pending') {
@@ -267,7 +268,7 @@ export function registerWsRoutes(app: FastifyInstance, ctx: SessionPort & Pick<E
               try {operation.unconfirmed(cause, ctx);} catch { /* the original pending/unknown receipt remains held */ }
               answer('unconfirmed');
             };
-            if (!inputTail && !operation.useMux) {
+            if (!inputTail && !operation.useMux && !operation.rawHasNativeOutcome) {
               try {deliver();} catch (cause) {failed(cause);}
             } else {
               queuedInputSlots++; queuedInputBytes += bytes;
@@ -277,27 +278,25 @@ export function registerWsRoutes(app: FastifyInstance, ctx: SessionPort & Pick<E
               inputTail = task;
               void task.then(() => {if (inputTail === task) inputTail = undefined;});
             }
-          } else if (
-            currentInput() && msg.t === 'z' &&
-            Number.isInteger(msg.c) &&
-            Number.isInteger(msg.r) &&
-            msg.c >= 1 &&
-            msg.c <= 500 &&
-            msg.r >= 1 &&
-            msg.r <= 200
-          ) {
-            const viewportType = msg.v === 'mobile' || msg.v === 'tablet' || msg.v === 'desktop' ? msg.v : undefined;
+          } else if (currentInput()) {
+            const { cols, rows, viewportType, force } = msg;
             if (viewportType === 'desktop') {
-              session.claimDesktopSizing(sizingToken);
+              session.claimDesktopSizing(admission.id);
               holdsDesktopClaim = true;
             } else if (viewportType) {
               // The connection's viewport can change (e.g. browser window
               // narrowed past the tablet breakpoint) — drop a stale claim.
-              session.releaseDesktopSizing(sizingToken);
+              session.releaseDesktopSizing(admission.id);
               holdsDesktopClaim = false;
             }
-            const force = msg.f === true;
-            session.resize(msg.c, msg.r, { viewportType, force });
+            const scope = frontBatchesOutput ? session.frontTerminalResizeScope?.() : undefined;
+            if (scope) {
+              const viewport = viewportType === 'desktop' ? 'desktop' : viewportType ? 'small' : 'unspecified';
+              const requested = { ...scope, cols, rows, viewport, force: force ?? false };
+              socket.send(Buffer.from(RESIZE_PREFIX + JSON.stringify(requested), 'ascii'));
+              return;
+            }
+            session.resize(cols, rows, { viewportType, force });
             // Report the geometry that actually took. Resize used to be
             // write-only, so a client whose request was declined by the
             // arbitration above — or floored, or overridden by another device
@@ -305,8 +304,7 @@ export function registerWsRoutes(app: FastifyInstance, ctx: SessionPort & Pick<E
             // against a screen shape that did not exist (issue #464). Sent
             // unconditionally: it is ~30 bytes on a debounced, rare message,
             // and always-send means the client needs no "did it take?" state.
-            // A session with no pane sends nothing at all: its `_ptyCols`/
-            // `_ptyRows` are constructor defaults no process was ever told.
+            // An unattached session has no geometry to report.
             const applied = session.ptyGeometry;
             if (applied && socket.readyState === 1) {
               socket.send(`{"t":"zc","c":${applied.cols},"r":${applied.rows}}`);
@@ -319,33 +317,32 @@ export function registerWsRoutes(app: FastifyInstance, ctx: SessionPort & Pick<E
 
       // Terminal output -> micro-batched WS send
       const onTerminal = (data: string) => {
-        if (socket.readyState !== 1) return;
-        batchChunks.push(data);
-        batchSize += data.length;
-
-        // Flush immediately for large batches (responsiveness during bulk output)
-        if (batchSize > WS_BATCH_FLUSH_THRESHOLD) {
-          if (batchTimer) {
-            clearTimeout(batchTimer);
-          }
-          flushBatch();
+        if (!canSendOutput()) return;
+        if (frontBatchesOutput) {
+          const frame = Buffer.allocUnsafe(RAW_OUTPUT_PREFIX.length + data.length * 2);
+          frame.write(RAW_OUTPUT_PREFIX, 'ascii');
+          frame.write(data, RAW_OUTPUT_PREFIX.length, 'utf16le');
+          socket.send(frame);
           return;
         }
-
-        // Start timer if not already running
-        if (!batchTimer) {
-          batchTimer = setTimeout(flushBatch, WS_BATCH_INTERVAL_MS);
+        const frame = batch.append(data);
+        if (frame) {
+          if (batchTimer) clearTimeout(batchTimer);
+          batchTimer = null;
+          socket.send(frame);
+        } else if (!batchTimer) {
+          batchTimer = setTimeout(flushBatch, batch.intervalMs);
         }
       };
 
       const onClearTerminal = () => {
-        if (socket.readyState === 1) {
+        if (canSendOutput()) {
           socket.send('{"t":"c"}');
         }
       };
 
       const onNeedsRefresh = () => {
-        if (socket.readyState === 1) {
+        if (canSendOutput()) {
           socket.send('{"t":"r"}');
         }
       };
@@ -356,7 +353,7 @@ export function registerWsRoutes(app: FastifyInstance, ctx: SessionPort & Pick<E
         socket.close(4009, 'Session terminated');
       };
 
-      session.on('terminal', onTerminal);
+      if (nativeDisplay === undefined) session.on('terminal', onTerminal);
       session.on('clearTerminal', onClearTerminal);
       session.on('needsRefresh', onNeedsRefresh);
       session.on('exit', onSessionExit);
@@ -379,7 +376,7 @@ export function registerWsRoutes(app: FastifyInstance, ctx: SessionPort & Pick<E
           console.warn('[ws] terminal ping timeout — terminating', { sessionId: id });
           // Free the slot eagerly — terminate()'s 'close' may lag, and a client
           // reconnecting after a stale-connection drop must not be over-counted.
-          sessionWsRegistry.unregister(id, socket);
+          unregister();
           socket.terminate();
         }, WS_PONG_TIMEOUT_MS);
       }, WS_PING_INTERVAL_MS);
@@ -389,23 +386,22 @@ export function registerWsRoutes(app: FastifyInstance, ctx: SessionPort & Pick<E
         clearInterval(pingInterval);
         if (pongTimeout) clearTimeout(pongTimeout);
         if (batchTimer) clearTimeout(batchTimer);
-        batchChunks = [];
+        batch.discard();
         session.off('terminal', onTerminal);
         session.off('clearTerminal', onClearTerminal);
         session.off('needsRefresh', onNeedsRefresh);
         session.off('exit', onSessionExit);
-        session.releaseDesktopSizing(sizingToken);
 
         // Release this socket's slot. Idempotent and identity-matched: if this
         // socket was already superseded (a same-cid reconnect took its slot) or
         // eagerly unregistered on terminate/error, this is a no-op and the
         // reconnected socket keeps the slot.
-        sessionWsRegistry.unregister(id, socket);
+        unregister();
         console.info('[ws] terminal close', {
           sessionId: id,
           code,
           reason: String(reason),
-          wsCount: sessionWsRegistry.liveCount(id),
+          wsCount: connectionCount(id),
         });
       });
     }

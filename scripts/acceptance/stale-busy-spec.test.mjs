@@ -88,27 +88,28 @@ test('actual installed owner policy/setup/runtime composition enforces origin, c
       const {ownerPolicyDependencies,ownerRequestOrigin,verifiedFixtureOwner,safeHttpObservation}=await import(${JSON.stringify(pathToFileURL(path.join(here,'stale-busy-spec.mjs')).href)});
       const {OwnerAuthStore}=await load('owner-auth/store.js');const {OwnerAuthService}=await load('owner-auth/service.js');
       const {registerOwnerPolicy,OWNER_COOKIE}=await load('owner-auth/policy.js');const{registerOwnerRoutes}=await load('owner-auth/routes.js');
+      // The console serves the sign-in pages only. The Rust front answers /api/owner/*, so the fixture owner
+      // below claims the account at the account service and the page stands in as the policy's public route.
       const {registerSessionRuntimeRoutes}=await load('web/routes/session-runtime-routes.js');
       const app=Fastify();await app.register(cookie);const sessions=new Map(),ctx={sessions};
       const owner=new OwnerAuthService({store:new OwnerAuthStore(path.join(root,'instance/owner-auth.json')),auditFile:path.join(root,'instance/owner-audit.jsonl'),setupEnabled:true});
       const deps=ownerPolicyDependencies(owner,ctx,sessions);assert.equal(deps.isCapabilityRequest({}),false);
       assert.deepEqual(Object.keys(deps.relations).sort(),['admin','coordinated','keeper','known','related','upward']);
-      registerOwnerPolicy(app,deps);registerOwnerRoutes(app,owner,false);registerSessionRuntimeRoutes(app,ctx,verifiedFixtureOwner(owner,OWNER_COOKIE));
+      registerOwnerPolicy(app,deps);registerOwnerRoutes(app,owner);registerSessionRuntimeRoutes(app,ctx,verifiedFixtureOwner(owner,OWNER_COOKIE));
       const requireStatus=(response,status)=>assert.equal(response.statusCode,status,JSON.stringify(safeHttpObservation(response)));
-      const password='Fixture-'+randomBytes(24).toString('hex'),payload={username:'fixture-owner',password,confirmation:password};
+      const password='Fixture-'+randomBytes(24).toString('hex');
       try{
         const broken=Fastify();await broken.register(cookie);
         try{
           const {isCapabilityRequest:omitted,...oldDependencies}=ownerPolicyDependencies(owner,ctx,sessions);
-          registerOwnerPolicy(broken,oldDependencies);registerOwnerRoutes(broken,owner,false);await broken.ready();
-          const failed=await broken.inject({method:'POST',url:'/api/owner/setup',headers:ownerRequestOrigin(),payload});
+          registerOwnerPolicy(broken,oldDependencies);registerOwnerRoutes(broken,owner);await broken.ready();
+          const failed=await broken.inject({method:'GET',url:'/owner/setup',headers:ownerRequestOrigin()});
           requireStatus(failed,500);assert.equal(safeHttpObservation(failed).messageClass,'OWNER_POLICY_CAPABILITY_PREDICATE_MISSING');assert(owner.setupAvailable());
         }finally{await broken.close();}
         await app.ready();assert.equal(owner.policy(),'enforce');
-        requireStatus(await app.inject({method:'POST',url:'/api/owner/setup',payload}),403);assert(owner.setupAvailable());
-        requireStatus(await app.inject({method:'POST',url:'/api/owner/setup',headers:{host:'localhost',origin:'http://foreign.invalid'},payload}),403);assert(owner.setupAvailable());
-        const setup=await app.inject({method:'POST',url:'/api/owner/setup',headers:ownerRequestOrigin(),payload});requireStatus(setup,200);
-        const owned=setup.cookies.find(c=>c.name===OWNER_COOKIE);assert(owned);assert.equal(owner.identity(owned.value).role,'owner');
+        requireStatus(await app.inject({method:'GET',url:'/owner/setup',headers:ownerRequestOrigin()}),200);assert(owner.setupAvailable());
+        const owned={value:await owner.setup('fixture-owner',password,password,'127.0.0.1')};assert.equal(owner.identity(owned.value).role,'owner');
+        requireStatus(await app.inject({method:'GET',url:'/owner/setup',headers:ownerRequestOrigin()}),302);
         const headers={...ownerRequestOrigin(),cookie:OWNER_COOKIE+'='+owned.value};
         const url='/api/sessions/11111111-2222-4333-8444-555555555555/runtime';
         const runtime={mode:'pi',source:{kind:'subscription',profileId:'synthetic'}};

@@ -5,20 +5,13 @@ import { OwnerMutationFault, type OwnerMutationChannel } from '../rust-front/own
 import { OWNER_COOKIE, SERVICE_HEADER, sameOrigin } from './policy.js';
 import { OwnerAuthError, type OwnerAuthService } from './service.js';
 
-export function accountReadProof(req: FastifyRequest) {
+export function ownerMutationProof(req: FastifyRequest, service: OwnerAuthService) {
   return {
     mixedIdentity: req.headers.authorization !== undefined || req.headers['x-reverie-parent-session'] !== undefined
       || req.headers[SERVICE_HEADER] !== undefined || req.headers['x-reverie-worker-identity'] !== undefined,
     crossSite: req.headers['sec-fetch-site'] === 'cross-site' || (req.headers.origin !== undefined && !sameOrigin(req)),
-  };
-}
-
-export function ownerMutationProof(req: FastifyRequest, service: OwnerAuthService) {
-  return {
-    ...accountReadProof(req),
     token: req.cookies?.[OWNER_COOKIE],
     blockedScopes: service.blockedBrowserScopes(),
-    source: req.ip,
     sameOrigin: sameOrigin(req),
   };
 }
@@ -31,7 +24,7 @@ const mutationRefusal = z.strictObject({
   retryAfter: z.number().int().positive().optional(),
 });
 
-export function mutationResult<T extends z.ZodType>(codec: T, reply: unknown): z.infer<T> {
+function mutationResult<T extends z.ZodType>(codec: T, reply: unknown): z.infer<T> {
   const refusal = mutationRefusal.safeParse(reply);
   if (refusal.success) throw new OwnerAuthError(refusal.data.error, refusal.data.status, refusal.data.retryAfter);
   const receipt = codec.safeParse(reply);

@@ -66,10 +66,13 @@ let
   config = baseConfig // {
     Env = env ++ (if sourceRevision == null then [] else [ "REVERIE_BUILD_REVISION=${sourceRevision}" ]) ++ (if backend == [] then [ "${prefix}boxed-docker-v1" ] else []);
   } // (if !(baseConfig ? Labels) && privateAccessRuntime == null && compatibleRollbackSource == null then {} else {
-    Labels = (builtins.removeAttrs (baseConfig.Labels or {}) [ "org.reverie.website.compatible-rollback" ])
+    Labels = (builtins.removeAttrs (baseConfig.Labels or {}) [ "org.reverie.website.compatible-rollback" "org.reverie.website.employee-trial" ])
       // (if privateAccessRuntime == null then {} else { "org.reverie.tailscale" = "1"; })
       // (if compatibleRollbackSource == null then {} else {
         "org.reverie.website.compatible-rollback" = "v1:${compatibleRollbackSource}";
+      }) // (if compatibleRollbackSource == null
+        || ((baseConfig.Labels or {})."org.reverie.website.employee-trial-protocol" or null) != "1" then {} else {
+        "org.reverie.website.employee-trial" = "1";
       });
   }) // (if privateAccessRuntime == null then {} else {
     Entrypoint = newEntrypoint;

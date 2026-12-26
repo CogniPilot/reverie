@@ -109,7 +109,7 @@ export function companySessionRuntime(ctx: RuntimeContext): CompanyResearchRunti
         `${prompt}\n\nWork creatively within the time budget. Atomically write your final JSON report to ${REPORT} in this directory before the deadline. This is the completion receipt.\n`,
         { mode: 0o600 }
       );
-      await ctx.addSession(session);
+      await ctx.addSession(session, undefined, undefined, undefined, 'owner');
       try {
         ctx.persistSessionStateNow(session);
         await ctx.setupSessionListeners(session);

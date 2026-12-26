@@ -18,23 +18,8 @@ import { allowedDockerTaskTransition, type DockerContinuationTaskJournal } from 
 import { allowedEphemeralTransition, type EphemeralJournal } from './docker-ephemeral-data.js';
 import type { PlanMoveDockerJournal } from './plan-move-docker.js';
 import { PlanMoveError } from './plan-move.js';
-const phases = [
-  'staged',
-  'office-issued',
-  'office-ready',
-  'pool-issued',
-  'pool-ready',
-  'destination-issued',
-  'destination-ready',
-  'start-issued',
-  'container-running',
-  'resources-issued',
-  'resources-ready',
-  'identity-issued',
-  'identity-ready',
-  'provider-issued',
-  'ready',
-] as const;
+import { runTargetFlow, writeTargetCursor } from './docker-plan-target-effects.js';
+import { nativeOffice, type NativePlanProvisionEffect, type NativePlanTargetProvisionStep } from './owner-auth/native-module.js';
 function same(a: unknown, b: unknown) {
   return isDeepStrictEqual(a, b);
 }
@@ -155,78 +140,27 @@ export class DockerPlanMoveWork {
     if (!row) throw new PlanMoveError('Original target work is unavailable', 409);
     return DockerEmployeePlanReplacementWorkRecord.parse(row);
   }
-  async phase(
-    phase: DockerEmployeePlanReplacementWorkRecord['phase'],
-    extra: Partial<Pick<DockerEmployeePlanReplacementWorkRecord, 'pool' | 'destination'>> = {}
-  ) {
-    const state = this.#journal.read(),
-      row = this.row();
-    if (phases.indexOf(phase) < phases.indexOf(row.phase))
-      throw new PlanMoveError('Native target phase regressed', 409);
-    await this.#journal.publish(state, { ...state, work: { ...row, ...extra, phase } });
-    this.#journal.current();
-  }
   async prepareNative() {
-    const current = () => this.#journal.current();
-    let row = this.row();
-    await this.engine.validatePlanReplacement(row, current);
-    current();
-    await this.engine.prepareStorage(row, current);
-    current();
-    if (phases.indexOf(row.phase) < phases.indexOf('pool-issued')) {
-      await this.phase('pool-issued');
-      row = this.row();
+    this.#journal.current();
+    await runTargetFlow<NativePlanTargetProvisionStep>(nativeOffice().officeProvisionPlanTarget, this.#journal, async (step) => {
+      if (step.action === 'write-cursor') return writeTargetCursor(this.#journal, step);
+      const observed = await this.#provisionEffect(step.effect);
+      this.#journal.current();
+      return { kind: 'provisioned', cursor: JSON.stringify(this.#journal.read()), observed: JSON.stringify(observed) };
+    });
+  }
+  async #provisionEffect(effect: NativePlanProvisionEffect): Promise<unknown> {
+    const row = this.row(), current = () => this.#journal.current();
+    switch (effect) {
+      case 'validate': return this.engine.validatePlanReplacement(row, current);
+      case 'prepare-storage': return this.engine.prepareStorage(row, current);
+      case 'prepare-pool': return this.resources.prepareRetainedPool(row, current);
+      case 'observe-pool': return this.engine.observePool(row);
+      case 'create': return this.engine.createPlanReplacementDestination(row, current);
+      case 'observe-target': return this.engine.observePlanReplacementWork(row, current);
+      case 'start': return this.engine.start(row, current);
+      case 'configure-resources': return this.engine.configureResources(row, current);
     }
-    // Original helpers own their own one-attempt cursors and native readbacks.
-    if (phases.indexOf(row.phase) <= phases.indexOf('pool-issued')) {
-      await this.resources.prepareRetainedPool(this.row(), current);
-      current();
-      const pool = await this.engine.observePool(this.row());
-      current();
-      if (!pool) throw new PlanMoveError('The original shared pool is unconfirmed', 409);
-      await this.phase('pool-ready', { pool });
-    }
-    row = this.row();
-    if (phases.indexOf(row.phase) < phases.indexOf('destination-issued')) {
-      await this.phase('destination-issued');
-      await this.engine.createPlanReplacementDestination(this.row(), current);
-      current();
-    }
-    row = this.row();
-    let seen = await this.engine.observePlanReplacementWork(row, current);
-    current();
-    if (!seen) throw new PlanMoveError('The original destination CREATE is unconfirmed', 409);
-    if (row.phase === 'destination-issued') {
-      await this.phase('destination-ready', { destination: seen.original });
-      row = this.row();
-    }
-    if (row.phase === 'destination-ready') {
-      if (seen.state !== 'stopped') throw new PlanMoveError('The original target START was not issued', 409);
-      await this.phase('start-issued');
-      await this.engine.start(this.row(), current);
-      current();
-    }
-    row = this.row();
-    seen = await this.engine.observePlanReplacementWork(row, current);
-    current();
-    if (!seen || seen.state !== 'running') throw new PlanMoveError('The original target START is unconfirmed', 409);
-    if (row.phase === 'start-issued') await this.phase('container-running');
-    row = this.row();
-    if (row.phase === 'container-running') await this.phase('resources-issued');
-    if (this.row().phase === 'resources-issued') {
-      await this.engine.configureResources(this.row(), current);
-      current();
-      const read = await this.engine.observePlanReplacementWork(this.row(), current);
-      current();
-      if (!read || !same(read.resources, this.row().policy))
-        throw new PlanMoveError('The original resource helper is unconfirmed', 409);
-      seen = read;
-      await this.phase('resources-ready');
-    }
-    // A completed helper cursor is historical DATA. Resuming later work still
-    // requires fresh enforcement; an unconfirmed read never repeats configure.
-    if (!same(seen.resources, this.row().policy))
-      throw new PlanMoveError('The original resource enforcement is unconfirmed', 409);
   }
   /** Inspect/settle only original native metadata before epoch replacement. */
   async inspect(): Promise<void> {

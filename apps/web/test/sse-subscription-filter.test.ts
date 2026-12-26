@@ -4,6 +4,7 @@ import { safeRmHomeTree } from './mocks/index.js';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+import { startBehindFront } from './helpers/front.js';
 // Helper to parse SSE events from raw text
 function parseSSEEvents(text: string): Array<{ event: string; data: unknown }> {
   const events: Array<{ event: string; data: unknown }> = [];
@@ -75,7 +76,7 @@ describe('SSE Subscription Filtering', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 
@@ -187,7 +188,7 @@ describe('SSE Subscription Filtering', () => {
     expect(unfilteredCreated).toBeDefined();
     expect((unfilteredCreated?.data as any).id).toBe(sessionId);
 
-    // Lifecycle/metadata events (session:created/updated/deleted, ralph:*, etc.) are
+    // Lifecycle/metadata events (session:created/updated/deleted, hook:*, etc.) are
     // intentionally broadcast to ALL clients regardless of the ?sessions= filter — only
     // the high-volume terminal stream is filtered per-session (see sse-stream-manager
     // broadcast(): "Subscription filtering is intentionally NOT applied here"). So the

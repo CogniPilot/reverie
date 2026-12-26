@@ -1,4 +1,6 @@
 import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
+import { useFakeSubmitTimers, useRealSubmitTimers } from './helpers/submit-verifier-clock.js';
+import { setPaneWorking } from './helpers/session-terminal.js';
 import Fastify from 'fastify';
 import fastifyCookie from '@fastify/cookie';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -15,7 +17,7 @@ const FOOTER = '  gpt-6.1-sol high · /owned/fixture';
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!();
-  vi.useRealTimers();
+  useRealSubmitTimers();
 });
 
 /** A real Session over a mux whose sendInput runs the real typeAndSubmit against a scripted pane. */
@@ -54,7 +56,7 @@ function codexSession(screen: { text: string }, hooks: { onType?: (s: Session) =
 // still tracks the earlier gated write, so its later Enter would go out with no gate.
 for (const [second, shown] of [[null, 'wake'], ['/compact', 'wake'], ['/compact', 'wake/compact'], [' ', 'wake']] as const) {
   it(`gated write's delayed Enter stays gated${second ? ` after an ungated '${second}' write, composer '${shown}'` : ' (baseline)'}`, async () => {
-    vi.useFakeTimers();
+    useFakeSubmitTimers();
     const screen = { text: `›\n${FOOTER}` };
     let enters = 0;
     const { session, mux } = codexSession(screen);
@@ -72,7 +74,7 @@ for (const [second, shown] of [[null, 'wake'], ['/compact', 'wake'], ['/compact'
     await delivered;
     if (second) expect(await session.writeViaMux(second, { opencodeGuard: true })).toBe(true);
     screen.text = `› ${shown}\n${FOOTER}`;
-    Object.assign(session, { _isWorking: true, _status: 'busy' }); // the gate closes
+    setPaneWorking(session, true, 'busy'); // the gate closes
     const before = enters;
     await vi.advanceTimersByTimeAsync(65_000);
     expect(enters).toBe(before);

@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 describe('notification settings after webhook removal', () => {
   let server: WebServer;
   let browser: Browser;
@@ -10,7 +11,7 @@ describe('notification settings after webhook removal', () => {
   const requests: string[] = [];
   beforeAll(async () => {
     server = new WebServer(0, false, true, '127.0.0.1');
-    await server.start();
+    await startBehindFront(server);
     browser = await chromium.launch({
       headless: true,
       ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH

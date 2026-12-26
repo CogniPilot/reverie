@@ -1,7 +1,6 @@
 import { requireDockerEffectiveResourceProof } from './docker-contained-resource-controller.js';
-import { dockerPlanDestinationEnvironment, DockerPlanInitialReceipt, DockerPlanLiveReceipt } from './docker-plan-install-data.js';
+import { dockerPlanDestinationEnvironment, dockerPlanReceiptScope, type DockerPlanInitialReceipt } from './docker-plan-install-data.js';
 import {parseDockerPlanProtocol}from'./docker-plan-protocol.js';
-import { parseBoxedConfigurationJson } from './docker-employee-policy-import.js';
 import type { DockerVerifierFailure, DockerWorkerReattachHelper } from './docker-worker-reattach-helper.js';
 import { DockerEmployeeContinuationError } from './docker-employee-continuation.js';
 import { DockerPlanInstaller } from './docker-plan-installer.js';
@@ -51,7 +50,8 @@ import {
   dockerEngineRefuse as refuse,
 } from './docker-employee-engine-data.js';
 import type { DockerEngineCommand } from './docker-engine-command.js';
-import { parseDockerProviderExit, type DockerProviderExit } from './docker-provider-exit.js';
+import { projectDockerProviderExit } from './docker-provider-exit.js';
+import { nativeOffice, type NativeBoxedProviderObservation } from './owner-auth/native-module.js';
 import {
   gpuHostConfig,
   gpuWorkerEnvironment,
@@ -67,7 +67,7 @@ import {
   type DockerLaptopSeccomp,
 } from './docker-laptop-seccomp.js';
 import type { SessionDocker } from './types.js';
-import { DOCKER_PROVIDER_VIEW_ENV, DOCKER_PROVIDER_VIEW_NO_TOOLS, DOCKER_PROVIDER_VIEW_PROGRAM, dockerProviderRuntimeArguments, dockerPlanProviderSelection } from './docker-employee-provider-view-native.js';
+import { dockerProviderViewEnvironment, DOCKER_PROVIDER_VIEW_NO_TOOLS, advertisesNativeProviderProbe, dockerProviderObservationArguments, dockerPlanProviderSelection } from './docker-employee-provider-view-native.js';
 export { PackagedDockerEngineCommand, type DockerEngineCommand } from './docker-engine-command.js';
 export interface DockerContainedResourceController {
   validate(original: DockerEmployeeOriginal, policy: DockerEmployeeResourcePolicy): Promise<void>;
@@ -107,28 +107,24 @@ export interface DockerEmployeeImageConfiguration {
   /** A laptop of this image answered that it has no tmux. */
   readonly withoutTools?: (imageId: string) => void;
 }
+type WorkerImageSelection =
+  | { kind: 'current' | 'plan'; sourceImageIds: readonly string[] }
+  | { kind: 'retained-plan'; sourceImageIds: readonly string[]; activeImageId: string; recordedSourceImageId: string }
+  | { kind: 'recorded'; requireAncestor: boolean };
 /** Where a boxed laptop sees the office's shared local model socket. */
 export const BOXED_MODEL_SOCKET_DIRECTORY = '/run/reverie-model';
-/** The in-laptop report of a provider that exited inside its launch window. */
-function exitedProvider(output: string): DockerProviderExit | undefined {
+function readProviderObservation(
+  output: string, hooks: 'none' | 'generation',
+  changed: 'DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED' | 'DOCKER_CONTINUATION_PROVIDER_HEALTH_CHANGED'
+    = 'DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED'
+): NativeBoxedProviderObservation {
   try {
-    return parseDockerProviderExit(output);
+    return new (nativeOffice().OfficeBoxedProviderObservation)(output, hooks);
   } catch {
-    return refuse('DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED');
+    return refuse(changed);
   }
 }
 const providerViewOrigin = Symbol('original Engine-observed Docker provider view');
-/** What the read inside a laptop reports of work that is neither the agent nor part of the laptop itself. */
-const laptopOtherWork = z
-  .object({
-    version: z.literal(1),
-    purpose: z.literal('reverie-laptop-other-work-v1'),
-    agent: z.boolean(),
-    others: z.number().int().nonnegative().max(4194304),
-    names: z.array(z.string().regex(/^[A-Za-z0-9._+?-]{1,16}$/)).max(5),
-    cpuUsec: z.string().regex(/^[0-9]{1,20}$/).nullable(),
-  })
-  .strict();
 /**
  * Whether processes of the laptop's user run outside the agent's own process tree and the laptop's fixed service
  * processes (the in-laptop program says exactly which those are), how many, the names of up to five, and what
@@ -143,22 +139,6 @@ export interface DockerLaptopOtherWork {
   readonly agent: boolean;
   readonly cpuUsedMs?: number;
 }
-const providerPane = z
-  .object({
-    paneId: z.string().regex(/^%[0-9]{1,10}$/),
-    panePid: z.number().int().positive().max(2147483647),
-    paneStartTicks: z.string().regex(/^[1-9][0-9]{0,19}$/),
-    hooks: z.discriminatedUnion('kind', [
-      z.object({ kind: z.literal('none') }).strict(),
-      z
-        .object({
-          kind: z.literal('generation'),
-          generation: z.string().regex(/^[A-Za-z0-9_.:-]{1,256}$/),
-        })
-        .strict(),
-    ]),
-  })
-  .strict();
 export interface DockerEmployeeProviderViewDescriptor {
   readonly employeeId: string;
   readonly containerId: string;
@@ -169,6 +149,7 @@ export interface DockerEmployeeProviderViewDescriptor {
   readonly paneId: string;
   readonly panePid: number;
   readonly paneStartTicks: string;
+  readonly nativeProbe: boolean;
   readonly mode: string;
   readonly hooks:
     | { readonly kind: 'none'; readonly mode: string }
@@ -184,7 +165,10 @@ export interface DockerEmployeeProviderViewDescriptor {
 export class DockerEmployeeProviderView {
   readonly #descriptor: Readonly<DockerEmployeeProviderViewDescriptor>;
   readonly #current: () => void;
-  constructor(origin: symbol, descriptor: DockerEmployeeProviderViewDescriptor, current: () => void) {
+  readonly #readDecision?: () => Promise<string | undefined>;
+  readonly #incarnation?: string;
+  constructor(origin: symbol, descriptor: DockerEmployeeProviderViewDescriptor, current: () => void,
+    readDecision?: () => Promise<string | undefined>, incarnation?: string) {
     if (origin !== providerViewOrigin) throw Error('Original Engine provider view required');
     this.#descriptor = Object.freeze({
       ...descriptor,
@@ -192,10 +176,22 @@ export class DockerEmployeeProviderView {
       ...(descriptor.planReplacement ? { planReplacement: Object.freeze({ ...descriptor.planReplacement }) } : {}),
     });
     this.#current = current;
+    this.#readDecision = readDecision;
+    this.#incarnation = incarnation;
     Object.freeze(this);
   }
   get descriptor(): Readonly<DockerEmployeeProviderViewDescriptor> {
     return this.#descriptor;
+  }
+  matchesIncarnation(expected: string): boolean {
+    this.#current();
+    return this.#incarnation === expected;
+  }
+  async readCrossAccountDecision(): Promise<string | undefined> {
+    this.#current();
+    const report = await this.#readDecision?.();
+    this.#current();
+    return report;
   }
   require(sessionId: string, docker: SessionDocker): void {
     const value = this.#descriptor;
@@ -339,18 +335,7 @@ function networkStopped(raw: DockerEmployeeInspect | null): DockerEmployeeInspec
 }
 /** Incarnation/status fields, excluding mutable Docker HEALTHCHECK history. */
 function containerReadState(raw: DockerEmployeeInspect) {
-  const state = raw.State;
-  return {
-    Running: state.Running,
-    Paused: state.Paused,
-    Restarting: state.Restarting,
-    Dead: state.Dead,
-    Pid: state.Pid,
-    StartedAt: state.StartedAt,
-    FinishedAt: state.FinishedAt,
-    ExitCode: state.ExitCode,
-    OOMKilled: state.OOMKilled,
-  };
+  return nativeOffice().officeBoxedContainerIncarnation(JSON.stringify(raw.State));
 }
 function boundDestinationMatches(
   raw: DockerEmployeeInspect,
@@ -623,9 +608,9 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
   async image(original: DockerEmployeeOriginal): Promise<DockerEmployeeWorkerImage> {
     // Before a laptop is made: the image it is made from is shown to carry the worker tools, or another one is used.
     await this.workerImage.usable?.();
-    if (!this.workerImage.sourceImageIds.includes(original.imageId) && original.imageId !== this.workerImage.imageId)
-      refuse('DOCKER_CONTINUATION_SOURCE_IMAGE_UNSUPPORTED');
-    return this.#imagePair(original, this.#selectedImage(), true);
+    return this.#imagePair(original, this.#selectedImage(), {
+      kind: 'current', sourceImageIds: this.workerImage.sourceImageIds,
+    });
   }
   /** Resume an existing identity installation on the currently selected worker
    * image. The old source image was admitted when this destination was created.
@@ -642,11 +627,11 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
       row.workerImage.clientManifestDigest !== this.workerImage.clientManifestDigest)
       refuse('DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED');
     const before = await this.#boundDestination(row, check, true);
-    const actual = await this.#imagePair(row.original, this.#selectedImage(), true);
+    const actual = await this.#imagePair(row.original, this.#selectedImage(), { kind: 'recorded', requireAncestor: true }, check);
     check();
     if (!isDeepStrictEqual(actual, row.workerImage)) refuse('DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED');
     const after = await this.#boundDestination(row, check, true);
-    if (!isDeepStrictEqual(containerReadState(before), containerReadState(after)))
+    if (containerReadState(before) !== containerReadState(after))
       refuse('DOCKER_CONTINUATION_DESTINATION_CHANGED_DURING_READ');
     return actual;
   }
@@ -660,11 +645,9 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
     // A plan move's candidate is a new laptop: its image is shown usable before the move stops anything.
     await this.workerImage.usable?.();
     current();
-    if (!this.workerImage.sourceImageIds.includes(original.imageId) && original.imageId !== this.workerImage.imageId)
-      refuse('DOCKER_CONTINUATION_SOURCE_IMAGE_UNSUPPORTED');
-    const result = await this.#imagePair(original, this.#selectedImage(), false);
-    current();
-    return result;
+    return this.#imagePair(original, this.#selectedImage(), {
+      kind: 'plan', sourceImageIds: this.workerImage.sourceImageIds,
+    }, current);
   }
   /** Read-only compatibility of an immutable, already captured target pair.
    * This supplies no source view, task admission or launch capability. */
@@ -676,15 +659,10 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
     current();
     const source = DockerEmployeeOriginal.parse(original),
       saved = DockerEmployeeWorkerImage.parse(expected);
-    if (
-      saved.sourceImageId !== source.imageId ||
-      (!this.workerImage.sourceImageIds.includes(source.imageId) && source.imageId !== this.workerImage.imageId) ||
-      (!this.workerImage.sourceImageIds.includes(saved.imageId) && saved.imageId !== this.workerImage.imageId)
-    )
-      refuse('DOCKER_CONTINUATION_SOURCE_IMAGE_UNSUPPORTED');
-    const actual = await this.#imagePair(source, saved, false);
-    current();
-    if (!isDeepStrictEqual(actual, saved)) refuse('DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED');
+    await this.#imagePair(source, saved, {
+      kind: 'retained-plan', sourceImageIds: this.workerImage.sourceImageIds,
+      activeImageId: this.workerImage.imageId, recordedSourceImageId: saved.sourceImageId,
+    }, current);
   }
   /** Read DATA only. The owning core separately checks the exact canonical
    * published binding, source closure and native destination/provider facts. */
@@ -769,48 +747,48 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
       if (images[0]!.Config.Labels?.['org.reverie.worker-client.manifest'] !== row.workerImage.clientManifestDigest)
         refuse('DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED');
       const after = await this.#publishedDestination(row, check);
-      if (!isDeepStrictEqual(containerReadState(before), containerReadState(after)))
+      if (containerReadState(before) !== containerReadState(after))
         refuse('DOCKER_CONTINUATION_DESTINATION_CHANGED_DURING_READ');
       return DockerEmployeeWorkerImage.parse(row.workerImage);
     }
     await this.#source(row);
     check();
-    const result = await this.#imagePair(row.original, row.workerImage, false);
-    check();
-    return result;
+    return this.#imagePair(row.original, row.workerImage, { kind: 'recorded', requireAncestor: false }, check);
   }
   async #imagePair(
     original: DockerEmployeeOriginal,
     selected: Pick<DockerEmployeeWorkerImage, 'imageId' | 'clientManifestDigest'>,
-    requireAncestor: boolean
+    selection: WorkerImageSelection,
+    current: () => void = () => {}
   ): Promise<DockerEmployeeWorkerImage> {
-    const rows = z
-      .array(
-        z.object({
-          Id: z.string(),
-          RootFS: z.object({ Layers: z.array(z.string()) }),
-          Config: z.object({
-            Entrypoint: z.array(z.string()).nullable(),
-            Cmd: z.array(z.string()).nullable().default(null),
-            Labels: z.record(z.string(), z.string()).nullable(),
-          }),
-        })
-      )
-      .length(1);
-    const source = rows.parse(JSON.parse(await this.command.run(['image', 'inspect', original.imageId])))[0]!;
-    const target = rows.parse(JSON.parse(await this.command.run(['image', 'inspect', selected.imageId])))[0]!;
-    if (
-      source.Id !== original.imageId ||
-      target.Id !== selected.imageId ||
-      (requireAncestor && source.RootFS.Layers.some((layer, index) => target.RootFS.Layers[index] !== layer)) ||
-      target.Config.Labels?.['org.reverie.worker-client.manifest'] !== selected.clientManifestDigest
-    )
-      refuse('DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED');
-    return DockerEmployeeWorkerImage.parse({
-      imageId: target.Id,
-      sourceImageId: source.Id,
+    const request = JSON.stringify({
+      imageId: selected.imageId,
+      sourceImageId: original.imageId,
       clientManifestDigest: selected.clientManifestDigest,
+      selection,
     });
+    let failure: { error: unknown } | undefined;
+    try {
+      const qualified = await nativeOffice().officeQualifyWorkerImage(request, async (args) => {
+        try {
+          current();
+          const wire = await this.command.run(args);
+          current();
+          return wire;
+        } catch (error) {
+          failure = { error };
+          return '';
+        }
+      });
+      current();
+      return DockerEmployeeWorkerImage.parse(JSON.parse(qualified));
+    } catch (error) {
+      if (failure) throw failure.error;
+      if (error instanceof Error && ['DOCKER_CONTINUATION_SOURCE_IMAGE_UNSUPPORTED',
+        'DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED', 'DOCKER_PLAN_SOURCE_IMAGE_UNSUPPORTED'].includes(error.message))
+        refuse(error.message);
+      throw error;
+    }
   }
   async observePlanReplacementSource(row: DockerEmployeeContinuationRecord, current: () => void) {
     current();
@@ -886,7 +864,7 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
     check();
     const after = await this.#destination(row, check, true);
     check();
-    if (!after || !isDeepStrictEqual(containerReadState(before), containerReadState(after)))
+    if (!after || containerReadState(before) !== containerReadState(after))
       refuse('DOCKER_PLAN_INSTALL_HOME_CHANGED');
     return Object.freeze({ ...home });
   }
@@ -984,31 +962,16 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
       refuse('DOCKER_CONTINUATION_READY_PROVIDER_REQUIRED');
     const raw = await this.#destination(row, () => {}, true);
     if (!raw?.State.Running) return undefined;
-    const output = await this.command.run([
-      'exec',
-      ...DOCKER_PROVIDER_VIEW_ENV,
-      raw.Id,
-      '/opt/reverie-worker-client/bin/node',
-      '--input-type=commonjs',
-      '-e',
-      DOCKER_PROVIDER_VIEW_PROGRAM,
-      '--',
-      ...dockerProviderRuntimeArguments(row.version === 3 ? row.planReplacement.runtimeNamespace : undefined),
-      'work',
-      row.request.sessionId,
-      row.request.operationId,
-      this.providerHooks(row).kind,
-    ]);
-    if (Buffer.byteLength(output) > 1024) refuse('DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED');
-    const seen = laptopOtherWork.parse(JSON.parse(output));
-    const used = seen.cpuUsec === null ? undefined : Math.floor(Number(seen.cpuUsec) / 1000);
-    return {
-      otherWork: seen.others > 0,
-      processes: seen.others,
-      names: seen.names,
-      agent: seen.agent,
-      ...(used !== undefined && Number.isSafeInteger(used) ? { cpuUsedMs: used } : {}),
-    };
+    const output = await this.command.run(dockerProviderObservationArguments(
+      raw.Id, 'work', row.request.sessionId, row.request.operationId, this.providerHooks(row).kind,
+      row.version === 3 ? row.planReplacement.runtimeNamespace : undefined,
+      advertisesNativeProviderProbe(raw.Config.Labels)
+    ));
+    try {
+      return nativeOffice().officeBoxedLaptopWork(output);
+    } catch {
+      return refuse('DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED');
+    }
   }
   /**
    * Whether the running laptop this record names answers, itself, that its image carries no tmux
@@ -1021,21 +984,11 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
     if (!row.destination) return false;
     const raw = await this.#destination(row, () => {}, true);
     if (!raw?.State.Running || raw.Id !== row.destination.containerId) return false;
-    const output = await this.command.run([
-      'exec',
-      ...DOCKER_PROVIDER_VIEW_ENV,
-      raw.Id,
-      '/opt/reverie-worker-client/bin/node',
-      '--input-type=commonjs',
-      '-e',
-      DOCKER_PROVIDER_VIEW_PROGRAM,
-      '--',
-      ...dockerProviderRuntimeArguments(row.version === 3 ? row.planReplacement.runtimeNamespace : undefined),
-      'presence',
-      row.request.sessionId,
-      row.request.operationId,
-      this.providerHooks(row).kind,
-    ]);
+    const output = await this.command.run(dockerProviderObservationArguments(
+      raw.Id, 'presence', row.request.sessionId, row.request.operationId, this.providerHooks(row).kind,
+      row.version === 3 ? row.planReplacement.runtimeNamespace : undefined,
+      advertisesNativeProviderProbe(raw.Config.Labels)
+    ));
     return output === DOCKER_PROVIDER_VIEW_NO_TOOLS;
   }
   /** Whether the Engine lists no container of exactly this ID, in any state. A census that fails says nothing. */
@@ -1115,7 +1068,7 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
     check();
     const afterIds = await this.#networkIds(last, check, true);
     check();
-    if (!isDeepStrictEqual(containerReadState(first), containerReadState(last)) || !isDeepStrictEqual(ids, afterIds))
+    if (containerReadState(first) !== containerReadState(last) || !isDeepStrictEqual(ids, afterIds))
       refuse('DOCKER_PLAN_NETWORK_SOURCE_CHANGED');
     check();
     return Object.freeze([...ids]);
@@ -1407,7 +1360,7 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
     const row=DockerEmployeePlanReplacementWorkRecord.parse(input);current();const raw=await this.#destination(row,current);current();if(!raw)return null;
     const original=boxedOriginal(raw,rowSubject(row),this.deployment,true);if(row.destination&&!isDeepStrictEqual(original,row.destination))refuse('DOCKER_CONTINUATION_DESTINATION_CHANGED');let resources:DockerEmployeeResourcePolicy|null=null;let provider:DockerContainerObservation['provider']={kind:'unknown'};
     if(raw.State.Running){parseDockerPlanProtocol(await this.command.run(['exec',raw.Id,'/opt/reverie-worker-client/bin/reverie','worker-client','plan-protocol','--expected-digest',row.workerImage.clientManifestDigest]));current();await this.#storage.verifyDestination(row);current();await this.#ephemeral?.verifyDestination(row);current();if(row.tasks?.some(t=>t.role==='leaf-helper'&&t.phase==='completed')){resources=await this.resources.read(row);current();}}
-    if(raw.State.Running){provider=await this.#provider(original,row);current();}
+    if(raw.State.Running){provider=await this.#provider(original,row,raw.Config.Labels);current();}
     const after=await this.#destination(row,current);current();if(!after||!isDeepStrictEqual(raw.State,after.State)||!isDeepStrictEqual(boxedOriginal(after,rowSubject(row),this.deployment,true),original))refuse('DOCKER_CONTINUATION_DESTINATION_CHANGED_DURING_READ');return{original,state:raw.State.Running?'running':'stopped',provider,resources,credentialDigest:null};
   }
   async installPlanReplacement(input:DockerEmployeePlanReplacementWorkRecord,payload:string,contextSource:string|undefined,current:()=>void):Promise<DockerPlanInitialReceipt>{
@@ -1599,7 +1552,7 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
     const original = boxedOriginal(raw, rowSubject(row), this.deployment, true);
     if (row.destination && !isDeepStrictEqual(original, row.destination))
       refuse('DOCKER_CONTINUATION_DESTINATION_CHANGED');
-    const provider = raw.State.Running ? await this.#provider(original, row) : { kind: 'absent' as const };
+    const provider = raw.State.Running ? await this.#provider(original, row, raw.Config.Labels) : { kind: 'absent' as const };
     let credentialDigest: string | null = null;
     let recoveredCredential = false;
     if (raw.State.Running) {
@@ -1664,7 +1617,7 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
     }
     const resources = raw.State.Running ? await this.resources.read(row) : null;
     const after = await this.#destination(row, () => {}, true);
-    if (!after || !isDeepStrictEqual(containerReadState(after), containerReadState(raw)))
+    if (!after || containerReadState(after) !== containerReadState(raw))
       refuse('DOCKER_CONTINUATION_DESTINATION_CHANGED_DURING_READ');
     if (recoveredCredential && (!await this.#credentials.originalInstallerAbsent(row) ||
       !this.verifyExistingCredential!(row, credentialDigest!)))
@@ -1678,6 +1631,8 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
       // Engine inspect DATA for the launch preflight: whether this laptop was
       // created with the shared model socket directory at all.
       modelSocketMounted: raw.Mounts.some((mount) => mount.Destination === BOXED_MODEL_SOCKET_DIRECTORY),
+      // Created and never started: the engine's own status, read with the state compared above.
+      ...(!raw.State.Running && (raw.State as { Status?: unknown }).Status === 'created' ? { neverStarted: true } : {}),
       // Made without the deployment's GPU, after the engine refused it (docker-worker-gpu-availability.ts).
       ...(this.workerImage.workerGpu && raw.Config.Labels?.[workerGpuWithheldLabel] !== undefined
         ? { gpuWithheld: true }
@@ -1762,7 +1717,7 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
     current();
     const text = await this.command.run([
       'exec',
-      ...DOCKER_PROVIDER_VIEW_ENV,
+      ...dockerProviderViewEnvironment(),
       checked.destination!.containerId,
       '/opt/reverie-worker-client/bin/node',
       '--input-type=commonjs',
@@ -1853,7 +1808,7 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
         raw.State.Dead
       )
         refuse('DOCKER_CONTINUATION_PROVIDER_HEALTH_CHANGED');
-      if (initialState && !isDeepStrictEqual(initialState, containerReadState(raw)))
+      if (initialState && initialState !== containerReadState(raw))
         refuse('DOCKER_CONTINUATION_PROVIDER_HEALTH_CHANGED');
       initialState ??= containerReadState(raw);
       if (reattached && raw.State.Running && !isDeepStrictEqual(initialState, reattached.state))
@@ -1874,44 +1829,28 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
         requireCurrent
       );
     }
+    const nativeProbe = advertisesNativeProviderProbe(firstContainer.Config.Labels);
     const pane = async () => {
       requireCurrent();
-      const text = await this.command.run([
-        'exec',
-        ...DOCKER_PROVIDER_VIEW_ENV,
-        b.containerId,
-        '/opt/reverie-worker-client/bin/node',
-        '--input-type=commonjs',
-        '-e',
-        DOCKER_PROVIDER_VIEW_PROGRAM,
-        '--',
-        ...dockerProviderRuntimeArguments(checked.version === 3 ? checked.planReplacement.runtimeNamespace : undefined),
-        'presence',
-        b.sessionId,
-        b.operationId,
-        hooks.kind,
-      ]);
+      const text = await this.command.run(dockerProviderObservationArguments(
+        b.containerId, 'presence', b.sessionId, b.operationId, hooks.kind,
+        checked.version === 3 ? checked.planReplacement.runtimeNamespace : undefined,
+        nativeProbe
+      ));
       requireCurrent();
-      if (text === DOCKER_PROVIDER_VIEW_NO_TOOLS) this.#withoutTools(b.imageId);
-      // The retained pane of an exited provider hosts no provider process.
-      if (text === 'ABSENT\n' || exitedProvider(text)) {
-        this.#toolsAnswered(b.imageId, checked.workerImage.clientManifestDigest);
-        return null;
-      }
-      if (Buffer.byteLength(text) > 1024) refuse('DOCKER_CONTINUATION_PROVIDER_HEALTH_CHANGED');
-      const value = providerPane.parse(JSON.parse(text));
-      if (value.hooks.kind !== hooks.kind) refuse('DOCKER_CONTINUATION_PROVIDER_HEALTH_CHANGED');
+      const observation = readProviderObservation(text, hooks.kind, 'DOCKER_CONTINUATION_PROVIDER_HEALTH_CHANGED');
+      if (observation.kind === 'no-tools') this.#withoutTools(b.imageId);
       this.#toolsAnswered(b.imageId, checked.workerImage.clientManifestDigest);
-      return value;
+      return observation;
     };
     const first = await pane(),
       middle = await inspect();
     if (!middle.State.Running) refuse('DOCKER_CONTINUATION_PROVIDER_HEALTH_CHANGED');
     const second = await pane(),
       last = await inspect();
-    if (!last.State.Running || !isDeepStrictEqual(first, second)) refuse('DOCKER_CONTINUATION_PROVIDER_HEALTH_CHANGED');
+    if (!last.State.Running || !first.samePresence(second)) refuse('DOCKER_CONTINUATION_PROVIDER_HEALTH_CHANGED');
     requireCurrent();
-    if (first === null)
+    if (first.kind !== 'live')
       return new DockerEmployeeProviderHealthProof(
         healthOrigin,
         b,
@@ -1940,15 +1879,18 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
       const confirmed = await pane(),
         container = await inspect();
       requireCurrent();
-      if (!container.State.Running || !isDeepStrictEqual(first, confirmed))
+      if (!container.State.Running || !first.samePresence(confirmed))
         refuse('DOCKER_CONTINUATION_PROVIDER_HEALTH_CHANGED');
     }
+    const paneView = first.pane();
+    if (!paneView) refuse('DOCKER_CONTINUATION_PROVIDER_HEALTH_CHANGED');
     const view = new DockerEmployeeProviderView(
       providerViewOrigin,
       {
-        ...first,
+        ...paneView,
+        nativeProbe,
         mode: hooks.mode,
-        hooks: first.hooks.kind === 'none' ? { kind: 'none', mode: hooks.mode } : first.hooks,
+        hooks: paneView.hooks.kind === 'none' ? { kind: 'none', mode: hooks.mode } : paneView.hooks,
         employeeId: checked.employeeId,
         containerId: b.containerId,
         imageId: b.imageId,
@@ -1962,7 +1904,9 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
             }
           : {}),
       },
-      requireCurrent
+      requireCurrent,
+      nativeProbe ? this.#decisionReader(checked, first, inspect, pane, requireCurrent) : undefined,
+      containerReadState(last),
     );
     return new DockerEmployeeProviderHealthProof(
       healthOrigin,
@@ -2017,27 +1961,14 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
         '--container-id', cid, '--read-mode', 'live', '--home-dev', home.dev, '--home-ino', home.ino,
       ]);
       current();
-      if (Buffer.byteLength(body) > 8192) refuse('DOCKER_CONTINUATION_REATTACH_IDENTITY_UNCONFIRMED');
-      const live = DockerPlanLiveReceipt.parse(parseBoxedConfigurationJson(body));
-      if (live.operationId !== row.request.operationId || live.sessionId !== row.request.sessionId ||
-        live.containerId !== cid || live.projectionDigest !== account.projectionDigest ||
-        live.accountId !== account.id || live.provider !== account.provider ||
-        live.contextInputDigest !== account.contextDigest || live.homeDev !== home.dev ||
-        live.homeIno !== home.ino || live.configDev !== home.dev)
-        refuse('DOCKER_CONTINUATION_REATTACH_IDENTITY_UNCONFIRMED');
-      // The installer ran on the held HOME filesystem. Recover its exact
-      // recorded digest from the current capsule metadata and original device.
-      const initial = DockerPlanInitialReceipt.parse({
-        ...live, purpose: 'reverie-plan-installed-v1', readMode: 'initial',
-        homeDev: home.originalHomeDev, configDev: home.originalHomeDev,
-        observedAuthDigest: live.installedAuthDigest, observedContextDigest: live.contextDigest,
-      });
-      if (task.resultDigest !== dockerContinuationDigest(initial))
-        refuse('DOCKER_CONTINUATION_REATTACH_IDENTITY_UNCONFIRMED');
-      if (canonicalAuthDigest !== undefined &&
-          (live.installedAuthDigest !== canonicalAuthDigest || live.observedAuthDigest !== canonicalAuthDigest))
-        refuse('DOCKER_PLAN_ACCOUNT_AUTH_CHANGED');
-      return live.tokenDigest;
+      try {
+        return nativeOffice().officeReattachedPlanToken(body, {
+          scope: dockerPlanReceiptScope(row), homeDev: home.dev, homeIno: home.ino,
+          originalDevice: home.originalHomeDev, resultDigest: task.resultDigest, authDigest: canonicalAuthDigest,
+        });
+      } catch (cause) {
+        return refuse(cause instanceof Error ? cause.message : 'DOCKER_CONTINUATION_REATTACH_IDENTITY_UNCONFIRMED');
+      }
     }
     const live = parseWorkerCredentialReadback(await this.command.run([
       'exec', '--env', 'REVERIE_SESSION_ID=' + row.request.sessionId,
@@ -2149,49 +2080,41 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
         !boundDestinationMatches(raw, checked, this.deployment, !!reattached)
       )
         refuse('DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED');
-      if (initialState && !isDeepStrictEqual(initialState, containerReadState(raw)))
+      if (initialState && initialState !== containerReadState(raw))
         refuse('DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED');
       initialState ??= containerReadState(raw);
       return raw;
     };
-    const pane = async () => {
-      requireCurrent();
-      const raw = await this.command.run([
-        'exec',
-        ...DOCKER_PROVIDER_VIEW_ENV,
-        checked.destination!.containerId,
-        '/opt/reverie-worker-client/bin/node',
-        '--input-type=commonjs',
-        '-e',
-        DOCKER_PROVIDER_VIEW_PROGRAM,
-        '--',
-        ...dockerProviderRuntimeArguments(checked.version === 3 ? checked.planReplacement.runtimeNamespace : undefined),
-        'observe',
-        checked.request.sessionId,
-        checked.request.operationId,
-        hooks.kind,
-      ]);
-      requireCurrent();
-      if (Buffer.byteLength(raw) > 1024) refuse('DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED');
-      const value = providerPane.parse(JSON.parse(raw));
-      if (value.hooks.kind !== hooks.kind) refuse('DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED');
-      return value;
-    };
     if (!reattached) await this.#ephemeral?.verifyDestination(checked);
     requireCurrent();
-    await inspect();
+    const nativeProbe = advertisesNativeProviderProbe((await inspect()).Config.Labels);
+    const pane = async () => {
+      requireCurrent();
+      const raw = await this.command.run(dockerProviderObservationArguments(
+        checked.destination!.containerId, 'observe', checked.request.sessionId, checked.request.operationId, hooks.kind,
+        checked.version === 3 ? checked.planReplacement.runtimeNamespace : undefined,
+        nativeProbe
+      ));
+      requireCurrent();
+      const observation = readProviderObservation(raw, hooks.kind);
+      if (observation.kind !== 'live') refuse('DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED');
+      return observation;
+    };
     const first = await pane();
     await inspect();
     const second = await pane();
     await inspect();
     requireCurrent();
-    if (!isDeepStrictEqual(first, second)) refuse('DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED');
+    if (!first.samePresence(second)) refuse('DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED');
+    const view = first.pane();
+    if (!view) refuse('DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED');
     return new DockerEmployeeProviderView(
       providerViewOrigin,
       {
-        ...first,
+        ...view,
+        nativeProbe,
         mode: hooks.mode,
-        hooks: first.hooks.kind === 'none' ? { kind: 'none', mode: hooks.mode } : first.hooks,
+        hooks: view.hooks.kind === 'none' ? { kind: 'none', mode: hooks.mode } : view.hooks,
         employeeId: checked.employeeId,
         containerId: checked.destination.containerId,
         imageId: checked.workerImage.imageId,
@@ -2205,8 +2128,36 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
             }
           : {}),
       },
-      requireCurrent
+      requireCurrent,
+      nativeProbe ? this.#decisionReader(checked, first, inspect, pane, requireCurrent) : undefined,
+      initialState,
     );
+  }
+
+  /** The fixed guest classifier sees the selected provider between exact Engine observations. */
+  #decisionReader(
+    row: DockerEmployeeContinuationRecord,
+    original: NativeBoxedProviderObservation,
+    inspect: () => Promise<unknown>,
+    pane: () => Promise<NativeBoxedProviderObservation>,
+    current: () => void,
+  ): () => Promise<string | undefined> {
+    return async () => {
+      current();
+      const args = original.decisionArguments(
+        row.destination!.containerId, row.request.sessionId, row.request.operationId,
+        row.version === 3 ? row.planReplacement.runtimeNamespace : undefined,
+      );
+      if (!args) return;
+      await inspect();
+      current();
+      const report = await this.command.run(args, undefined, 8000);
+      current();
+      if (Buffer.byteLength(report) > 1024 || !original.samePresence(await pane())) return;
+      await inspect();
+      current();
+      return report;
+    };
   }
   async configureResources(row: DockerEmployeeContinuationRecord, current: () => void): Promise<void> {
     const raw = await this.#destination(row);
@@ -2278,41 +2229,30 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
   }
   async #provider(
     original: DockerEmployeeOriginal,
-    row: DockerEmployeeContinuationRecord
+    row: DockerEmployeeContinuationRecord,
+    labels: Readonly<Record<string, string>> | null
   ): Promise<DockerContainerObservation['provider']> {
     const hooks = this.providerHooks(row);
-    const output = await this.command.run([
-      'exec',
-      ...DOCKER_PROVIDER_VIEW_ENV,
-      original.containerId,
-      '/opt/reverie-worker-client/bin/node',
-      '--input-type=commonjs',
-      '-e',
-      DOCKER_PROVIDER_VIEW_PROGRAM,
-      '--',
-      ...dockerProviderRuntimeArguments(row.version === 3 ? row.planReplacement.runtimeNamespace : undefined),
-      'presence',
-      original.sessionId,
-      row.request.operationId,
-      hooks.kind,
-    ]);
+    const output = await this.command.run(dockerProviderObservationArguments(
+      original.containerId, 'presence', original.sessionId, row.request.operationId, hooks.kind,
+      row.version === 3 ? row.planReplacement.runtimeNamespace : undefined,
+      advertisesNativeProviderProbe(labels)
+    ));
     if (!isDeepStrictEqual(this.providerHooks(row), hooks)) refuse('DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED');
-    if (output === DOCKER_PROVIDER_VIEW_NO_TOOLS) this.#withoutTools(original.imageId);
+    const observation = readProviderObservation(output, hooks.kind);
+    if (observation.kind === 'no-tools') this.#withoutTools(original.imageId);
     // Every other answer the read gives comes after it found the image's tmux: an agent can run in this image.
     const answered = () =>
       this.#toolsAnswered(original.imageId, row.workerImage.clientManifestDigest);
-    if (output === 'ABSENT\n') {
+    if (observation.kind === 'absent') {
       answered();
       return { kind: 'absent' };
     }
-    const exit = exitedProvider(output);
+    const exit = observation.exit();
     if (exit) {
       answered();
-      return { kind: 'exited', exit };
+      return { kind: 'exited', exit: projectDockerProviderExit(exit) };
     }
-    if (Buffer.byteLength(output) > 1024) refuse('DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED');
-    if (providerPane.parse(JSON.parse(output)).hooks.kind !== hooks.kind)
-      refuse('DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED');
     answered();
     return {
       kind: 'running',

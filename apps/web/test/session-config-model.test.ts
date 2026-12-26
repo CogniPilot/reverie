@@ -21,7 +21,6 @@ const { Session } = await import('../src/session.js');
 
 type Internals = {
   _withPaneLifecycle<T>(op: () => Promise<T>): Promise<T>;
-  _isStopped: boolean;
 };
 
 /** A deferred answer, so a test decides when (and in which order) reads land. */
@@ -141,7 +140,7 @@ describe("a session's config model", () => {
     resolveConfigModel.mockReturnValueOnce(late.promise);
     const stopped = session();
     await start(stopped);
-    (stopped as unknown as Internals)._isStopped = true;
+    await stopped.stop(false);
     late.resolve('too late');
     await flush();
     expect(stopped.toState().displayModel).toBeUndefined();

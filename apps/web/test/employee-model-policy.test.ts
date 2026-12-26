@@ -102,6 +102,9 @@ describe('model names', () => {
     expect(modelMatchesDisplay('claude-opus-5', 'Opus 5.5')).toBe(true);
     expect(modelMatchesDisplay('claude-opus-5-5', undefined)).toBe(false);
     expect(modelMatchesDisplay('claude-sonnet-4-5-20250929', 'Sonnet 4.5')).toBe(true);
+    expect(modelMatchesDisplay('claude-opus-5-6', 'Opus 5.6')).toBe(true);
+    expect(modelMatchesDisplay('claude-sonnet-5-6', 'Sonnet 5.6')).toBe(true);
+    expect(modelMatchesDisplay('claude-opus-5-6', 'Opus 5.5')).toBe(false);
   });
   it('names the id of a plain display name and reads Claude’s confirmation', () => {
     expect(modelIdForDisplay('Fable 5.2')).toBe('claude-fable-5-2');

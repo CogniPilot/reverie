@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { safeRmHomeTree } from './mocks/index.js';
 
+import { startBehindFront } from './helpers/front.js';
 const CASES_DIR = join(homedir(), 'reverie-cases');
 
 describe('Edge Cases and Error Handling', () => {
@@ -16,7 +17,7 @@ describe('Edge Cases and Error Handling', () => {
   beforeAll(async () => {
     const signIn = await prepareHttpOwner();
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
     ownerFetch = await signIn(baseUrl);
   });
@@ -199,48 +200,6 @@ describe('Edge Cases and Error Handling', () => {
     });
   });
 
-  describe('Respawn Controller Edge Cases', () => {
-    it('should handle getting respawn status for non-existent session', async () => {
-      const response = await ownerFetch(`${baseUrl}/api/sessions/non-existent/respawn`);
-      const data = await response.json();
-
-      expect(data.data.enabled).toBe(false);
-      expect(data.data.status).toBeNull();
-    });
-
-    it('should handle starting respawn on non-existent session', async () => {
-      const response = await ownerFetch(`${baseUrl}/api/sessions/non-existent/respawn/start`, {
-        method: 'POST',
-      });
-      const data = await response.json();
-
-      expect(data.error).toContain('not found');
-    });
-
-    it('should handle stopping non-existent respawn controller', async () => {
-      const response = await ownerFetch(`${baseUrl}/api/sessions/non-existent/respawn/stop`, {
-        method: 'POST',
-      });
-      const data = await response.json();
-
-      // respawn/stop now owner-gates via findSessionOrFail first (multi-user #18), so a
-      // non-existent session id 404s as "Session ... not found" (same not-found semantics,
-      // matching the sibling start/config/enable handlers).
-      expect(data.error).toContain('not found');
-    });
-
-    it('should handle updating config on non-existent session', async () => {
-      const response = await ownerFetch(`${baseUrl}/api/sessions/non-existent/respawn/config`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ idleTimeoutMs: 5000 }),
-      });
-      const data = await response.json();
-
-      expect(data.error).toContain('not found');
-    });
-  });
-
   describe('Scheduled Run Edge Cases', () => {
     it('should handle stopping non-existent scheduled run', async () => {
       const response = await ownerFetch(`${baseUrl}/api/scheduled/non-existent`, {
@@ -269,7 +228,7 @@ describe('Concurrent Session Handling', () => {
   beforeAll(async () => {
     const signIn = await prepareHttpOwner();
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
     ownerFetch = await signIn(baseUrl);
   });
@@ -369,7 +328,7 @@ describe('API Request Validation', () => {
   beforeAll(async () => {
     const signIn = await prepareHttpOwner();
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
     ownerFetch = await signIn(baseUrl);
   });

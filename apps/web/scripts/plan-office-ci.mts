@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { requirePlanOfficeViewerAcceptance } from './plan-office-viewer-acceptance.mts';
 import { isDockerRefusalCode } from '../src/docker-refusal-code.ts';
@@ -14,7 +14,7 @@ import { isDockerRefusalCode } from '../src/docker-refusal-code.ts';
 import {
   readPlanOfficeStartupDiagnostic,
   projectPlanOfficeStartupDiagnostic,
-  readPlanOfficeBuildDiagnostic,
+  readPlanOfficeBuildDiagnosticFile,
   projectPlanOfficeBuildDiagnostic,
 } from '../test/helpers/plan-office-startup-diagnostic.ts';
 
@@ -27,6 +27,7 @@ export const PLAN_OFFICE_CI_SCENARIOS = Object.freeze([
   'self-owner-force',
   'self-agent-force',
   'team-plan-move',
+  'self-provider-recovery',
 ] as const);
 export type PlanOfficeCiSelection = (typeof PLAN_OFFICE_CI_SCENARIOS)[number];
 function requireSelection(value: string): asserts value is PlanOfficeCiSelection {
@@ -253,7 +254,8 @@ export function requirePlanOfficeCiAcceptance(
   root: string,
   employeeId: string,
   selection: PlanOfficeCiSelection = 'ordinary-self',
-  roundtrip?: { returned: unknown; summary: unknown; physical?: unknown }
+  roundtrip?: { returned: unknown; summary: unknown; physical?: unknown },
+  recovery?: { restart: unknown; completion: unknown; physical: unknown }
 ) {
   requireSelection(selection);
   assert.notEqual(selection, 'team-plan-move', 'Team acceptance requires its separate permission/native receipts');
@@ -290,6 +292,21 @@ export function requirePlanOfficeCiAcceptance(
     permissionMatrixAccepted: false,
     officeReentryAccepted: false,
   };
+  if (selection === 'self-provider-recovery') {
+    assert.equal(roundtrip, undefined);
+    assert.notEqual(r.selfRoundtripAccepted, true);
+    assert.equal(r.providerRecoveryAccepted, true);
+    assert.ok(recovery);
+    verifyPlanOfficeProviderRecovery(r, proof, recovery);
+    return {
+      ...acceptance,
+      ordinarySelfAccepted: false,
+      selfRoundtripAccepted: false,
+      officeReentryAccepted: true,
+      providerRecoveryAccepted: true,
+    };
+  }
+  assert.equal(recovery, undefined);
   if (selection === 'ordinary-self') {
     assert.notEqual(r.selfRoundtripAccepted, true);
     assert.equal(roundtrip, undefined);
@@ -423,6 +440,41 @@ export function requirePlanOfficeCiAcceptance(
     ownerForceAccepted: ownerForce,
     returnScenarioId: returned.id,
   };
+}
+
+function verifyPlanOfficeProviderRecovery(
+  result: Json, proof: Json, evidence: { restart: unknown; completion: unknown; physical: unknown }
+) {
+  const restart = object(evidence.restart),
+    completion = object(evidence.completion),
+    physical = object(evidence.physical);
+  assert.match(String(result.controlId), /^[a-f0-9]{64}$/);
+  assert.equal(restart.control, result.controlId);
+  assert.equal(completion.control, result.controlId);
+  assert.ok(Date.parse(String(restart.restarted)) > Date.parse(String(restart.previous)));
+  assert.ok(['stopIssued', 'stopped', 'startIssued', 'freshObserved', 'adopted'].includes(String(restart.phase)));
+  assert.ok(Number.isSafeInteger(restart.observedForMs) && Number(restart.observedForMs) >= 15 * 60_000);
+  assert.equal(completion.id, proof.id);
+  assert.equal(completion.employeeId, proof.employeeId);
+  assert.equal(completion.sessionId, proof.newSession);
+  assert.equal(completion.originalConversation, proof.nativeThreadId);
+  for (const value of [completion.sessionId, completion.originalConversation, completion.freshConversation])
+    assert.match(String(value), uuid);
+  assert.notEqual(completion.freshConversation, completion.originalConversation);
+  assert.equal(completion.physicalReceipt, 'physical-move-' + proof.id);
+  assert.equal(completion.originalWorker, proof.targetContainerId);
+  assert.equal(physical.targetId, proof.targetContainerId);
+  assert.equal(physical.operationId, proof.targetOperationId);
+  assert.equal(physical.sessionId, proof.newSession);
+  assert.equal(physical.sessionGeneration, Number(proof.sessionGeneration) + 1);
+  assert.equal(physical.nativeThreadId, completion.freshConversation);
+  assert.equal(physical.sourceId, proof.sourceContainerId);
+  for (const value of [physical.sourceId, physical.targetId]) assert.match(String(value), /^[a-f0-9]{64}$/);
+  assert.notEqual(physical.sourceId, physical.targetId);
+  assert.match(String(physical.operationId), uuid);
+  assert.match(String(physical.handoffTurnId), uuid);
+  assert.equal(physical.sourceStopped, true);
+  assert.equal(physical.actualCallbacksAndConsumingCloses, true);
 }
 /** Compare Docker UTC start times at their recorded precision, including fractional seconds. */
 function controlStart(receipt: Json, controlId: unknown): string {
@@ -630,6 +682,66 @@ const diagnosticCodes = new Set([
 /** A move or request that failed with no coded refusal: its reason was free text, which is never published. */
 const UNCODED = 'uncoded';
 const failedMoveKinds = new Set(['canonical-move', 'canonical-request']);
+const moveFailureKinds = new Set([...failedMoveKinds, 'request-status']);
+// The supervisor can close a held move before CI reads its journal. Keep the
+// reason for that hold only when it is one of the product's fixed sentences.
+const moveFailureReasons = new Map([
+  ['The employee did not yield before the deadline', 'source-idle-deadline'],
+  ['The cooperative source viewer is unavailable', 'source-viewer-unavailable'],
+  ['The cooperative source has no protected composer', 'source-composer-unavailable'],
+  ['The cooperative source scope changed', 'source-scope-changed'],
+  ['The original source continuation changed', 'source-continuation-changed'],
+  ['The actual source permission or recipe changed', 'source-recipe-changed'],
+  ['The stopped source recipe changed', 'stopped-source-recipe-changed'],
+  ['The selected account material changed after reservation', 'account-snapshot-changed'],
+  ['The Docker plan requester or permission changed', 'requester-changed'],
+  ['The current protected worker/client pairing cannot install and verify plan generations', 'plan-protocol-unconfirmed'],
+  ['The packaged native plan protocol is unavailable', 'plan-protocol-unavailable'],
+  ['The original shared pool must be reconciled first', 'source-pool-reconcile'],
+  ['The original source STOP reply is unconfirmed', 'source-stop-unconfirmed'],
+  ['The original target binding or recipe changed', 'target-recipe-changed'],
+  ['The target account status is unconfirmed', 'target-account-unconfirmed'],
+  ['The selected account is not authenticated', 'target-account-unauthenticated'],
+  ['The existing candidate is not at its verified composer', 'target-composer-unconfirmed'],
+  ['The original handoff outcome is unconfirmed; it will not be typed again', 'handoff-unconfirmed'],
+  ['A fresh target view is required before handoff', 'handoff-view-unavailable'],
+  ['The verified target viewer changed', 'target-view-changed'],
+  ['The original published target reader cannot be renewed', 'target-view-renewal-unavailable'],
+]);
+function closedMoveFailure(reason: string): string | undefined {
+  if (reason.slice(0, 600).includes("That choice is the owner's, so the office has not answered it."))
+    return 'target-owner-decision';
+  if (reason.slice(0, 600).includes('The office never answers a sign-in prompt:'))
+    return 'target-sign-in';
+  return moveFailureReasons.get(reason);
+}
+const supervisorClosePrefix =
+  "Closed by the office on the owner's standing rule (company setting supervisorAutoRepair), because it could " +
+  'not be finished. It had stopped with: ';
+const moveMilestones = new Set([
+  'reserved', 'material-staged', 'source-stop-issued', 'source-stopped',
+  'target-work', 'provider-issued', 'company-published', 'target-ready', 'handoff-issued', 'handoff-submitted',
+]);
+function closedMoveMilestone(cursor: Json): string | undefined {
+  if (!Object.hasOwn(cursor, 'seed') || cursor.purpose !== 'docker-plan-replacement-v1') return undefined;
+  const handoff = diagnosticSnapshot(cursor.handoff, ['phase']).phase;
+  if (handoff === 'submitted') return 'handoff-submitted';
+  if (handoff === 'issued') return 'handoff-issued';
+  if (diagnosticSnapshot(cursor.work, ['phase']).phase === 'ready') return 'target-ready';
+  if (diagnosticSnapshot(cursor.companyPublication, ['phase']).phase === 'published') return 'company-published';
+  if (diagnosticSnapshot(cursor.paidDispatch, ['phase']).phase === 'issued') return 'provider-issued';
+  if (cursor.work && typeof cursor.work === 'object' && !Array.isArray(cursor.work)) return 'target-work';
+  const stop = diagnosticSnapshot(cursor.sourceStop, ['phase']).phase;
+  if (stop === 'closed') return 'source-stopped';
+  if (stop === 'issued') return 'source-stop-issued';
+  if (cursor.material && typeof cursor.material === 'object' && !Array.isArray(cursor.material)) return 'material-staged';
+  return 'reserved';
+}
+const providerRecoveryPhases = new Set([
+  'reserved', 'stopIssued', 'stopped', 'startIssued', 'freshObserved', 'adopted', 'finished', 'abandoned',
+]);
+const providerRecoveryLaunches = new Set(['resume-decision', 'other-resume', 'fresh-session', 'fresh-recovery']);
+const providerRecoverySavedStates = new Set(['unavailable', 'changed', 'idle', 'busy', 'stopped', 'held', 'unknown']);
 const diagnosticKinds = new Set([
   'recovery-status',
   'request-status',
@@ -692,6 +804,11 @@ export function planOfficeCiFailureDiagnostic(child: unknown, observations: read
       'state',
       'httpStatus',
       'errorCode',
+      'error',
+      'moveMilestone',
+      'providerRecovery',
+      'providerLaunches',
+      'providerRecoverySavedState',
     ]);
     if (typeof v.kind !== 'string' || !diagnosticKinds.has(v.kind)) return [];
     const result: Json = { kind: v.kind };
@@ -707,6 +824,24 @@ export function planOfficeCiFailureDiagnostic(child: unknown, observations: read
       result.errorCode = v.errorCode;
     else if (failedMoveKinds.has(v.kind) && (result.phase === 'recovery-required' || result.phase === 'failed'))
       result.errorCode = UNCODED;
+    if (moveFailureKinds.has(v.kind) && typeof v.error === 'string') {
+      const closed = v.error.startsWith(supervisorClosePrefix);
+      const reason = closedMoveFailure(closed ? v.error.slice(supervisorClosePrefix.length) : v.error);
+      if (reason) result.failureReason = reason;
+      if (closed) result.supervisorClosed = true;
+    }
+    if (v.kind === 'canonical-move') {
+      if (typeof v.moveMilestone === 'string' && moveMilestones.has(v.moveMilestone))
+        result.moveMilestone = v.moveMilestone;
+      if (typeof v.providerRecovery === 'string' && providerRecoveryPhases.has(v.providerRecovery))
+        result.providerRecovery = v.providerRecovery;
+      if (typeof v.providerRecoverySavedState === 'string' && providerRecoverySavedStates.has(v.providerRecoverySavedState))
+        result.providerRecoverySavedState = v.providerRecoverySavedState;
+      if (Array.isArray(v.providerLaunches)) {
+        const launches = [...providerRecoveryLaunches].filter((launch) => (v.providerLaunches as unknown[]).includes(launch));
+        if (launches.length) result.providerLaunches = launches;
+      }
+    }
     return Object.keys(result).length > 1 ? [result] : [];
   });
   const startup = instance ? projectPlanOfficeStartupDiagnostic(c.startup, instance) : undefined;
@@ -763,7 +898,57 @@ export function readPlanOfficeCiFailureState(root: string, employeeId: string): 
       }
     }
   };
+  const observeRecoverySavedState = (session: string, operation: string): string => {
+    const state = diagnosticSnapshot(read('data/state.json'), ['sessions']);
+    const value = diagnosticSnapshot(state.sessions, [session])[session];
+    if (!value) return 'unavailable';
+    const saved = diagnosticSnapshot(value, ['id', 'status', 'docker', 'terminalInputHeld', 'providerDispatchHeld']);
+    const docker = diagnosticSnapshot(saved.docker, ['continuation']);
+    const continuation = diagnosticSnapshot(docker.continuation, ['employeeId', 'operationId']);
+    if (saved.id !== session || continuation.employeeId !== employeeId || continuation.operationId !== operation)
+      return 'changed';
+    if (saved.terminalInputHeld === true || saved.providerDispatchHeld === true) return 'held';
+    return saved.status === 'idle' || saved.status === 'busy' || saved.status === 'stopped' ? saved.status : 'unknown';
+  };
   const result: unknown[] = [];
+  const observeMove = (move: Json) => {
+    const cursor = diagnosticSnapshot(move.dockerReplacement, [
+      'purpose', 'seed', 'material', 'sourceStop', 'work', 'paidDispatch', 'companyPublication', 'handoff',
+    ]);
+    const moveMilestone = closedMoveMilestone(cursor);
+    const paid = diagnosticSnapshot(cursor.paidDispatch, ['sessionId', 'operationId']);
+    if (!moveMilestone || typeof paid.sessionId !== 'string' || !uuid.test(paid.sessionId) ||
+        typeof paid.operationId !== 'string' || !uuid.test(paid.operationId) || paid.sessionId !== move.newSession)
+      return { moveMilestone };
+    const session = paid.sessionId;
+    const journal = diagnosticSnapshot(read('data/boxed-provider-recovery-' + session + '.json'), [
+      'version', 'session', 'continuation', 'phase',
+    ]);
+    const providerRecovery = journal.version === 1 && journal.session === session && journal.continuation === paid.operationId
+      ? journal.phase : undefined;
+    const fixture = 'workers/' + employeeId + '/home/.fixture';
+    const prefix = 'plan-recovery-launch-' + session + '-';
+    const providerLaunches: unknown[] = [];
+    try {
+      const directory = path.join(root, fixture);
+      assert.equal(fs.realpathSync(directory), directory);
+      for (const name of fs.readdirSync(directory).filter((name) => name.startsWith(prefix)).slice(-16)) {
+        if (!name.endsWith('.json') || !uuid.test(name.slice(prefix.length, -5))) continue;
+        const row = diagnosticSnapshot(read(fixture + '/' + name), ['version', 'session', 'launch']);
+        if (row.version === 1 && row.session === session) providerLaunches.push(row.launch);
+      }
+    } catch {
+      /* The SDK fixture may not have started in the target. */
+    }
+    return {
+      moveMilestone,
+      providerRecovery,
+      providerLaunches,
+      ...(providerLaunches.includes('resume-decision')
+        ? { providerRecoverySavedState: observeRecoverySavedState(session, paid.operationId) }
+        : {}),
+    };
+  };
   const add = (raw: unknown, kind: string) => {
     if (!raw || typeof raw !== 'object') return;
     const v = raw as Json,
@@ -784,6 +969,8 @@ export function readPlanOfficeCiFailureState(root: string, employeeId: string): 
       movePhase: v.movePhase,
       state: operation?.state ?? v.state,
       httpStatus: v.httpStatus,
+      error: v.error,
+      ...(kind === 'canonical-move' ? observeMove(v) : {}),
       errorCode:
         operation?.code ?? operation?.errorCode ?? v.errorCode ?? v.code ?? (v.startRefusal as Json | undefined)?.code,
     });
@@ -856,6 +1043,23 @@ export function readPlanOfficeCiFailureState(root: string, employeeId: string): 
     });
   return result;
 }
+/** Keep Nix's verbose stderr in runner-private storage. JSON replies and the
+ * other child commands still use their existing bounded pipes. */
+export function spawnPlanOfficeCiChild(
+  program: string,
+  argv: string[],
+  options: SpawnSyncOptionsWithStringEncoding,
+  stderrFile?: string
+) {
+  if (!stderrFile) return spawnSync(program, argv, options);
+  const stderr = fs.openSync(stderrFile, 'wx', 0o600);
+  try {
+    return spawnSync(program, argv, { ...options, stdio: ['pipe', 'pipe', stderr] });
+  } finally {
+    fs.closeSync(stderr);
+  }
+}
+
 export async function runPlanOfficeCi(args: readonly string[], env = process.env) {
   const selection = requireHostedPlanOffice(args, env);
   assert.ok(process.getuid!() > 0 && process.getgid!() > 0);
@@ -869,26 +1073,33 @@ export async function runPlanOfficeCi(args: readonly string[], env = process.env
   const published = createPlanOfficeCiPublishedDirectory(source, selection);
   let serial = 0,
     lastStage = 'admission';
-  let lastChild: unknown;
+  let lastChild: Json | undefined;
   let ownedEmployeeIds: string[] = [];
   const run = (label: string, program: string, argv: string[], timeout = 120000) => {
     lastStage = label;
+    lastChild = undefined;
     console.log('Plan office: ' + label);
     const key = String(++serial).padStart(3, '0') + '-' + label;
     save(path.join(evidence, key + '-intent.json'), { program, argv });
-    const result = spawnSync(program, argv, {
-      cwd: source,
-      encoding: 'utf8',
-      timeout,
-      maxBuffer: 32 * 1024 * 1024,
-      env: { ...env, DOCKER_CONFIG: dockerConfig, DOCKER_HOST: 'unix:///var/run/docker.sock' },
-    });
+    const stderrFile =
+      label === 'build-fixture-inputs' || label === 'build-control'
+        ? path.join(evidence, key + '-stderr.log')
+        : undefined;
+    const result = spawnPlanOfficeCiChild(
+      program,
+      argv,
+      {
+        cwd: source,
+        encoding: 'utf8',
+        timeout,
+        maxBuffer: 32 * 1024 * 1024,
+        env: { ...env, DOCKER_CONFIG: dockerConfig, DOCKER_HOST: 'unix:///var/run/docker.sock' },
+      },
+      stderrFile
+    );
     lastChild = {
       ...planOfficeCiSpawnDiagnostic(result),
       ...(label === 'actual-' + selection ? { startup: readPlanOfficeStartupDiagnostic(result.stdout, instance) } : {}),
-      ...(label === 'build-fixture-inputs' || label === 'build-control'
-        ? { build: readPlanOfficeBuildDiagnostic(result.stderr, instance) }
-        : {}),
     };
     // Raw replies can contain synthetic passwords/tokens. They stay outside artifacts and console logs.
     save(path.join(evidence, key + '-result.json'), {
@@ -896,8 +1107,11 @@ export async function runPlanOfficeCi(args: readonly string[], env = process.env
       signal: result.signal,
       errorName: result.error?.name,
       stdout: result.stdout,
-      stderr: result.stderr,
+      ...(stderrFile ? { stderrFile } : { stderr: result.stderr }),
     });
+    if (stderrFile && (result.error || result.signal || result.status !== 0)) {
+      lastChild = { ...lastChild, build: readPlanOfficeBuildDiagnosticFile(stderrFile, instance) };
+    }
     assert.equal(result.error, undefined, label + ' outcome unconfirmed');
     assert.equal(result.signal, null, label + ' interrupted');
     assert.equal(result.status, 0, label + ' failed; private raw replies are not published');
@@ -905,7 +1119,7 @@ export async function runPlanOfficeCi(args: readonly string[], env = process.env
   };
   const docker = (label: string, argv: string[], timeout?: number) =>
     run(label, 'docker', ['--host', 'unix:///var/run/docker.sock', ...argv], timeout);
-  const build = (label: string, expression: string, output: string) =>
+  const build = (label: string, expression: string, output: string, timeout = 45 * 60_000) =>
     run(
       label,
       'nix',
@@ -917,14 +1131,14 @@ export async function runPlanOfficeCi(args: readonly string[], env = process.env
         'internal-json',
         '--no-write-lock-file',
         '--max-jobs',
-        '1',
+        '2',
         '--cores',
         '2',
         '--out-link',
         output,
         '-L',
       ],
-      2700000
+      timeout
     );
   try {
     const head = run('head', 'git', ['rev-parse', 'HEAD']).trim();
@@ -949,9 +1163,21 @@ export async function runPlanOfficeCi(args: readonly string[], env = process.env
     assert.equal(lockedValue.path, archived.path);
     assert.match(String(lockedValue.narHash), /^sha256-[A-Za-z0-9+/]+=*$/);
     assert.ok(String(locked.url).startsWith('path:' + archived.path + '?'));
-    const expression = `let source = builtins.getFlake ${JSON.stringify(locked.url)}; pkgs = import source.inputs.nixpkgs { system = "x86_64-linux"; }; src = import (source.outPath + "/nix/source-filter.nix") { lib = pkgs.lib; src = source.outPath; }; in import (source.outPath + "/nix/ci-plan-office-inputs.nix") { inherit pkgs src; dependencyConsole = source.packages.x86_64-linux.console; imageNamespace = ${JSON.stringify(namespace)}; }`;
+    // The image job runs the checked package build. This fixture needs the
+    // same compilation and installation, followed by its own Docker checks.
+    const expression = `let source = builtins.getFlake ${JSON.stringify(locked.url)};
+      pkgs = import (source.outPath + "/nix/build-policy.nix") {
+        pkgs = import source.inputs.nixpkgs { system = "x86_64-linux"; };
+        runChecks = false;
+      };
+      src = import (source.outPath + "/nix/source-filter.nix") { inherit (pkgs) lib; src = source.outPath; };
+      in import (source.outPath + "/nix/ci-plan-office-inputs.nix") {
+        inherit pkgs src;
+        dependencyConsole = source.legacyPackages.x86_64-linux.unchecked.console;
+        imageNamespace = ${JSON.stringify(namespace)};
+      }`;
     const stage = path.join(evidence, 'inputs');
-    build('build-fixture-inputs', '(' + expression + ').stage', stage);
+    build('build-fixture-inputs', '(' + expression + ').stage', stage, 165 * 60_000);
     const metadata = object(JSON.parse(fs.readFileSync(path.join(stage, 'metadata.json'), 'utf8')));
     const ids: Record<string, string> = {};
     const load = (role: string, archive: string) => {
@@ -997,7 +1223,7 @@ export async function runPlanOfficeCi(args: readonly string[], env = process.env
         '--diagnostic-instance',
         instance,
       ],
-      600000
+      selection === 'self-provider-recovery' ? 35 * 60_000 : 600000
     );
     const root = path.join(evidence, 'office-' + instance);
     let acceptance: Json;
@@ -1022,7 +1248,7 @@ export async function runPlanOfficeCi(args: readonly string[], env = process.env
     } else {
       const proof = JSON.parse(fs.readFileSync(path.join(root, 'first-self-move-completed.json'), 'utf8'));
       let roundtrip: { returned: unknown; summary: unknown; physical?: unknown } | undefined;
-      if (selection !== 'ordinary-self') {
+      if (selection !== 'ordinary-self' && selection !== 'self-provider-recovery') {
         const ownerForce = selection === 'self-owner-force';
         const agentForce = selection === 'self-agent-force';
         const summary = object(
@@ -1063,13 +1289,19 @@ export async function runPlanOfficeCi(args: readonly string[], env = process.env
             : {}),
         };
       }
+      if (selection === 'self-provider-recovery') assert.match(String(proof.id), uuid);
       acceptance = requirePlanOfficeCiAcceptance(
         JSON.parse(stdout),
         proof,
         root,
         contract.bootstrap.employees[0]!.employeeId,
         selection,
-        roundtrip
+        roundtrip,
+        selection === 'self-provider-recovery' ? {
+          restart: JSON.parse(fs.readFileSync(path.join(root, 'provider-recovery-restart-' + proof.id + '.json'), 'utf8')),
+          completion: JSON.parse(fs.readFileSync(path.join(root, 'provider-recovery-completed.json'), 'utf8')),
+          physical: JSON.parse(fs.readFileSync(path.join(root, 'physical-move-' + proof.id + '.json'), 'utf8')),
+        } : undefined
       );
     }
     save(path.join(published, 'result.json'), {

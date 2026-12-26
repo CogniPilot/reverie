@@ -179,7 +179,7 @@ export function pasteImageDirInUseByOtherSession(input: {
   persisted: Iterable<PasteImageDirUser>;
   closingId: string;
   workingDir: string;
-  killing: ReadonlySet<string>;
+  killing: Pick<ReadonlySet<string>, 'has'>;
 }): boolean {
   const target = canonicalDir(input.workingDir);
   const matches = (user: PasteImageDirUser): boolean =>

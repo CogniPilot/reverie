@@ -41,21 +41,17 @@ import { hooksAvailableForMode } from '../../src/web/session-wait-registry.js';
 import { JSDOM } from 'jsdom';
 import { registerCaseRoutes } from '../../src/web/routes/case-routes.js';
 import { installResponseEnvelope } from '../../src/web/response-envelope.js';
+import { nativeOffice } from '../../src/owner-auth/native-module.js';
 
-const partialWrite = vi.hoisted(() => ({ target: '', cause: undefined as unknown }));
-vi.mock('node:fs/promises', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('node:fs/promises')>();
-  return {
-    ...actual,
-    writeFile: async (...args: Parameters<typeof actual.writeFile>) => {
-      if (String(args[0]) === partialWrite.target) {
-        await actual.writeFile(args[0], 'owned partial write');
-        throw partialWrite.cause;
-      }
-      return actual.writeFile(...args);
-    },
-  };
-});
+function failNativeSettingsPublication() {
+  return vi.spyOn(nativeOffice(), 'officePrepareClaudeWorkspaceHooks').mockResolvedValueOnce({
+    state: 'unconfirmed',
+    reason: 'its provider settings could not be prepared',
+    malformed: false,
+    detail: 'synthetic full disk during atomic publication',
+    errno: 28,
+  });
+}
 
 // Availability is an independent boundary; every constructed session here has
 // an inert start method and all workspace writes use this file's temporary HOME.
@@ -144,8 +140,6 @@ describe('workspace hook phase policy on actual HTTP creation paths', () => {
   afterEach(async () => {
     await app.close();
     vi.restoreAllMocks();
-    partialWrite.target = '';
-    partialWrite.cause = undefined;
     await rm(registryFilePath(), { force: true });
     await rm(join(getDataDir(), 'docker-hosts.json'), { force: true });
     await rm(join(getDataDir(), 'docker-cases.json'), { force: true });
@@ -342,9 +336,10 @@ describe('workspace hook phase policy on actual HTTP creation paths', () => {
     expect(Session.prototype.startInteractive).toHaveBeenCalledTimes(1);
   });
 
-  it('retains a partial write failure as unconfirmed with its original cause', async () => {
-    partialWrite.target = file(root);
-    partialWrite.cause = Object.assign(new Error('synthetic full disk'), { code: 'ENOSPC' });
+  it('retains a native publication failure as unconfirmed and keeps the previous settings', async () => {
+    await mkdir(join(root, '.claude'), { recursive: true });
+    await writeFile(file(root), '{"model":"user-model"}');
+    failNativeSettingsPublication();
     let failure: unknown;
     try {
       await prepareWorkspaceHooks(root, 'install', { scaffold: true, enabled: async () => true });
@@ -353,8 +348,8 @@ describe('workspace hook phase policy on actual HTTP creation paths', () => {
     }
     expect(failure).toBeInstanceOf(WorkspaceHookPreparationError);
     expect((failure as WorkspaceHookPreparationError).outcome.state).toBe('unconfirmed');
-    expect((failure as Error).cause).toBe(partialWrite.cause);
-    expect(await readFile(file(root), 'utf8')).toBe('owned partial write');
+    expect((failure as Error).cause).toMatchObject({ message: 'synthetic full disk during atomic publication', code: 'ENOSPC' });
+    expect(await readFile(file(root), 'utf8')).toBe('{"model":"user-model"}');
     expect(Session.prototype.startInteractive).not.toHaveBeenCalled();
   });
 
@@ -371,8 +366,9 @@ describe('workspace hook phase policy on actual HTTP creation paths', () => {
         { name: 'partial-docker-hooks', type: 'docker', hostId: 'synthetic-docker', hostWorkspacePath: root },
       ])
     );
-    partialWrite.target = file(root);
-    partialWrite.cause = Object.assign(new Error('synthetic full disk'), { code: 'ENOSPC' });
+    await mkdir(join(root, '.claude'), { recursive: true });
+    await writeFile(file(root), '{"model":"user-model"}');
+    failNativeSettingsPublication();
     const before = ctx.sessions.size;
     const response = await app.inject({
       method: 'POST',
@@ -389,7 +385,7 @@ describe('workspace hook phase policy on actual HTTP creation paths', () => {
     expect(response.json().error).toContain('no provider was started');
     expect(ctx.sessions.size).toBe(before);
     expect(Session.prototype.startInteractive).not.toHaveBeenCalled();
-    expect(await readFile(file(root), 'utf8')).toBe('owned partial write');
+    expect(await readFile(file(root), 'utf8')).toBe('{"model":"user-model"}');
   });
 });
 
@@ -493,36 +489,15 @@ describe('POST /api/sessions workspace hooks', () => {
     expect(after).toBe(before);
   });
 
-  it('never writes hooks for a remote attach (workingDir is a user@host pseudo-path)', async () => {
-    // A claude-mode attachRemoteSession create overwrites workingDir with
-    // `user@host:session` — locally a RELATIVE path, so a mkdir would create it
-    // as a junk directory under the server cwd. The statusLine exporter rides
-    // along: applyStatusLineConfig mkdirs the same way and used to run for
-    // remote attaches.
-    // SAFETY (2026-08-29): write straight to `getDataDir()` — `test/setup.ts`
-    // already sandboxes the data dir for the whole file (temp HOME, inherited
-    // REVERIE_DATA_DIR stripped; same convention as the docker-hosts fixtures
-    // below). A prior version of this test stubbed
-    // REVERIE_DATA_DIR to a SEPARATE throwaway dir for just this write, but
-    // `session-routes.ts`'s `REVERIE_CONFIG_DIR` is a module-load-time constant
-    // (frozen at the sandboxed dir before this test ever runs), so that fixture
-    // landed somewhere the route handler could never read it — the remote host
-    // lookup silently failed and the test passed for the wrong reason (Fastify
-    // defaults an unset reply code to 200, so the NOT_FOUND branch and the
-    // intended success branch were indistinguishable by status code alone).
-    await mkdir(getDataDir(), { recursive: true });
-    await writeFile(
-      join(getDataDir(), 'remote-hosts.json'),
-      JSON.stringify([{ id: 'h1', label: 'box', host: '10.0.0.5', username: 'dev' }])
-    );
-
+  it('refuses a retired SSH attach before writing workspace hooks', async () => {
     const res = await createSession({
       name: 'hooks-remote',
       mode: 'claude',
+      workingDir,
       attachRemoteSession: { hostId: 'h1', remoteSessionName: 'reverie-ssh-abc123' },
     });
-    expect(res.statusCode).toBe(200);
-    expect(existsSync(join(process.cwd(), 'dev@10.0.0.5:reverie-ssh-abc123'))).toBe(false);
+    expect(res.statusCode).toBe(410);
+    expect(existsSync(settingsPath())).toBe(false);
   });
 
   it('leaves a malformed settings file untouched rather than replacing it', async () => {

@@ -1,13 +1,11 @@
 /**
  * @fileoverview Application state type definitions.
  *
- * Defines the top-level persisted state structure (AppState) which composes
- * types from multiple domains: SessionState (session), TaskState (task),
- * RalphLoopState (ralph), and RespawnConfig (respawn).
+ * Defines the top-level persisted state structure (AppState).
  *
  * Key exports:
- * - AppState — root state object (sessions, tasks, ralphLoop, config, globalStats, tokenStats)
- * - AppConfig — app configuration including default RespawnConfig
+ * - AppState — root state object (sessions, config, globalStats, tokenStats)
+ * - AppConfig — app configuration
  * - GlobalStats — cumulative usage stats across all sessions (lifetime)
  * - TokenStats / TokenUsageEntry — daily token usage history
  * - DEFAULT_CONFIG — default AppConfig values
@@ -16,13 +14,14 @@
  * Persisted to `~/.reverie/state.json` via StateStore (debounced 500ms writes).
  * Served at `GET /api/status` (full state) and `GET /api/config` (config subset).
  *
- * Cross-domain imports: SessionState, TaskState, RalphLoopState, RespawnConfig.
+ * Cross-domain imports: SessionState.
+ *
+ * Retired features left data in existing files: the `tasks` and `ralphLoop` keys, and
+ * `respawn` and `ralphEnabled` inside `config`. Nothing reads or produces them any
+ * more. StateStore keeps what a saved file holds and writes it back unchanged.
  */
 
 import type { SessionState } from './session.js';
-import type { TaskState } from './task.js';
-import type { RalphLoopState } from './ralph.js';
-import type { RespawnConfig } from './respawn.js';
 import type { CronJob, CronJobRun } from './cron.js';
 import type { TabLayout } from '../tab-layout.js';
 
@@ -87,12 +86,8 @@ export interface AppConfig {
   maxConcurrentSessions: number;
   /** Path to state file */
   stateFilePath: string;
-  /** Respawn controller configuration */
-  respawn: RespawnConfig;
   /** Last used case name (for default selection) */
   lastUsedCase: string | null;
-  /** Whether Ralph/Todo tracker is globally enabled for all new sessions */
-  ralphEnabled: boolean;
 }
 
 /**
@@ -101,18 +96,16 @@ export interface AppConfig {
 export interface AppState {
   /** Map of session ID to session state */
   sessions: Record<string, SessionState>;
-  /** Map of task ID to task state */
-  tasks: Record<string, TaskState>;
-  /** Ralph Loop controller state */
-  ralphLoop: RalphLoopState;
+  /** Saved rows of the retired task queue; kept as found, never read. */
+  tasks: Record<string, unknown>;
+  /** Saved state of the retired Ralph loop; kept as found, never read. */
+  ralphLoop?: unknown;
   /** Application configuration */
   config: AppConfig;
   /** Global statistics (cumulative across all sessions) */
   globalStats?: GlobalStats;
   /** Daily token usage statistics */
   tokenStats?: TokenStats;
-  /** Orchestrator Loop state (phased plan execution) */
-  orchestrator?: import('./orchestrator.js').OrchestratorPersistState;
   /** Cron-style scheduled jobs, keyed by job ID. */
   cronJobs?: Record<string, CronJob>;
   /** Scheduled job run history, keyed by run ID. */
@@ -133,16 +126,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   defaultTimeoutMs: 300000, // 5 minutes
   maxConcurrentSessions: 5,
   stateFilePath: '',
-  respawn: {
-    idleTimeoutMs: 5000, // 5 seconds of no activity after prompt
-    updatePrompt: 'update all the docs and CLAUDE.md',
-    interStepDelayMs: 1000, // 1 second between steps
-    enabled: false, // disabled by default
-    sendClear: true, // send /clear after update prompt
-    sendInit: true, // send /init after /clear
-  },
   lastUsedCase: null,
-  ralphEnabled: false,
 };
 
 /**
@@ -153,14 +137,6 @@ export function createInitialState(): AppState {
   return {
     sessions: {},
     tasks: {},
-    ralphLoop: {
-      status: 'stopped',
-      startedAt: null,
-      minDurationMs: null,
-      tasksCompleted: 0,
-      tasksGenerated: 0,
-      lastCheckAt: null,
-    },
     config: { ...DEFAULT_CONFIG },
     globalStats: createInitialGlobalStats(),
   };

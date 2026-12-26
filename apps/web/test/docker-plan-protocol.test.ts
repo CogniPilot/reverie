@@ -1,9 +1,9 @@
-import { describe, expect, it } from 'vitest';
-import { DockerPlanInitialReceipt } from '../src/docker-plan-install-data.js';
-import { parseDockerPlanProtocol } from '../src/docker-plan-protocol.js';
+import { describe, expect, it, vi } from 'vitest';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
+import { parseDockerPlanProtocol, requireDockerPlanProtocol } from '../src/docker-plan-protocol.js';
 describe('exact native plan protocol compatibility', () => {
-  const fields = Object.keys(DockerPlanInitialReceipt.shape),
-    value = { version: 1, purpose: 'reverie-plan-protocol-v1', protocol: 1, receiptFields: fields };
+  const fields = nativeOffice().officePlanReceiptFields(),
+    value = { version: 1, purpose: 'reverie-plan-protocol-v1', protocol: 2, receiptFields: fields };
   it('requires the entire current19-field receipt contract', () => {
     expect(fields).toHaveLength(19);
     expect(() => parseDockerPlanProtocol(JSON.stringify(value) + '\n')).not.toThrow();
@@ -12,7 +12,7 @@ describe('exact native plan protocol compatibility', () => {
     'refuses %s ABI before source-stop authority',
     (change) => {
       const input = structuredClone(value);
-      if (change === 'old') input.protocol = 0;
+      if (change === 'old') input.protocol = 1;
       if (change === 'missing') input.receiptFields.pop();
       if (change === 'duplicate') input.receiptFields[1] = input.receiptFields[0]!;
       if (change === 'unknown') input.receiptFields[1] = 'unknownReceipt';
@@ -21,4 +21,25 @@ describe('exact native plan protocol compatibility', () => {
       expect(() => parseDockerPlanProtocol(text)).toThrow('unavailable');
     }
   );
+});
+
+it('rechecks move authority after the asynchronous installed worker probe', async () => {
+  const office = nativeOffice();
+  const original = office.officeVerifyInstalledPlanProtocol;
+  let complete!: (value: boolean) => void;
+  const probe = vi.fn(() => new Promise<boolean>(resolve => { complete = resolve; }));
+  office.officeVerifyInstalledPlanProtocol = probe;
+  try {
+    const current = vi.fn().mockImplementationOnce(() => {}).mockImplementation(() => {
+      throw new Error('The plan move authorization changed');
+    });
+    const move = requireDockerPlanProtocol('a'.repeat(64), current);
+    expect(probe).toHaveBeenCalledWith('a'.repeat(64));
+    expect(current).toHaveBeenCalledOnce();
+    complete(true);
+    await expect(move).rejects.toThrow('The plan move authorization changed');
+    expect(current).toHaveBeenCalledTimes(2);
+  } finally {
+    office.officeVerifyInstalledPlanProtocol = original;
+  }
 });

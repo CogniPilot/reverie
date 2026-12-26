@@ -7,12 +7,9 @@
  * for `context=turn` and renders those rows the way the full view does: one
  * badge, then continuation segments. Pinned here:
  *
- *  1. `selectLastAnsweredTurn` picks the highest turn that HAS an assistant
- *     message, so a prompt queued after the answer (a new, unanswered turn)
- *     does not blank the view; and it yields nothing without numeric turns.
- *  2. The brief view falls back to `text` when the server sends no messages
+ *  1. The brief view falls back to `text` when the server sends no messages
  *     (Codex, the pane parser, an older server), so those keep their one card.
- *  3. The continuation gate is the numeric `turn`, as in loadFullContext.
+ *  2. The continuation gate is the numeric `turn`, as in loadFullContext.
  *
  * app.js is loaded via `vm` with a jsdom document, as in
  * response-viewer-turn-segments.test.ts.
@@ -24,38 +21,6 @@ import { resolve } from 'node:path';
 import vm from 'node:vm';
 import { JSDOM } from 'jsdom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { selectLastAnsweredTurn } from '../src/web/response-viewer-transcript.js';
-
-describe('selectLastAnsweredTurn', () => {
-  const user = (text: string, turn: number) => ({ role: 'user', text, turn });
-  const assistant = (text: string, turn: number) => ({ role: 'assistant', text, turn });
-
-  it('returns every assistant message of the highest answered turn', () => {
-    const messages = [
-      user('a', 1),
-      assistant('a1', 1),
-      user('b', 2),
-      assistant('b1', 2),
-      assistant('b2', 2),
-      user('c', 3),
-    ];
-    expect(selectLastAnsweredTurn(messages).map((m) => m.text)).toEqual(['b1', 'b2']);
-  });
-
-  it('yields nothing for messages without numeric turns, so callers fall back to text', () => {
-    const messages = [
-      { role: 'user', text: 'a' },
-      { role: 'assistant', text: 'a1' },
-      { role: 'assistant', text: 'a2' },
-    ];
-    expect(selectLastAnsweredTurn(messages)).toEqual([]);
-    expect(selectLastAnsweredTurn([])).toEqual([]);
-  });
-
-  it('keeps turn-0 output emitted before the first prompt', () => {
-    expect(selectLastAnsweredTurn([assistant('hello', 0)]).map((m) => m.text)).toEqual(['hello']);
-  });
-});
 
 describe('response viewer brief view (last answered turn)', () => {
   const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>');

@@ -29,7 +29,7 @@
       window.ReverieInputJournal.intake.observe(() => {
         // A projection of the one module-owned ledger, not a second custody owner.
         this._unsavedInputDrafts = [
-          ...this._unsavedInputDrafts.filter((row) => row.kind === 'local-draft'),
+          ...this._unsavedInputDrafts.filter((row) => row.kind === 'local-draft' || row.kind === 'retired-draft'),
           ...window.ReverieInputJournal.intake.snapshot().copies,
         ];
         this._syncRawInputAvailability();
@@ -285,7 +285,7 @@
       this._renderInputIntake();
       const banner = document.getElementById?.('inputRecoveryBar');
       if (!banner || !this._unsavedInputDrafts?.length) return;
-      const allRaw = this._unsavedInputDrafts.filter((row) => row.kind !== 'local-draft');
+      const allRaw = this._unsavedInputDrafts.filter((row) => row.kind !== 'local-draft' && row.kind !== 'retired-draft');
       const raw = allRaw.filter((row) => row.sid === this.activeSessionId);
       let field = banner.querySelector('[data-unqueued-input]');
       if (allRaw.length && !field) {
@@ -306,7 +306,9 @@
               [...new Set(allRaw.map((row) => row.sid))].join(', ') +
               ' — select it to copy';
       }
-      const recovered = this._unsavedInputDrafts.filter((row) => row.kind === 'local-draft');
+      const recovered = this._unsavedInputDrafts.filter(
+        (row) => row.kind === 'local-draft' || (row.kind === 'retired-draft' && row.sid === this.activeSessionId)
+      );
       let copies = banner.querySelector('[data-local-editor-drafts]');
       if (recovered.length) {
         if (!copies) {
@@ -317,7 +319,9 @@
         copies.replaceChildren();
         for (const row of recovered) {
           const label = document.createElement('label');
-          label.textContent = 'Recovered local draft — check terminal before using · ' + row.sid;
+          label.textContent = row.kind === 'retired-draft'
+            ? 'Earlier input copy. This will not be sent again.'
+            : 'Recovered local draft — check terminal before using · ' + row.sid;
           const copy = document.createElement('textarea');
           copy.dataset.localEditorDraft = 'true';
           copy.dataset.originalSessionId = row.sid;
@@ -349,11 +353,14 @@
             a.seq - b.seq
         );
       this._pendingDeliveries = pending;
-      this._inputRecoveryHolds ||= new Set();
-      for (const hold of snapshot.holds) {
-        if (hold.sid === '*') this._inputGlobalHold = true;
-        else this._inputRecoveryHolds.add(hold.sid);
-      }
+      this._unsavedInputDrafts = [
+        ...this._unsavedInputDrafts.filter((row) => row.kind !== 'retired-draft'),
+        ...(snapshot.recovered || []).map((row) => ({ ...row, kind: 'retired-draft' })),
+      ];
+      this._inputRecoveryHolds = new Set(this._inputHoldsToPersist);
+      this._inputGlobalHold = snapshot.holds.some((hold) => hold.sid === '*');
+      for (const hold of snapshot.holds)
+        if (hold.sid !== '*') this._inputRecoveryHolds.add(hold.sid);
       this._renderInputRecoveryBanner?.();
       this._renderUnqueuedInput();
       this._updateConnectionIndicator?.();
@@ -857,6 +864,7 @@
       void this._drainSession(sid);
     },
     _redeliverSweep() {
+      this._tryAutomaticTypingRecovery?.();
       for (const sid of this._pendingDeliveries.keys()) void this._drainSession(sid);
     },
     _pendingBytes() {
@@ -874,11 +882,13 @@
     },
     async _persistReliableNow() {
       if (!this._inputJournal) return;
-      for (const sid of this._inputRecoveryHolds || []) {
+      for (const sid of this._inputHoldsToPersist || []) {
         if (this._inputHoldWrites.has(sid)) continue;
         this._inputHoldWrites.add(sid);
         try {
           await this._inputJournal.hold(sid);
+          this._inputHoldsToPersist.delete(sid);
+          this._inputHoldWrites.delete(sid);
         } catch {
           this._inputHoldWrites.delete(sid);
           this._inputStorageFailed();

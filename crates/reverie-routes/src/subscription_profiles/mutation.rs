@@ -7,16 +7,63 @@ use reverie_contracts::subscription_profiles_v1::{
 use reverie_store::subscription_profiles::{self as store, Update, UpdateError};
 use std::path::Path;
 
+const MISSING_PROFILE: &[u8] =
+    br#"{"success":false,"error":"No such account profile","errorCode":"NOT_FOUND"}"#;
+
 pub fn change_profile(json: &[u8]) -> Result<Response, Refusal> {
     let input = v1::decode_mutation(json)?;
-    let request = &input.request;
+    apply_profile_change(&input.request, input.mutation)
+}
+
+pub fn apply_profile_change(request: &Request, mutation: Mutation) -> Result<Response, Refusal> {
+    write_profile(request, mutation, |_, outcome| {
+        v1::mutation_response(outcome)
+    })
+}
+
+pub fn rename_installed_profile(
+    request: &Request,
+    id: JsString,
+    label: JsString,
+    administrator: &str,
+    now: u64,
+) -> Result<Response, Refusal> {
+    write_profile(
+        request,
+        Mutation::Rename { id, label },
+        |root, outcome| match outcome {
+            Outcome::Changed {
+                profile,
+                from: Some(from),
+            } => {
+                let _ = store::audit_rename(root, now, administrator, &profile, &from);
+                v1::mutation_response(Outcome::Changed {
+                    profile,
+                    from: None,
+                })
+            }
+            Outcome::Missing => Response {
+                status: 404,
+                body: MISSING_PROFILE.to_vec(),
+            },
+            outcome => v1::mutation_response(outcome),
+        },
+    )
+}
+
+fn write_profile(
+    request: &Request,
+    mutation: Mutation,
+    finish: impl FnOnce(&Path, Outcome) -> Response,
+) -> Result<Response, Refusal> {
     if Platform::from_node(&request.platform) != Platform::Posix {
         return Err(Refusal::Platform);
     }
     let root = resolve(&request.cwd, &request.data_dir);
-    let result = store::update(Path::new(&root), |maybe| {
+    let root = Path::new(&root);
+    let result = store::update(root, |maybe| {
         let mut profiles = maybe.unwrap_or_else(|| discover(request, &Host { cwd: &request.cwd }));
-        let outcome = apply(&mut profiles, request, input.mutation);
+        let outcome = apply(&mut profiles, request, mutation);
         if matches!(outcome, Outcome::Changed { .. }) {
             Update::Write(profiles, outcome)
         } else {
@@ -29,7 +76,7 @@ pub fn change_profile(json: &[u8]) -> Result<Response, Refusal> {
         Err(UpdateError::Store(error)) if error.is_uncertain() => Outcome::Unconfirmed,
         Err(UpdateError::Store(_)) => Outcome::StoreUnavailable,
     };
-    Ok(v1::mutation_response(outcome))
+    Ok(finish(root, outcome))
 }
 
 fn apply(profiles: &mut Vec<Profile>, request: &Request, mutation: Mutation) -> Outcome {

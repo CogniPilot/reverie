@@ -412,11 +412,11 @@
     });
   }
   /** All writes happen in an IDB event task, never after an unrelated await. */
-  function transaction(db, scope, mode, body, includeLegacy = false) {
+  function transaction(db, scope, mode, body, includeLegacy = false, recoveryKey = null) {
     return new Promise((resolve, reject) => {
       let tx, result, failure;
       try {
-        const names = ['records', 'issuers', 'holds', ...(includeLegacy ? ['legacy'] : [])];
+        const names = ['records', 'issuers', 'holds', ...(includeLegacy || recoveryKey ? ['legacy'] : [])];
         tx = db.transaction(names, mode, { durability: 'strict' });
         if (tx.durability !== 'strict') {
           tx.abort();
@@ -429,6 +429,7 @@
           holds: stores.holds.index('scope').getAll(scope, MAX_ROWS + 1),
           legacyHolds: stores.holds.index('scope').getAll(LEGACY, MAX_ROWS + 1),
           ...(includeLegacy ? { legacy: stores.legacy.getAllKeys(undefined, MAX_LEGACY + 1) } : {}),
+          ...(recoveryKey ? { recovered: stores.legacy.get(recoveryKey) } : {}),
         };
         let remaining = Object.keys(requests).length;
         const values = {};
@@ -438,7 +439,7 @@
             if (--remaining !== 0) return;
             try {
               if (
-                Object.entries(values).some(([name, rows]) => rows.length > (name === 'legacy' ? MAX_LEGACY : MAX_ROWS))
+                Object.entries(values).some(([name, rows]) => name !== 'recovered' && rows.length > (name === 'legacy' ? MAX_LEGACY : MAX_ROWS))
               )
                 throw new JournalError('journal-full');
               values.records.forEach((row) => checkRow(row, scope));
@@ -516,6 +517,22 @@
     else rows[previous] = next;
   };
   const blocked = (rows, sid) => [...rows.holds, ...rows.legacyHolds].some((row) => row.sid === sid || row.sid === '*');
+  // A separate key in the existing auxiliary store keeps archived text outside
+  // the dispatch records and avoids a database schema change on rollback.
+  const recoveryArchiveKey = (scope) => key('recovered-input', scope);
+  function recoveredDrafts(archive) {
+    if (archive === undefined) return [];
+    if (archive.version !== 1 || !Array.isArray(archive.drafts) || archive.drafts.length > MAX_ROWS ||
+        archive.drafts.some((row) => !plain(row) || !text(row.sid, 128) || typeof row.text !== 'string'))
+      throw new JournalError('journal-corrupt');
+    return archive.drafts;
+  }
+  function recoveryRows(rows, sid) {
+    if (rows.legacyHolds.some((hold) => hold.sid === '*' || hold.sid === sid)) return null;
+    if (rows.holds.some((hold) => hold.sid === '*') || !rows.holds.some((hold) => hold.sid === sid)) return null;
+    const pending = rows.records.filter((row) => row.sid === sid && !FINAL.has(row.phase));
+    return pending.some((row) => row.phase === 'may-issued' || row.phase === 'pending') ? null : pending;
+  }
   async function fingerprint(crypto, data, useMux) {
     const bytes = new TextEncoder().encode(
       JSON.stringify({
@@ -795,7 +812,8 @@
             )
             .map((row) => Object.freeze({ ...row })),
           holds: [...rows.holds, ...rows.legacyHolds].map((row) => ({ sid: row.sid, reason: row.reason })),
-        }))
+          recovered: recoveredDrafts(rows.recovered),
+        }), false, recoveryArchiveKey(this.#identity.scopeId))
       );
     }
     accept(sid, frames, useMux = null, reservation = null) {
@@ -969,6 +987,37 @@
         this.#attempts.delete(record);
         this.#notify();
         return frozen;
+      });
+    }
+    canRecover(sid) {
+      if (this.#identity.kind === 'anonymous' || !text(sid, 128) || sid === '*') return Promise.resolve(false);
+      return this.#serial(() =>
+        transaction(this.#db, this.#identity.scopeId, 'readonly', (_stores, rows) => recoveryRows(rows, sid) !== null)
+      );
+    }
+    retireHeldInput(sid) {
+      if (this.#identity.kind === 'anonymous' || !text(sid, 128) || sid === '*')
+        return Promise.reject(new JournalError('recovery-refused'));
+      return this.#serial(async () => {
+        const archiveKey = recoveryArchiveKey(this.#identity.scopeId);
+        await this.#exclusive(() =>
+          transaction(this.#db, this.#identity.scopeId, 'readwrite', (stores, rows) => {
+            const originals = recoveryRows(rows, sid);
+            if (!originals) throw new JournalError('recovery-refused');
+            if (originals.length) {
+              originals.sort((a, b) => a.createdAt - b.createdAt || a.issuer.localeCompare(b.issuer) || a.seq - b.seq);
+              const drafts = [...recoveredDrafts(rows.recovered), { sid, text: originals.map((row) => row.data).join('') }];
+              if (drafts.length > MAX_ROWS || drafts.reduce((size, row) => size + row.text.length, 0) > MAX_CHARS)
+                throw new JournalError('recovered-draft-storage-full');
+              stores.legacy.put({ key: archiveKey, version: 1, drafts });
+            }
+            // The copies and removal of dispatch authority commit together.
+            // Issuer watermarks still prevent reuse of an original sequence.
+            for (const row of originals) stores.records.delete(row.key);
+            stores.holds.delete(key(this.#identity.scopeId, sid));
+          }, false, archiveKey)
+        );
+        this.#notify();
       });
     }
     hold(sid, reason = 'server-unconfirmed') {

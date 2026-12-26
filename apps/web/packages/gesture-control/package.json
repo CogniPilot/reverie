@@ -1,6 +1,7 @@
 {
   "name": "reverie-gesture-control",
   "private": true,
+  "license": "Apache-2.0",
   "version": "0.1.0",
   "type": "module",
   "description": "Jarvis-style hand-tracking input layer for the Reverie dashboard. Vendored into the Reverie repo; the Reverie bundle (src/reverie/entry.ts) is built into src/web/public/gesture/gesture-reverie.js by `npm run build:gesture` at the repo root.",

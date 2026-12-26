@@ -4,12 +4,15 @@ import { existsSync, rmSync, mkdirSync, mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
+import { createBehindFront } from './helpers/front.js';
+import { installFixtureClaude } from './helpers/fixture-claude.js';
 const ORIGINAL_HOME = process.env.HOME;
 const TEST_HOME = mkdtempSync(join(tmpdir(), 'reverie-quick-start-'));
 const CASES_DIR = join(TEST_HOME, 'reverie-cases');
 let webServerModule: Promise<typeof import('../src/web/server.js')> | undefined;
 
 process.env.HOME = TEST_HOME;
+const restoreClaude = installFixtureClaude();
 
 async function createTestServer(): Promise<WebServer> {
   webServerModule ??= import('../src/web/server.js');
@@ -20,6 +23,7 @@ async function createTestServer(): Promise<WebServer> {
 afterAll(() => {
   if (ORIGINAL_HOME === undefined) delete process.env.HOME;
   else process.env.HOME = ORIGINAL_HOME;
+  restoreClaude();
   rmSync(TEST_HOME, { recursive: true, force: true });
 });
 
@@ -29,8 +33,7 @@ describe('Quick Start API', () => {
   const createdCases: string[] = [];
 
   beforeAll(async () => {
-    server = await createTestServer();
-    await server.start();
+    server = await createBehindFront(createTestServer);
     baseUrl = `http://localhost:${server.boundPort}`;
   }, 30000);
 
@@ -163,8 +166,7 @@ describe('Session Management', () => {
   let baseUrl: string;
 
   beforeAll(async () => {
-    server = await createTestServer();
-    await server.start();
+    server = await createBehindFront(createTestServer);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 
@@ -208,7 +210,6 @@ describe('Session Management', () => {
       expect(data.success).toBe(true);
       expect(data.data).toHaveProperty('sessions');
       expect(data.data).toHaveProperty('scheduledRuns');
-      expect(data.data).toHaveProperty('respawnStatus');
       expect(data.data).toHaveProperty('timestamp');
       expect(Array.isArray(data.data.sessions)).toBe(true);
       expect(Array.isArray(data.data.scheduledRuns)).toBe(true);
@@ -222,8 +223,7 @@ describe('Case Management', () => {
   const createdCases: string[] = [];
 
   beforeAll(async () => {
-    server = await createTestServer();
-    await server.start();
+    server = await createBehindFront(createTestServer);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 
@@ -338,8 +338,7 @@ describe('Agent skill injection (agentSkillEnabled)', () => {
   const createdCases: string[] = [];
 
   beforeAll(async () => {
-    server = await createTestServer();
-    await server.start();
+    server = await createBehindFront(createTestServer);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 
@@ -407,7 +406,7 @@ describe('Agent skill injection (agentSkillEnabled)', () => {
       body: JSON.stringify({ caseName: shellCase, mode: 'shell' }),
     });
     const data = await response.json();
-    expect(data.success).toBe(true);
+    expect(data.success, JSON.stringify(data)).toBe(true);
     expect(existsSync(join(CASES_DIR, shellCase, '.claude', 'skills', 'reverie'))).toBe(false);
   });
 });

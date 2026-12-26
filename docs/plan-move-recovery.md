@@ -20,7 +20,50 @@ A move types its handoff into the new session last, after it has switched the em
 
 Abandoning does not move an employee back to the plan they came from once the move has switched their record to the new plan, which it does immediately before it launches the agent in the new laptop. Before that point the employee is still on the old plan and the laptop rebuild restores their laptop. After it they stay on the new plan and session, and the laptop's ordinary repairs apply.
 
-A step of a laptop move that never returns does not keep the move "in progress" until the next office restart. `PlanMoves` watches each flight (`PLAN_MOVE_STEP_LIMITS`): after ten minutes without a checkpoint, or when a phase has lasted fifteen or forty-five minutes, it aborts the flight through its own abort signal, and a minute later takes the move from a flight that has not ended. The move is then held with the journal as it is and a sentence that says the step's outcome is not known; the old flight's checkpoints refuse from then on, and a continue takes the journal over under a new epoch, or only reads when a provider launch is on record. An owner's cancellation of a move that is still waiting for the employee closes it as before; a step the watch gave up is not a cancellation and leaves the move held.
+`PlanMoves` watches each flight. It interrupts the flight after ten minutes without a checkpoint or when a phase has lasted fifteen or forty-five minutes. If the flight still runs after a minute, the watch takes it over and holds the move with its last journal and a message describing the uncertainty. Future checkpoints from the original flight are refused. Continuing a held move takes the journal over under a new epoch, or inspects the destination when a provider launch is already on record. The owner can still cancel a move that is waiting for the employee.
+
+Rust owns the step deadlines and the composer wait budget. It also selects
+recovery from the saved phase and provider dispatch receipt. The paired runner
+supplies monotonic elapsed time and applies the result to the current flight.
+Rust sequences source preparation and stop, launch, destination verification,
+handoff, completion, and source view retirement. The paired adapter supplies
+the effects and checks current authority immediately before each dispatch.
+Rust also checks the source process incarnation before a first stop. A saved
+stop intent allows observation and closure of that stop without reissuing it.
+After dispatch is recorded, a resumed move inspects the existing destination
+and waits for its original handoff. This protects a working employee while the
+paired runner and its journal are moved into the native service.
+
+Rust checks that the validated journal advances without replacing a seed,
+regressing a source stop, changing a helper's identity, or replaying a recorded
+launch or handoff. The same task and scratch-directory transition checks apply
+to continuing or rebuilding a laptop outside a plan move.
+
+The move store validates the maximum-size record once and asks Rust to account
+for the byte budget field's decimal width. Journal writes still validate the
+records and reserve capacity for unfinished moves.
+
+Rust holds the journal's existing kernel lock through each write and checks its
+inode at publication. The application yields while another writer holds the
+lock. Transaction failures after an uncertain close still require a fresh read.
+Rust also stages the replacement against the observed file revision, renames it
+under the lock, and confirms the installed bytes after syncing the directory.
+The file preparation and confirmation run outside the HTTP event loop.
+
+Rust also appends finished rows from the same checked revision to private
+history. The live journal retains those rows until the append and directory
+sync are confirmed. Moves with abandonment evidence or an owed handoff stay
+available for recovery.
+
+Each checkpoint reopens the journal through the Rust custody reader. The paired
+runner reuses its parsed records while the checked bytes match. A change to the
+file contents requires fresh validation before the next effect.
+Docker move lookups, staged member inventory, and live resource inspection use
+the same native reader off the HTTP event loop.
+
+Rust writes and checks the existing pending and verified recovery receipts. It
+binds a verification to the exact adopted record and refuses a conflicting
+acknowledgement. A missing acknowledgement leaves the move in recovery.
 
 A held move from before the laptop runtime is closed by the supervisor as well: by this document's `adopt-existing` when the employee already works on its destination session and the source cleanup is durably recorded, with the supervisor's executor and guard where the owner's request stands; otherwise by `PlanMoves.settleRetiredMove`, which closes the record as `failed` with its reason, releases the employee and changes no session, binding or receipt. It refuses a laptop move, a resource transaction, a move that is working and a caller whose guard no longer holds. The supervisor calls it only for an employee who works in a laptop.
 

@@ -1,5 +1,5 @@
 //! Recent human-facing chat with private message and member fields omitted at the source.
-use super::{Error, MAX_ROW_BYTES, Room, named_record, project, read_catalog};
+use super::{Audience, Error, MAX_ROW_BYTES, Room, named_record, project, read_catalog};
 use crate::chat_journal::{MAX_DEPTH, truthy};
 use reverie_contracts::js_json::{self, Value};
 use rusqlite::{Connection, params};
@@ -14,6 +14,7 @@ pub struct History {
     pub room: Room,
     pub members: Vec<Member>,
     pub messages: Vec<Message>,
+    pub history_after: Option<i64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -25,12 +26,6 @@ pub struct Member {
         skip_serializing_if = "Option::is_none"
     )]
     pub name: Option<Box<RawValue>>,
-}
-
-#[derive(Deserialize)]
-struct Members {
-    #[serde(default)]
-    members: Vec<Member>,
 }
 
 #[derive(Serialize)]
@@ -64,34 +59,35 @@ struct Sender {
     access: Option<String>,
 }
 
-pub fn history(root: &Path, id: &str) -> Result<Option<History>, Error> {
+pub fn history(root: &Path, id: &str, audience: Audience) -> Result<Option<History>, Error> {
     read_catalog(root, None, |db| {
         let Some((_, data)) = named_record(db, id)? else {
             return Ok(None);
         };
-        let Some((_, room)) = project(id, &data)? else {
+        let Some(room) = project(id, &data, audience)? else {
             return Ok(None);
         };
-        let mut members = serde_json::from_str::<Members>(&data)?.members;
+        let mut members = room.members()?;
         for member in &mut members {
             if member.name.as_deref().is_some_and(|raw| !is_text(raw)) {
                 member.name = None;
             }
         }
         Ok(Some(History {
-            room,
+            messages: recent(db, id, room.after())?,
+            history_after: room.direct.as_ref().map(|direct| direct.after as i64),
+            room: room.room,
             members,
-            messages: recent(db, id)?,
         }))
     })
 }
 
-fn recent(db: &Connection, room: &str) -> Result<Vec<Message>, Error> {
+fn recent(db: &Connection, room: &str, after: f64) -> Result<Vec<Message>, Error> {
     let mut statement = db.prepare(
         "SELECT id, at, CASE WHEN length(CAST(data AS BLOB)) <= ?1 THEN data END
-         FROM messages WHERE room_id = ?2 ORDER BY at DESC, id DESC LIMIT ?3",
+         FROM messages WHERE room_id = ?2 AND at > ?3 ORDER BY at DESC, id DESC LIMIT ?4",
     )?;
-    let mut rows = statement.query(params![MAX_ROW_BYTES, room, PAGE])?;
+    let mut rows = statement.query(params![MAX_ROW_BYTES, room, after, PAGE])?;
     let mut messages = Vec::new();
     let mut bytes = 0;
     while let Some(row) = rows.next()? {

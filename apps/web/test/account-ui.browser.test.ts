@@ -82,7 +82,10 @@ describe('shared account UI in Chromium', () => {
           path === '/api/plans' && call.method === 'GET'
             ? { accounts: [{ label: 'Test account', sessions: [{ id: 'test-session' }] }] }
             : path === '/api/plans/login-all' && call.method === 'POST'
-              ? { logins: [login('test-login')], errors: [] }
+              ? {
+                  logins: [login('test-login')],
+                  errors: [{ accountId: 'unavailable', label: 'Second account', provider: 'anthropic', error: 'Provider CLI unavailable' }],
+                }
               : path === '/api/plans/logins/test-login' && ['GET', 'DELETE'].includes(call.method)
                 ? login('test-login', 'signed_in')
                 : path === startPath && call.method === 'POST'
@@ -149,7 +152,9 @@ describe('shared account UI in Chromium', () => {
     const dialog = page.getByRole('dialog');
     expect(await dialog.isVisible()).toBe(true);
     expect(await dialog.textContent()).toContain('Signed in');
-    expect(await page.locator('.signin-panel').count()).toBe(1);
+    expect(await page.locator('.signin-panel').count()).toBe(2);
+    expect(await dialog.textContent()).toContain('Second account');
+    expect(await dialog.textContent()).toContain('Provider CLI unavailable');
     expect(await page.evaluate(() => (window as unknown as AccountWindow).app._plansEls)).toBeUndefined();
     await dialog.getByRole('button', { name: 'Close', exact: true }).click();
     expect(await page.getByRole('dialog').count()).toBe(0);

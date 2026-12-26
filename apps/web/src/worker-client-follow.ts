@@ -23,12 +23,11 @@
  * @module worker-client-follow
  */
 import * as fs from 'node:fs';
-import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { constants as osConstants } from 'node:os';
 import { httpRequest, resolveAgentContext, type AgentContext, type ApiRequest } from './cli-agent.js';
-import { WORKER_CLIENT_PREFIX } from './worker-client-manifest.js';
+import { runInherited } from './cli-agent-native.js';
+import { WORKER_CLIENT_PREFIX } from './worker-client-paths.js';
 import { OfficeWorkerClientDescriptor } from './worker-client-descriptor.js';
 
 /** Set in the environment of the office's client while it runs, so that it does not follow again. */
@@ -181,26 +180,7 @@ export function runScript(
   args: readonly string[],
   env: NodeJS.ProcessEnv
 ): Promise<number | undefined> {
-  return new Promise((resolve) => {
-    const child = spawn(process.execPath, ['--no-global-search-paths', '--no-addons', script, ...args], {
-      env,
-      stdio: 'inherit',
-    });
-    // A signal sent to this process is meant for the command, which the child now is.
-    const forward = (signal: NodeJS.Signals) => () => child.kill(signal);
-    const handlers = (['SIGINT', 'SIGTERM', 'SIGHUP'] as const).map((signal) => {
-      const handler = forward(signal);
-      process.on(signal, handler);
-      return [signal, handler] as const;
-    });
-    const done = (status: number | undefined) => {
-      for (const [signal, handler] of handlers) process.off(signal, handler);
-      resolve(status);
-    };
-    // A child that never started reports an error and no exit.
-    child.on('error', () => done(undefined));
-    child.on('exit', (code, signal) => done(code ?? 128 + (signal ? (osConstants.signals[signal] ?? 0) : 0)));
-  });
+  return runInherited(process.execPath, ['--no-global-search-paths', script, ...args], env);
 }
 
 /** The real dependencies of one run of the installed client. */

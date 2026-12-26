@@ -3,6 +3,7 @@ import process from 'node:process';
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
 import type { PlanOfficeStartupStage } from '../helpers/plan-office-startup-diagnostic.js';
 // Both the source-only refusal test and emitted immutable entry use this one codec.
 const { PLAN_OFFICE_STARTUP_PREFIX, planOfficeStartupDiagnostic } = await import(
@@ -66,6 +67,7 @@ try {
   process.env.HOME = home;
   process.env.REVERIE_DATA_DIR = path.join(home, 'data');
   process.env.TMPDIR = path.join(home, 'tmp');
+  process.env.REVERIE_OWNER_STORE_BIN = fileURLToPath(new URL('../../../../bin/reverie-backend', import.meta.url));
   stage = 'entry-driver-import';
   const driver = await import('../helpers/plan-office-driver.js');
   if (checkImport) {

@@ -115,4 +115,3 @@ are not reading.
 
 - [The Dashboard](The-Dashboard) - where these surfaces live.
 - [Driving Reverie From An Agent](Driving-Reverie-From-An-Agent) - the other kind of fan-out.
-- [Autonomous Loops](Autonomous-Loops) - the loops that generate this much activity.

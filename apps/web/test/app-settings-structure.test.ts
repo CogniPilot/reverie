@@ -214,6 +214,17 @@ describe('App Settings modal structure', () => {
     }
   });
 
+  it.each(['claude-opus-5-6', 'claude-sonnet-5-6'])('offers %s with its native context window', (model) => {
+    const modal = settingsModal();
+    const select = modal.match(/id="appSettingsClaudeModel"([\s\S]*?)<\/select>/)?.[1] ?? '';
+    expect(select).toMatch(new RegExp(`value="${model}"[^>]*data-context-default="1m"`));
+    expect(select).not.toContain(`value="${model}[1m]"`);
+    for (const id of ['appSettingsDefaultModel', 'appSettingsModelExplore', 'appSettingsModelImplement', 'appSettingsModelTest', 'appSettingsModelReview']) {
+      const routing = modal.match(new RegExp(`id="${id}"([\\s\\S]*?)</select>`))?.[1] ?? '';
+      expect(routing, `${id} does not offer ${model}`).toContain(`value="${model}"`);
+    }
+  });
+
   it('has retired the modal-tab chrome everywhere, not just here', () => {
     // Session Options and Add Case moved onto this same `set-*` surface, so the
     // old tab classes have no users left. A reappearance means a modal drifted

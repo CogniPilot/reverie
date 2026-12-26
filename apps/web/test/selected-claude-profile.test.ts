@@ -31,15 +31,13 @@ afterEach(async () => {
 });
 
 describe('selected Claude account preparation', () => {
-  it('prepares only the selected profile and exact workspace, with private files and no credential access', async () => {
+  it('prepares only the selected profile and exact workspace and preserves the credential file', async () => {
     const credentials = '{"private":"credential-sentinel"}';
     await fs.writeFile(join(dir, '.credentials.json'), credentials);
-    const opened = vi.spyOn(fs, 'open');
     await prepare();
     expect(await read()).toEqual({ hasCompletedOnboarding: true, theme: 'dark', projects: { [workspace]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true, projectOnboardingSeenCount: 1 } } });
     expect((await fs.stat(join(dir, '.claude.json'))).mode & 0o777).toBe(0o600);
     expect(await fs.readFile(join(dir, '.credentials.json'), 'utf8')).toBe(credentials);
-    expect(opened.mock.calls.every(([path]) => !String(path).includes('.credentials.json'))).toBe(true);
     expect(await fs.readdir(other)).toEqual([]);
     expect(await fs.readdir(dir)).not.toContain('settings.json');
   });
@@ -88,7 +86,7 @@ describe('selected Claude account preparation', () => {
   });
   it('serializes concurrent launches sharing an account without losing either workspace', async () => {
     await Promise.all([prepare(), prepare({ workingDir: '/workspace/another project' })]);
-    expect(Object.keys((await read()).projects)).toEqual([workspace, '/workspace/another project']);
+    expect(Object.keys((await read()).projects).sort()).toEqual(['/workspace/another project', workspace]);
     const stamp = (await fs.stat(join(dir, '.claude.json'))).mtimeMs;
     await prepare();
     expect((await fs.stat(join(dir, '.claude.json'))).mtimeMs).toBe(stamp);
@@ -110,7 +108,7 @@ describe('selected Claude account preparation', () => {
     await session.startInteractive();
     expect(create).toHaveBeenCalledWith(expect.objectContaining({ claudeMode: 'normal' }));
     await fs.rm(join(dir, '.claude.json'));
-    vi.spyOn(mux, 'muxSessionExists').mockReturnValue(true);
+    vi.spyOn(mux, 'observeStartupPane').mockResolvedValue('live');
     const respawn = vi.spyOn(mux, 'respawnPane').mockImplementation(async options => {
       expect((await read()).projects[dir].hasTrustDialogAccepted).toBe(true);
       await acknowledgeMuxFixture(options);

@@ -15,7 +15,10 @@
  * `requireIdle` + `requireEmptyComposer`), so nothing is ever typed over a person's draft. Otherwise
  * the choice stays pending and the next tick tries again. Success is read back from the model the
  * CLI reports (statusline) or its own `Set model to …` reply; an unconfirmed switch is retried a
- * bounded number of times, then reported failed until the choice or the session changes.
+ * bounded number of times, then reported failed until the choice changes. A typed line whose Enter was withheld counts as a
+ * try and is the one line outstanding: nothing else is typed until the office has pressed Enter for it (only while the pane
+ * is idle and the whole composer is that line, `Session.resubmitStranded`) or it has left the composer. Before
+ * 2026-12-19 such a line counted as refused, and `/model` was typed into one pane 33 times.
  *
  * A limit's menu or auto-continue footer is answered with Escape only, never a digit or Enter (one
  * of its options buys usage credits). Escape also clears the footer the chat delivery waited behind
@@ -31,6 +34,7 @@
  * @module employee-model-service
  */
 import { guardedCallback } from './utils/guarded-callback.js';
+import { promptStillInComposer } from './session-submit-verifier.js';
 import {
   fallbackNudge,
   fallbackRestoreAt,
@@ -106,6 +110,8 @@ export interface ModelSession {
   readScreenAsync(): Promise<string | null>;
   startupScreen(): unknown;
   refreshPaneDialog?(): void;
+  /** Press Enter for the office's own line left unsent, only while the whole composer is that line and idle. */
+  resubmitStranded?(text: string): boolean;
   writeViaMux(
     data: string,
     options?: { requireIdle?: boolean; requireEmptyComposer?: boolean; onTypedUnsent?: () => void }
@@ -174,6 +180,9 @@ const REFUSAL_TEXT: Readonly<
   'write-refused': 'its terminal was not idle when the command was about to be typed',
 };
 
+/** What became of a command: typed and sent, typed with its Enter withheld (left unsent), or not typed. */
+type Typed = 'sent' | 'unsent' | undefined;
+
 /** The session calls the one safe typing path needs. */
 export type TypingSession = Pick<
   ModelSession,
@@ -229,6 +238,8 @@ export async function typeIntoIdlePane(
 
 export class EmployeeModelService {
   private readonly attempts = new Map<string, Attempt>();
+  /** Per employee: the one command typed whose Enter was withheld; nothing else is typed while it may sit in the composer. */
+  private readonly stranded = new Map<string, string>();
   private readonly waits = new Map<string, string>();
   private readonly busy = new Set<string>();
   private readonly nudgeDue = new Set<string>();
@@ -385,6 +396,7 @@ export class EmployeeModelService {
   }
 
   private async step(employee: ModelEmployee, session: ModelSession, waitMs: number): Promise<void> {
+    if (await this.takeUpStranded(employee, session)) return;
     const entry = this.deps.store.get(employee.id);
     if (
       this.nudges.has(employee.id) &&
@@ -426,14 +438,45 @@ export class EmployeeModelService {
     }
   }
 
-  /** Type one slash command if the pane allows it; false (with the reason kept) when it did not. */
-  private async typeCommand(employee: ModelEmployee, session: ModelSession, command: string): Promise<boolean> {
-    const refused = await typeIntoIdlePane(session, this.deps.glyph(session.mode), command);
+  /**
+   * Type one slash command if the pane allows it: `sent`, `unsent` (typed, Enter withheld: it is the employee's one
+   * outstanding line), or undefined (nothing typed, the reason kept).
+   */
+  private async typeCommand(employee: ModelEmployee, session: ModelSession, command: string): Promise<Typed> {
+    let unsent = false;
+    const refused = await typeIntoIdlePane(session, this.deps.glyph(session.mode), command, () => (unsent = true));
     if (refused) {
       this.waits.set(employee.id, refused);
+      return undefined;
+    }
+    if (!unsent) {
+      this.waits.delete(employee.id);
+      return 'sent';
+    }
+    this.stranded.set(employee.id, command);
+    this.waits.set(employee.id, `${command} was typed but not sent; Enter is pressed for it once the pane is idle`);
+    this.log(`${employee.name}: ${command} was typed but its Enter was withheld; nothing else is typed until it is sent`);
+    return 'unsent';
+  }
+
+  /**
+   * The command left unsent: Enter for it once the pane is idle and the whole composer is exactly that line; dropped once
+   * the composer no longer holds it. True while it is outstanding (this look was spent on it).
+   */
+  private async takeUpStranded(employee: ModelEmployee, session: ModelSession): Promise<boolean> {
+    const line = this.stranded.get(employee.id);
+    if (line === undefined) return false;
+    if (session.resubmitStranded?.(line)) {
+      this.stranded.delete(employee.id);
+      this.waits.delete(employee.id);
+      this.log(`${employee.name}: pressed Enter for ${line}, left unsent in the composer`);
+      return true;
+    }
+    const screen = await session.readScreenAsync();
+    if (screen !== null && promptStillInComposer(screen, line, this.deps.glyph(session.mode)) === false) {
+      this.stranded.delete(employee.id);
       return false;
     }
-    this.waits.delete(employee.id);
     return true;
   }
 
@@ -447,15 +490,19 @@ export class EmployeeModelService {
     const key = `${session.id}:${session.pid}:${model}`;
     const previous = this.attempts.get(employee.id);
     const same = previous?.key === key;
-    if (same && previous.state === 'failed') return 'failed';
+    // Bounded for good: a model that failed its tries is not typed again, on this session or a relaunched one, until the
+    // choice changes (`choose` forgets the attempts).
+    if (previous?.model === model && previous.state === 'failed') return 'failed';
     if (same && previous.state === 'typed' && this.now() - previous.at < MODEL_CONFIRM_MS) {
       return (await this.confirmed(session, model, 0)) ? this.markApplied(employee, previous) : 'pending';
     }
-    if (!(await this.typeCommand(employee, session, `/model ${model}`))) return 'pending';
-    const attempt: Attempt = { key, model, at: this.now(), tries: (same ? previous.tries : 0) + 1, state: 'typed' };
+    const typed = await this.typeCommand(employee, session, `/model ${model}`);
+    if (!typed) return 'pending';
+    const earlier = previous?.model === model && previous.state !== 'applied' ? previous.tries : 0;
+    const attempt: Attempt = { key, model, at: this.now(), tries: earlier + 1, state: 'typed' };
     this.attempts.set(employee.id, attempt);
     this.log(`${employee.name}: typed /model ${model} (${why}, try ${attempt.tries})`);
-    if (await this.confirmed(session, model, waitMs)) return this.markApplied(employee, attempt);
+    if (typed === 'sent' && (await this.confirmed(session, model, waitMs))) return this.markApplied(employee, attempt);
     if (attempt.tries >= MODEL_MAX_TRIES) {
       attempt.state = 'failed';
       this.log(

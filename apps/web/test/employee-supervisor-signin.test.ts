@@ -733,3 +733,61 @@ describe('an agent parked on its sign-in screen beside what a closed plan move s
     expect(w.report().sentence).toMatch(/never typed twice/);
   });
 });
+
+// Otto, 2026-12-19: his sign-in was refused mid-session. The pane showed "Login expired", the provider's health
+// read stayed healthy, and the office called him running for hours while the plan was signed in at the office.
+describe('an agent whose idle pane says its sign-in was refused', () => {
+  const REPAIR = flags({ autoRepair: true });
+  const signedOut = (patch: Partial<SupervisorObservation['session']> = {}, rest: Partial<SupervisorObservation> = {}) =>
+    atSignIn({
+      session: {
+        available: true,
+        runtimeHealth: 'healthy',
+        viewerHealth: 'connected',
+        providerHealth: 'healthy',
+        turn: 'idle',
+        idleSince: 0,
+        signedOut: true,
+        ...patch,
+      },
+      ...rest,
+    });
+  const seen = (observed: SupervisorObservation, at = 0): SupervisorHistory =>
+    rollSupervisorHistory(EMPTY_SUPERVISOR_HISTORY, classifyEmployee(observed), at);
+
+  it('is never healthy, whatever the provider health says', () => {
+    const result = classifyEmployee(signedOut());
+    expect(result).toMatchObject({ condition: 'needs-sign-in', code: 'signed-out-pane' });
+    expect(result.needsHuman).toBeUndefined();
+  });
+
+  it('has the plan sign-in put back, then is started again between turns, asking nobody', () => {
+    const first = assessEmployee(signedOut(), seen(signedOut()), REPAIR, MINUTE);
+    expect(first.next).toMatchObject({ action: 'replace-sign-in' });
+    expect(first.needsHuman).toBeUndefined();
+    const placed = recordSupervisorAttempt(seen(signedOut()), 'replace-sign-in', MINUTE, 'done', 'sign-in placed');
+    const step = assessEmployee(signedOut({}, { laptopSignedIn: true }), placed, REPAIR, 5 * MINUTE);
+    expect(step.next).toMatchObject({ action: 'rebuild-laptop', preconditions: ['agent-between-turns'] });
+    expect(step.needsHuman).toBeUndefined();
+    // Never in the middle of a turn.
+    const working = signedOut({ turn: 'working' }, { laptopSignedIn: true });
+    expect(assessEmployee(working, placed, REPAIR, 5 * MINUTE).next.action).toBeNull();
+    // A relaunch comes first where the office can make one, on the same proof.
+    const relaunch = assessEmployee(signedOut({}, { laptopSignedIn: true }), placed, flags({ autoRepair: true, relaunchAvailable: true }), 5 * MINUTE);
+    expect(relaunch.next).toMatchObject({ action: 'relaunch-provider', preconditions: ['agent-between-turns'] });
+  });
+
+  it('asks the owner in the Company interface only when the plan is signed in nowhere, and is not restarted', () => {
+    const out = signedOut({}, { planSignedIn: false });
+    const looked = recordSupervisorAttempt(seen(out), 'replace-sign-in', MINUTE, 'refused', SIGN_IN_NOWHERE);
+    const result = assessEmployee(out, looked, REPAIR, 10 * MINUTE);
+    // The office goes on looking for a sign-in to place; it starts nothing again.
+    expect(['replace-sign-in', null]).toContain(result.next.action);
+    const spent = { ...looked, attempts: { ...looked.attempts, 'replace-sign-in': { count: 9, lastAt: MINUTE } } };
+    const after = assessEmployee(out, spent, flags({ autoRepair: true, relaunchAvailable: true }), 10 * MINUTE);
+    expect(after.next.action).toBeNull();
+    expect(after.needsHuman).toMatch(/Neither the office nor this laptop holds a sign-in/);
+    expect(result.needsHuman).toMatch(/Only the account holder can sign a plan in \(Plans\)/);
+    expect(result.needsHuman).not.toMatch(/\/login/);
+  });
+});

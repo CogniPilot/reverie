@@ -66,7 +66,6 @@ output. The other CLIs expose no equivalent.
 | Feature                                          | Claude | Other CLIs                                          |
 | ------------------------------------------------ | ------ | --------------------------------------------------- |
 | Sessions, tabs, scrollback, exactly-once input    | Yes    | Yes                                                  |
-| Respawn cycling and unattended runs               | Yes    | Yes                                                  |
 | Cron jobs                                         | Yes    | Yes                                                  |
 | Docker cases, remote SSH cases                    | Yes    | Yes                                                  |
 | Precise idle detection                            | Yes    | Codex, Pi, OpenCode, OMP and Gemini: same screen check, via their own prompt and working line. DeepSeek: reports its state itself. Others: output stabilization, coarser |
@@ -74,7 +73,6 @@ output. The other CLIs expose no equivalent.
 | Plan usage chip                                   | Yes    | No                                                   |
 | Approvals Inbox                                   | Yes    | DeepSeek yes; others no                              |
 | Read My Mind                                      | Yes    | No                                                   |
-| Ralph loop and its task tracker                   | Yes    | No                                                   |
 | Subagent and team windows                         | Yes    | No                                                   |
 | Model, effort, advisor, and ultracode controls    | Yes    | No                                                   |
 | `stop` and `blocked` wait signals                 | Yes    | DeepSeek yes; elsewhere 400 if you ask for them explicitly |
@@ -293,7 +291,7 @@ into the case's `.claude/settings.local.json` so that `/model` keeps working.
 - **Claude Code** if you want every Reverie feature. Unattended overnight runs, usage-limit
   auto-resume, the Approvals Inbox, and subagent visualization all assume it.
 - **Codex, OpenCode, Gemini, Antigravity, Grok, OMP** when you prefer that agent or that
-  model. You get the session layer, respawn, cron, Docker, and remote SSH; you do not get the
+  model. You get the session layer, cron, Docker, and remote SSH; you do not get the
   hook-driven features.
 - **DeepSeek Harness** if you want DeepSeek's models with real status signals. It is the one
   non-Claude mode that reports idle, working and blocked to Reverie itself.

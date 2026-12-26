@@ -21,6 +21,12 @@ pub(crate) enum Command {
     /// Write only the pool's cpu.max, retaining every other declared pool limit.
     ConfigurePoolCpuMax(PoolCpuMaxWrite),
     ProbeWorker(Worker),
+    /// Read a boxed provider or attach to the exact already-running pane.
+    ProviderView(crate::provider_view::Input),
+    /// Qualify this image's fixed native provider reader and tmux.
+    ProbeProviderTools,
+    /// Observe the live init of this laptop or plan source holder.
+    ObserveInit,
     ConfigureHigh(HighWrite),
     /// Re-apply the leaf limits only this helper writes, on a leaf whose engine-owned limits are intact.
     RestoreHigh(HighWrite),

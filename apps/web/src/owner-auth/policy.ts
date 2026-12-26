@@ -50,9 +50,13 @@ import { Session } from '../session.js';
 import { routeChannel } from '../rust-routes/config.js';
 import { captureServiceIdentity, serviceIdentity } from './service-identity.js';
 import { ownerIdentityInFront } from '../rust-front/owner-sessions.js';
+import { INPUT_IDENTITY_PATH } from '../browser-input-identity.js';
 
 export const OWNER_COOKIE = 'reverie_owner';
 export const DEVICE_COOKIE = 'reverie_owner_device';
+/** How often a console re-checks its tracked owner connections: on its own, and under the paired front. */
+export const SESSION_SWEEP_MS = 60_000;
+export const PAIRED_SESSION_SWEEP_MS = 1_000;
 export const SERVICE_HEADER = 'x-reverie-service-token';
 
 export type CallerKind = 'owner' | 'restricted-owner' | 'limited' | 'service' | 'agent' | 'invalid' | 'anonymous';
@@ -304,10 +308,12 @@ export function registerOwnerPolicy(app: FastifyInstance, deps: PolicyDeps): voi
   // Read the policy once at startup, so a missing account file is reported now, not at the first request.
   deps.service.policy();
 
-  // Long-lived owner connections are re-checked every minute (expiry, a CLI epoch bump).
+  // Long-lived owner connections are re-checked for expiry and a CLI epoch bump. The paired front ends a
+  // browser's session without telling this console. It closes that browser's own connections at once, and a
+  // console under it re-checks every second to close the private sockets an owner operation still holds.
   const sweep = setInterval(
     guardedCallback('owner session sweep', () => deps.service.closeEnded()),
-    60_000
+    ownerIdentityInFront() ? PAIRED_SESSION_SWEEP_MS : SESSION_SWEEP_MS
   );
   sweep.unref?.();
   app.addHook('onClose', async () => clearInterval(sweep));
@@ -354,6 +360,10 @@ export function registerOwnerPolicy(app: FastifyInstance, deps: PolicyDeps): voi
     // Exact Goal routes still require raw-body/provenance verification and the preHandler below.
     if (goalRouteAction(req)) return;
     const token = req.headers[SERVICE_HEADER];
+    if (req.method === 'GET' && req.routeOptions?.url === INPUT_IDENTITY_PATH &&
+        (token !== undefined || req.headers['x-reverie-parent-session'] !== undefined)) {
+      return refuse(reply, 403, 'Browser sign-in required');
+    }
     if (!signedIn && !dockerWorkerIdentityPresented(req) && typeof token === 'string') {
       try {
         await captureServiceIdentity(req, reply, credentials, deps.service.store, token);

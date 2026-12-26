@@ -13,6 +13,16 @@ const RAW: &str =
 const FILTERED: &str = r#"
    let src = import (repo + "/nix/source-filter.nix") { inherit (pkgs) lib; src = fixture; };
    in (import (repo + "/nix/package.nix") { inherit pkgs src; }).console.drvPath"#;
+const LICENSE_INPUTS: [&str; 8] = [
+    "LICENSE",
+    "LICENSE-MIT",
+    "NOTICE",
+    "THIRD_PARTY_NOTICES.md",
+    "apps/web/LICENSE",
+    "apps/web/LICENSE-Codeman",
+    "apps/web/LICENSE-MIT",
+    "apps/web/NOTICE",
+];
 
 #[test]
 fn console_derivation_tracks_its_sources_and_every_declared_fixture() {
@@ -65,7 +75,15 @@ fn console_derivation_tracks_its_sources_and_every_declared_fixture() {
 }
 
 fn prepare(root: &Path, temp: &TestDir, files: &str) -> BTreeSet<PathBuf> {
-    for name in ["Cargo.toml", "Cargo.lock", "nix/package.nix"] {
+    for name in [
+        "Cargo.toml",
+        "Cargo.lock",
+        "nix/package.nix",
+        "apps/web/src/config/cli-registry/claude-launch.json",
+    ]
+    .into_iter()
+    .chain(LICENSE_INPUTS)
+    {
         copy_file(root, temp.path(), name, false);
     }
     // Cargo uses a member glob. Select the actual tracked crate and vendor
@@ -80,11 +98,14 @@ fn prepare(root: &Path, temp: &TestDir, files: &str) -> BTreeSet<PathBuf> {
         "skills/reverie/SKILL.md",
         "apps/web/src/example.ts",
         "apps/web/package.json",
+        "apps/web/src/config/cli-registry/claude-launch.json",
         "crates/reverie-application/src/installing_broker/goal_custody/tests/web_fixture.rs",
+        "crates/reverie-front/licenses/tokio-tungstenite-MIT.txt",
         "crates/reverie-host/src/worker_laptop/tests/existing_viewer/transport/web_fixture.rs",
         "crates/reverie-routes/src/lib.rs",
     ]
     .into_iter()
+    .chain(LICENSE_INPUTS)
     .map(PathBuf::from)
     .collect::<BTreeSet<_>>();
     for path in ["skills/reverie/SKILL.md", "apps/web/src/example.ts"] {

@@ -254,6 +254,7 @@
       // buffer load so a replay never re-copies (terminal-ui.js).
       global.app?._installOsc52Clipboard?.(this.terminal, () => this._bufferLoading);
       this.terminal.open(this.mountEl);
+      global.app?._bindTerminalClipboard?.(this.terminal, () => this.sessionId);
       this.fitAddon.fit();
 
       // File paths and URLs printed here are clickable, through the SAME
@@ -306,7 +307,7 @@
       // Ctrl+Z suspend, Shift/Ctrl+Enter newline, and smart-copy
       // Ctrl+C/Ctrl+Shift+C. Routed through the same registry-aware
       // predicates so a rebind or a disable restores plain terminal behavior
-      // here too. Ctrl+V goes through the primary pane's paste trap
+      // here too. Ctrl+V leaves paste to the browser
       // (image-input.js), aimed at this pane (below).
       this.terminal.attachCustomKeyEventHandler((ev) => {
         // FIRST, above the IME early return below, as in terminal-ui.js: every
@@ -341,15 +342,9 @@
         // they must never reach this tile's PTY. Every event type, and before
         // the Shift+Enter branch below.
         if (global.app?.tileShortcutFor?.(ev)) return false;
-        // Ctrl+V / Cmd+V: the primary pane's paste trap, aimed at THIS pane, so
-        // a pasted image uploads to this pane's session and its path is typed
-        // here, and pasted text goes into this xterm with its bracketed-paste
-        // markers intact. Mirrors terminal-ui.js's own Ctrl+V gate; without it
-        // xterm's default only ever pasted text.
-        if ((ev.ctrlKey || ev.metaKey) && ev.key === 'v' && ev.type === 'keydown') {
-          global.app?._handleImagePaste?.({ terminal: this.terminal, sessionId: this.sessionId });
-          return false;
-        }
+        // Let the browser deliver Ctrl+V / Cmd+V to the terminal paste listener.
+        if ((ev.ctrlKey || ev.metaKey) && ev.key === 'v' && ev.type === 'keydown') return false;
+
         // Ctrl+Z (SIGTSTP/job-control suspend), as terminal-ui.js swallows it:
         // in a plain shell session this is the user's own job-control tool and
         // must reach the PTY, but in every other mode (claude/omp/pi/codex/...)

@@ -118,7 +118,7 @@ const variantSchema = z
   })
   .strict();
 
-const launchSchema = z
+export const launchSchema = z
   .object({
     params: z.record(z.string(), paramSpecSchema),
     chain: z.enum(['first', 'fallback']).optional(),
@@ -357,6 +357,8 @@ const capabilitiesSchema = z
     chatDelivery: z.literal('poll').optional(),
     nativeGoal: z.literal('claude-slash-goal').optional(),
     composerReader: z.literal('claude-framed-composer').optional(),
+    continuationBrief: z.literal('managed-claude-brief').optional(),
+    permissionLaunchFields: z.literal('claude-mode').optional(),
     external: z.boolean(),
     requiresMux: z.boolean(),
     hooks: z.enum(['none', 'always', 'supervised']),
@@ -384,8 +386,9 @@ const capabilitiesSchema = z
     privilegedCommandGate: z.boolean(),
     startMode: z.enum(['interactive', 'shell']),
     stripInkBloat: z.boolean(),
-    ralph: z.boolean(),
-    respawn: z.boolean(),
+    // Retired with Ralph and auto-respawn. Still accepted so a saved clis.json parses; never read.
+    ralph: z.boolean().optional(),
+    respawn: z.boolean().optional(),
     effort: z.boolean(),
     localModelPreference: z.literal('preferred').optional(),
     agentSkillInjection: z.boolean(),

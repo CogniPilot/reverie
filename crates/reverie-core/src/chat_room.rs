@@ -1,8 +1,10 @@
 //! Chat room directory, settings and membership limits.
 mod profile;
+mod seat;
 
 use crate::chat_message::trim;
-pub use profile::{avatar_url, normalize_icon, synopsis};
+pub use profile::{avatar_url, normalize_icon, reaction_emoji, synopsis};
+pub use seat::{FOCUS_CARDS, accent_hue, display_name, focus_title};
 use std::collections::{HashMap, HashSet};
 
 pub const MAX_ROOMS: usize = 50;
@@ -33,6 +35,7 @@ pub enum Refusal {
     InitialMemberLimit,
     MissingMember,
     StatusMembership,
+    SameSession,
     CoordinatorMembership,
     PostOnlyVoice,
     PostOnlyCoordinator,

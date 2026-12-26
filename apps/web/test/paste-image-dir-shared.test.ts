@@ -20,6 +20,7 @@ import { WebServer } from '../src/web/server.js';
 import { pasteImageDirInUseByOtherSession } from '../src/web/paste-image-gc.js';
 import { probePathKind } from '../src/utils/bounded-path-probe.js';
 
+import { startBehindFront } from './helpers/front.js';
 vi.mock('../src/utils/bounded-path-probe.js', async (importOriginal) => {
   const real = await importOriginal<typeof import('../src/utils/bounded-path-probe.js')>();
   return { ...real, probePathKind: vi.fn(real.probePathKind) };
@@ -118,7 +119,7 @@ describe('deleting a session that shares its working directory', () => {
   beforeAll(async () => {
     workingDir = mkdtempSync(join(tmpdir(), 'reverie-paste-shared-'));
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     base = `http://localhost:${server.boundPort}`;
   });
 

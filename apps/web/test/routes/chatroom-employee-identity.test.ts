@@ -25,7 +25,7 @@ describe('employee identity on the chat HTTP representations', () => {
     const bindings = new Map([[OLD, EMPLOYEE]]);
     let service: ChatroomService;
     const harness = await createRouteTestHarness((app, context) => {
-      service = new ChatroomService({ file: join(directory, 'rooms.json'), getSession: (sessionId) => context.sessions.get(sessionId), employeeOf: (sessionId) => bindings.get(sessionId), broadcast: () => {} });
+      service = new ChatroomService({ file: join(directory, 'rooms.json'), database: join(directory, 'chat.db'), getSession: (sessionId) => context.sessions.get(sessionId), employeeOf: (sessionId) => bindings.get(sessionId), broadcast: () => {} });
       registerChatroomRoutes(app, context, service, new ChatFileStore(join(directory, 'files')), trustedFixtureOwner);
     });
     cleanup.push(async () => {
@@ -34,6 +34,7 @@ describe('employee identity on the chat HTTP representations', () => {
       safeRmHomeTree(directory);
     });
     for (const sessionId of [OLD, NEXT]) harness.ctx.sessions.set(sessionId, createMockSession(sessionId) as never);
+    await service!.init();
     const room = service!.createRoom('Identity', undefined);
     service!.addMember(room.id, OLD, {});
     const response = await harness.app.inject({ method: 'POST', url: `/api/chatrooms/${room.id}/messages`, headers: { 'x-reverie-parent-session': OLD }, payload: { text: 'New post' } });

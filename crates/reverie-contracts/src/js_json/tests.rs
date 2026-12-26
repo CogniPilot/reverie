@@ -115,3 +115,24 @@ fn depth_is_bounded_only_for_valid_json() {
     let objects = "{\"a\":".repeat(100_000) + "1" + &"}".repeat(100_000);
     assert_eq!(parse(&objects, 1000), Err(ParseError::Depth));
 }
+
+#[test]
+fn two_space_indent_follows_json_stringify() {
+    let indented = |text: &str| {
+        let mut output = String::new();
+        stringify_indented(&parse(text, 16).expect("valid JSON"), &mut output);
+        output
+    };
+    // node -e 'console.log(JSON.stringify(JSON.parse(process.argv[1]), null, 2))'
+    assert_eq!(
+        indented(r#"{"b":[1,{"c":[],"d":{}},"x"],"1":null,"a":{"e":-0,"f":1.50}}"#),
+        concat!(
+            "{\n  \"1\": null,\n  \"b\": [\n    1,\n    {\n      \"c\": [],\n      \"d\": {}\n    },\n",
+            "    \"x\"\n  ],\n  \"a\": {\n    \"e\": 0,\n    \"f\": 1.5\n  }\n}"
+        )
+    );
+    assert_eq!(indented("[]"), "[]");
+    assert_eq!(indented("{}"), "{}");
+    assert_eq!(indented(r#""\ud800""#), r#""\ud800""#);
+    assert_eq!(indented("[[]]"), "[\n  []\n]");
+}

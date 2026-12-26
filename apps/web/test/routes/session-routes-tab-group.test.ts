@@ -25,8 +25,10 @@ import { createMockRouteContext, type MockRouteContext } from '../mocks/index.js
 import { installRouteErrorHandler } from '../../src/web/route-error-handler.js';
 import { registerSessionRoutes } from '../../src/web/routes/session-routes.js';
 import { Session } from '../../src/session.js';
+import { LiveSessionMap } from '../../src/rust-front/live-session-map.js';
+import { SseEvent } from '../../src/web/sse-events.js';
 import { TabLayoutService } from '../../src/tab-layout-service.js';
-import { ownerLayoutKey } from '../../src/tab-layout-persistence.js';
+import { ownerLayoutKey, previewTabLayoutOrder, type TabLayoutPublication } from '../../src/tab-layout-persistence.js';
 import type { TabLayout } from '../../src/tab-layout.js';
 
 const LAYOUT = {
@@ -47,13 +49,15 @@ describe('create routes: tabGroupId', () => {
     workingDir = await mkdtemp(join(tmpdir(), 'reverie-tab-group-'));
     app = Fastify({ logger: false });
     await app.register(fastifyCookie);
-    ctx = createMockRouteContext();
-    ctx.addSession.mockImplementation(async (session: { id: string }, placement?: { tabGroupId?: string }) => {
-      ctx.sessions.set(session.id, session as never);
+    ctx = createMockRouteContext(undefined, new LiveSessionMap());
+    const register = ctx.addSession.getMockImplementation()!;
+    ctx.addSession.mockImplementation(async (session, placement, admitted, vacancy) => {
+      const publication = await register(session, placement, admitted, vacancy);
       const refs = [{ kind: 'session' as const, id: session.id }];
-      return placement?.tabGroupId === 'g1'
+      const layout = (placement as { tabGroupId?: string } | undefined)?.tabGroupId === 'g1'
         ? { ...LAYOUT, version: 5, groups: [{ ...LAYOUT.groups[0], refs }] }
         : { ...LAYOUT, version: 5, ungrouped: refs };
+      return { ...publication, layout };
     });
     registerSessionRoutes(app, ctx, { ...({}), verifiedOwner: trustedFixtureOwner });
     installRouteErrorHandler(app);
@@ -117,6 +121,55 @@ describe('create routes: tabGroupId', () => {
   });
 
   it.each([
+    ['/api/sessions', 'shell'],
+    ['/api/quick-start', 'shell'],
+    ['/api/quick-start', 'claude'],
+  ])('refuses a replaced registration during listener setup for %s (%s)', async (url, mode) => {
+    ctx.setupSessionListeners.mockImplementationOnce(async (session) => {
+      ctx.sessions.delete(session.id);
+      ctx.sessions.set(session.id, session);
+    });
+
+    const response = await app.inject({
+      method: 'POST',
+      url,
+      payload: { caseName: 'registration', workingDir, mode },
+    });
+    const original = ctx.addSession.mock.calls[0][0];
+    expect(body(response.body)).toMatchObject({ success: false, errorCode: 'CONFLICT' });
+    expect(ctx.sessions.get(original.id)).toBe(original);
+    expect(Session.prototype.startShell).not.toHaveBeenCalled();
+    expect(Session.prototype.startInteractive).not.toHaveBeenCalled();
+    expect(ctx.cleanupSession).not.toHaveBeenCalled();
+    expect(ctx.persistSessionStateNow).not.toHaveBeenCalled();
+    expect(ctx.broadcast.mock.calls.map(([event]) => event)).not.toContain(SseEvent.SessionCreated);
+  });
+
+  it('revokes Quick Start shell admission and skips cleanup if the original registration is replaced during launch', async () => {
+    const start = vi.mocked(Session.prototype.startShell);
+    start.mockImplementationOnce(async function (this: Session, admitted) {
+      expect(admitted?.()).toBe(true);
+      await Promise.resolve();
+      const original = ctx.sessions.get(this.id)!;
+      ctx.sessions.delete(this.id);
+      ctx.sessions.set(this.id, original);
+      expect(admitted?.()).toBe(false);
+    });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/quick-start',
+      payload: { caseName: 'registration-shell', mode: 'shell' },
+    });
+    expect(body(res.body)).toMatchObject({ success: false, errorCode: 'CONFLICT', retainedSession: 'ownership-lost' });
+    expect(start).toHaveBeenCalledOnce();
+    expect(ctx.cleanupSession).not.toHaveBeenCalled();
+    const events = ctx.broadcast.mock.calls.map(([event]) => event);
+    expect(events).not.toContain(SseEvent.SessionInteractive);
+    expect(events).not.toContain(SseEvent.SessionUpdated);
+  });
+
+  it.each([
     ['null', null],
     ['an empty string', ''],
     ['a number', 7],
@@ -159,11 +212,12 @@ describe('create routes: tabGroupId through the real layout service', () => {
         getSessionOrder: () => [...order],
         commitTabLayoutProjection: (
           updates: Readonly<Record<string, TabLayout>>,
-          project: (latest: readonly string[]) => readonly string[]
+          publication: TabLayoutPublication
         ) => {
-          order = [...project(order)];
+          const projected = previewTabLayoutOrder(order, publication);
+          order = [...projected.sessionOrder];
           Object.assign(layouts, structuredClone(updates));
-          return { layouts: structuredClone(updates), sessionOrder: [...order] };
+          return { layouts: structuredClone(updates), ...projected };
         },
       } as never,
       sessions: ctx.sessions as never,
@@ -172,12 +226,13 @@ describe('create routes: tabGroupId through the real layout service', () => {
       broadcastSessionOrder: () => {},
     });
     service.markRestorationSkipped();
-    ctx.addSession.mockImplementation((session: Session, placement?: { tabGroupId?: string }) =>
-      service.sessionCreated(ownerLayoutKey(session.owner), session.id, placement, () => {
+    ctx.addSession.mockImplementation(async (session, placement) => {
+      const layout = await service.sessionCreated(ownerLayoutKey(session.owner), session.id, placement as { tabGroupId?: string }, () => {
         ctx.sessions.set(session.id, session as never);
         return () => ctx.sessions.delete(session.id);
-      })
-    );
+      });
+      return { layout, current: ctx.captureSessionRegistration(session) };
+    });
     registerSessionRoutes(app, ctx, { ...({}), verifiedOwner: trustedFixtureOwner });
     installRouteErrorHandler(app);
     await app.ready();

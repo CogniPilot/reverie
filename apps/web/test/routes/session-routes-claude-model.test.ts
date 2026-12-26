@@ -132,8 +132,7 @@ describe('POST /api/sessions model', () => {
   it.each([
     ['model', { model: 'opus' }],
     ['advisorModel', { advisorModel: 'opus' }],
-  ])('refuses %s on a remote attach, which launches nothing', async (_field, extra) => {
-    // Refused before the host is looked up, so no remote host needs to exist.
+  ])('rejects a retired SSH attach with %s before launch', async (_field, extra) => {
     const res = await harness.app.inject({
       method: 'POST',
       url: '/api/sessions',
@@ -145,7 +144,8 @@ describe('POST /api/sessions model', () => {
     });
     const parsed = JSON.parse(res.body);
     expect(parsed.success).toBe(false);
-    expect(parsed.errorCode).toBe('INVALID_INPUT');
+    expect(res.statusCode).toBe(410);
+    expect(parsed.error).toContain('Remote SSH sessions are retired');
     expect(harness.ctx.sessions.size).toBe(1);
   });
 

@@ -19,6 +19,7 @@ import { pathToFileURL } from 'node:url';
 import { exerciseNativeTmux } from './tmux-source-native.js';
 import { DOCKER_PROVIDER_VIEW_TMUX } from '../../src/docker-employee-provider-view-native.js';
 
+import { startBehindFront } from '../helpers/front.js';
 const selectedUrl = 'http://reverie:3000';
 
 async function startup(): Promise<void> {
@@ -27,31 +28,40 @@ async function startup(): Promise<void> {
   assert.equal(process.cwd(), '/source');
   await exerciseNativeTmux('/fixture/tmp');
   const { WebServer } = await import('../../src/web/server.js');
-  const server = new WebServer(0, false, true, '0.0.0.0');
-  const internal = server as unknown as {
-    app: { addHook(name: 'onReady', hook: () => Promise<void>): void };
-    dockerEmployeeRuntime?: { current(): boolean };
-  };
+  let server!: InstanceType<typeof WebServer>;
   let runtime: { current(): boolean } | undefined;
-  internal.app.addHook('onReady', async () => {
-    runtime = internal.dockerEmployeeRuntime;
-    assert(runtime, 'The actual boxed runtime must be composed before listening');
-    assert.equal(runtime.current(), true, 'Real configuration/key custody starts current');
-  });
   try {
-    await server.start();
+    await startBehindFront({
+      start: async (front) => {
+        server = new WebServer(0, false, true, '0.0.0.0');
+        const internal = server as unknown as {
+          app: { addHook(name: 'onReady', hook: () => Promise<void>): void };
+          dockerEmployeeRuntime?: { current(): boolean };
+        };
+        internal.app.addHook('onReady', async () => {
+          runtime = internal.dockerEmployeeRuntime;
+          assert(runtime, 'The actual boxed runtime must be composed before listening');
+          assert.equal(runtime.current(), true, 'Real configuration/key custody starts current');
+        });
+        await server.start(front);
+      },
+    });
     assert(runtime, 'The real ready hook must have run');
     assert(server.boundPort > 0, 'A real socket must be listening');
     assert.equal(process.env.REVERIE_API_URL, selectedUrl, 'Listening must preserve the selected worker API URL');
     assert.equal(runtime.current(), true, 'Listening must not revoke actual boxed configuration/key currency');
     console.log(JSON.stringify({ passed: true, boundPort: server.boundPort, selectedUrl, runtimeCurrent: true }));
   } finally {
-    await server.stop();
+    await server?.stop();
   }
   assert.equal(runtime?.current(), false, 'Closing the server must revoke its runtime');
 }
 
-export function runBoxedStartupNamespace(entry = 'test/fixtures/boxed-webserver-startup.ts', scenario?: string): void {
+export function runBoxedStartupNamespace(
+  entry = 'test/fixtures/boxed-webserver-startup.ts',
+  scenario?: string,
+  timeout = 60_000
+): void {
   assert(['test/fixtures/boxed-webserver-startup.ts', 'test/docker-employee-startup-restore.test.ts'].includes(entry));
   assert(
     scenario === undefined ||
@@ -79,6 +89,9 @@ export function runBoxedStartupNamespace(entry = 'test/fixtures/boxed-webserver-
         'ram-absent',
         'ram-unsupported',
         'ram-attach-failed',
+        'trial-verified',
+        'trial-refused',
+        'trial-busy',
       ].includes(scenario)
   );
   assert.equal(process.platform, 'linux', 'This mandatory native check requires Linux user namespaces');
@@ -105,6 +118,7 @@ export function runBoxedStartupNamespace(entry = 'test/fixtures/boxed-webserver-
   const base = mkdtempSync(join(tmpdir(), 'boxed-startup-'));
   const root = join(base, 'root');
   const fixture = join(base, 'fixture');
+  const employeeTrial = scenario?.startsWith('trial-');
   for (const path of [
     'nix',
     'source',
@@ -116,10 +130,12 @@ export function runBoxedStartupNamespace(entry = 'test/fixtures/boxed-webserver-
     'tmp',
     dirname(DOCKER_PROVIDER_VIEW_TMUX).slice(1),
     'opt/reverie-worker-tools/share/locale',
+    ...(employeeTrial ? ['run/reverie-control'] : []),
     ...dependencyTargets.map((path) => path.slice(1)),
   ])
     mkdirSync(join(root, path), { recursive: true, mode: 0o700 });
   for (const path of ['home', 'tmp', 'data']) mkdirSync(join(fixture, path), { recursive: true, mode: 0o700 });
+  if (employeeTrial) mkdirSync(join(fixture, 'control'), { mode: 0o700 });
   // This namespace tests the fixed native protocol with a protected copy of the
   // pinned development tool. The worker capsule's ELF closure has its own gate.
   assert(tmuxProgram);
@@ -163,6 +179,14 @@ export function runBoxedStartupNamespace(entry = 'test/fixtures/boxed-webserver-
     REVERIE_USERNAME: 'synthetic-startup',
     REVERIE_PASSWORD: 'Synthetic-startup-only-42!',
     DOCKER_HOST: 'unix:///fixture/no-engine.sock',
+    // Pass the packaged front and its native helpers through the read-only Nix store mount.
+    ...Object.fromEntries(
+      [
+        ['NIX_REVERIE_TEST_FRONT', process.env.NIX_REVERIE_TEST_FRONT],
+        ['REVERIE_OWNER_STORE_BIN', process.env.NIX_REVERIE_TEST_OWNER_STORE],
+        ['REVERIE_RUST_ROUTE_HANDLER', process.env.NIX_REVERIE_TEST_RUST_ROUTE_HANDLER],
+      ].filter((entry): entry is [string, string] => !!entry[1]?.startsWith('/nix/store/'))
+    ),
     ...(scenario ? { VITEST: '1' } : {}),
   };
   try {
@@ -199,6 +223,7 @@ export function runBoxedStartupNamespace(entry = 'test/fixtures/boxed-webserver-
         '--bind',
         fixture,
         '/fixture',
+        ...(employeeTrial ? ['--bind', join(fixture, 'control'), '/run/reverie-control'] : []),
         '--proc',
         '/proc',
         '--dev',
@@ -213,7 +238,7 @@ export function runBoxedStartupNamespace(entry = 'test/fixtures/boxed-webserver-
         '--namespace',
         ...(scenario ? [scenario] : []),
       ],
-      { encoding: 'utf8', timeout: 60_000, maxBuffer: 2 * 1024 * 1024 }
+      { encoding: 'utf8', timeout, maxBuffer: 2 * 1024 * 1024 }
     );
     process.stdout.write(result.stdout || '');
     process.stderr.write(result.stderr || '');

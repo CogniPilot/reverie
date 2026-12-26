@@ -136,7 +136,15 @@ fn both_copies_must_leave_a_share_of_the_filesystem_free() {
     // Each filesystem keeps its own share, whichever copy it holds.
     let (archive, extracted) = (estimate.archive_bytes(), estimate.rehearsal_bytes());
     let operation = sized(1, size, required(archive) + reserve);
-    let scratch = |available| Some((sized(2, 320 * GIB, available), BackupFormat::Live(None)));
+    let scratch = |available| {
+        Some((
+            sized(2, 320 * GIB, available),
+            BackupFormat::Live {
+                archive: LiveArchivePlacement::Operation,
+                budget: None,
+            },
+        ))
+    };
     let report = storage_report(
         &estimate,
         operation,
@@ -156,6 +164,33 @@ fn both_copies_must_leave_a_share_of_the_filesystem_free() {
     let report = storage_report(&estimate, large, None);
     assert_eq!(report["filesystems"][0]["reserveBytes"], 64 * GIB);
     assert_eq!(report["sufficient"], true);
+}
+
+#[test]
+fn keeping_live_archives_on_the_rehearsal_disk_budgets_both_copies_and_reserve() {
+    let estimate = console(27 * GIB);
+    let room = required(estimate.archive_bytes() + estimate.rehearsal_bytes()) + 10 * GIB;
+    let primary = sized(1, 1843 * GIB, GIB);
+    for available in [room - 1, room] {
+        let scratch = sized(2, 320 * GIB, available);
+        let report = storage_report(
+            &estimate,
+            primary,
+            Some((
+                scratch,
+                BackupFormat::Live {
+                    archive: LiveArchivePlacement::RehearsalDisk,
+                    budget: None,
+                },
+            )),
+        );
+        assert_eq!(report["sufficient"], available == room);
+        let rows = report["filesystems"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["holds"], json!(["archive", "rehearsal"]));
+        assert_eq!(rows[0]["requiredBytes"], room);
+        assert_eq!(rows[0]["availableBytes"], available);
+    }
 }
 
 #[test]
@@ -258,6 +293,14 @@ fn storage_is_reported_for_the_running_office_without_any_effect() {
                     .unwrap();
                 assert_eq!(report["sufficient"], true, "{compress}");
             }
+            let report = f
+                .service
+                .check_live_backup_storage(
+                    Path::new("/tmp/rehearsal"),
+                    LiveArchivePlacement::RehearsalDisk,
+                )
+                .unwrap();
+            assert_eq!(report["sufficient"], true);
             // Nothing was created in the rehearsal or the operation storage.
             assert!(fs::read_dir("/tmp/rehearsal").unwrap().next().is_none());
             assert!(

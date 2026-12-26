@@ -8,8 +8,6 @@
 import { describe, it, expect } from 'vitest';
 import {
   createErrorResponse,
-  createInitialRalphTrackerState,
-  createInitialRalphSessionState,
   createInitialState,
   ApiErrorCode,
   DEFAULT_CONFIG,
@@ -82,97 +80,12 @@ describe('types utility functions', () => {
     });
   });
 
-  describe('createInitialRalphTrackerState', () => {
-    it('should create initial Ralph tracker state', () => {
-      const state = createInitialRalphTrackerState();
-
-      expect(state.enabled).toBe(false);
-      expect(state.active).toBe(false);
-      expect(state.cycleCount).toBe(0);
-      expect(state.maxIterations).toBeNull();
-      expect(state.completionPhrase).toBeNull();
-      expect(state.startedAt).toBeNull();
-      expect(state.lastActivity).toBeLessThanOrEqual(Date.now());
-      expect(state.elapsedHours).toBeNull();
-    });
-
-    it('should create fresh instances each time', () => {
-      const state1 = createInitialRalphTrackerState();
-      const state2 = createInitialRalphTrackerState();
-
-      expect(state1).not.toBe(state2);
-      // `lastActivity` is stamped with Date.now(), so two calls that straddle a
-      // millisecond boundary differ by 1ms. Compare the rest of the initial
-      // state for equality and assert the timestamp is a number separately.
-      const { lastActivity: lastActivity1, ...rest1 } = state1;
-      const { lastActivity: lastActivity2, ...rest2 } = state2;
-      expect(rest1).toEqual(rest2);
-      expect(typeof lastActivity1).toBe('number');
-      expect(typeof lastActivity2).toBe('number');
-    });
-
-    it('should have correct types for all fields', () => {
-      const state = createInitialRalphTrackerState();
-
-      expect(typeof state.enabled).toBe('boolean');
-      expect(typeof state.active).toBe('boolean');
-      expect(typeof state.cycleCount).toBe('number');
-      expect(state.maxIterations === null || typeof state.maxIterations === 'number').toBe(true);
-      expect(state.completionPhrase === null || typeof state.completionPhrase === 'string').toBe(true);
-      expect(state.startedAt === null || typeof state.startedAt === 'number').toBe(true);
-      expect(typeof state.lastActivity).toBe('number');
-      expect(state.elapsedHours === null || typeof state.elapsedHours === 'number').toBe(true);
-    });
-  });
-
-  describe('createInitialRalphSessionState', () => {
-    it('should create initial Ralph session state with session ID', () => {
-      const state = createInitialRalphSessionState('session-123');
-
-      expect(state.sessionId).toBe('session-123');
-      expect(state.loop).toBeDefined();
-      expect(state.loop.enabled).toBe(false);
-      expect(state.loop.active).toBe(false);
-      expect(state.todos).toEqual([]);
-      expect(state.lastUpdated).toBeLessThanOrEqual(Date.now());
-    });
-
-    it('should handle empty session ID', () => {
-      const state = createInitialRalphSessionState('');
-      expect(state.sessionId).toBe('');
-    });
-
-    it('should handle UUID-style session ID', () => {
-      const uuid = '00000027-002f-4000-8000-00000000003f';
-      const state = createInitialRalphSessionState(uuid);
-      expect(state.sessionId).toBe(uuid);
-    });
-
-    it('should create independent loop state', () => {
-      const state1 = createInitialRalphSessionState('session-1');
-      const state2 = createInitialRalphSessionState('session-2');
-
-      state1.loop.active = true;
-      expect(state2.loop.active).toBe(false);
-    });
-
-    it('should create independent todos array', () => {
-      const state1 = createInitialRalphSessionState('session-1');
-      const state2 = createInitialRalphSessionState('session-2');
-
-      state1.todos.push({ id: 'todo-1', content: 'Test', status: 'pending', detectedAt: Date.now() });
-      expect(state2.todos).toHaveLength(0);
-    });
-  });
-
   describe('createInitialState', () => {
     it('should create initial app state', () => {
       const state = createInitialState();
 
       expect(state.sessions).toEqual({});
       expect(state.tasks).toEqual({});
-      expect(state.ralphLoop).toBeDefined();
-      expect(state.ralphLoop.status).toBe('stopped');
       expect(state.config).toBeDefined();
       expect(state.config.maxConcurrentSessions).toBeGreaterThan(0);
       expect(state.config.pollIntervalMs).toBeGreaterThan(0);
@@ -186,14 +99,12 @@ describe('types utility functions', () => {
       expect(state.config.pollIntervalMs).toBeDefined();
     });
 
-    it('should have Ralph Loop in stopped state', () => {
+    it('produces nothing for the retired Ralph loop and auto-respawn', () => {
       const state = createInitialState();
 
-      expect(state.ralphLoop.status).toBe('stopped');
-      expect(state.ralphLoop.startedAt).toBeNull();
-      expect(state.ralphLoop.minDurationMs).toBeNull();
-      expect(state.ralphLoop.tasksCompleted).toBe(0);
-      expect(state.ralphLoop.tasksGenerated).toBe(0);
+      expect(Object.hasOwn(state, 'ralphLoop')).toBe(false);
+      expect(Object.hasOwn(state.config, 'respawn')).toBe(false);
+      expect(Object.hasOwn(state.config, 'ralphEnabled')).toBe(false);
     });
 
     it('should create fresh instances each time', () => {
@@ -205,17 +116,6 @@ describe('types utility functions', () => {
       expect(state2.sessions['test']).toBeUndefined();
     });
 
-    it('should have all Ralph Loop fields', () => {
-      const state = createInitialState();
-
-      expect(state.ralphLoop).toHaveProperty('status');
-      expect(state.ralphLoop).toHaveProperty('startedAt');
-      expect(state.ralphLoop).toHaveProperty('minDurationMs');
-      expect(state.ralphLoop).toHaveProperty('tasksCompleted');
-      expect(state.ralphLoop).toHaveProperty('tasksGenerated');
-      expect(state.ralphLoop).toHaveProperty('lastCheckAt');
-    });
-
     it('should have all config fields', () => {
       const state = createInitialState();
 
@@ -223,20 +123,9 @@ describe('types utility functions', () => {
       expect(state.config).toHaveProperty('defaultTimeoutMs');
       expect(state.config).toHaveProperty('maxConcurrentSessions');
       expect(state.config).toHaveProperty('stateFilePath');
-      expect(state.config).toHaveProperty('respawn');
       expect(state.config).toHaveProperty('lastUsedCase');
     });
 
-    it('should have all respawn config fields', () => {
-      const state = createInitialState();
-
-      expect(state.config.respawn).toHaveProperty('idleTimeoutMs');
-      expect(state.config.respawn).toHaveProperty('updatePrompt');
-      expect(state.config.respawn).toHaveProperty('interStepDelayMs');
-      expect(state.config.respawn).toHaveProperty('enabled');
-      expect(state.config.respawn).toHaveProperty('sendClear');
-      expect(state.config.respawn).toHaveProperty('sendInit');
-    });
   });
 
   describe('DEFAULT_CONFIG', () => {
@@ -252,18 +141,6 @@ describe('types utility functions', () => {
     it('should have sensible max concurrent sessions', () => {
       expect(DEFAULT_CONFIG.maxConcurrentSessions).toBeGreaterThan(0);
       expect(DEFAULT_CONFIG.maxConcurrentSessions).toBeLessThanOrEqual(100);
-    });
-
-    it('should have respawn disabled by default', () => {
-      expect(DEFAULT_CONFIG.respawn.enabled).toBe(false);
-    });
-
-    it('should have valid respawn config', () => {
-      expect(DEFAULT_CONFIG.respawn.idleTimeoutMs).toBeGreaterThan(0);
-      expect(DEFAULT_CONFIG.respawn.interStepDelayMs).toBeGreaterThan(0);
-      expect(typeof DEFAULT_CONFIG.respawn.updatePrompt).toBe('string');
-      expect(typeof DEFAULT_CONFIG.respawn.sendClear).toBe('boolean');
-      expect(typeof DEFAULT_CONFIG.respawn.sendInit).toBe('boolean');
     });
 
     it('should have null lastUsedCase initially', () => {
@@ -335,32 +212,6 @@ describe('types utility functions', () => {
       it('should support all status values', () => {
         const statuses: Array<'idle' | 'busy' | 'stopped' | 'error'> = ['idle', 'busy', 'stopped', 'error'];
         expect(statuses).toHaveLength(4);
-      });
-    });
-
-    describe('TaskStatus', () => {
-      it('should support all status values', () => {
-        const statuses: Array<'pending' | 'running' | 'completed' | 'failed'> = [
-          'pending',
-          'running',
-          'completed',
-          'failed',
-        ];
-        expect(statuses).toHaveLength(4);
-      });
-    });
-
-    describe('RalphLoopStatus', () => {
-      it('should support all status values', () => {
-        const statuses: Array<'stopped' | 'running' | 'paused'> = ['stopped', 'running', 'paused'];
-        expect(statuses).toHaveLength(3);
-      });
-    });
-
-    describe('RalphTodoStatus', () => {
-      it('should support all status values', () => {
-        const statuses: Array<'pending' | 'in_progress' | 'completed'> = ['pending', 'in_progress', 'completed'];
-        expect(statuses).toHaveLength(3);
       });
     });
   });

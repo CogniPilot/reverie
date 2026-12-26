@@ -21,6 +21,7 @@ import fs from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
+import { nativeOffice } from './owner-auth/native-module.js';
 import {
   subscriptionBinding,
   subscriptionCatalogue,
@@ -34,9 +35,8 @@ import {
 import type { SubscriptionUsage } from './subscription-usage.js';
 import { getLatestAccountPlanUsage } from './web/plan-usage-latest.js';
 import type { BankedResets } from './usage-telemetry.js';
-import type { PlanBurn } from './board-types.js';
-import { toMs, type PlanPace, type UsageWindow } from './plan-pace.js';
-import { PlanUsageHistory, type PlanForecastRequest, type PlanMoveQuery, type UsageHistory, type UsageObservation } from './plan-usage-history.js';
+import { toMs, type PlanPace } from './plan-pace.js';
+import { PlanUsageHistory, type PlanMoveQuery, type UsageHistory } from './plan-usage-history.js';
 import type { CostSample, PlanAgentBurn, PlanCostTracker } from './plan-agent-burn.js';
 
 export interface PlanAccount {
@@ -244,26 +244,18 @@ export interface PlanServiceDeps {
   gpu?: () => Promise<GpuStatus>;
 }
 
-/** When this server process started: a restart shows as a later time, and samples older than it survive only if saved. */
-const SERVER_STARTED_AT = Date.now() - Math.round(process.uptime() * 1000);
-
-function planReading(account: PlanAccount, provider: SubscriptionUsage) {
-  if (provider.usage) return { reading: provider, source: 'provider' as const, asOf: provider.updatedAt };
-  if (account.provider === 'anthropic' && (provider.authState === 'signed-in' || provider.status === 'ready')) {
-    const reported = getLatestAccountPlanUsage(account.id);
-    if (reported?.usage) {
-      return { reading: { ...provider, usage: reported.usage }, source: 'statusline' as const, asOf: reported.updatedAt };
-    }
-  }
-  return { reading: provider, source: null, asOf: null };
+function readingWire({ status, authState, updatedAt, usageError, usage }: SubscriptionUsage) {
+  return { status, authState, updatedAt, usageError, usage: usageWire(usage) };
 }
 
-function signedIn(reading: SubscriptionUsage): boolean {
-  return reading.authState ? reading.authState === 'signed-in' : reading.status === 'ready';
-}
-
-function forecastWindow(window: UsageWindow | undefined) {
-  return window && { usedPercent: window.usedPercentage, resetAt: toMs(window.resetAt) };
+function usageWire(value: SubscriptionUsage['usage']) {
+  const window = (reading?: NonNullable<SubscriptionUsage['usage']>['fiveHour']) =>
+    reading && { usedPercentage: reading.usedPercentage, resetAt: toMs(reading.resetAt) };
+  return value && {
+    fiveHour: window(value.fiveHour),
+    sevenDay: window(value.sevenDay),
+    bankedResets: value.bankedResets,
+  };
 }
 
 function costSessions(sessions: PlanSession[], costs: Record<string, CostSample[]>) {
@@ -282,16 +274,6 @@ export class PlanService {
     return (this.deps.now ?? Date.now)();
   }
 
-  /** When a history write last succeeded in this process, or null. */
-  historySavedAt(): number | null {
-    return this.usage.savedAt;
-  }
-
-  /** Why the last history write failed, or null when it succeeded (or none has run). */
-  historyError(): string | null {
-    return this.usage.error;
-  }
-
   /** Resolves once every history write started so far has finished (for shutdown and for tests that remove the file's directory). */
   settled(): Promise<void> {
     return this.usage.settled();
@@ -301,16 +283,8 @@ export class PlanService {
     const sessions = Array.from(this.deps.sessions());
     const members = sessions.map(({ id, name, mode, status }) => ({ id, name, mode, status }));
     const { accounts: catalogue, bindings } = await catalogueWithBindings(this.deps.home ?? homedir(), sessions);
-    if (bindings.length !== sessions.length) throw Error('Unexpected plan allocation response');
-    const assigned = new Map<string, PlanSession[]>();
-    for (const [index, binding] of bindings.entries()) {
-      if (binding === null) continue;
-      const account = catalogue[binding];
-      if (!account) throw Error('Unknown account in plan allocation response');
-      const assignedMembers = assigned.get(account.id) ?? [];
-      assignedMembers.push(members[index]);
-      assigned.set(account.id, assignedMembers);
-    }
+    const assigned = nativeOffice().officePlanAllocationGroups(catalogue.length, sessions.length, bindings)
+      .map(group => group.map(index => members[index]));
     return { catalogue, assigned };
   }
 
@@ -318,9 +292,9 @@ export class PlanService {
     const { catalogue, assigned } = await this.assignedCatalogue();
     return {
       generatedAt: this.now(),
-      accounts: catalogue.map((account) => ({
+      accounts: catalogue.map((account, index) => ({
         id: account.id,
-        sessionIds: (assigned.get(account.id) ?? []).map((session) => session.id),
+        sessionIds: assigned[index].map(session => session.id),
       })),
     };
   }
@@ -343,74 +317,26 @@ export class PlanService {
         )
       )
     );
-    const [readings, costs] = await Promise.all([providerReadings, this.deps.costs?.snapshot() ?? null]);
-    const observed = catalogue.map((account, i) => planReading(account, readings[i]));
-    const observations = observed.flatMap(({ reading, source, asOf }, index): UsageObservation[] => {
-      const weekly = reading.usage?.sevenDay?.usedPercentage;
-      if (source === null || typeof weekly !== 'number' || !Number.isFinite(weekly)) return [];
-      const sample = { account: catalogue[index].id, weekly, resetAt: toMs(reading.usage?.sevenDay?.resetAt) ?? undefined };
-      return [source === 'provider' ? { ...sample, source } : { ...sample, source, asOf }];
-    });
-    const forecasts = observed.map(({ reading, source }, index): PlanForecastRequest => {
-      const { id, label, provider } = catalogue[index];
-      const anthropic = provider === 'anthropic';
+    const [readings, costs] = await Promise.all([providerReadings, this.deps.costs?.snapshot().catch(() => null) ?? null]);
+    const accounts = catalogue.map(({ id, label, provider, profileId, acctName, isDefault }, index) => {
+      const sessions = sessionsByAccount[index];
+      const latest = getLatestAccountPlanUsage(id);
       return {
-        account: id,
-        provider,
-        label,
-        signedIn: signedIn(reading),
-        fiveHour: forecastWindow(reading.usage?.fiveHour),
-        sevenDay: forecastWindow(reading.usage?.sevenDay),
-        bankedExpiry: reading.usage?.bankedResets?.availableCount ? reading.usage.bankedResets.earliestExpiresAt : undefined,
-        allowSavedReading: anthropic && source === null
-          && (reading.authState === 'signed-in' || reading.status === 'ready'),
-        includePoints,
-        burn: anthropic && costs ? { sessions: costSessions(sessionsByAccount.get(id) ?? [], costs) } : undefined,
+        subject: { id, label, provider, profileId, acctName, isDefault, sessions },
+        reading: readingWire(readings[index]),
+        statusline: latest?.usage ? { updatedAt: latest.updatedAt, usage: usageWire(latest.usage) } : undefined,
+        burn: provider === 'anthropic' && costs ? { sessions: costSessions(sessions, costs) } : undefined,
       };
     });
-    const { staleBefore, error, savedAt, projections, impact, suggestions } = await this.usage.refresh(now, observations, forecasts, move);
-    const coordinators = new Set(this.deps.coordinatorIds());
-    const points: Record<string, PlanBurn['points']> = Object.fromEntries(
-      Object.entries(projections).flatMap(([account, receipt]) => receipt.points ? [[account, receipt.points]] : [])
-    );
-    const accounts = catalogue.map((a, i): PlanRow => {
-      const { reading, source, asOf } = observed[i];
-      const projected = projections[a.id];
-      if (!projected) throw Error('The native plan forecast is unavailable');
-      const { savedReadingAt, pace } = projected;
-      const usageSource: PlanRow['usageSource'] = savedReadingAt === null ? source : 'history';
-      const usageAsOf = savedReadingAt ?? asOf;
-      const sessions = sessionsByAccount.get(a.id) ?? [];
-      return {
-        id: a.id,
-        label: a.label,
-        provider: a.provider,
-        profileId: a.profileId ?? null,
-        acctName: a.acctName ?? null,
-        isDefault: a.isDefault,
-        signedIn: signedIn(reading),
-        status: reading.status,
-        authState: reading.authState,
-        usageError: reading.usageError,
-        historyError: error,
-        historyStatus: { serverStartedAt: SERVER_STARTED_AT, savedAt },
-        updatedAt: reading.updatedAt,
-        usageSource,
-        usageAsOf,
-        usageStale: usageAsOf !== null && usageSource !== 'provider' && (staleBefore === null || usageAsOf < staleBefore),
-        pace,
-        bankedResets: reading.usage?.bankedResets ?? null,
-        sessions,
-        orchestrator: sessions.some((s) => coordinators.has(s.id)),
-        agentBurn: projected.agentBurn ?? null,
-      };
+    const data = await this.usage.rows({
+      at: now, accounts, includePoints, moveImpact: move, coordinatorIds: this.deps.coordinatorIds(),
     });
-    return { accounts, catalogue, points, impact, suggestions };
+    return { ...data, catalogue };
   }
 
   /** A copy of the per-account weekly usage samples. */
   async usageHistory(): Promise<UsageHistory> {
-    return structuredClone((await this.usage.refresh(this.now(), [])).history);
+    return (await this.usage.refresh(this.now(), [])).history;
   }
 
   async plans(): Promise<{ generatedAt: number; accounts: PlanRow[]; gpu: GpuStatus }> {
@@ -429,7 +355,11 @@ export class PlanService {
 
   /** One catalogue account by id (a Plans row id), or undefined. */
   async account(id: string): Promise<PlanAccount | undefined> {
-    return (await planCatalogue(this.deps.home)).find((a) => a.id === id);
+    return (await this.catalogue()).find((a) => a.id === id);
+  }
+
+  catalogue(): Promise<PlanAccount[]> {
+    return planCatalogue(this.deps.home);
   }
 
   /** Read-only account selection for a retained native worker whose controller

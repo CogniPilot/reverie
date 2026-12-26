@@ -80,43 +80,6 @@ describe('stores that cannot be read', () => {
     }
   });
 
-  it('refuses a changed Board generation after audit and reloads the winning revision', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'held-board-race-'));
-    const file = join(dir, 'board.json');
-    const first = new BoardStore(file);
-    const winner = new BoardStore(file);
-    try {
-      await Promise.all([first.init(), winner.init()]);
-      let audited!: () => void;
-      const entered = new Promise<void>((resolve) => { audited = resolve; });
-      let finishAudit!: () => void;
-      const gate = new Promise<void>((resolve) => { finishAudit = resolve; });
-      const listener = vi.fn();
-      first.onChange(listener);
-      const stale = first.update({ beforeSave: () => { audited(); return gate; } }, (board) => {
-        board.wins.push({ id: 'stale', at: 1, who: 'owner', text: 'stale result' });
-      });
-      const refusal = expect(stale).rejects.toMatchObject({ status: 409 });
-      await entered;
-      try {
-        await winner.update({}, (board) => {
-          board.wins.push({ id: 'winner', at: 1, who: 'owner', text: 'published result' });
-        });
-      } finally {
-        finishAudit();
-      }
-      await refusal;
-      expect(first.held).toBe(true);
-      expect(listener).not.toHaveBeenCalled();
-      expect(JSON.parse(readFileSync(file, 'utf8')).wins.map((win: { id: string }) => win.id)).toEqual(['winner']);
-      await first.init();
-      expect(first.held).toBe(false);
-      expect(first.snapshot()).toEqual(winner.snapshot());
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   it('the Board refuses every write, keeps the file, and works once the file reads again', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     quiet();
@@ -156,6 +119,27 @@ describe('stores that cannot be read', () => {
 describe('session lifecycle log trim', () => {
   const long = (n: number) =>
     Array.from({ length: n }, (_, i) => JSON.stringify({ ts: i, event: 'x' })).join('\n') + '\n';
+
+  it('reads legacy history through the addon and preserves event order across a trim', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lifecycle-'));
+    const file = join(dir, 'session-lifecycle.jsonl');
+    writeFileSync(file, '{"ts":1,"sessionId":"a","event":"started","extra":{"text":"\\ud800"}}\n' +
+      'torn record\n{"ts":2,"sessionId":"b","event":"started"}\n');
+    const log = new SessionLifecycleLog(file);
+    log.log({ ts: 3, sessionId: 'a', event: 'exit', exitCode: 0 });
+    const trim = log.trimIfNeeded();
+    log.log({ ts: 4, sessionId: 'a', event: 'recovered' });
+    await trim;
+    await log.trimIfNeeded();
+
+    expect(await log.query({ sessionId: 'a', since: 2, limit: 2 })).toEqual([
+      { ts: 4, sessionId: 'a', event: 'recovered' },
+      { ts: 3, sessionId: 'a', event: 'exit', exitCode: 0 },
+    ]);
+    expect(await log.query({ sessionId: 'a', event: 'started' })).toEqual([
+      { ts: 1, sessionId: 'a', event: 'started', extra: { text: '\ud800' } },
+    ]);
+  });
 
   it('writes the trimmed log to a new file and renames it over the old one', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'lifecycle-'));

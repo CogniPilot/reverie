@@ -150,7 +150,7 @@ describe('normalizeCapturedFrame', () => {
     expect(normalizeCapturedFrame('\n\n')).toBeUndefined();
   });
 
-  it('converts absolute row repaints (formatPaneSnapshot frames) into lines', () => {
+  it('converts absolute row repaints from a pane replay into lines', () => {
     // The visible tmux capture carries NO newlines; every row is painted at
     // `ESC[<row>;1H`. Measured against a live dialog frame.
     const raw = '\x1b[12;1H Which color do you prefer?\x1b[13;1H❯ 1. Red\x1b[14;1H     Prefer red\x1b[15;1H  2. Blue';
@@ -179,6 +179,25 @@ describe('ApprovalInbox', () => {
   afterEach(() => {
     inbox.stop();
     vi.useRealTimers();
+  });
+
+  it('a stale re-capture cannot resolve a replacement prompt', () => {
+    let replace = false;
+    let replacement: ApprovalItem | undefined;
+    const original = inbox.notePrompt({
+      sessionId: 's1',
+      sessionName: 'w1',
+      kind: 'permission',
+      capture: () => {
+        if (!replace) return PERMISSION_FRAME;
+        replacement = inbox.notePrompt({ sessionId: 's1', sessionName: 'w1', kind: 'question' });
+        return 'Running… (3s · esc to interrupt)';
+      },
+    })!;
+    replace = true;
+    expect(inbox.verifyStillAnswerable(original.id)).toBe(false);
+    expect(inbox.getForSession('s1')).toBe(replacement);
+    expect(replacement?.kind).toBe('question');
   });
 
   it('notePrompt creates a pending item with parsed options and emits onPending', () => {

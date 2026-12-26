@@ -1,7 +1,9 @@
 //! Real no-replace collisions, acknowledged syscalls with deliberately lost
 //! replies, and actual checked-close failure. No old-tree rollback/cleanup.
 use super::*;
-use crate::worker_storage::{RetainedColdFault as Fault, set_retained_cold_fault};
+use crate::worker_storage::{
+    RetainedColdFault as Fault, retained_cold_fault_consumed, set_retained_cold_fault,
+};
 fn name(fault: Fault) -> &'static str {
     match fault {
         Fault::RetireCollision => "retire collision",
@@ -31,12 +33,20 @@ fn foreign_targets_lost_rename_replies_and_failed_close_keep_every_owned_or_fore
         fs::write(target.join("payload"), b"never discard original bytes").unwrap();
         let old = fs::metadata(&target).unwrap();
         set_retained_cold_fault(fault);
+        // Reach the injected fault even when the real engine and namespace
+        // probes are sharing CPU with the workspace suite.
+        let deadline = Instant::now() + Duration::from_secs(15);
         assert!(
             fixture
                 .runtime()
-                .prepare_retained_cold_tmp(&nix, &plan, end())
+                .prepare_retained_cold_tmp(&nix, &plan, deadline)
                 .is_err(),
             "{}",
+            name(fault)
+        );
+        assert!(
+            retained_cold_fault_consumed(),
+            "did not reach {}",
             name(fault)
         );
         let retired = envelope(&plan);

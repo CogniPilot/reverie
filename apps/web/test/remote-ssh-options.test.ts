@@ -1,8 +1,7 @@
 /**
  * @fileoverview COD-107 — Remote-host SSH: custom port + advanced connection options.
  *
- * Unit tests for the shared, pure `buildSshConnectionArgs(remote)` and its two
- * consumers (`buildRemoteLaunchCommand`, `buildRemoteTmuxCheckCommand`). The
+ * Unit tests for the shared `buildSshConnectionArgs(remote)` and its read-only probes. The
  * acceptance target is the aa-desktop option set (custom port 2222, ed25519
  * identity under `~`, a cloudflared SOCKS5 ProxyCommand, plus an arbitrary
  * `-o` escape-hatch option) — the same connection `~/repos/claude-config/bin/
@@ -26,7 +25,6 @@ import {
   buildRemoteCliVersionProbeCommand,
   remoteSshTarget,
 } from '../src/remote-hosts.js';
-import { buildRemoteLaunchCommand } from '../src/tmux-manager.js';
 import type { SessionRemote } from '../src/types.js';
 
 const HOME = homedir();
@@ -128,63 +126,7 @@ describe('COD-107 buildSshConnectionArgs — shared ssh connection tokens', () =
   });
 });
 
-describe('COD-107 buildRemoteLaunchCommand — threads connection args', () => {
-  it('emits the aa-desktop ssh connection options ahead of -t and the target', () => {
-    const command = buildRemoteLaunchCommand({ mode: 'shell', remote: aaDesktop, sessionId: SESSION_ID });
-
-    expect(command).toContain('-p 2222');
-    expect(command).toContain(`-i '${HOME}/.ssh/remote_ed25519'`);
-    expect(command).toContain("-o 'ProxyCommand=nc -X 5 -x 127.0.0.1:1080 %h %p'");
-    expect(command).toContain("-o 'StrictHostKeyChecking=accept-new'");
-    expect(command).toContain('-t');
-    expect(command).toContain('aakht@192.168.55.170');
-    expect(command).toContain('tmux -L reverie-remote new-session -A');
-
-    // Connection options come BEFORE -t / the target / the tmux command.
-    const idxProxy = command.indexOf('ProxyCommand=');
-    const idxTarget = command.indexOf('aakht@192.168.55.170');
-    expect(idxProxy).toBeLessThan(idxTarget);
-  });
-
-  it('a remote with no advanced options is byte-identical to the expected form', () => {
-    const command = buildRemoteLaunchCommand({ mode: 'shell', remote: baseRemote, sessionId: SESSION_ID });
-    // Reconstruct the command using the SAME nested POSIX single-quote escaping the
-    // production code uses, to prove byte-identity. Session runs on the DEDICATED
-    // `-L reverie-remote` socket under a `reverie-ssh-` name that a remote Reverie's
-    // discovery ignores; set-options are scoped per-session (never `-g`).
-    const sh = (s: string) => "'" + s.replace(/'/g, "'\\''") + "'";
-    const remoteName = `reverie-ssh-${SESSION_ID.slice(0, 8)}`;
-    const path = sh('/home/ubuntu/work');
-    const paneCommand = `cd ${path} && exec "\${SHELL:-/bin/sh}" -i -l`;
-    const tmuxInvocation = [
-      `tmux -L reverie-remote new-session -A -s ${remoteName} -c ${path} ${sh(paneCommand)}`,
-      `set -t ${remoteName} status off`,
-      `set -t ${remoteName} mouse off`,
-      `set -t ${remoteName} prefix C-q`,
-      'set -s escape-time 0',
-      // COD-106 — shared/collaborative sizing, per-session scoped (never -g).
-      `set -t ${remoteName} window-size latest`,
-      // #210 — keep a CRASHED pane for diagnosis. `failed` (not `on`, which would
-      // also strand a pane after a clean `exit`), and LAST because tmux aborts the
-      // remaining commands of a `\;` chain on error and `failed` needs tmux >= 3.2.
-      `set -t ${remoteName} remain-on-exit failed`,
-    ].join(' \\; ');
-    // Connection args (with the default -o ConnectTimeout=10) sit after -t.
-    const expected = `ssh -o BatchMode=yes -t -o ConnectTimeout=10 ${remoteSshTarget(baseRemote)} ${sh(tmuxInvocation)}`;
-    expect(command).toBe(expected);
-  });
-
-  it('port-only remote places -p after the -t/ConnectTimeout tokens', () => {
-    const command = buildRemoteLaunchCommand({
-      mode: 'shell',
-      remote: { ...baseRemote, port: 2222 },
-      sessionId: SESSION_ID,
-    });
-    expect(command).toMatch(/^ssh -o BatchMode=yes -t -o ConnectTimeout=10 -p 2222 ubuntu@10\.0\.0\.42 /);
-  });
-});
-
-describe('COD-107 buildRemoteTmuxCheckCommand — same connection options as the launch', () => {
+describe('COD-107 buildRemoteTmuxCheckCommand — shared connection options', () => {
   it('uses the shared connection args (proxy/identity/port) plus ConnectTimeout', () => {
     const cmd = buildRemoteTmuxCheckCommand(aaDesktop);
     expect(cmd).toContain('-o BatchMode=yes');

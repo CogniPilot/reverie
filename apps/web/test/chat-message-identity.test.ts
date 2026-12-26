@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { messageWithEmployeeIdentity, stampEmployeeSender, type ChatIdentityLookup } from '../src/chat-message-identity.js';
 import { ChatroomService } from '../src/chatroom-service.js';
+import { readArchive } from '../src/chat-db.js';
 import type { ChatMessage, ChatSender } from '../src/chatroom-store.js';
 import { safeRmHomeTree } from './mocks/index.js';
 
@@ -154,8 +155,8 @@ describe('employee identity through chat posting, retirement and restart', () =>
     expect(restarted.room(room.id)!.messages.find((entry) => entry.id === posted.id)!.from).toHaveProperty('employeeId', EMPLOYEE);
   });
 
-  it.each([false, true])('enriches legacy reads and pins without rewriting history (database=%s)', async (database) => {
-    const service = await make(database);
+  it('enriches reads and pins without rewriting the original chat history', async () => {
+    const service = await make(true);
     const room = service.createRoom('History', OWNER);
     service.addMember(room.id, OLD, {});
     const legacy = { ...message(), roomId: room.id, pinned: { at: 2, by: 'Owner', kind: 'user' as const } };
@@ -172,8 +173,63 @@ describe('employee identity through chat posting, retirement and restart', () =>
     expect(current.replyTo).toBe(legacy.id);
     expect(legacy.from).not.toHaveProperty('employeeId');
     await service.stop();
-    const restarted = await make(database);
+    const restarted = await make(true);
     expect(restarted.room(room.id)!.messages.find((entry) => entry.id === legacy.id)!.from).not.toHaveProperty('employeeId');
     expect(restarted.view(restarted.room(room.id)!).messages.find((entry) => entry.id === legacy.id)!.from).toHaveProperty('employeeId', EMPLOYEE);
+  });
+
+  it('commits the admitted rooms together and preserves the original seats for restore', async () => {
+    const service = await make(true);
+    const first = service.createRoom('First', OWNER);
+    const second = service.createRoom('Second', OWNER);
+    const foreign = service.createRoom('Separate workspace', 'owner-two');
+    service.addMember(first.id, OLD, { role: 'coordinator', goal: 'Review' });
+    service.addMember(second.id, OLD, {});
+    service.addMember(foreign.id, OLD, {});
+    const moved = await service.replaceSession(OLD, NEXT, 'Owner', (room) => room.owner === OWNER);
+    expect(moved.map((room) => room.id)).toEqual([first.id, second.id]);
+    const { lines } = readArchive(join(directory, 'chat-archive'), { standingOnly: true });
+    const committed = (id: string) => lines.find((line) =>
+      line.kind === 'room' && line.roomId === id && line.data.members.some((member) => member.sessionId === NEXT)
+    )?.txn;
+    expect(committed(first.id)).toBeTruthy();
+    expect(committed(second.id)).toBe(committed(first.id));
+    expect(committed(foreign.id)).toBeUndefined();
+
+    await service.stop();
+    const restarted = await make(true);
+    expect(restarted.room(first.id)!.members[0]).toMatchObject({ sessionId: NEXT, role: 'coordinator', goal: 'Review' });
+    expect(restarted.room(second.id)!.members[0].sessionId).toBe(NEXT);
+    expect(restarted.room(foreign.id)!.members[0].sessionId).toBe(OLD);
+    expect(restarted.retiredSessions()[0]).toMatchObject({
+      sessionId: OLD, successorId: NEXT, owner: OWNER,
+      rooms: [
+        { roomId: first.id, member: { sessionId: OLD, role: 'coordinator', goal: 'Review' } },
+        { roomId: second.id, member: { sessionId: OLD } },
+      ],
+    });
+  });
+
+  it('restores all rooms if a competing retirement record wins publication', async () => {
+    const service = await make(true);
+    const first = service.createRoom('First', OWNER);
+    const second = service.createRoom('Second', OWNER);
+    service.addMember(first.id, OLD, {});
+    service.addMember(second.id, OLD, {});
+    const competing = JSON.stringify([{ sessionId: 'another', successorId: 'next', rooms: [] }]);
+    const path = join(directory, 'rooms.json.retired.json');
+    const admit = (room: { id: string; owner?: string }) => {
+      if (room.id === first.id) writeFileSync(path, competing, { mode: 0o600 });
+      return room.owner === OWNER;
+    };
+    await expect(service.replaceSession(OLD, NEXT, 'Owner', admit))
+      .rejects.toThrow('The office could not save the room handoff');
+    expect(readFileSync(path, 'utf8')).toBe(competing);
+    await service.stop();
+
+    const restarted = await make(true);
+    expect(restarted.room(first.id)!.members[0].sessionId).toBe(OLD);
+    expect(restarted.room(second.id)!.members[0].sessionId).toBe(OLD);
+    expect(restarted.retiredSessions().map((session) => session.sessionId)).toEqual(['another']);
   });
 });

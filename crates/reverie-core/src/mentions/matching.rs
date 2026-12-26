@@ -59,19 +59,19 @@ impl Matcher {
         if facts.own || facts.deleted {
             return Vec::new();
         }
-        let everyone = (*b"EVERYONE").map(u16::from);
         [
-            (
-                !self.name.is_empty() && facts.text.mentions(&self.name),
-                Reason::Mention,
-            ),
+            (self.mentions(facts.text), Reason::Mention),
             (facts.addressed, Reason::Addressed),
-            (facts.text.mentions(&everyone), Reason::Everyone),
+            (facts.text.mentions_everyone(), Reason::Everyone),
             (self.holds && facts.text.holds(), Reason::Hold),
         ]
         .into_iter()
         .filter_map(|(matches, reason)| matches.then_some(reason))
         .collect()
+    }
+
+    pub fn mentions(&self, text: MessageText<'_>) -> bool {
+        !self.name.is_empty() && text.mentions(&self.name)
     }
 }
 
@@ -104,6 +104,10 @@ fn previous<T: Copy>(text: &[T], index: usize) -> Option<T> {
 }
 
 impl MessageText<'_> {
+    pub(crate) fn mentions_everyone(self) -> bool {
+        self.mentions(&(*b"EVERYONE").map(u16::from))
+    }
+
     fn mentions(self, name: &[u16]) -> bool {
         match self {
             Self::Utf8(text) => memchr_iter(b'@', text.as_bytes()).any(|at| {

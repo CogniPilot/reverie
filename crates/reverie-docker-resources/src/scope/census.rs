@@ -24,7 +24,11 @@ use std::{collections::BTreeSet, time::Duration};
 /// inspected. The kernel drops an exiting task from the listing before it
 /// removes the task's files, so the first listing is normally enough; the
 /// later ones bound how long a task may stay listed without being readable.
-const RELISTING_PAUSES_MS: [u64; 5] = [0, 1, 2, 4, 8];
+/// On a host whose load is several times its CPU count, an exiting task can
+/// wait well beyond 15 ms for the scheduler to finish its exit, so the pauses
+/// double up to about half a second in all. They run only while a departed
+/// task is still listed; a healthy census never sleeps.
+const RELISTING_PAUSES_MS: [u64; 10] = [0, 1, 2, 4, 8, 16, 32, 64, 128, 256];
 
 pub(super) struct Census<'a> {
     /// Directory holding one directory per task.

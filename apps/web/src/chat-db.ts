@@ -20,7 +20,7 @@
 
 import fs from 'node:fs';
 import type { ChatArchive, ChatSyncResult } from './chat-archive.js';
-import { nativeOffice, type NativeChatDatabase } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeChatDatabase, type NativeRoomRetirement } from './owner-auth/native-module.js';
 import { shownMessage, type ChatMessage, type ChatRoom } from './chatroom-store.js';
 
 export class ChatDbError extends Error {}
@@ -193,7 +193,8 @@ export class ChatDb {
     journal?: JournalCommit,
     touched?: ReadonlySet<string>,
     change?: { roomId: string; messages: readonly ChatMessage[] },
-  ): void {
+    retirement?: NativeRoomRetirement,
+  ): boolean {
     const live = rooms.map(room => room.id);
     const selected = new Map<string, ChatRoom>();
     for (const room of rooms) {
@@ -219,13 +220,18 @@ export class ChatDb {
     let result: ChatSyncResult;
     try {
       result = journal
-        ? journal.archive.commit(this.storage, input, journal.at, journal.defaultWeek)
+        ? journal.archive.commit(this.storage, input, journal.at, journal.defaultWeek, retirement)
         : JSON.parse(this.storage.syncWindow(input)) as ChatSyncResult;
     } catch (error) {
       throw new ChatDbError((error as Error).message, { cause: error });
     }
     if (result.status !== 'committed') throw new ChatDbSyncError(result.reason, result.status === 'held');
     for (const { id, count } of result.trimmed) selected.get(id)!.messages.splice(0, count);
+    return result.retirementPending ?? false;
+  }
+
+  recoverRetirement(archive: ChatArchive, file: string, week: string, at: number): string | undefined {
+    return archive.recoverRetirement(this.storage, file, week, at);
   }
 
   /** The rooms as last committed, each with the messages memory held then: what memory goes back to when a sync fails. */

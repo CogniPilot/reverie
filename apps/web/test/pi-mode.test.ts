@@ -174,7 +174,7 @@ describe('Pi spawn command', () => {
 });
 
 describe('Pi mode gates', () => {
-  it('is an external CLI mode (readiness/ralph/respawn gating)', () => {
+  it('is an external CLI mode (readiness gating)', () => {
     expect(isExternalCliMode('pi')).toBe(true);
   });
 

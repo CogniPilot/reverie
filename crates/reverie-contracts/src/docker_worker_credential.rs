@@ -10,11 +10,17 @@ use zeroize::Zeroizing;
 const PURPOSE: &str = "docker-worker-identity";
 const DOMAIN: &[u8] = b"reverie-docker-worker-identity-v1\n";
 const MAX_TOKEN_BYTES: usize = 2048;
-const MAX_SAFE_GENERATION: u64 = 9_007_199_254_740_991;
+pub(crate) const MAX_SAFE_GENERATION: u64 = 9_007_199_254_740_991;
 
 /// Preserve the JavaScript string units used by the existing signed v1 tuple.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WorkerOwner(Vec<u16>);
+
+impl WorkerOwner {
+    pub(crate) fn units(&self) -> &[u16] {
+        &self.0
+    }
+}
 
 impl<'de> Deserialize<'de> for WorkerOwner {
     fn deserialize<D: Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
@@ -67,7 +73,7 @@ fn lower_hex(byte: u8) -> bool {
     byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
 }
 
-fn uuid(value: &str) -> bool {
+pub(crate) fn uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| {
             if [8, 13, 18, 23].contains(&index) {

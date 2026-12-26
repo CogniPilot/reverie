@@ -60,8 +60,11 @@ Plain TCP, bridge tags and service-configured TLS are implemented. TLS uses the
 same Node-generated certificate/key files and fails a secure bind when they are
 unavailable. See the [TLS boundary](src/tls/README.md) for buffer/admission bounds,
 modern-cipher compatibility restrictions and the remaining cutover qualification.
-Actual S2 integration, Nix packaging and service selection have separate receipts;
-this source change does not select or deploy the binary.
+Every `reverie web` runs behind this binary: the command becomes the front in
+the same process and the front starts the server as its child
+(`apps/web/src/rust-front/launch.ts`). The server has no listener of its own.
+The launcher names the data directory and its `certs/server.crt` and
+`certs/server.key`, so `--https` is served here.
 
 Run `cargo xtask verify` in the development environment for the ordinary gate.
 For the explicit Linux library child/TLS qualifications, set
@@ -70,11 +73,12 @@ then run `cargo test --locked -p reverie-front --lib -- --ignored`.
 These checks use only isolated fixtures and loopback sockets; they do not open
 an instance database or deploy a service.
 
-Build the unselected native package with `nix build .#rustFront`. It uses the
+Build the native package with `nix build .#rustFront`. It uses the
 shared Rust workspace projection, retaining only the core, contracts, diagnostics
 and front crates plus their locked dependencies. The derivation runs ordinary
 front tests; real Node/adapter qualifications remain explicit separate gates.
-It does not modify the console launcher or select the front in any service.
+The console package's launcher exports its path as `REVERIE_NATIVE_FRONT_BIN`.
+A source checkout uses its own `cargo build -p reverie-front` output instead.
 The paired adapter harness accepts `REVERIE_TEST_FRONT` as an explicit absolute
 executable path to qualify this installed artifact instead of Cargo's binary.
 

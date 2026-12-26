@@ -42,6 +42,10 @@ The console decides "is this the owner?" by the **absence** of `X-Reverie-Parent
   only in console memory. It is sent as an `HttpOnly; Secure; SameSite=Strict` cookie, with a
   sliding 12 h TTL and a manual "log out everywhere" action.
   - Never in env, never on disk. With Yama 1, a non-root agent cannot read it.
+  - The host CLI is the one exception. `reverie login` keeps the session a human asked for in
+    `$XDG_STATE_HOME/reverie/office-sessions`, in a 0700 directory and a 0600 file for each Office
+    origin, until `reverie logout`. It is on the human's own account, outside every employee
+    container. A program running as that user can read it.
 - **CSRF:** `SameSite=Strict` plus an `Origin`/`Host` check, which `network-auth-policy.ts`
   already has, on every owner-only write.
 - **Phone (Pixel 8 PWA):** the same cookie. Web Push subscriptions bind to the owner session.

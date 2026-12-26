@@ -1,6 +1,6 @@
 //! Custody of browser bindings for connections actually accepted by this front.
 #[cfg(target_os = "linux")]
-use reverie_owner_sessions::BrowserTicket;
+use reverie_owner_sessions::{BrowserTicket, OfficeSessions};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -22,7 +22,6 @@ struct Shared {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use reverie_owner_sessions::OfficeSessions;
     use serde_json::{Value, json};
 
     fn issue(sessions: &mut OfficeSessions, scope: &str) -> BrowserTicket {
@@ -176,6 +175,16 @@ impl OwnerStreams {
         }
         if !closing.is_empty() {
             self.0.wake.notify_one();
+        }
+    }
+
+    /// Close every connection bound to a browser whose session ended since `previous`, the
+    /// registry's revocation count before the change.
+    #[cfg(target_os = "linux")]
+    pub(super) fn close_revoked(&self, sessions: &OfficeSessions, previous: u64) {
+        if sessions.revocations() != previous {
+            let now = crate::owner_identity::now_ms();
+            self.request_close(|ticket| !sessions.browser_is_live(ticket, now));
         }
     }
 

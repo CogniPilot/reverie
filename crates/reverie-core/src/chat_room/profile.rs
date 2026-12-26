@@ -49,6 +49,52 @@ fn hidden(character: char) -> bool {
     }
 }
 
+/// Exactly one emoji, as a reaction must be: a single grapheme that is pictographic (with any variation
+/// selector, skin tone or joined sequence inside it), a flag (two regional indicators), or a keycap (a digit,
+/// `#` or `*`, an optional variation selector, then U+20E3). Plain letters are never a reaction.
+pub fn reaction_emoji(raw: &[u16]) -> bool {
+    let units = trim(raw);
+    let Ok(text) = String::from_utf16(units) else {
+        return false;
+    };
+    let mut graphemes = text.graphemes(true);
+    if graphemes.next().is_none() || graphemes.next().is_some() {
+        return false;
+    }
+    text.chars().any(extended_pictographic) || flag(&text) || keycap(&text)
+}
+
+/// Whether a character has Unicode's Extended_Pictographic property. The segmentation tables hold the
+/// property but do not expose it; grapheme rule GB11 reads it: a zero width joiner binds a following
+/// character to a preceding pictograph only when that character is a pictograph too. Comparing with a
+/// letter before the joiner rules out the characters that bind to anything (extenders and spacing marks).
+fn extended_pictographic(character: char) -> bool {
+    let joined = |first: char| {
+        let text = [first, '\u{200d}', character].iter().collect::<String>();
+        text.graphemes(true).count() == 1
+    };
+    joined('\u{1f600}') && !joined('a')
+}
+
+fn flag(text: &str) -> bool {
+    let regional = |character: char| ('\u{1f1e6}'..='\u{1f1ff}').contains(&character);
+    let mut characters = text.chars();
+    matches!(
+        (characters.next(), characters.next(), characters.next()),
+        (Some(first), Some(second), None) if regional(first) && regional(second)
+    )
+}
+
+fn keycap(text: &str) -> bool {
+    let mut characters = text.chars();
+    let Some(base) = characters.next() else {
+        return false;
+    };
+    let rest = characters.as_str();
+    (base.is_ascii_digit() || base == '#' || base == '*')
+        && (rest == "\u{20e3}" || rest == "\u{fe0f}\u{20e3}")
+}
+
 pub fn avatar_url(value: &[u16]) -> bool {
     let Ok(value) = String::from_utf16(value) else {
         return false;
@@ -70,4 +116,53 @@ fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reaction_emoji;
+
+    fn accepts(text: &str) -> bool {
+        reaction_emoji(&text.encode_utf16().collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn one_emoji_flag_or_keycap_is_a_reaction() {
+        for text in [
+            "👍",
+            " 👍 ",
+            "❤️",
+            "☀",
+            "👍🏽",
+            "👩‍💻",
+            "🏳️‍🌈",
+            "🇺🇸",
+            "1️⃣",
+            "#⃣",
+            "©",
+        ] {
+            assert!(accepts(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn letters_marks_and_two_emoji_are_not() {
+        for text in [
+            "",
+            " ",
+            "a",
+            "ok",
+            "1",
+            "#",
+            "👍👍",
+            "🇺",
+            "🇺🇸🇺",
+            "a\u{200d}",
+            "\u{301}",
+            "1\u{20e3}x",
+            "★",
+        ] {
+            assert!(!accepts(text), "{text:?}");
+        }
+    }
 }

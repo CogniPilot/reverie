@@ -18,10 +18,11 @@ import {
   resetHistorySessionIndex,
   setHistoryIndexRefresher,
   setHistorySessionIndex,
-  HISTORY_INDEX_MAX_ITEMS,
-  HISTORY_INDEX_TTL_MS,
   type MergedSessionLike,
 } from '../src/web/session-history-index.js';
+
+const HISTORY_INDEX_MAX_ITEMS = 400;
+const HISTORY_INDEX_TTL_MS = 60_000;
 
 beforeEach(() => {
   resetHistorySessionIndex();
@@ -157,5 +158,22 @@ describe('ensureHistorySessionIndexFresh', () => {
 
   it('is a no-op when no refresher is registered', () => {
     expect(() => ensureHistorySessionIndexFresh()).not.toThrow();
+  });
+
+  it('keeps the current refresh in flight when a retired index finishes', async () => {
+    let finishOld = () => {};
+    setHistoryIndexRefresher(() => new Promise<void>((resolve) => { finishOld = resolve; }));
+    ensureHistorySessionIndexFresh();
+    resetHistorySessionIndex();
+
+    let finishNew = () => {};
+    const refresh = vi.fn(() => new Promise<void>((resolve) => { finishNew = resolve; }));
+    setHistoryIndexRefresher(refresh);
+    ensureHistorySessionIndexFresh();
+    finishOld();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    ensureHistorySessionIndexFresh();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    finishNew();
   });
 });

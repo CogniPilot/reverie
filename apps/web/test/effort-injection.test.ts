@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { buildEffortCliArgs, buildInteractiveArgs } from '../src/session-cli-builder.js';
+import { buildEffortCliArgs, buildInteractiveArgs } from './helpers/direct-claude-launch.js';
 import { isEffortLevel, EFFORT_LEVELS } from '../src/types.js';
 import { Session } from '../src/session.js';
 

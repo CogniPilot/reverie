@@ -86,7 +86,7 @@ fn save<Send: FnMut(OfficeRequest<'_>) -> SendResult>(
         body["source"] = client.source(source).map_err(message)?;
         wire = validate(&body)?;
     }
-    client.add_origin().map_err(message)?;
+    client.add_browser_origin().map_err(message)?;
     let reply = client
         .request(RequestMethod::Post, &path, Some(&wire))
         .map_err(refusal)?;

@@ -654,8 +654,8 @@ describe('one-shot Ctrl vs terminal-generated reports', () => {
   });
 
   it('survives a focus report, should one ever reach xterm', () => {
-    // Defense in depth: FOCUS_ESCAPE_FILTER (session.ts) strips `\x1b[?1004h`
-    // from every PTY read, so sendFocusMode never turns on today. If it did,
+    // The Office terminal filter strips `\x1b[?1004h`, so sendFocusMode never
+    // turns on today. If it did,
     // the bar's own post-key refocus would emit `\x1b[I` and eat the modifier
     // before the user typed a single character.
     const { bar } = shellBar();

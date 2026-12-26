@@ -3,10 +3,9 @@
  * assembler (`readmymind-context.ts`).
  *
  * - `readTranscriptSignals()`: tail-reads the session's Claude transcript
- *   JSONL for the full last assistant text plus recent tool calls. The live
- *   `TranscriptWatcher` keeps only a 500-char snippet, no tool history, and
- *   starts empty after a server restart, so prediction reads the file itself:
- *   on-demand, bounded, cold-start-proof. The line parse is pure
+ *   JSONL for the full last assistant text plus recent tool calls. The native
+ *   observer reports new activity as it happens. Prediction reads the existing
+ *   file on demand, including after a server restart. The line parse is pure
  *   (`parseTranscriptSignals`) for fixture tests.
  *
  * - `collectWorkspaceSignals()`: git branch/status/log via `execFile` in the

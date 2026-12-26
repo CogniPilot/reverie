@@ -12,21 +12,8 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { cliInputProtocol } from './cli-input-protocol.js';
-import { composerIsEmpty, promptStillInComposer } from './session-submit-verifier.js';
-import { stripAnsi } from './utils/index.js';
+import { nativeOffice, type NativeSubmitFlowOutcome } from './owner-auth/native-module.js';
 
-/** Text up to this long keeps the old fixed gap before Enter: it is typed, not pasted, and must not be slowed. */
-export const SHORT_TEXT_CHARS = 120;
-/** The old gap between text and Enter on the key path. */
-export const SHORT_SETTLE_MS = 50;
-/** A long burst waits at least this long: past the paste-burst window CLIs keep open after the last key (Codex ~120 ms). */
-export const SETTLE_MIN_MS = 150;
-/** Extra wait per character of a long burst, so a big paste gets time to render. */
-export const SETTLE_MS_PER_CHAR = 0.5;
-/** Never wait longer than this for a paste to settle. */
-export const SETTLE_MAX_MS = 2_000;
-/** How often the pane is read while a long paste settles; two equal reads in a row mean it stopped changing. */
-export const SETTLE_POLL_MS = 50;
 /**
  * The longest text Codex takes reliably as a burst of keys. Measured on codex-cli 0.163.0 (2026-10-29, real pane, mock model):
  * up to 1000 characters one Enter submits; past 1024 its paste-burst detector shows a `[Pasted Content 1024 chars]` chip and
@@ -38,19 +25,12 @@ export { CODEX_KEY_BURST_MAX_CHARS } from './config/cli-registry/stock.js';
 
 /** Does this text go to a pane of `mode` as a bracketed paste rather than keys? Text with control characters is always typed. */
 export function pastesInsteadOfKeys(mode: string, text: string): boolean {
-  const limit = cliInputProtocol(mode).keyBurstMaxChars;
-  // eslint-disable-next-line no-control-regex
-  return limit !== undefined && text.length > limit && !/[\u0000-\u001f\u007f-\u009f]/.test(text);
+  return nativeOffice().officePastesInsteadOfKeys(text, cliInputProtocol(mode).keyBurstMaxChars);
 }
 
-/** After Enter, the pane is read this often, up to the window, for signs that a turn started. */
-export const CONFIRM_POLL_MS = 100;
-export const CONFIRM_WINDOW_MS = 1_000;
-
 /** The longest wait before Enter for text of `length` characters (the floor applies to short text). */
-export function settleBudgetMs(length: number, floorMs: number = SHORT_SETTLE_MS): number {
-  if (length <= SHORT_TEXT_CHARS) return floorMs;
-  return Math.max(floorMs, Math.min(SETTLE_MAX_MS, Math.round(SETTLE_MIN_MS + length * SETTLE_MS_PER_CHAR)));
+export function settleBudgetMs(length: number, floorMs?: number): number {
+  return nativeOffice().officePasteSettleBudget(length, floorMs);
 }
 
 export interface SubmitSettleIo {
@@ -68,34 +48,20 @@ export interface SubmitSettleIo {
   log?(message: string): void;
 }
 
-/**
- * Wait until a just-typed text has settled. Short text waits the fixed `floorMs`. Long text waits at least SETTLE_MIN_MS, then
- * until two pane reads in a row agree, never past settleBudgetMs. Returns the time waited.
- */
 /** A read made only to watch the pane: off the event loop when the io can. */
 function watch(io: SubmitSettleIo): Promise<string | null> | string | null {
   return io.captureAsync ? io.captureAsync() : io.capture();
 }
 
-export async function waitForPasteSettle(io: SubmitSettleIo, length: number, floorMs: number = SHORT_SETTLE_MS): Promise<number> {
-  const budget = settleBudgetMs(length, floorMs);
-  if (length <= SHORT_TEXT_CHARS) {
-    await io.sleep(budget);
-    return budget;
+/** Apply the native settle schedule to the original pane. */
+export async function waitForPasteSettle(io: SubmitSettleIo, length: number, floorMs?: number): Promise<number> {
+  const pending = new (nativeOffice().OfficePasteSettle)(length, floorMs);
+  let step = pending.advance(null);
+  while (step) {
+    await io.sleep(step.delayMs);
+    step = pending.advance(step.readPane ? await watch(io) : null);
   }
-  const first = Math.min(budget, Math.max(floorMs, SETTLE_MIN_MS));
-  await io.sleep(first);
-  let waited = first;
-  let prev = await watch(io);
-  while (waited < budget) {
-    const step = Math.min(SETTLE_POLL_MS, budget - waited);
-    await io.sleep(step);
-    waited += step;
-    const cur = await watch(io);
-    if (cur !== null && cur === prev) break;
-    prev = cur;
-  }
-  return waited;
+  return pending.waitedMs;
 }
 
 export interface TurnSignals {
@@ -105,74 +71,61 @@ export interface TurnSignals {
   workingLine?: string;
 }
 
-/**
- * Did a turn start for `text`? `true`: the session shows its busy line, or the composer that held the text before Enter no
- * longer does. `false`: the composer still holds it, or the CLI has a busy line that has not shown. `undefined`: nothing on
- * screen can say (no pane, no glyph, no busy line), so no Enter is re-sent.
- */
-export function turnStarted(screen: string | null, text: string, signals: TurnSignals, heldBefore: boolean, fromEmptyComposer = false): boolean | undefined {
-  if (screen === null) return undefined;
-  const still = signals.glyph ? promptStillInComposer(screen, text, signals.glyph, fromEmptyComposer) : undefined;
-  // A historical busy line is not evidence that the current composer was submitted.
-  if (still === true) return false;
-  if (signals.glyph === '›' && still === undefined) return undefined;
-  if (signals.workingLine) {
-    try {
-      if (new RegExp(signals.workingLine).test(stripAnsi(screen))) return true;
-    } catch {
-      // A bad pattern from ~/.reverie/clis.json is no evidence either way.
+export type SubmitOutcome = NativeSubmitFlowOutcome;
+
+interface SubmitOptions {
+  label: string;
+  requireEmpty: boolean;
+  stillIdle?: () => boolean;
+  fromEmpty?: boolean;
+  typeText?: () => Promise<unknown>;
+}
+
+/** Apply the native submission instructions to the original pane. */
+async function runSubmit(io: SubmitSettleIo, text: string, signals: TurnSignals, options: SubmitOptions): Promise<SubmitOutcome> {
+  const submit = new (nativeOffice().OfficeSubmitFlow)({
+    text,
+    ...signals,
+    requireEmpty: options.requireEmpty,
+    stillIdle: options.stillIdle !== undefined,
+    gated: writeGateActive(),
+    fromEmpty: options.fromEmpty,
+  });
+  let step = submit.start();
+  for (;;) {
+    for (const line of step.logs) io.log?.(`${options.label}: ${line}`);
+    switch (step.action) {
+      case 'capture':
+        step = submit.screen(io.capture());
+        break;
+      case 'watch':
+        step = submit.screen(await watch(io));
+        break;
+      case 'check-gate':
+        step = submit.gate(gateOpen(options.stillIdle));
+        break;
+      case 'type-text':
+        if (!options.typeText) throw new Error('Terminal submit expects a text writer');
+        step = submit.typed((await options.typeText()) !== false);
+        break;
+      case 'sleep':
+        await io.sleep(step.delayMs);
+        step = submit.slept();
+        break;
+      case 'press-enter':
+        await io.sendEnter();
+        step = submit.enterSent();
+        break;
+      case 'done':
+        if (step.finish.typedUnsent) markTypedUnsent(step.finish.typedSeen);
+        return step.finish.outcome;
     }
   }
-  if (still === false && heldBefore) return true;
-  return signals.workingLine ? false : undefined;
 }
 
-export type SubmitOutcome = 'started' | 'started-after-retry' | 'not-started' | 'unverified' | 'not-written';
-
-async function watchForTurn(io: SubmitSettleIo, text: string, signals: TurnSignals, heldBefore: boolean, fromEmptyComposer: boolean): Promise<boolean | undefined> {
-  let seen: boolean | undefined;
-  for (let waited = 0; waited < CONFIRM_WINDOW_MS; waited += CONFIRM_POLL_MS) {
-    await io.sleep(CONFIRM_POLL_MS);
-    seen = turnStarted(await watch(io), text, signals, heldBefore, fromEmptyComposer);
-    if (seen !== false) return seen;
-  }
-  return seen;
-}
-
-/**
- * Press Enter for `text` that is already in the composer and has settled, then confirm a turn started; when the pane says it
- * did not, press Enter exactly once more. Logs and returns the outcome.
- */
-export async function submitAndConfirm(io: SubmitSettleIo, text: string, signals: TurnSignals, label = 'pane', fromEmptyComposer = false, requireOwnership = false, stillIdle?: () => boolean): Promise<SubmitOutcome> {
-  const before = io.capture();
-  const heldBefore = !!signals.glyph && before !== null && promptStillInComposer(before, text, signals.glyph, fromEmptyComposer) === true;
-  // Enter submits whatever the composer holds. Codex always, and a write that owns the composer (a wake, a capacity retry) in
-  // any harness, must see exactly its own text there first: a person typing in between would otherwise have their keys sent
-  // with it. Refused, the text stays typed but unsent, so nothing may press Enter for it later.
-  const checkOwnership = signals.glyph === '›' || (requireOwnership && ownsComposer(stillIdle));
-  if (requireOwnership && checkOwnership && !heldBefore) return withheld();
-  await io.sendEnter();
-  let outcome: SubmitOutcome;
-  const first = await watchForTurn(io, text, signals, heldBefore, fromEmptyComposer);
-  if (first === true) outcome = 'started';
-  else if (first === undefined) outcome = 'unverified';
-  else {
-    // A user can edit while the confirm window expires. Recheck complete ownership before retry.
-    if (checkOwnership && promptStillInComposer(io.capture() ?? '', text, signals.glyph ?? '', fromEmptyComposer) !== true) return withheld();
-    // The text is still in the composer and the retry Enter is withheld: unsent, so nothing may press Enter for it later.
-    if (!gateOpen(stillIdle)) return withheld();
-    io.log?.(`${label}: no turn started ${CONFIRM_WINDOW_MS} ms after Enter (${text.length} chars), pressing Enter once more`);
-    await io.sendEnter();
-    outcome = (await watchForTurn(io, text, signals, heldBefore, fromEmptyComposer)) === true ? 'started-after-retry' : 'not-started';
-  }
-  io.log?.(`${label}: submit ${outcome} (${text.length} chars)`);
-  return outcome;
-}
-
-/** Enter withheld with the text in the composer: a gated write records it as typed but unsent. */
-function withheld(): SubmitOutcome {
-  markTypedUnsent();
-  return 'unverified';
+/** Press Enter for text that is already in the composer and has settled. */
+export function submitAndConfirm(io: SubmitSettleIo, text: string, signals: TurnSignals, label = 'pane', fromEmptyComposer = false, requireOwnership = false, stillIdle?: () => boolean): Promise<SubmitOutcome> {
+  return runSubmit(io, text, signals, { label, requireEmpty: requireOwnership, stillIdle, fromEmpty: fromEmptyComposer });
 }
 
 /**
@@ -180,19 +133,15 @@ function withheld(): SubmitOutcome {
  * the keys whatever sits between the session and this helper. The session opens one around an idle-only wake (still idle)
  * and a capacity retry (not paused by a plan move); a gate that closes stops the keys still to come.
  */
-const writeGate = new AsyncLocalStorage<{ open: () => boolean; typedUnsent: boolean }>();
-/** Runs `write` under `gate`; `typedUnsent` says its text went in but the gate withheld Enter, so it sits unsent. */
-export async function withWriteGate<T>(gate: () => boolean, write: () => Promise<T>): Promise<{ result: T; typedUnsent: boolean }> {
-  const store = { open: gate, typedUnsent: false };
-  const result = await writeGate.run(store, write);
-  return { result, typedUnsent: store.typedUnsent };
-}
+const writeGate = new AsyncLocalStorage<{ open: () => boolean; typedUnsent: boolean; typedSeen: boolean }>();
 /**
- * Whether a write that needs an empty composer also owns it: an idle-only wake (stillIdle) or any write the session runs under
- * its own gate (a capacity retry). An ordinary chat delivery or a person's send has neither.
+ * Runs `write` under `gate`; `typedUnsent` says its text went in but the gate withheld Enter, so it sits unsent, and
+ * `typedSeen` that the composer was seen holding exactly that text.
  */
-function ownsComposer(stillIdle?: () => boolean): boolean {
-  return stillIdle !== undefined || writeGateActive();
+export async function withWriteGate<T>(gate: () => boolean, write: () => Promise<T>): Promise<{ result: T; typedUnsent: boolean; typedSeen?: true }> {
+  const store = { open: gate, typedUnsent: false, typedSeen: false };
+  const result = await writeGate.run(store, write);
+  return { result, typedUnsent: store.typedUnsent, ...(store.typedSeen ? { typedSeen: true as const } : {}) };
 }
 /** Whether the current async call is a gated write; any key shape other than a gated text + Enter must refuse it. */
 export function writeGateActive(): boolean {
@@ -209,35 +158,25 @@ function gateOpen(stillIdle?: () => boolean): boolean {
 export function writeGateOpen(): boolean {
   return gateOpen();
 }
-/** Records that the current gated write's text went in but its gate withheld Enter: unsent, so nothing may press Enter for it. */
-export function markTypedUnsent(): void {
+/**
+ * Records that the current gated write's text went in but its gate withheld Enter: unsent, so nothing may press Enter for it.
+ * `seen`: the composer was read holding exactly that text.
+ */
+export function markTypedUnsent(seen = false): void {
   const store = writeGate.getStore();
-  if (store) store.typedUnsent = true;
+  if (!store) return;
+  store.typedUnsent = true;
+  store.typedSeen ||= seen;
 }
 
 /** The generic (non-OpenCode) delivery: type the text, let it settle, then Enter as a separate keystroke, confirmed. */
-export async function typeAndSubmit(
+export function typeAndSubmit(
   io: SubmitSettleIo & { typeText(text: string): Promise<unknown> },
   text: string,
   signals: TurnSignals,
-  label?: string,
+  label = 'pane',
   requireEmptyComposer = false,
   stillIdle?: () => boolean
 ): Promise<SubmitOutcome> {
-  const fromEmptyComposer = !!signals.glyph && composerIsEmpty(io.capture(), signals.glyph);
-  // A write that owns the composer (an idle-only wake, a capacity retry) needs a provably empty one whatever the harness.
-  if (requireEmptyComposer && (signals.glyph === '›' || ownsComposer(stillIdle)) && !fromEmptyComposer) return 'not-written';
-  // The write's gate is decided here, at the keys: re-checked right before the text and again right before Enter. A closed
-  // gate after the text withholds Enter and leaves the text unsent; nothing is cleared or typed again.
-  if (!gateOpen(stillIdle)) return 'not-written';
-  // A typer that stages its text first (a paste buffer) answers false when the gate closed before anything reached the pane.
-  if ((await io.typeText(text)) === false) return 'not-written';
-  await waitForPasteSettle(io, text.length);
-  if (!gateOpen(stillIdle)) {
-    const store = writeGate.getStore();
-    if (store) store.typedUnsent = true;
-    io.log?.(`${label}: the write's gate closed while the text settled (session busy, or a plan move took the composer): Enter withheld, text left unsent`);
-    return 'not-written';
-  }
-  return submitAndConfirm(io, text, signals, label, fromEmptyComposer, requireEmptyComposer, stillIdle);
+  return runSubmit(io, text, signals, { label, requireEmpty: requireEmptyComposer, stillIdle, typeText: () => io.typeText(text) });
 }

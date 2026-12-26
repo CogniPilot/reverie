@@ -51,7 +51,6 @@ in the same repo, three tabs, one case.
 A session carries state the case does not:
 
 - Its run mode, model, effort level, and environment overrides.
-- Its respawn configuration and Ralph loop state.
 - Its terminal scrollback.
 - Its owner, in [Multi-User Mode](Multi-User-Mode).
 
@@ -124,7 +123,7 @@ Everything Reverie knows lives under `~/.reverie/`:
 
 | File                                     | Holds                                                                |
 | ---------------------------------------- | -------------------------------------------------------------------- |
-| `state.json`                             | Sessions, settings, respawn config, orchestrator state, cron jobs.    |
+| `state.json`                             | Sessions, settings, cron jobs.                                        |
 | `settings.json`                          | User preferences that sync across your devices.                       |
 | `mux-sessions.json`                      | tmux recovery data.                                                   |
 | `session-lifecycle.jsonl`                | Append-only audit log of session starts, exits, and kills.            |
@@ -178,9 +177,6 @@ See [Hooks And Integrations](Hooks-And-Integrations).
 | **Case**        | Named working directory.                                                      |
 | **Session**     | One CLI in one tmux session.                                                  |
 | **Run mode**    | Which CLI: claude, opencode, codex, gemini, antigravity, pi, grok, deepseek, omp, shell. |
-| **Respawn**     | Restarting the CLI on idle to keep an unattended run going.                   |
-| **Ralph loop**  | An autonomous single-session task loop.                                       |
-| **Orchestrator**| A phased plan driven across multiple agents.                                  |
 | **Subagent**    | An agent the CLI spawned itself, shown live in its own window.                |
 | **Web tab**     | A saved dashboard URL rendered as a tab. Not a session.                       |
 | **Instance**    | One Reverie server with its own data directory and tmux socket.               |
@@ -189,5 +185,5 @@ See [Hooks And Integrations](Hooks-And-Integrations).
 
 - [The Dashboard](The-Dashboard) - what the UI is showing you.
 - [Agent CLIs](Agent-CLIs) - the ten run modes in detail.
-- [Keeping Agents Running](Keeping-Agents-Running) - respawn, idle detection, usage limits.
+- [Keeping Agents Running](Keeping-Agents-Running) - idle detection, usage limits.
 - [`docs/architecture-invariants.md`](https://github.com/CogniPilot/reverie/blob/main/apps/web/docs/architecture-invariants.md) - the mechanisms behind all of this, for contributors.

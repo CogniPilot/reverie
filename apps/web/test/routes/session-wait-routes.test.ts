@@ -33,7 +33,7 @@ import {
 import { createSessionListeners, attachSessionListeners } from '../../src/web/session-listener-wiring.js';
 import { installRouteErrorHandler } from '../../src/web/route-error-handler.js';
 import { ApiErrorCode, httpStatusForErrorCode } from '../../src/types.js';
-import { createMockRouteContext, type MockRouteContext } from '../mocks/index.js';
+import { createMockRouteContext, createMockSession, type MockRouteContext } from '../mocks/index.js';
 import { sessionWaits } from '../../src/web/session-wait-registry.js';
 import { MAX_WAIT_MS, MIN_WAIT_MS, MAX_WAITERS_TOTAL, MAX_WAITERS_PER_OWNER } from '../../src/config/agent-wait.js';
 
@@ -558,7 +558,7 @@ describe('a PTY exit releases waiters that did not ask for exit', () => {
       removeRunSummaryTracker: vi.fn(),
       removeSessionListenerRefs: vi.fn(),
       cleanupRespawnOnExit: vi.fn(),
-      getStore: vi.fn(() => ({ updateRalphState: vi.fn() })),
+      getStore: vi.fn(() => ({})),
       registerAttachment: vi.fn(async () => {}),
       ...overrides,
     };
@@ -676,6 +676,20 @@ describe('GET /api/sessions/:id/wait: a dead tmux worker', () => {
     expect(body.data.status).toBe('idle');
   });
 
+  it('asks the registered pane owner when it offers wait liveness', async () => {
+    const { app, ctx } = await harness();
+    const session = ctx.sessions.get(SESSION_ID)!;
+    const legacy = setPaneDead(ctx, true);
+    const waitPaneDead = vi.fn(() => false);
+    Object.assign(ctx.mux, { waitPaneDead });
+
+    const response = await app.inject({ method: 'GET', url: `/api/sessions/${SESSION_ID}/wait` });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().data.wait.signal).toBe('idle');
+    expect(waitPaneDead).toHaveBeenCalledExactlyOnceWith(SESSION_ID, session.muxName);
+    expect(legacy).not.toHaveBeenCalled();
+  });
+
   it('resolves until=exit immediately instead of burning the whole timeout', async () => {
     const { app, ctx } = await harness();
     setPaneDead(ctx, true);
@@ -759,6 +773,26 @@ describe('GET /api/sessions/:id/wait: a dead tmux worker', () => {
     const body = (await pending).json();
     expect(body.data.wait.signal).toBe('exit');
     expect(body.data.wait.ended).toBe(false);
+  }, 10_000);
+
+  it('ends the old wait after the same pane name is reused without settling the new wait', async () => {
+    const { app, ctx } = await harness();
+    const probe = setPaneDead(ctx, false);
+    const url = `/api/sessions/${SESSION_ID}/wait?until=exit&fresh=1&timeout=600000`;
+    const old = app.inject({ method: 'GET', url });
+    await vi.waitFor(() => expect(_paneDeathWatcherCount()).toBe(1), { timeout: 2_000 });
+
+    const replacement = createMockSession(SESSION_ID);
+    expect(replacement.muxName).toBe(ctx.sessions.get(SESSION_ID)!.muxName);
+    ctx.sessions.set(SESSION_ID, replacement);
+    const next = app.inject({ method: 'GET', url });
+    await vi.waitFor(() => expect(_paneDeathWatcherCount()).toBe(2), { timeout: 2_000 });
+
+    expect((await old).json().data.wait).toMatchObject({ ended: true, signal: null });
+    expect(sessionWaits.signalWaiterCount(SESSION_ID)).toBe(1);
+    expect(probe).toHaveBeenCalled();
+    sessionWaits.notifySignal(SESSION_ID, 'exit');
+    expect((await next).json().data.wait).toMatchObject({ ended: false, signal: 'exit' });
   }, 10_000);
 
   it('starts no watcher at all when the session is not tmux-backed', async () => {

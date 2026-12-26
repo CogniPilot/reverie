@@ -87,18 +87,38 @@ pub(super) fn execute(action: &str, command: &Object) -> Result<Value> {
     } else {
         None
     };
-    let roster = Roster {
-        kind: kind(&dm),
+    let roster = read(room, &dm)?;
+    let mut changes = Changes::default();
+    apply(action, command, &roster, &mut changes)?;
+    Ok(changes.encode())
+}
+
+fn read<'a>(room: &'a Object, dm: &'a Option<Vec<&'a [u16]>>) -> Result<Roster<'a>> {
+    Ok(Roster {
+        kind: kind(dm),
         direct: dm_array(room).is_some_and(|dm| dm.len() >= 2),
         archived: truthy(room.get("archivedAt")),
         members: array(room.get("members"))?
             .iter()
             .map(|member| object(Some(member)))
             .collect::<std::result::Result<_, _>>()?,
+    })
+}
+
+pub(super) fn replacement(
+    room: &Object,
+    id: &[u16],
+    command: &Object,
+) -> Result<Option<(Value, Value)>> {
+    let dm = participants(room)?;
+    let roster = read(room, &dm)?;
+    let Some(index) = roster.position(id) else {
+        return Ok(None);
     };
+    let original = Value::Object(roster.members[index].clone());
     let mut changes = Changes::default();
-    apply(action, command, &roster, &mut changes)?;
-    Ok(changes.encode())
+    edits::replace(&mut changes, &roster, id, command)?;
+    Ok(Some((original, changes.encode())))
 }
 
 fn apply(action: &str, command: &Object, roster: &Roster<'_>, changes: &mut Changes) -> Result<()> {
@@ -164,12 +184,7 @@ fn coordinator(record: &Object) -> bool {
 }
 
 fn truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null | Value::Bool(false)) => false,
-        Some(Value::String(text)) => !text.is_empty(),
-        Some(Value::Number(number)) => *number != 0.0 && !number.is_nan(),
-        _ => true,
-    }
+    value.is_some_and(crate::js_json::truthy)
 }
 
 fn updated(record: &mut Object, now: f64) {

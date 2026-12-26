@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ChatroomService } from '../src/chatroom-service.js';
 import { PendingDeliveryStore } from '../src/chatroom-pending-delivery.js';
-import { agentChatRead, registerAgentCommands, type AgentDeps, type RequestOptions } from '../src/cli-agent.js';
+import { agentChatPins, agentChatRead, registerAgentCommands, type AgentDeps, type RequestOptions } from '../src/cli-agent.js';
 
 const A = '0000002d-0035-4000-8000-000000000047';
 const B = '00000038-0043-4000-8000-000000000060';
@@ -93,6 +93,33 @@ describe('exact reads beyond the recent-message window', () => {
     service.delivery.holdForInspection(A, [{ roomId: other.id, messageId: secret.id }]);
     expect(service.deliveryStatus(A).held).toEqual([{ roomId: room.id, messageId: message.id }]);
   });
+});
+
+it.each([false, true])('CLI pins uses the native read flow without advancing delivery (json: %s)', async (json) => {
+  const calls: RequestOptions[] = [];
+  const outputs: string[] = [];
+  const pins = [{
+    id: A, roomId: 'room', text: 'Standing rules\n\x1b[2J', pinned: { at: 2, by: 'Owner', kind: 'user' },
+  }];
+  const deps: AgentDeps = {
+    ctx: { apiUrl: 'http://example.test', selfId: A },
+    json,
+    io: { out: (s) => outputs.push(s), err: () => {}, exit: () => {} },
+    request: async (_ctx, request) => {
+      calls.push(request);
+      const data = request.path === '/api/v1/chatrooms' ? { rooms: [{ id: 'room', name: 'Rules' }] } : { pins };
+      return { status: 200, text: '', json: { success: true, data } };
+    },
+  };
+  expect(await agentChatPins(deps, { room: 'Rules' })).toBe(0);
+  expect(calls.map(({ method, path }) => [method, path])).toEqual([
+    ['GET', '/api/v1/chatrooms'], ['GET', '/api/v1/chatrooms/room/pins'],
+  ]);
+  if (json) expect(JSON.parse(outputs[0])).toEqual({ pins });
+  else {
+    expect(outputs[0]).toContain('Standing rules');
+    expect(outputs[0]).not.toContain('\x1b');
+  }
 });
 
 it('CLI exact read acknowledges only after an exact response and only with explicit intent', async () => {

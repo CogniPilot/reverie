@@ -78,6 +78,13 @@ describe('Session.setPromptCache compaction detection', () => {
 });
 
 describe('prompt-cache report survives a restart', () => {
+  it('preserves UTF-16 text and additional fields from a saved report', () => {
+    const restored = { warm: false, lastMissCauses: ['older-\ud800'], extension: { detail: 'retained' } };
+    const s = claudeSession({ promptCache: restored });
+    expect(s.toState().promptCache).toEqual(restored);
+    expect(s.setPromptCache(restored)).toBe(false);
+  });
+
   it('restores the constructor value onto the session and toState, and a new report replaces it', () => {
     const restored: PromptCacheStatus = { warm: true, ttl: '1h', expiresAt: 1, recacheTokensIfCold: 25000, misses: 1 };
     const s = claudeSession({ promptCache: restored });
@@ -115,6 +122,16 @@ describe('prompt-cache report survives a restart', () => {
 });
 
 describe('a conversation switch drops the prompt-cache report', () => {
+  it('settles the cache with the native provider hook that identifies the new conversation', () => {
+    const s = claudeSession();
+    s.adoptClaudeSessionId('original', { firstHand: true });
+    s.setPromptCache({ warm: true, recacheTokensIfCold: 12 });
+    expect(s.observeProviderHookConversation('prompt_submitted', 'original').idChanged).toBe(false);
+    expect(s.promptCache?.recacheTokensIfCold).toBe(12);
+    expect(s.observeProviderHookConversation('prompt_submitted', 'replacement').idChanged).toBe(true);
+    expect(s.promptCache).toBeNull();
+  });
+
   it('clears it when the Claude conversation id changes, keeps it on a same-id reattach', () => {
     const s = claudeSession();
     s.adoptClaudeSessionId('conv-a', { firstHand: true }); // establish the current conversation

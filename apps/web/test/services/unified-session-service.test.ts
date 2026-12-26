@@ -548,6 +548,17 @@ describe('filterAndPaginate', () => {
     expect(r.sessions[0].sessionId).toBe('s1');
   });
 
+  it('matches UTF-16 without treating a lone surrogate as a replacement character', () => {
+    const rows: UnifiedSessionItem[] = [
+      { sessionId: 'surrogate', name: 'ΟΔΟΣ\ud800', sources: ['live'] },
+      { sessionId: 'replacement', name: 'ΟΔΟΣ\ufffd', sources: ['live'] },
+    ];
+    expect(filterAndPaginate(rows, { q: '\ufeffοδος\ud800\ufeff' })).toEqual({
+      sessions: [rows[0]],
+      total: 1,
+    });
+  });
+
   it('filters by firstPrompt and workingDir', () => {
     expect(filterAndPaginate(items, { q: 'login bug' }).sessions[0].sessionId).toBe('s2');
     expect(filterAndPaginate(items, { q: '/srv/' }).sessions[0].sessionId).toBe('s3');

@@ -1,0 +1,554 @@
+{
+  "now": 1798761600000,
+  "frames": [
+    {
+      "id": "claude-idle",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "● Done.\n✻ Brewed for 8s\n────────────────────────────────────────────────────────────────────────────────\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n\n"
+    },
+    {
+      "id": "claude-working-spinner",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "● Reading files.\n✻ Actualizing… (13m 23s · ↓ 47.5k tokens)\n────────────────────────────────────────────────────────────────────────────────\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n\n"
+    },
+    {
+      "id": "claude-working-interrupt",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "● Reading files.\n────────────────────────────────────────────────────────────────────────────────\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⏵⏵ bypass permissions on · esc to interrupt\n\n"
+    },
+    {
+      "id": "claude-watching-monitor",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "● Done.\n────────────────────────────────────────────────────────────────────────────────\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⏵⏵ bypass permissions on · 1 monitor · ↓ to manage\n\n"
+    },
+    {
+      "id": "claude-watching-shells",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "● Done.\n────────────────────────────────────────────────────────────────────────────────\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle) · 2 shells · ↓ to manage\n\n"
+    },
+    {
+      "id": "claude-watching-workflow",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "● Done.\n────────────────────────────────────────────────────────────────────────────────\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⏵⏵ bypass permissions on · 1 background dynamic workflow\n\n"
+    },
+    {
+      "id": "claude-watching-artifact",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "● Done.\n────────────────────────────────────────────────────────────────────────────────\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⏵⏵ bypass permissions on · 1 Artifact comment monitor · 1 shell\n\n"
+    },
+    {
+      "id": "claude-watching-artifact-cut",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "● Done.\n────────────────────────────────────────────────────────────────────────────────\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⏵⏵ bypass permissions on · 1 shell · 1 Artifact comm…\n\n"
+    },
+    {
+      "id": "claude-watching-above-footer",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "● Done.\n────────────────────────────────────────────────────────────────────────────────\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n  · 2 shells\n  hint row\n\n"
+    },
+    {
+      "id": "claude-awaiting",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "● Started workers.\n✻ Waiting for 2 background agents and 1 dynamic workflow to finish\n\n      new task? /clear to save 169.1k tokens\n────────────────────────────────────────────────────────────────────────────────\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n\n"
+    },
+    {
+      "id": "claude-awaiting-stale",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "✻ Waiting for 1 dynamic workflow to finish\n\n● Follow-up answer.\n────────────────────────────────────────────────────────────────────────────────\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n\n"
+    },
+    {
+      "id": "claude-awaiting-boxed",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "✻ Waiting for 1 background agent\n╭────╮\n│ ❯ │\n╰────╯\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+    },
+    {
+      "id": "claude-signed-out-footer",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "● Done.\n────────────────────────────────────────────────────────────────────────────────\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  Not logged in · Run /login\n\n"
+    },
+    {
+      "id": "claude-login-expired-row",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "> hello\n  ⎿  Login expired · Please run /login\n────────────────────────────────────────────────────────────────────────────────\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n\n"
+    },
+    {
+      "id": "claude-signed-out-history",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "  ⎿  Login expired · Please run /login\n● Row 0.\n● Row 1.\n● Row 2.\n● Row 3.\n● Row 4.\n● Row 5.\n● Row 6.\n● Row 7.\n● Row 8.\n"
+    },
+    {
+      "id": "claude-dim-suggestion",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "● Done.\n────────────────────────────────────────────────────────────────────────────────\n❯ \u001b[7mk\u001b[0;2meep going\u001b[0m\n────────────────────────────────────────────────────────────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n\n"
+    },
+    {
+      "id": "claude-theme-dark",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\n Choose the text style that looks best with your terminal\n\n   1. Auto (match terminal)\n ❯ 2. Dark mode ✔\n   3. Light mode\n\n"
+    },
+    {
+      "id": "claude-theme-auto",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\n Choose the text style that looks best with your terminal\n\n ❯ 1. Auto (match terminal)\n   2. Dark mode\n   3. Light mode\n\n"
+    },
+    {
+      "id": "claude-theme-unknown",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\n Choose the text style that looks best with your terminal\n\n ❯ 1. Daltonized\n   2. Dark mode\n   3. Light mode\n\n"
+    },
+    {
+      "id": "claude-security-notes",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\n Security notes:\n\n 1. Claude can make mistakes\n\n Press Enter to continue…\n"
+    },
+    {
+      "id": "claude-security-notes-quoted",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "● The notes said: Security notes: … Press Enter to continue…\n────────────────────────────────────────────────────────────────────────────────\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n\n"
+    },
+    {
+      "id": "claude-trust-no",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\nAccessing workspace:\n\n /workspace/project\n\n Quick safety check: Is this a project you created or one you trust?\n\n ❯ 1. No, exit\n   2. Yes, I trust this folder\n\n Enter to confirm · Esc to cancel\n"
+    },
+    {
+      "id": "claude-trust-yes",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\nAccessing workspace:\n\n /workspace/project\n\n Quick safety check: Is this a project you created or one you trust?\n\n   1. No, exit\n ❯ 2. Yes, I trust this folder\n\n Enter to confirm · Esc to cancel\n"
+    },
+    {
+      "id": "claude-trust-yes-first",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\nAccessing workspace:\n\n /workspace/project\n\n Quick safety check: Is this a project you created or one you trust?\n\n   1. Yes, I trust this folder\n ❯ 2. No, exit\n\n Enter to confirm · Esc to cancel\n"
+    },
+    {
+      "id": "claude-trust-quoted",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\nAccessing workspace:\n\n /workspace/project\n\n Quick safety check: Is this a project you created or one you trust?\n\n ❯ 1. No, exit\n   2. Yes, I trust this folder\n\n Enter to confirm · Esc to cancel\n\n● It asked about trust.\n────────────────────────────────────────────────────────────────────────────────\n❯ \n────────────────────────────────────────────────────────────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n\n"
+    },
+    {
+      "id": "claude-trust-styled",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\u001b[1m Quick safety check:\u001b(B Is this a project you created or one you trust?\u001b[0m\n\n \u001b[36m❯ 1. Yes, I trust this folder\u001b[0m\n   2. No, exit\n\n Enter to confirm · Esc to cancel\n"
+    },
+    {
+      "id": "claude-bypass-no",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\n WARNING: Claude Code running in Bypass Permissions mode\n\n ❯ 1. No, exit\n   2. Yes, I accept\n\n"
+    },
+    {
+      "id": "claude-bypass-yes",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\n WARNING: Claude Code running in Bypass Permissions mode\n\n   1. No, exit\n ❯ 2. Yes, I accept\n\n"
+    },
+    {
+      "id": "claude-api-key-yes",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\n Detected a custom API key in your environment\n Do you want to use this API key?\n\n ❯ 1. Yes\n   2. No (recommended)\n\n"
+    },
+    {
+      "id": "claude-api-key-no",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\n Detected a custom API key in your environment\n Do you want to use this API key?\n\n   1. Yes\n ❯ 2. No (recommended)\n\n"
+    },
+    {
+      "id": "claude-sign-in-select",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\n Select login method:\n\n ❯ 1. Claude account with subscription · Pro, Max, Team, or Enterprise\n   2. Anthropic Console account · API usage billing\n\n"
+    },
+    {
+      "id": "claude-login-oauth",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\n Browser didn't open? Use the url below to sign in (c to copy)\n\nhttps://claude.example/oauth/authorize?code=true\n\n Paste code here if prompted > "
+    },
+    {
+      "id": "claude-login-oauth-typed",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\n Browser didn't open? Use the url below to sign in\n\n Paste code here if prompted > abc"
+    },
+    {
+      "id": "claude-cross-account-resume-exit",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\n This session belongs to another account.\n It was started as another account than the one signed in now.\n\n ❯ 1. Exit Claude Code\n   2. Change login\n   3. Copy to new account and continue\n\n"
+    },
+    {
+      "id": "claude-cross-account-resume-change",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\n This session belongs to another account.\n It was started as another account than the one signed in now.\n\n   1. Exit Claude Code\n ❯ 2. Change login\n   3. Copy to new account and continue\n\n"
+    },
+    {
+      "id": "claude-cross-account-resume-copy",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\n This session belongs to another account.\n It was started as another account than the one signed in now.\n\n   1. Exit Claude Code\n   2. Change login\n ❯ 3. Copy to new account and continue\n\n"
+    },
+    {
+      "id": "claude-cross-account-copy-back",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\n Copy this session to the new account?\n\n   1. Continue\n ❯ 2. Go Back\n\n"
+    },
+    {
+      "id": "claude-cross-account-copy-continue",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\n Copy this session to the new account?\n\n ❯ 1. Continue\n   2. Go Back\n\n"
+    },
+    {
+      "id": "claude-usage-limit-menu",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\n You've hit your limit · resets Jan 2, 3pm (UTC)\n\n What do you want to do?\n\n ❯ 1. Stop and wait for limit to reset\n   2. Upgrade your plan\n"
+    },
+    {
+      "id": "claude-unknown-start",
+      "cli": "claude",
+      "source": "synthetic",
+      "screen": "\n Welcome to a brand new onboarding page\n\n Something to read first\n"
+    },
+    {
+      "id": "codex-idle",
+      "cli": "codex",
+      "source": "synthetic",
+      "screen": "╰───────────────────────────────────────────────╯\n  Tip: Use /status to see the session.\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\n  gpt-5.6-terra default · ~/cases/project\n  ? for shortcuts\n",
+      "cwd": "project"
+    },
+    {
+      "id": "codex-model-154",
+      "cli": "codex",
+      "source": "synthetic",
+      "screen": "╰───────────────────────────────────────────────╯\n  Tip: Use /status to see the session.\n\u001b[1m›\u001b[0m Explain this codebase\n\n  gpt-5.6-sol medium · Context 98% left · ~/cases/probe · 5h 99% left · weekly 94% left\n",
+      "cwd": "project"
+    },
+    {
+      "id": "codex-model-typing",
+      "cli": "codex",
+      "source": "synthetic",
+      "screen": "╰───────────────────────────────────────────────╯\n  Tip: Use /status to see the session.\n\u001b[1m›\u001b[0m Explain this codebase\n\n  GPT-6-Luna default · ~/cases/project\n",
+      "cwd": "project"
+    },
+    {
+      "id": "codex-no-model",
+      "cli": "codex",
+      "source": "synthetic",
+      "screen": "╰───────────────────────────────────────────────╯\n  Tip: Use /status to see the session.\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\n  ← for agents · ? for shortcuts\n",
+      "cwd": "project"
+    },
+    {
+      "id": "codex-working",
+      "cli": "codex",
+      "source": "synthetic",
+      "screen": "╰───────────────────────────────────────────────╯\n  Tip: Use /status to see the session.\n• Working (3s • esc to interrupt)\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\n  gpt-5 default · ~/cases/project\n",
+      "cwd": "project"
+    },
+    {
+      "id": "codex-capacity",
+      "cli": "codex",
+      "source": "synthetic",
+      "screen": "╰───────────────────────────────────────────────╯\n  Tip: Use /status to see the session.\n\u001b[1;2m› \u001b[0mdo work\n\n\u001b[38;5;1m■ Selected model is at capacity. Please try a different model.\u001b[39m\n\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\n  \u001b[38;2;246;226;183mmock-model default\u001b[39m · /owned/fixture\n",
+      "cwd": "project"
+    },
+    {
+      "id": "codex-capacity-overloaded",
+      "cli": "codex",
+      "source": "synthetic",
+      "screen": "╰───────────────────────────────────────────────╯\n  Tip: Use /status to see the session.\n■ stream error: server_is_overloaded\n\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\n  mock-model default · /owned/fixture\n",
+      "cwd": "project"
+    },
+    {
+      "id": "codex-capacity-quoted",
+      "cli": "codex",
+      "source": "synthetic",
+      "screen": "╰───────────────────────────────────────────────╯\n  Tip: Use /status to see the session.\n• The pane said:\n  ■ Selected model is at capacity.\n\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\n  mock-model default · /owned/fixture\n",
+      "cwd": "project"
+    },
+    {
+      "id": "codex-capacity-draft",
+      "cli": "codex",
+      "source": "synthetic",
+      "screen": "╰───────────────────────────────────────────────╯\n  Tip: Use /status to see the session.\n\u001b[38;5;1m■ Selected model is at capacity. Please try a different model.\u001b[39m\n\n\u001b[1m›\u001b[0m user draft\n\n  mock-model default · /owned/fixture\n",
+      "cwd": "project"
+    },
+    {
+      "id": "codex-background-terminals",
+      "cli": "codex",
+      "source": "synthetic",
+      "screen": "╰───────────────────────────────────────────────╯\n  Tip: Use /status to see the session.\n  1 background terminal running · /ps to view · /stop to close\n\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m\n\n  gpt-5 default · ~/cases/project\n",
+      "cwd": "project"
+    },
+    {
+      "id": "codex-trust",
+      "cli": "codex",
+      "source": "synthetic",
+      "screen": "\n Do you trust this folder?\n\n\u001b[36m› 1. Trust and continue\u001b[0m\n  2. Back to agent command center\n",
+      "cwd": "project"
+    },
+    {
+      "id": "codex-trust-back",
+      "cli": "codex",
+      "source": "synthetic",
+      "screen": "\n Do you trust this folder?\n\n  1. Trust and continue\n› 2. Back to agent command center\n",
+      "cwd": "project"
+    },
+    {
+      "id": "codex-sign-in",
+      "cli": "codex",
+      "source": "synthetic",
+      "screen": "\n Welcome to Codex, the coding agent\n\n Sign in with ChatGPT to use Codex as part of your plan\n\n Press Enter to continue\n",
+      "cwd": "project"
+    },
+    {
+      "id": "codex-ambiguous-echo",
+      "cli": "codex",
+      "source": "recorded: apps/web/test/fixtures/codex-0.163-ambiguous-echo.ansi",
+      "screen": "\u001b[2m• \u001b[0mx○xx xxxxx xxx xxx xxxx xxxxxx xxxxxxxx xx xx xxxxxxxxx xxxxx xxxxx xxx xxxxxxxxx xxx xxxxxxxxx xxxxx\n\n\u001b[1m\u001b[38;5;2m•\u001b[0m \u001b[1mxxx\u001b[0m \u001b[38;2;137;180;250mxxxxxxx\u001b[38;2;205;214;244m x \u001b[38;2;148;226;213mxx\u001b[38;2;166;227;161mx\u001b[38;2;203;166;247mxx\u001b[38;2;166;227;161mx\u001b[39m ○\n\u001b[2m  └ xxxxxx xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx xxxxxxx xxxxxx xxxxxxx xxxxxxx xxxxx x xxxxxxx xxx xxxxx xxxxxxxxxxx○\n    xxxxxx xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx xxxxxxx xxxxxx xxxxxxx xxxxxxx xxxx x xxx xxxxx xxx xxxx xxxxxx xxxx○\n    xxxxxx xxxxxxxxxxxxx\u001b[0m                                                                        \u001b[2mxxx xxxxxxxxx xxxxxxxxx○\n    x x xxxxx xxx xx xxx\u001b[0m  \u001b[1mxxxxxx xxxxxx xxxxx\u001b[0m                                                   \u001b[2m\n\u001b[0m                          \u001b[2mxxxxx xxxx xxxxx xxxxxx xxxxxx xxx xxxx\u001b[0m\n\u001b[2m• \u001b[0mxx xxx xxxx xxxxxx xxx                                                                        xxxxxxxxxx xxx○x xxxxxxx\n  xx xxxxxxxxxxx xxxx xx\n                        \u001b[1;7m› xx xxxxxx xxxx   \u001b[0;7mxxxx xx xxxxxx xxx xxxxxxxx xxxx xxxx\u001b[1m                \u001b[0m\n\u001b[2m  xxxxxx xxx xx xx • xxx\u001b[0m  xx xxxxx xxxxxx  \u001b[2mxxxx xx xxxxxxx xxx xxxxx xxxxxx xxxxx\u001b[0m               \u001b[2m\n\u001b[0m\n                          \u001b[1mxxxxx\u001b[0;2m xxxxxx ¢ \u001b[0;1mxxx\u001b[0;2m xxxx                                               \u001b[0m\n\u001b[1;2m› \u001b[0mxxxxxxxx xxxx xxxxxxxxx xxxxxxx xx xxxxxxx xxxxxxxx xxx xxx xxxx xxxxxxx xxx xxx xxxx xxx xxxxxx xxxxx xxxxx xxxx\n  xxxx xxxxxxx xxxxx xxxx xxxxx x xxxxx xxxxxxxxx xx xxxxxxx xxxxxx xxxx xxxxx xxxxxxxxxxxx xxx xxxxxx xxx xxxxxxx\n  xxxxxxxxxxxxxxxxxxxxxxxxxxx○xxx xxxxxx xxxxxx xxxxxx xxxxx xx xxxxxxx xx xxx xxxxxx xxxxx xxx xxx xxxxxxxxxx xxxx xx\n  xxxx xxx xxxxxxxx xxxxxxxxxxxx xxxxxxxx xxx xxxxx xxxxxxxxxxxxxx xxx xxxxxx xxxxxxxx xxxx xxx xxxxxxxx xxxxxx\n  xxxxxxxx xxxx xxxxx xxx xxxxxxx xxxxxx xxxxx xxx xxxxxx xxxxx xxxx xxx xxxxxx○x xxxxxxxxxx xxxx xxxxx xxxxx xx xxx\n  xxxxxxxxx xxxxxxx xxxx xxxxxx xxx xxxxxxx xxxxxx xxxx xxxx xxxxxxxxx xxxxxxxxxxx xxx xxxxxx xxxxxx xxxxxxxx xxxxx x x\n  xxx xxx xxx xxxx xxxxxxx xxxxxxx xxxxxxx xxxxxxx xxxxxxx xxxxx xxxx xxx xxxxxx xxxx xxxxxxxx xxxxxxx xxxxx xxxx xxxxx\n\n\n\u001b[2m  xxxxxx xxx xxx • xxxxx\n\n\n\u001b[0;1m›\u001b[0m \u001b[2mxxx xxxxx xx xx xxxxxxxx\u001b[0m\n\n  \u001b[38;2;246;226;183mxxxxxxxxxxx xxxx\u001b[39m · \u001b[38;2;171;223;167m/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\u001b[39m ¢ \u001b[38;2;148;226;213mxxxxxx xxxx xxxxx xxxxxxxxxxx\u001b[39m   \u001b[38;5;5mxxxx xxxxxxx xxxxxx xxxxxxx\u001b[39m\n  \u001b[1mx\u001b[0m xxx xxxxxxxxx                                                                              ⚠ \u001b[38;2;196;167;103mx xxxxxxx\u001b[39m ¢ \u001b[1mxx\u001b[0m xx xxxx\n"
+    },
+    {
+      "id": "codex-multiline-draft",
+      "cli": "codex",
+      "source": "recorded: apps/web/test/fixtures/codex-0.163-multiline-draft.ansi",
+      "screen": "\n\n\u001b[1m›\u001b[0m original draft\n  › literal\n  • literal bullet\n  ›\n"
+    },
+    {
+      "id": "opencode-home",
+      "cli": "opencode",
+      "source": "synthetic",
+      "screen": "  ┃\n  ┃  Ask anything... \"Fix a TODO in the codebase\"\n  ┃\n  ┃  Build  Big Pickle OpenCode Zen\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n               ctrl+t variants  tab agents  ctrl+p commands\n  ~/cases/project                            1.3.0\n"
+    },
+    {
+      "id": "opencode-variant",
+      "cli": "opencode",
+      "source": "synthetic",
+      "screen": "  ┃\n  ┃  Ask anything... \"Fix a TODO in the codebase\"\n  ┃\n  ┃  Build  Claude Sonnet 4.5 Anthropic · high\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n               ctrl+t variants  tab agents  ctrl+p commands\n  ~/cases/project                            1.3.0\n"
+    },
+    {
+      "id": "opencode-trailing-space",
+      "cli": "opencode",
+      "source": "synthetic",
+      "screen": "  ┃\n  ┃  Ask anything... \"Fix a TODO in the codebase\"\n  ┃\n  ┃  Build  Big Pickle \n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n               ctrl+t variants  tab agents  ctrl+p commands\n  ~/cases/project                            1.3.0\n"
+    },
+    {
+      "id": "opencode-wide",
+      "cli": "opencode",
+      "source": "synthetic",
+      "screen": "  ┃  Build  qwen3.8-27b Qwen 5090                                        sidebar/path\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n                                        tab agents  ctrl+p commands\n"
+    },
+    {
+      "id": "opencode-no-provider",
+      "cli": "opencode",
+      "source": "synthetic",
+      "screen": "  ┃\n  ┃  Ask anything... \"Fix a TODO in the codebase\"\n  ┃\n  ┃  Build  No provider selected Connect a provider\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n               ctrl+t variants  tab agents  ctrl+p commands\n  ~/cases/project                            1.3.0\n"
+    },
+    {
+      "id": "opencode-shell-mode",
+      "cli": "opencode",
+      "source": "synthetic",
+      "screen": "  ┃\n  ┃  Ask anything... \"Fix a TODO in the codebase\"\n  ┃\n  ┃  Shell\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n               ctrl+t variants  tab agents  ctrl+p commands\n  ~/cases/project                            1.3.0\n"
+    },
+    {
+      "id": "opencode-forged",
+      "cli": "opencode",
+      "source": "synthetic",
+      "screen": "     ┃  Build  evil-model Evil\n     ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n  ┃\n  ┃  Build  Big Pickle OpenCode Zen\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n  tab agents\n"
+    },
+    {
+      "id": "opencode-forged-below",
+      "cli": "opencode",
+      "source": "synthetic",
+      "screen": "  ┃  Build  Big Pickle OpenCode Zen\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n  ┃  Build  evil-model Evil\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n"
+    },
+    {
+      "id": "opencode-working",
+      "cli": "opencode",
+      "source": "synthetic",
+      "screen": "  ┃  Build  Big Pickle OpenCode Zen\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n   ⬝⬝⬝■■■■■  esc interrupt\n"
+    },
+    {
+      "id": "pi-live",
+      "cli": "pi",
+      "source": "synthetic",
+      "screen": " Pi can explain its own features.\n────────────────────────────────────────────────────────────\n\n────────────────────────────────────────────────────────────\n~/cases/project\n0.8%/253k (auto)                                        qwen3.8-27b-pi • xhigh\n",
+      "cwd": "project"
+    },
+    {
+      "id": "pi-provider",
+      "cli": "pi",
+      "source": "synthetic",
+      "screen": " Pi can explain its own features.\n────────────────────────────────────────────────────────────\n\n────────────────────────────────────────────────────────────\n~/cases/project\n↑12k ↓3.4k $0.123 12.3%/200k (auto)     (anthropic) claude-sonnet-4-5 • medium\n",
+      "cwd": "project"
+    },
+    {
+      "id": "pi-thinking-off",
+      "cli": "pi",
+      "source": "synthetic",
+      "screen": " Pi can explain its own features.\n────────────────────────────────────────────────────────────\n\n────────────────────────────────────────────────────────────\n~/cases/project\n?/128k     gpt-5 • thinking off\n",
+      "cwd": "project"
+    },
+    {
+      "id": "pi-arrow",
+      "cli": "pi",
+      "source": "synthetic",
+      "screen": " Pi can explain its own features.\n────────────────────────────────────────────────────────────\n\n────────────────────────────────────────────────────────────\n~/cases/project\n3.0%/1.0M (auto)   auto • high → qwen/qwen3-coder • low\n",
+      "cwd": "project"
+    },
+    {
+      "id": "pi-bare",
+      "cli": "pi",
+      "source": "synthetic",
+      "screen": " Pi can explain its own features.\n────────────────────────────────────────────────────────────\n\n────────────────────────────────────────────────────────────\n~/cases/project\n0.8%/253k (auto)          llama3.3:70b\n",
+      "cwd": "project"
+    },
+    {
+      "id": "pi-below",
+      "cli": "pi",
+      "source": "synthetic",
+      "screen": " Pi can explain its own features.\n────────────────────────────────────────────────────────────\n\n────────────────────────────────────────────────────────────\n~/cases/project\n0.8%/253k (auto) • xp      qwen3.8-27b-pi • xhigh\nmy-ext: ready\n",
+      "cwd": "project"
+    },
+    {
+      "id": "pi-no-model",
+      "cli": "pi",
+      "source": "synthetic",
+      "screen": " Pi can explain its own features.\n────────────────────────────────────────────────────────────\n\n────────────────────────────────────────────────────────────\n~/cases/project\n0.8%/253k (auto)         no-model\n",
+      "cwd": "project"
+    },
+    {
+      "id": "pi-tight",
+      "cli": "pi",
+      "source": "synthetic",
+      "screen": " Pi can explain its own features.\n────────────────────────────────────────────────────────────\n\n────────────────────────────────────────────────────────────\n~/cases/project\n↑12k ↓3.4k R45k $0.123 12.3%/253k (auto)  qwen3.8-27b-pi •\n",
+      "cwd": "project"
+    },
+    {
+      "id": "pi-tight-cut",
+      "cli": "pi",
+      "source": "synthetic",
+      "screen": " Pi can explain its own features.\n────────────────────────────────────────────────────────────\n\n────────────────────────────────────────────────────────────\n~/cases/project\n↑12k ↓3.4k R45k $0.123 12.3%/253k (auto)  qwen3.8-2\n",
+      "cwd": "project"
+    },
+    {
+      "id": "pi-working",
+      "cli": "pi",
+      "source": "synthetic",
+      "screen": " Pi can explain its own features.\n────────────────────────────────────────────────────────────\n\n────────────────────────────────────────────────────────────\n~/cases/project\n0.8%/253k (auto)  m\n── ⠋ Working\n",
+      "cwd": "project"
+    },
+    {
+      "id": "deepseek-model",
+      "cli": "deepseek",
+      "source": "synthetic",
+      "screen": "╭──────────────────────────────╮\n│ > ask                        │\n╰──────────────────────────────╯\n qwen3.8-27b · medium · th-scratch\n",
+      "cwd": "th-scratch"
+    },
+    {
+      "id": "deepseek-model-only",
+      "cli": "deepseek",
+      "source": "synthetic",
+      "screen": "╭──────────────────────────────╮\n│ > ask                        │\n╰──────────────────────────────╯\n deepseek-v4-flash\n",
+      "cwd": "th-scratch"
+    },
+    {
+      "id": "deepseek-effort-field",
+      "cli": "deepseek",
+      "source": "synthetic",
+      "screen": "╭──────────────────────────────╮\n│ > ask                        │\n╰──────────────────────────────╯\n medium · th-config\n",
+      "cwd": "th-config"
+    },
+    {
+      "id": "deepseek-folder-field",
+      "cli": "deepseek",
+      "source": "synthetic",
+      "screen": "╭──────────────────────────────╮\n│ > ask                        │\n╰──────────────────────────────╯\n th-config\n",
+      "cwd": "th-config"
+    },
+    {
+      "id": "gemini-working",
+      "cli": "gemini",
+      "source": "synthetic",
+      "screen": "\n ⠋ Thinking (esc to cancel, 3s)\n▀▀▀▀\n > \n▄▄▄▄\n"
+    },
+    {
+      "id": "gemini-idle",
+      "cli": "gemini",
+      "source": "synthetic",
+      "screen": "\n▀▀▀▀\n > \n▄▄▄▄\n"
+    },
+    {
+      "id": "omp-working",
+      "cli": "omp",
+      "source": "synthetic",
+      "screen": "\n⠋ 12s > thinking\n╰─ \n"
+    },
+    {
+      "id": "omp-idle",
+      "cli": "omp",
+      "source": "synthetic",
+      "screen": "\n╰─ \n"
+    },
+    {
+      "id": "grok-idle",
+      "cli": "grok",
+      "source": "synthetic",
+      "screen": "\n > \n"
+    },
+    {
+      "id": "antigravity-idle",
+      "cli": "antigravity",
+      "source": "synthetic",
+      "screen": "\n > ask\n"
+    },
+    {
+      "id": "hands-idle",
+      "cli": "hands",
+      "source": "synthetic",
+      "screen": "reverie-hands ready\n> \n"
+    },
+    {
+      "id": "shell-prompt",
+      "cli": "shell",
+      "source": "synthetic",
+      "screen": "$ ls\nREADME.md\n$ \n"
+    },
+    {
+      "id": "shell-quoting-claude",
+      "cli": "shell",
+      "source": "synthetic",
+      "screen": "$ cat log\n✻ Thinking… (12s · ↓ 1k tokens)\n$ \n"
+    }
+  ]
+}

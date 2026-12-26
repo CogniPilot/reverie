@@ -34,7 +34,7 @@ pkgs.rustPlatform.buildRustPackage {
   doCheck = true;
   meta = {
     description = "Deployment, lease, worker Nix store bootstrap and worker child tools from one host build";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
   };
 }

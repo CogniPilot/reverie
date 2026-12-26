@@ -136,6 +136,25 @@ describe('ws-routes', () => {
   // ========== Terminal output ==========
 
   describe('terminal output', () => {
+    it('drops the pending batch when the original owner changes', async () => {
+      const ws = await connectWs('/ws/sessions/ws-test-session/terminal');
+      try {
+        const session = ctx._session;
+        const received = vi.fn();
+        ws.on('message', received);
+        session.emit('terminal', 'pending output');
+        session.owner = 'successor';
+        session.emit('terminal', 'output after transfer');
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        const closed = waitForClose(ws);
+        session.emit('exit');
+        expect((await closed).code).toBe(4009);
+        expect(received).not.toHaveBeenCalled();
+      } finally {
+        ws.close();
+      }
+    });
+
     it('receives terminal output via WS with DEC 2026 sync markers', async () => {
       const ws = await connectWs('/ws/sessions/ws-test-session/terminal');
       try {
@@ -186,14 +205,14 @@ describe('ws-routes', () => {
         const session = ctx._session;
 
         // Emit multiple small chunks in rapid succession (within the 8ms batch window)
-        session.emit('terminal', 'chunk1');
-        session.emit('terminal', 'chunk2');
-        session.emit('terminal', 'chunk3');
+        session.emit('terminal', 'chunk1\ud83d');
+        session.emit('terminal', '\ude00chunk2');
+        session.emit('terminal', 'chunk3\ud800\u0000');
 
         // Should arrive as a single coalesced message
         const msg = (await nextMessage(ws)) as { t: string; d: string };
         expect(msg.t).toBe('o');
-        expect(msg.d).toContain('chunk1chunk2chunk3');
+        expect(msg.d).toBe('\x1b[?2026hchunk1😀chunk2chunk3\ud800\u0000\x1b[?2026l');
       } finally {
         ws.close();
       }
@@ -447,7 +466,9 @@ describe('ws-routes', () => {
       } finally {ws.close(); await session.stop(false);}
     });
     it('keeps an HTTP terminal callback pending until its writer settles, so later uncertainty dominates', async () => {
-      const session = installRealSession(() => {}); Object.assign(session, {_workerBacked: true});
+      vi.stubEnv('REVERIE_WORKER_SOCKET', '/fixture/worker.sock');
+      const session = installRealSession(() => {});
+      vi.unstubAllEnvs();
       const mux = vi.spyOn(session, 'writeViaMux').mockImplementation(async (_data, options) => {
         options?.onTypedUnsent?.(); throw new Error('synthetic terminal result lost after callback');
       });
@@ -795,6 +816,25 @@ describe('ws-routes', () => {
   // ========== Resize validation ==========
 
   describe('resize validation', () => {
+    it('reports the applied geometry and omits it while no pane is attached', async () => {
+      const session = ctx._session;
+      const ws = await connectWs('/ws/sessions/ws-test-session/terminal');
+      const received: unknown[] = [];
+      ws.on('message', (message) => received.push(JSON.parse(String(message))));
+      try {
+        Object.assign(session, { ptyGeometry: null });
+        ws.send(JSON.stringify({ t: 'z', c: 48, r: 28, v: 'mobile' }));
+        await vi.waitFor(() => expect(session.resize).toHaveBeenCalledTimes(1));
+        expect(received).toEqual([]);
+
+        Object.assign(session, { ptyGeometry: { cols: 120, rows: 40 } });
+        ws.send(JSON.stringify({ t: 'z', c: 48, r: 28, v: 'mobile' }));
+        await vi.waitFor(() => expect(received).toEqual([{ t: 'zc', c: 120, r: 40 }]));
+      } finally {
+        ws.close();
+      }
+    });
+
     it('accepts valid resize within bounds', async () => {
       const ws = await connectWs('/ws/sessions/ws-test-session/terminal');
       try {
@@ -1020,8 +1060,13 @@ describe('ws-routes', () => {
 
         // Alice reconnects WHILE her old socket is still registered (the
         // over-count window). This must reclaim her slot, not hit the cap.
+        const aliceOldClose = waitForClose(connections[0]);
         const aliceNew = await connectWs('/ws/sessions/ws-test-session/terminal?cid=alice');
         connections.push(aliceNew);
+        expect((await aliceOldClose).code).toBe(4010);
+        const stranger = new WebSocket(`ws://127.0.0.1:${PORT}/ws/sessions/ws-test-session/terminal?cid=other`);
+        connections.push(stranger);
+        expect((await waitForClose(stranger)).code).toBe(4008);
 
         // Sanity: the reconnected socket is live and usable.
         ctx._session.emit('terminal', 'reconnected-ok');

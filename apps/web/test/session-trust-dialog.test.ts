@@ -17,6 +17,7 @@ import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
  */
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { Session } from '../src/session.js';
+import { useFirstRunTestClock } from './helpers/first-run-clock.js';
 import {
   isTrustDialogScreen,
   compactScreenText,
@@ -25,8 +26,8 @@ import {
   TRUST_KEY_DOWN,
   TRUST_KEY_UP,
   TRUST_DIALOG_MAX_ATTEMPTS,
-} from '../src/session-trust-dialog.js';
-import { FirstRunScan, FIRST_RUN_MAX_MS, readStartupScreen } from '../src/session-first-run-screens.js';
+} from './helpers/legacy-trust-dialog-reference.js';
+import { FirstRunScan, FIRST_RUN_MAX_MS, readStartupScreen } from './helpers/legacy-first-run-reference.js';
 
 /** Verbatim from the wire: note the `\x1b[C` where every space should be. */
 const RAW_DIALOG_CHUNK =
@@ -144,10 +145,13 @@ describe('trustDialogNextKey', () => {
 });
 
 describe('Session trust-dialog auto-accept', () => {
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
 
   /** A session whose pane renders `screen`, recording everything written to it. */
-  function sessionShowing(screen: () => string) {
+  function sessionShowing(screen: () => string, onKey?: (data: string) => void) {
     const writes: string[] = [];
     const registry = registeredMuxFixture({mode: 'claude', sessionId: 'test', muxName: 'reverie-test', pid: 42});
     const mux = {...registry,
@@ -155,6 +159,7 @@ describe('Session trust-dialog auto-accept', () => {
       capturePaneText: () => screen(),
       sendInput: (_id: string, data: string) => {
         writes.push(data);
+        onKey?.(data);
         return Promise.resolve(true);
       },
     };
@@ -177,81 +182,75 @@ describe('Session trust-dialog auto-accept', () => {
   }
 
   it('presses Enter when the dialog is on screen', () => {
-    vi.useFakeTimers();
+    useFirstRunTestClock();
     const { writes, tick } = sessionShowing(() => RENDERED_DIALOG);
     tick();
     expect(writes).toEqual(['\r']);
   });
 
-  it('walks the 2.1.252 dialog onto the trust option before it confirms', () => {
-    vi.useFakeTimers();
+  it('walks the 2.1.252 dialog onto the trust option before it confirms', async () => {
+    useFirstRunTestClock();
     // The whole point: no Enter goes out while "No, exit" is highlighted.
     let screen = RENDERED_DIALOG_2_1_252;
-    const { writes, tick } = sessionShowing(() => screen);
+    const { writes, tick } = sessionShowing(() => screen, (key) => {
+      if (key === TRUST_KEY_CONFIRM) screen = RENDERED_MAIN_UI;
+    });
     tick();
     expect(writes).toEqual([TRUST_KEY_DOWN]);
 
     screen = RENDERED_DIALOG_2_1_252_ON_YES;
-    vi.advanceTimersByTime(2000);
-    tick();
+    await vi.advanceTimersByTimeAsync(2000);
     expect(writes).toEqual([TRUST_KEY_DOWN, TRUST_KEY_CONFIRM]);
   });
 
-  it('never presses Enter while the cursor sits on "No, exit"', () => {
-    vi.useFakeTimers();
+  it('never presses Enter while the cursor sits on "No, exit"', async () => {
+    useFirstRunTestClock();
     // A dialog that never moves (a dropped arrow, a wedged pane) must run out of
     // attempts pressing arrows, not answer *exit* on the way.
     const { writes, tick } = sessionShowing(() => RENDERED_DIALOG_2_1_252);
-    for (let i = 0; i < 20; i++) {
-      tick();
-      vi.advanceTimersByTime(2000);
-    }
+    tick();
+    await vi.advanceTimersByTimeAsync(40_000);
     expect(writes).toEqual(Array(TRUST_DIALOG_MAX_ATTEMPTS).fill(TRUST_KEY_DOWN));
   });
 
-  it('retries a dropped keystroke, then gives up rather than typing forever', () => {
-    vi.useFakeTimers();
+  it('retries a dropped keystroke, then gives up rather than typing forever', async () => {
+    useFirstRunTestClock();
     // Ink can drop a keystroke while it is still mounting the widget, so one
     // press is not always enough; a stuck dialog must not become an Enter loop.
     const { writes, tick } = sessionShowing(() => RENDERED_DIALOG);
-    for (let i = 0; i < 20; i++) {
-      tick();
-      vi.advanceTimersByTime(2000);
-    }
+    tick();
+    await vi.advanceTimersByTimeAsync(40_000);
     expect(writes.length).toBe(TRUST_DIALOG_MAX_ATTEMPTS);
   });
 
-  it('stops once the dialog is answered', () => {
-    vi.useFakeTimers();
+  it('stops once the dialog is answered', async () => {
+    useFirstRunTestClock();
     let screen = RENDERED_DIALOG;
     const { writes, tick } = sessionShowing(() => screen);
     tick();
     expect(writes).toEqual(['\r']);
 
     screen = RENDERED_MAIN_UI;
-    for (let i = 0; i < 5; i++) {
-      vi.advanceTimersByTime(2000);
-      tick();
-    }
+    await vi.advanceTimersByTimeAsync(10_000);
     expect(writes).toEqual(['\r']);
   });
 
-  it('never answers a dialog-looking screen outside the startup window', () => {
-    vi.useFakeTimers();
+  it('never answers a dialog-looking screen outside the startup window', async () => {
+    useFirstRunTestClock();
     // A live agent can print this text hours in; only a launching pane can be
     // showing the real widget. The scan reads the pane by itself while its window
     // is open, so the pane shows nothing until the window has passed.
     let screen = '';
     const { writes, tick } = sessionShowing(() => screen);
-    vi.advanceTimersByTime(10 * 60_000);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
     screen = RENDERED_DIALOG;
     tick();
-    vi.advanceTimersByTime(10_000);
+    await vi.advanceTimersByTimeAsync(10_000);
     expect(writes).toEqual([]);
   });
 
   it('does not press Enter on a normal screen', () => {
-    vi.useFakeTimers();
+    useFirstRunTestClock();
     const { writes, tick } = sessionShowing(() => RENDERED_MAIN_UI);
     for (let i = 0; i < 5; i++) {
       tick();

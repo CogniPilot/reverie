@@ -3,6 +3,7 @@ mod interaction;
 
 use crate::js_json::{self, Object, Value};
 pub use interaction::execute as interaction_command;
+pub use reverie_core::chat_interaction::MAX_PINS;
 use reverie_core::chat_message::{self, Action, Change, Current, Refusal};
 use std::fmt;
 

@@ -23,44 +23,25 @@
  * `TeammateIdle` (1), `TaskCompleted` (1), `PostToolUse` (1 self-contained
  * background Bash rewake)
  *
- * @dependencies types (HookEventType), config/auth-config (HOOK_TIMEOUT_SECONDS)
- * @consumedby web/server (session creation), session-cli-builder (env setup)
+ * @consumedby web/server (session creation), CLI registry startup
  *
  * @module hooks-config
  */
 
 import { agentSkillSourceDir } from './agent-skill-source.js';
 import { randomBytes } from 'node:crypto';
-import { readFile, writeFile, mkdir, lstat, readdir, realpath, rename, unlink, rmdir, chmod } from 'node:fs/promises';
+import { getSystemErrorName } from 'node:util';
+import { readFile, writeFile, mkdir, lstat, readdir, rename, unlink, rmdir, chmod } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 
-import type { HookEventType } from './types.js';
 import type { AgentSkillDir, CliCapabilities } from './config/cli-registry/types.js';
-import { HOOK_TIMEOUT_SECONDS } from './config/auth-config.js';
 import { TURN_SUMMARY_MAX_CHARS } from './chatroom-turn-summary.js';
 import { dataPath } from './config/instance.js';
 import { readJsonConfig, SETTINGS_PATH } from './web/route-helpers.js';
 import { isNearStalledPath, probePath } from './utils/index.js';
 import { MEMORY_BRIEF_NO_CLI, MEMORY_BRIEF_UNREADABLE } from './memory-brief.js';
-
-/**
- * Existence check for a WRITER. Unlike the bounded read-side probe (`probePath`),
- * which gives up after a timeout and answers "unknown", this waits for the real
- * answer: only ENOENT reads as absent, anything else throws, so a
- * stalled or unreadable workspace can never be mistaken for an empty one and
- * have its settings recreated over the top. It is async, so a dead mount ties
- * up a threadpool worker rather than the event loop.
- */
-async function pathExistsForWrite(path: string): Promise<boolean> {
-  try {
-    await lstat(path);
-    return true;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
-    throw err;
-  }
-}
+import { nativeOffice, type NativeWorkspaceHookPreparation, type NativeWorkspaceSettingsResult } from './owner-auth/native-module.js';
 
 /**
  * Probe a path a per-spawn helper is about to touch. An "unknown" that is NOT near a
@@ -89,17 +70,7 @@ async function absentOrUnreachable(path: string): Promise<'absent' | 'unreachabl
   return false;
 }
 
-/**
- * Serializes read-modify-write access to a `settings.local.json` path. Every
- * writer in this module (hooks, env, model, statusLine) shares this map, so
- * concurrent updates to the SAME file — e.g. session-create writing hooks/model
- * while an App-Settings toggle injects the statusLine into the same repo — can't
- * lose each other's changes through interleaved read-then-write. Per-path chains
- * are independent; the map self-prunes when a path's chain goes idle.
- *
- * The agent-skill injector keys the same map on its skill DIRECTORY, which can never
- * collide with a settings-file path, so those writers serialize against each other too.
- */
+/** Serializes operations on the same agent skill directory. */
 const settingsWriteLocks = new Map<string, Promise<unknown>>();
 /**
  * Version-agnostic ownership prefix: every rewake script version embeds a marker
@@ -469,77 +440,48 @@ function withSettingsLock<T>(path: string, fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
-/**
- * Why writing into `<casePath>/.claude/settings.local.json` must NOT proceed,
- * or null when it is safe.
- *
- * Case contents can be FOREIGN (a freshly cloned repository, an imported
- * tree): `.claude` or the settings file itself can arrive as a symlink
- * pointing anywhere on this machine, and `writeFile` follows links, so a
- * scaffold write would land outside the case, up to and including replacing
- * the user's own `~/.claude/settings.json` (#251 review). Any symlink in the
- * chain, or a `.claude` that resolves outside the case, refuses the write.
- * A missing `.claude` is fine (the writer creates it).
- */
 export type SettingsWriteOutcome =
-  | { state: 'completed' }
-  | { state: 'opted-out' }
+  | { state: 'completed' | 'opted-out'; preparation?: NativeWorkspaceHookPreparation }
   | { state: 'refused'; reason: string }
   | { state: 'unconfirmed'; reason: string; cause: unknown };
 
-async function assessSettingsWrite(casePath: string): Promise<Extract<SettingsWriteOutcome, {state: 'refused' | 'unconfirmed'}> | null> {
-  const claudeDir = join(casePath, '.claude');
-  try {
-    const maybeStat = (path: string) => lstat(path).catch(error => {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-      throw error;
-    });
-    const dirStat = await maybeStat(claudeDir);
-    if (dirStat?.isSymbolicLink()) return {state: 'refused', reason: 'its .claude is a symlink'};
-    if (dirStat && !dirStat.isDirectory()) return {state: 'refused', reason: 'its .claude is a file, not a directory'};
-    if (dirStat && (await realpath(claudeDir)) !== join(await realpath(casePath), '.claude')) {
-      return {state: 'refused', reason: 'its .claude directory resolves outside the case'};
+type SettingsEdit =
+  | { kind: 'inspect-claude' }
+  | { kind: 'hooks'; provider: 'claude' | 'codex'; install: boolean; generated: string }
+  | { kind: 'strip-environment'; keys: readonly string[] }
+  | { kind: 'set-environment'; values: string }
+  | { kind: 'model'; value: string }
+  | { kind: 'status-line'; command: string | null };
+
+async function editWorkspaceSettings(workspace: string, edit: SettingsEdit): Promise<SettingsWriteOutcome> {
+  const result = await nativeOffice().officeEditWorkspaceSettings(workspace, JSON.stringify(edit));
+  return settingsWriteOutcome(workspace, result);
+}
+
+function settingsWriteOutcome(workspace: string, result: NativeWorkspaceSettingsResult): SettingsWriteOutcome {
+  const reason = result.reason ?? 'the provider settings could not be prepared';
+  switch (result.state) {
+    case 'unconfirmed': {
+      const cause = result.malformed ? new SyntaxError(reason) : new Error(result.detail ?? reason);
+      const code = result.errno ? getSystemErrorName(-Math.abs(result.errno)) : undefined;
+      return { state: result.state, reason, cause: Object.assign(cause, { code }) };
     }
-    const settingsStat = await maybeStat(join(claudeDir, 'settings.local.json'));
-    if (settingsStat?.isSymbolicLink()) return {state: 'refused', reason: 'its .claude/settings.local.json is a symlink'};
-  } catch (err) {
-    return {state: 'unconfirmed', reason: 'its .claude paths could not be verified', cause: err};
+    case 'refused':
+      console.warn(`[hooks-config] Refusing to write provider settings for ${workspace}: ${reason}`);
+      return { state: result.state, reason };
+    default:
+      return { state: result.state, preparation: result.preparation };
   }
-  return null;
 }
 
 export async function settingsWriteBlocker(casePath: string): Promise<string | null> {
-  return (await assessSettingsWrite(casePath))?.reason ?? null;
+  const outcome = await editWorkspaceSettings(casePath, { kind: 'inspect-claude' });
+  return 'reason' in outcome ? outcome.reason : null;
 }
 
-/**
- * The ONE gate for writing `<casePath>/.claude/settings.local.json`.
- *
- * Serializes writers per path (withSettingsLock) and, INSIDE the lock, refuses
- * the write when `settingsWriteBlocker` reports the target unsafe. Every
- * settings writer in this module must go through here rather than calling
- * `writeFile` on the settings path itself, so a repository-controlled symlink
- * can never redirect ANY of them outside the case (#251 review: the guard
- * originally covered only two writers, and applyStatusLineConfig was shown
- * writing through a symlinked settings file). Refusal is a console.warn, not
- * a throw for optional writers. Mandatory scaffolds consume the returned receipt
- * and refuse provider startup when preparation did not complete.
- */
-async function withSafeSettingsWrite(
-  casePath: string,
-  purpose: string,
-  fn: (claudeDir: string, settingsPath: string) => Promise<void | SettingsWriteOutcome>
-): Promise<SettingsWriteOutcome> {
-  const claudeDir = join(casePath, '.claude');
-  const settingsPath = join(claudeDir, 'settings.local.json');
-  return withSettingsLock(settingsPath, async () => {
-    const blocker = await assessSettingsWrite(casePath);
-    if (blocker) {
-      console.warn(`[hooks-config] Refusing to write ${purpose} for ${casePath}: ${blocker.reason}`);
-      return blocker;
-    }
-    return (await fn(claudeDir, settingsPath)) ?? {state: 'completed'};
-  });
+async function editOptionalSettings(casePath: string, edit: SettingsEdit): Promise<void> {
+  const outcome = await editWorkspaceSettings(casePath, edit);
+  if (outcome.state === 'unconfirmed' && !(outcome.cause instanceof SyntaxError)) throw outcome.cause;
 }
 
 /**
@@ -656,25 +598,19 @@ export function generateMemoryBriefScript(): string {
   ].join('\n');
 }
 
-function memoryBriefEntry(): { hooks: unknown[] } {
-  const script = generateMemoryBriefScript().replaceAll("'", "'\\''");
-  return { hooks: [{ type: 'command', command: `node -e '${script}'`, timeout: 3 }] };
-}
+type WorkspaceHookRecipe = { hooks: Record<string, unknown[]> };
 
-function turnSummaryEntry(event: TurnSummaryHookEvent): { hooks: unknown[] } {
-  // A command string works in both harnesses; quote the inline script for POSIX
-  // shells rather than depending on harness-specific support for an args field.
-  const script = generateTurnSummaryScript(event).replaceAll("'", "'\\''");
-  return { hooks: [{ type: 'command', command: `node -e '${script}'`, timeout: 3 }] };
-}
-
-export function generateCodexTurnSummaryHooks(): { hooks: Record<string, unknown[]> } {
+export function contextHookScripts() {
   return {
-    hooks: Object.fromEntries(
-      (['SessionStart', 'UserPromptSubmit', 'PostToolUse'] as const).map((event) =>
-        [event, event === 'SessionStart' ? [memoryBriefEntry(), turnSummaryEntry(event)] : [turnSummaryEntry(event)]])
-    ),
+    memory: generateMemoryBriefScript(),
+    start: generateTurnSummaryScript('SessionStart'),
+    submit: generateTurnSummaryScript('UserPromptSubmit'),
+    postTool: generateTurnSummaryScript('PostToolUse'),
   };
+}
+
+export function generateCodexTurnSummaryHooks(): WorkspaceHookRecipe {
+  return JSON.parse(nativeOffice().officeCodexHookRecipe(contextHookScripts())) as WorkspaceHookRecipe;
 }
 
 /**
@@ -685,377 +621,52 @@ export function generateCodexTurnSummaryHooks(): { hooks: Record<string, unknown
 export async function applyCodexTurnSummaryHooks(workspace: string, install?: boolean): Promise<void> {
   try {
     if ((await probeBeforeTouching(workspace)) !== 'present') return;
-    const codexDir = join(workspace, '.codex');
-    const hooksPath = join(codexDir, 'hooks.json');
-    await withSettingsLock(hooksPath, async () => {
-      if (!(install ?? (await readWorkspaceHooksEnabled()))) return;
-      const dirStat = await lstat(codexDir).catch((err: NodeJS.ErrnoException) => {
-        if (err.code !== 'ENOENT') throw err;
-        return null;
-      });
-      if (dirStat && (!dirStat.isDirectory() || dirStat.isSymbolicLink())) return;
-      if (dirStat && (await realpath(codexDir)) !== join(await realpath(workspace), '.codex')) return;
-      const fileStat = await lstat(hooksPath).catch((err: NodeJS.ErrnoException) => {
-        if (err.code !== 'ENOENT') throw err;
-        return null;
-      });
-      if (fileStat && (!fileStat.isFile() || fileStat.isSymbolicLink())) return;
-      let existing: Record<string, unknown> = {};
-      if (fileStat) {
-        const parsed: unknown = JSON.parse(await readFile(hooksPath, 'utf8'));
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
-        existing = parsed as Record<string, unknown>;
-      }
-      const hooks = mergeReverieHooks(existing.hooks, generateCodexTurnSummaryHooks().hooks);
-      if (JSON.stringify(existing.hooks ?? {}) === JSON.stringify(hooks)) return;
-      await mkdir(codexDir, { recursive: true });
-      await writeFile(hooksPath, JSON.stringify({ ...existing, hooks }, null, 2) + '\n');
+    if (!(install ?? (await readWorkspaceHooksEnabled()))) return;
+    await editWorkspaceSettings(workspace, {
+      kind: 'hooks',
+      provider: 'codex',
+      install: true,
+      generated: JSON.stringify(generateCodexTurnSummaryHooks().hooks),
     });
   } catch {
     // An inaccessible workspace or malformed hook file must not prevent launch.
   }
 }
 
-/**
- * Generates the hooks section for .claude/settings.local.json
- *
- * The hook commands read stdin JSON from Claude Code (contains tool_name,
- * tool_input, etc.) and forward it as the `data` field to Reverie's API.
- * Env vars are resolved at runtime by the shell, so the config is static
- * per case directory.
- */
-export function generateHooksConfig(): { hooks: Record<string, unknown[]> } {
-  // Read Claude Code's stdin JSON and forward it as the data field.
-  // Falls back to empty object if stdin is unavailable or malformed.
-  // COD-54: present the per-instance hook secret so the bypass keeps working while
-  // a tunnel is running. The value is read from the secret file AT EXECUTION TIME
-  // (path via $REVERIE_HOOK_SECRET_FILE, set in every managed session's env), so it
-  // never lands in this config and rotation needs no respawn. If the var/file is
-  // missing the header is empty — the middleware then allows the request only on
-  // the plain loopback bypass (tunnel down), same as pre-secret behavior.
-  const curlCmd = (event: HookEventType, options: { discardStdout?: boolean } = {}) =>
-    `HOOK_DATA=$(cat 2>/dev/null || echo '{}'); ` +
-    `printf '{"event":"${event}","sessionId":"%s","data":%s}' "$REVERIE_SESSION_ID" "$HOOK_DATA" | ` +
-    // `-k`, same as the statusline exporter: REVERIE_API_URL is loopback HTTPS with
-    // a self-signed cert on --https/tailscale installs. Without it curl exits 60,
-    // the `|| true` swallows it, and ALL SIX hook events die silently: respawn loses
-    // its definitive idle signals and the wait endpoints lose stop/blocked.
-    `curl -sk ${options.discardStdout ? '-o /dev/null ' : ''}-X POST "$REVERIE_API_URL/api/hook-event" ` +
-    `-H 'Content-Type: application/json' ` +
-    `-H "X-Reverie-Hook-Secret: $(cat "$REVERIE_HOOK_SECRET_FILE" 2>/dev/null)" ` +
-    `-H "X-Reverie-Hook-Generation: $REVERIE_HOOK_GENERATION" ` +
-    `--data @- ` +
-    `2>/dev/null || true`;
+/** Generate the managed Claude hooks without reading workspace files or credentials. */
+export function generateHooksConfig(): WorkspaceHookRecipe {
+  const recipe = nativeOffice().officeClaudeHookRecipe(contextHookScripts(), claudeHookScripts());
+  return JSON.parse(recipe) as WorkspaceHookRecipe;
+}
 
-  // The same POST with stdout DISCARDED, via curl's own `-o`. UserPromptSubmit is
-  // one of the hook events whose stdout Claude Code injects into the model's
-  // context (the CLI's own hook reference: "Exit code 0 - stdout shown to
-  // Claude"), so an undiscarded curl pastes Reverie's `{"success":true,…}`
-  // envelope into the user's prompt on every single turn.
-  // ⚠️ It MUST be curl's flag, not a trailing redirect. `curlCmd` already ends
-  // `… 2>/dev/null || true`, and in `pipeline || true >/dev/null` the shell binds
-  // the redirection to `true` — which never runs on the success path — so the
-  // envelope still reaches stdout. Verified in dash and bash.
-  // ⚠️ The flag is opt-in so the other events' command text stays byte-identical:
-  // their stdout feeds the SSE stream harmlessly, and changing it would rewrite
-  // every workspace's settings file for no gain.
-  const curlCmdSilent = (event: HookEventType) => curlCmd(event, { discardStdout: true });
-
+function claudeHookScripts() {
   return {
-    hooks: {
-      // The memory brief first, then the chat summary: a new session (start, resume, clear, compact or a new backend)
-      // begins with its own memory.
-      SessionStart: [
-        memoryBriefEntry(),
-        turnSummaryEntry('SessionStart'),
-        // A session (re)started from a compaction: the compaction is over. Silent: SessionStart stdout becomes context.
-        { matcher: 'compact', hooks: [{ type: 'command', command: curlCmdSilent('compact_finished'), timeout: HOOK_TIMEOUT_SECONDS }] },
-      ],
-      // A context compaction (manual /compact or automatic) is starting: shown as Compacting until it ends.
-      PreCompact: [
-        { hooks: [{ type: 'command', command: curlCmdSilent('compact_started'), timeout: HOOK_TIMEOUT_SECONDS }] },
-      ],
-      Notification: [
-        {
-          matcher: 'idle_prompt',
-          hooks: [{ type: 'command', command: curlCmd('idle_prompt'), timeout: HOOK_TIMEOUT_SECONDS }],
-        },
-        {
-          matcher: 'permission_prompt',
-          hooks: [{ type: 'command', command: curlCmd('permission_prompt'), timeout: HOOK_TIMEOUT_SECONDS }],
-        },
-        {
-          matcher: 'elicitation_dialog',
-          hooks: [{ type: 'command', command: curlCmd('elicitation_dialog'), timeout: HOOK_TIMEOUT_SECONDS }],
-        },
-        // The two dialog-closed notifications resolve Approvals Inbox items the
-        // moment a question is answered IN the terminal (long before `stop`).
-        {
-          matcher: 'elicitation_complete',
-          hooks: [{ type: 'command', command: curlCmd('elicitation_complete'), timeout: HOOK_TIMEOUT_SECONDS }],
-        },
-        {
-          matcher: 'elicitation_response',
-          hooks: [{ type: 'command', command: curlCmd('elicitation_response'), timeout: HOOK_TIMEOUT_SECONDS }],
-        },
-      ],
-      Stop: [
-        {
-          hooks: [{ type: 'command', command: curlCmd('stop'), timeout: HOOK_TIMEOUT_SECONDS }],
-        },
-      ],
-      // The pane's LIVE conversation id, reported by the CLI process itself.
-      // Without it the response viewer has to guess which `<uuid>.jsonl` a pane
-      // is on after a `/clear`, and the only anchor it can guess from is an
-      // Enter that went THROUGH Reverie — so a user who attaches to tmux
-      // directly never gets one and stays pinned to the launch conversation.
-      UserPromptSubmit: [
-        {
-          hooks: [
-            { type: 'command', command: curlCmdSilent('prompt_submitted'), timeout: HOOK_TIMEOUT_SECONDS },
-            ...turnSummaryEntry('UserPromptSubmit').hooks,
-          ],
-        },
-      ],
-      SubagentStop: [
-        {
-          hooks: [
-            {
-              type: 'command',
-              command: 'node',
-              args: ['-e', generateSubagentStopGuardScript()],
-              timeout: HOOK_TIMEOUT_SECONDS,
-            },
-          ],
-        },
-      ],
-      // Claude Code's critical-path rm prompt: approve removals inside the expert's own dirs, keep the prompt otherwise.
-      PermissionRequest: [
-        {
-          matcher: 'Bash',
-          hooks: [
-            { type: 'command', command: 'node', args: ['-e', generateRmScopeScript()], timeout: HOOK_TIMEOUT_SECONDS },
-          ],
-        },
-      ],
-      TeammateIdle: [
-        {
-          hooks: [{ type: 'command', command: curlCmd('teammate_idle'), timeout: HOOK_TIMEOUT_SECONDS }],
-        },
-      ],
-      TaskCompleted: [
-        {
-          hooks: [{ type: 'command', command: curlCmd('task_completed'), timeout: HOOK_TIMEOUT_SECONDS }],
-        },
-      ],
-      PostToolUse: [
-        turnSummaryEntry('PostToolUse'),
-        {
-          matcher: 'Bash',
-          hooks: [
-            {
-              type: 'command',
-              command: 'node',
-              args: ['-e', generateBackgroundWakeScript()],
-              asyncRewake: true,
-              timeout: BACKGROUND_WAKE_TIMEOUT_SECONDS,
-            },
-          ],
-        },
-      ],
-    },
+    subagentStop: generateSubagentStopGuardScript(),
+    rmScope: generateRmScopeScript(),
+    backgroundWake: generateBackgroundWakeScript(),
+    backgroundWakeTimeout: BACKGROUND_WAKE_TIMEOUT_SECONDS,
   };
 }
 
-function isReverieHookHandler(value: unknown): boolean {
-  try {
-    const serialized = JSON.stringify(value);
-    // Prefixes, not versioned markers: older script versions must still be ours.
-    return (
-      serialized.includes('/api/hook-event') ||
-      serialized.includes(BACKGROUND_WAKE_MARKER_PREFIX) ||
-      serialized.includes(SUBAGENT_STOP_GUARD_MARKER_PREFIX) ||
-      serialized.includes(RM_SCOPE_MARKER_PREFIX) ||
-      serialized.includes(TURN_SUMMARY_MARKER_PREFIX) ||
-      serialized.includes(MEMORY_BRIEF_MARKER_PREFIX)
-    );
-  } catch {
-    return false;
-  }
+/** Strip only superseded environment overrides; user-owned keys stay in place. */
+export async function stripCaseEnvKeys(casePath: string, keys: readonly string[]): Promise<void> {
+  if (keys.length) await editOptionalSettings(casePath, { kind: 'strip-environment', keys });
 }
 
-/**
- * Replace only Reverie-owned command handlers while preserving user events,
- * matcher entries, and sibling handlers in mixed entries.
- */
-function mergeReverieHooks(existingValue: unknown, generated: Record<string, unknown[]>): Record<string, unknown[]> {
-  const existing =
-    existingValue && typeof existingValue === 'object' && !Array.isArray(existingValue)
-      ? (existingValue as Record<string, unknown>)
-      : {};
-  const merged: Record<string, unknown[]> = {};
-
-  for (const eventName of new Set([...Object.keys(existing), ...Object.keys(generated)])) {
-    const existingEntries = Array.isArray(existing[eventName]) ? (existing[eventName] as unknown[]) : [];
-    const generatedEntries = generated[eventName];
-    if (!generatedEntries) {
-      merged[eventName] = existingEntries;
-      continue;
-    }
-
-    const entries: unknown[] = [];
-    let insertedGenerated = false;
-    for (const entry of existingEntries) {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-        if (!isReverieHookHandler(entry)) entries.push(entry);
-        continue;
-      }
-
-      const record = entry as Record<string, unknown>;
-      if (!Array.isArray(record.hooks)) {
-        if (isReverieHookHandler(record)) {
-          if (!insertedGenerated) {
-            entries.push(...generatedEntries);
-            insertedGenerated = true;
-          }
-        } else {
-          entries.push(entry);
-        }
-        continue;
-      }
-
-      const retainedHandlers = record.hooks.filter((handler) => !isReverieHookHandler(handler));
-      const removedReverieHandler = retainedHandlers.length !== record.hooks.length;
-      if (removedReverieHandler && !insertedGenerated) {
-        entries.push(...generatedEntries);
-        insertedGenerated = true;
-      }
-      if (retainedHandlers.length > 0 || !removedReverieHandler) {
-        entries.push(retainedHandlers.length === record.hooks.length ? entry : { ...record, hooks: retainedHandlers });
-      }
-    }
-
-    if (!insertedGenerated) entries.push(...generatedEntries);
-    merged[eventName] = entries;
-  }
-
-  return merged;
-}
-
-/**
- * Remove a subset of env keys from .claude/settings.local.json.env if present.
- * Used during the disk→tmux-setenv migration: when the caller is actively setting
- * a fresh value for a Reverie-managed key, any stale disk entry for THAT KEY is
- * superseded and should be removed. Keys NOT in `keysToRemove` are left alone
- * (they may be user-managed). No-op if the file/keys don't exist.
- */
-export async function stripCaseEnvKeys(casePath: string, keysToRemove: readonly string[]): Promise<void> {
-  if (keysToRemove.length === 0) return;
-
-  await withSafeSettingsWrite(casePath, 'env-key removal', async (_claudeDir, settingsPath) => {
-    if (!(await pathExistsForWrite(settingsPath))) return;
-
-    let existing: Record<string, unknown>;
-    try {
-      existing = JSON.parse(await readFile(settingsPath, 'utf-8'));
-    } catch {
-      return; // Malformed — don't rewrite it
-    }
-
-    const env = existing.env as Record<string, string> | undefined;
-    if (!env) return;
-
-    let changed = false;
-    for (const key of keysToRemove) {
-      if (key in env) {
-        delete env[key];
-        changed = true;
-      }
-    }
-    if (!changed) return;
-
-    existing.env = env;
-    await writeFile(settingsPath, JSON.stringify(existing, null, 2) + '\n');
-  });
-}
-
-/**
- * Updates env vars in .claude/settings.local.json for the given case path.
- * Merges with existing env field; removes vars set to empty string.
- */
+/** Merge non-empty environment overrides and remove overrides explicitly set to empty. */
 export async function updateCaseEnvVars(casePath: string, envVars: Record<string, string>): Promise<void> {
-  await withSafeSettingsWrite(casePath, 'env vars', async (claudeDir, settingsPath) => {
-    if (!(await pathExistsForWrite(claudeDir))) {
-      await mkdir(claudeDir, { recursive: true });
-    }
-
-    let existing: Record<string, unknown> = {};
-    try {
-      existing = JSON.parse(await readFile(settingsPath, 'utf-8'));
-    } catch {
-      existing = {};
-    }
-
-    const currentEnv = (existing.env as Record<string, string>) || {};
-    for (const [key, value] of Object.entries(envVars)) {
-      if (value) {
-        currentEnv[key] = value;
-      } else {
-        delete currentEnv[key];
-      }
-    }
-    existing.env = currentEnv;
-
-    await writeFile(settingsPath, JSON.stringify(existing, null, 2) + '\n');
-  });
+  await editOptionalSettings(casePath, { kind: 'set-environment', values: JSON.stringify(envVars) });
 }
 
-/**
- * Updates the `model` field in .claude/settings.local.json for the given case path.
- * Pass a non-empty string to set, or empty/null to remove.
- */
 export async function updateCaseModel(casePath: string, model: string | null): Promise<void> {
-  await withSafeSettingsWrite(casePath, 'model', async (claudeDir, settingsPath) => {
-    if (!(await pathExistsForWrite(claudeDir))) {
-      await mkdir(claudeDir, { recursive: true });
-    }
-
-    let existing: Record<string, unknown> = {};
-    try {
-      existing = JSON.parse(await readFile(settingsPath, 'utf-8'));
-    } catch {
-      existing = {};
-    }
-
-    if (model) {
-      existing.model = model;
-    } else {
-      delete existing.model;
-    }
-
-    await writeFile(settingsPath, JSON.stringify(existing, null, 2) + '\n');
-  });
+  await editOptionalSettings(casePath, { kind: 'model', value: JSON.stringify(model) });
 }
 
-/**
- * Writes hooks config to .claude/settings.local.json in the given case path.
- * Merges with existing file content, only touching the `hooks` key.
- * Returns a closed outcome: mandatory start owners refuse when configuration
- * was not completed; optional callers retain output-based evidence.
- */
-/** Read settings without turning damaged or unreadable bytes into permission to replace them. */
-async function readHookSettings(settingsPath: string): Promise<Record<string, unknown>> {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(await readFile(settingsPath, 'utf-8'));
-  } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return {};
-    throw cause;
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new TypeError('Workspace hook settings must be a JSON object');
-  }
-  return parsed as Record<string, unknown>;
+async function editClaudeHooks(casePath: string, install: boolean): Promise<SettingsWriteOutcome> {
+  const office = nativeOffice();
+  const recipe = office.officeClaudeWorkspaceHookRecipe(contextHookScripts(), claudeHookScripts());
+  const result = await office.officePrepareClaudeWorkspaceHooks(casePath, install, recipe);
+  return settingsWriteOutcome(casePath, result);
 }
 
 export async function writeHooksConfig(casePath: string): Promise<SettingsWriteOutcome> {
@@ -1087,19 +698,8 @@ export async function writeHooksConfig(casePath: string): Promise<SettingsWriteO
  * in the workspace picks the hooks up without a restart (verified live, 2026-08-15).
  */
 export async function ensureReverieHooks(casePath: string): Promise<SettingsWriteOutcome> {
-  return withSafeSettingsWrite(casePath, 'hooks (ensure)', async (claudeDir, settingsPath) => {
-    if (!(await pathExistsForWrite(claudeDir))) {
-      await mkdir(claudeDir, { recursive: true });
-    }
-
-    const existing = await readHookSettings(settingsPath);
-
-    const generated = generateHooksConfig();
-    const hooks = mergeReverieHooks(existing.hooks, generated.hooks);
-    if (JSON.stringify(existing.hooks ?? {}) === JSON.stringify(hooks)) return;
-
-    await writeFile(settingsPath, JSON.stringify({ ...existing, hooks }, null, 2) + '\n');
-  }).catch(cause => ({state: 'unconfirmed', reason: 'the required hooks settings could not be prepared', cause}));
+  return editClaudeHooks(casePath, true)
+    .catch(cause => ({state: 'unconfirmed', reason: 'the required hooks settings could not be prepared', cause}));
 }
 
 /**
@@ -1124,25 +724,15 @@ export async function refreshStaleReverieHooks(casePath: string): Promise<Settin
   const state = await probeBeforeTouching(join(casePath, '.claude', 'settings.local.json'));
   if (state === 'absent') return {state: 'opted-out'};
   if (state === 'unknown') return {state: 'unconfirmed', reason: 'the existing hooks settings could not be read', cause: undefined};
-  return withSafeSettingsWrite(casePath, 'hooks (refresh)', async (_claudeDir, settingsPath) => {
-    const existing = await readHookSettings(settingsPath);
-    const hooksJson = JSON.stringify(existing.hooks ?? null);
-    if (!hooksJson.includes('/api/hook-event')) return {state: 'opted-out'};
-    const generated = generateHooksConfig();
-    const merged = {
-      ...existing,
-      hooks: mergeReverieHooks(existing.hooks, generated.hooks),
-    };
-    if (JSON.stringify(existing.hooks ?? {}) !== JSON.stringify(merged.hooks))
-      await writeFile(settingsPath, JSON.stringify(merged, null, 2) + '\n');
-    return {state: 'completed'};
-  });
+  const outcome = await editClaudeHooks(casePath, false);
+  if (outcome.state === 'unconfirmed') throw outcome.cause;
+  return outcome;
 }
 
 /**
  * Hooks for the workspace a Claude session is about to run in. ONE decision point,
  * shared by every claude-session create path — the interactive routes, quick-start,
- * cron fires, legacy scheduled runs, the plan-orchestrator one-shots, and the boot
+ * cron fires, legacy scheduled runs, and the boot
  * recovery sweep — so the `workspaceHooksEnabled` setting cannot apply to some of
  * them only.
  *
@@ -1239,32 +829,7 @@ export function generateStatusLineCommand(): string {
  * Claude mode. Merges, preserving all other keys (hooks, env, model).
  */
 export async function applyStatusLineConfig(casePath: string, enabled: boolean): Promise<void> {
-  await withSafeSettingsWrite(casePath, 'statusLine', async (claudeDir, settingsPath) => {
-    let existing: Record<string, unknown> = {};
-    if (await pathExistsForWrite(settingsPath)) {
-      try {
-        existing = JSON.parse(await readFile(settingsPath, 'utf-8'));
-      } catch {
-        return; // Malformed — don't rewrite it
-      }
-    }
-
-    const current = existing.statusLine as { command?: unknown } | undefined;
-    const isOurs = !!current && typeof current.command === 'string' && current.command.includes(STATUSLINE_MARKER);
-
-    if (enabled) {
-      const desired = generateStatusLineCommand();
-      if (isOurs && current?.command === desired) return; // already current — skip rewrite
-      if (current && !isOurs) return; // user has their OWN statusLine — never clobber it
-      if (!(await pathExistsForWrite(claudeDir))) await mkdir(claudeDir, { recursive: true });
-      existing.statusLine = { type: 'command', command: desired }; // add, or update an out-of-date ours
-    } else {
-      if (!isOurs) return; // nothing of ours to remove (leave a user's own statusLine alone)
-      delete existing.statusLine;
-    }
-
-    await writeFile(settingsPath, JSON.stringify(existing, null, 2) + '\n');
-  });
+  await editOptionalSettings(casePath, { kind: 'status-line', command: enabled ? generateStatusLineCommand() : null });
 }
 
 /**
@@ -1412,7 +977,7 @@ export async function ensureStatusLineExporterScript(): Promise<string> {
  * no per-session state to lose — see the now-removed `Session._statusLineTelemetry`,
  * which WAS such a per-session field and went stale on every restart) and
  * apply uniformly across every claude session-creation path — interactive
- * create, cron, the Ralph Loop API, quick-start — with none of them needing
+ * create, cron, quick-start — with none of them needing
  * to thread a request-time flag through: they all already construct a
  * session via TmuxManager.createSession/respawnPane, which reads this at
  * spawn time.

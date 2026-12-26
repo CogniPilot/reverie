@@ -26,6 +26,7 @@ import {
   resolveAndClaimOmpSessionId,
 } from '../src/utils/omp-session-resolver.js';
 import { resolveOmpConfigForCreate } from '../src/web/routes/session-routes.js';
+import { scanOmpSessionsHistory } from '../src/omp-transcript.js';
 
 describe('mangleOmpWorkingDir', () => {
   it('strips the home prefix before dash-replacing a home-relative path', () => {
@@ -106,6 +107,44 @@ describe('resolveAndClaimOmpSessionId: header-cwd trailing-slash normalization',
     writeFileSync(join(sessionDir, '2026-08-29T00-00-00-000Z_remote-dotfiles-uuid.jsonl'), header);
 
     expect(resolveAndClaimOmpSessionId(workingDirWithSlash)).toBe('remote-dotfiles-uuid');
+  });
+
+  it('claims different conversations for siblings and skips a newer file from a colliding directory', () => {
+    mkdirSync(sessionDir, { recursive: true });
+    const write = (id: string, cwd: string, time: number) => {
+      const path = join(sessionDir, `2026-08-29T00-00-00-000Z_${id}.jsonl`);
+      writeFileSync(path, JSON.stringify({ type: 'session', id, cwd }) + '\n');
+      utimesSync(path, time, time);
+    };
+    write('older-sibling', workingDirNoSlash, 1);
+    write('newer-sibling', workingDirNoSlash, 2);
+    write('foreign-sibling', join(homedir(), 'other'), 3);
+    expect(resolveAndClaimOmpSessionId(workingDirWithSlash)).toBe('newer-sibling');
+    expect(resolveAndClaimOmpSessionId(workingDirWithSlash)).toBe('older-sibling');
+    expect(resolveAndClaimOmpSessionId(workingDirWithSlash)).toBeNull();
+  });
+
+  it('lists native history with verbatim user text and no assistant or tool text', async () => {
+    mkdirSync(sessionDir, { recursive: true });
+    const utf16Prompt = 'Check the \ud800 history';
+    const message = (role: string, type: string, text: string) => ({
+      type: 'message', message: { role, content: [{ type, text }] },
+    });
+    const transcript = [
+      { type: 'session', id: 'native-history', cwd: workingDirNoSlash },
+      message('assistant', 'text', 'Assistant output'),
+      message('user', 'tool', 'Tool output'),
+      message('user', 'text', ` \t${utf16Prompt}  `),
+      message('user', 'text', 'Second prompt'),
+    ].map((row) => JSON.stringify(row)).join('\n');
+    const file = join(sessionDir, '2026-08-29T00-00-00-000Z_native-history.jsonl');
+    writeFileSync(file, transcript);
+    utimesSync(file, 42, 42);
+    expect(await scanOmpSessionsHistory()).toContainEqual({
+      sessionId: 'native-history', workingDir: workingDirNoSlash,
+      sizeBytes: Buffer.byteLength(transcript), lastModified: new Date(42_000).toISOString(),
+      firstPrompt: utf16Prompt, lastPrompt: 'Second prompt',
+    });
   });
 });
 

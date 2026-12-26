@@ -11,11 +11,10 @@ import puppeteer from 'puppeteer';
 import { execSync } from 'node:child_process';
 import { WebServer } from '../src/web/server.js';
 
-const PORTS = {
-  playwright: 3180,
-  puppeteer: 3181,
-  agentBrowser: 3182,
-};
+import { startBehindFront } from '../test/helpers/front.js';
+// One server behind one front serves the three frameworks in turn: they run one after another, and a
+// process has a single front. The port is the one the front was given.
+const PORTS = { playwright: 0, puppeteer: 0, agentBrowser: 0 };
 
 const results = [];
 
@@ -64,14 +63,12 @@ async function main() {
   console.log('🚀 Browser Framework Comparison Benchmark');
   console.log('Comparing: Playwright, Puppeteer, Agent-Browser\n');
 
-  // Start servers
-  const servers = [];
-  for (const [name, port] of Object.entries(PORTS)) {
-    console.log(`Starting server for ${name} on port ${port}...`);
-    const server = new WebServer(port);
-    await server.start();
-    servers.push(server);
-  }
+  // Start the server
+  const server = new WebServer(0);
+  await startBehindFront(server);
+  for (const name of Object.keys(PORTS)) PORTS[name] = server.boundPort;
+  console.log(`Serving on port ${server.boundPort}...`);
+  const servers = [server];
   await new Promise(r => setTimeout(r, 2000));
 
   // ============================================

@@ -7,7 +7,7 @@ in
 pkgs.runCommand "reverie-mcp-cli-0.1.0" {
   meta = {
     description = "Fixed installed MCP candidate with per-use memory API policy checks";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
   };
 } ''

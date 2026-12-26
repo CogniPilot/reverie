@@ -7,7 +7,9 @@
  * tests are timezone-independent.
  */
 import { describe, it, expect } from 'vitest';
-import { detectUsageLimitPause } from '../src/usage-limit-patterns.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
+
+const detectUsageLimitPause = (clean: string, now: number) => nativeOffice().officeUsageLimitPause(clean, now) ?? null;
 
 /** Fixed "now" for deterministic tests: a real timestamp, any value works. */
 const NOW = new Date(2026, 5, 10, 14, 0, 0).getTime(); // local Jun 10 2026, 2:00pm

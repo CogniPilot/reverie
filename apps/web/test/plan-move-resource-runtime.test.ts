@@ -97,6 +97,7 @@ async function resourceHarness() {
       return { sessionId: newSID, launchKey: key };
     }),
     prepare: vi.fn(async () => {}),
+    stopSource: vi.fn(async () => {}),
     start: vi.fn(async () => {}),
     verify: vi.fn(async () => final),
   };
@@ -130,7 +131,7 @@ async function resourceHarness() {
   return { ...h, executor, ports, key, final, refresh, record, candidate, setBinding: (id: string) => (binding = id) };
 }
 it('refuses resource creation if any fixed provider is missing, before normal API or cleanup', async () => {
-  for (const missing of ['all', 'reserve', 'prepare', 'start', 'verify']) {
+  for (const missing of ['all', 'reserve', 'prepare', 'stopSource', 'start', 'verify']) {
     const h = await resourceHarness();
     h.runtime.resourceReplacement = missing === 'all' ? undefined : ({ ...h.ports, [missing]: undefined } as never);
     const executor = planMoveExecutor(h.runtime, owner);
@@ -202,13 +203,6 @@ it('requires preparation before private start and never uses the generic interac
   expect(h.ports.prepare).toHaveBeenCalledWith(h.key, h.record);
   expect(h.ports.start).toHaveBeenCalledWith(h.key, h.record);
   expect(h.runtime.request).not.toHaveBeenCalled();
-});
-it('never uses legacy Session cleanup when the protected resource source stop is absent', async () => {
-  const h = await resourceHarness();
-  await h.executor.create(h.refresh, owner);
-  await h.executor.prepareResources!(h.record);
-  await expect(h.executor.stop('old')).rejects.toThrow('protected resource source-stop');
-  expect(h.runtime.cleanup).not.toHaveBeenCalled();
 });
 it('never sends uncertain resource candidate cleanup through legacy Session stop', async () => {
   const h = await resourceHarness(); await h.executor.create(h.refresh, owner);

@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { registerOwnerPolicy, OWNER_COOKIE } from '../src/owner-auth/policy.js';
 import { registerAuthMiddleware } from '../src/web/middleware/auth.js';
 import type { SessionPort } from '../src/web/ports/session-port.js';
@@ -42,7 +43,8 @@ describe('first browser account claim', () => {
         admin: () => false,
       },
     });
-    registerOwnerRoutes(app, service, false);
+    registerOwnerRoutes(app, service);
+    registerConsoleSignIn(app, service, false);
     app.get('/', async () => 'app');
     app.get('/api/settings', async () => ({ success: true }));
     await app.ready();

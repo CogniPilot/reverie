@@ -10,6 +10,7 @@ import { agentSpawn, EXIT, httpRequest, type ApiResponse } from '../src/cli-agen
 import { getCli, registryFilePath, reloadCliRegistry } from '../src/config/cli-registry/registry.js';
 import type { Session } from '../src/session.js';
 
+import { startBehindFront } from './helpers/front.js';
 // Only discovery is synthetic. The HTTP client, server, constructor and test PTY startup are real.
 vi.mock('../src/utils/cli-resolver.js', async (original) => ({
   ...(await original<typeof import('../src/utils/cli-resolver.js')>()),
@@ -35,7 +36,7 @@ it('carries a compatible custom legacy codec from the headless CLI through HTTP 
   reloadCliRegistry();
   expect(getCli('custom-codex')).toBeDefined();
   server = new WebServer(0, false, true);
-  await server.start();
+  await startBehindFront(server);
   const base = `http://127.0.0.1:${server.boundPort}`;
   const workingDir = join(homedir(), 'owned-cli-parent');
   mkdirSync(workingDir, { recursive: true });
@@ -99,7 +100,7 @@ it.each(['interactive', 'shell'] as const)(
     };
     publish();
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     const base = `http://127.0.0.1:${server.boundPort}`;
     const workingDir = join(homedir(), `owned-initial-${action}`);
     mkdirSync(workingDir, { recursive: true });
@@ -143,7 +144,7 @@ it('retains initial admission after an actual Session observes uncertain provide
   };
   publish();
   server = new WebServer(0, false, true);
-  await server.start();
+  await startBehindFront(server);
   const base = `http://127.0.0.1:${server.boundPort}`;
   const workingDir = join(homedir(), 'owned-uncertain-initial');
   mkdirSync(workingDir, { recursive: true });

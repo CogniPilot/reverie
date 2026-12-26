@@ -4,11 +4,11 @@
  */
 
 import type { TerminalMultiplexer } from '../../mux-interface.js';
-import type { RunSummaryTracker } from '../../run-summary.js';
-import type { PlanOrchestrator } from '../../plan-orchestrator.js';
+import type { RunSummaries } from '../../run-summary.js';
 import type { TeamWatcher } from '../../team-watcher.js';
 import type { TunnelManager } from '../../tunnel-manager.js';
 import type { PushSubscriptionStore } from '../../push-store.js';
+import type { TerminalLane } from '../../rust-front/terminals.js';
 
 /** A scheduled autonomous run with session lifecycle management */
 export interface ScheduledRun {
@@ -30,8 +30,9 @@ export interface ScheduledRun {
 
 export interface InfraPort {
   readonly mux: TerminalMultiplexer;
-  readonly runSummaryTrackers: Map<string, RunSummaryTracker>;
-  readonly activePlanOrchestrators: Map<string, PlanOrchestrator>;
+  /** The Rust owner of terminal state. Its calls fail with a 503 fault when the lane is lost. */
+  readonly terminals: Pick<TerminalLane, 'statsStart' | 'statsStop' | 'statsRead'>;
+  readonly runSummaryTrackers: RunSummaries;
   readonly scheduledRuns: Map<string, ScheduledRun>;
   readonly teamWatcher: TeamWatcher;
   readonly tunnelManager: TunnelManager;

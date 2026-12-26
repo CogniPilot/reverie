@@ -261,10 +261,10 @@ export class FrontChannel extends EventEmitter<{ fault: [FrontFault]; shutdown: 
   }
 
   private read(chunk: Buffer): void {
-    if (this.ended) return;
+    if (this.ended || this.finished) return;
     try {
       for (const frame of this.reader.push(chunk)) {
-        if (this.ended) return;
+        if (this.ended || this.finished) return;
         if (frame.generation !== this.generation) throw new FrontFault('GENERATION');
         this.receive(frame.id, frame.body);
       }
@@ -388,6 +388,7 @@ export class FrontChannel extends EventEmitter<{ fault: [FrontFault]; shutdown: 
 
   /** Tops the connection up to `grantBytes` granted and unread, as far as the pool allows. */
   private regrant(id: bigint): void {
+    if (this.finished) return;
     const connection = this.connections.get(id);
     if (!connection) return;
     const wanted = this.grantBytes - connection.granted - connection.unread;
@@ -431,7 +432,8 @@ export class FrontChannel extends EventEmitter<{ fault: [FrontFault]; shutdown: 
   }
 
   private sendData(id: bigint, bytes: Buffer): void {
-    if (this.ended || !this.check(() => this.table.send(id, { kind: 'data', bytes: bytes.length }))) return;
+    if (this.ended || this.finished || !this.check(() => this.table.send(id, { kind: 'data', bytes: bytes.length })))
+      return;
     for (let at = 0; at < bytes.length; at += MAX_DATA_BYTES) {
       const body: Body = { kind: 'data', bytes: Buffer.from(bytes.subarray(at, at + MAX_DATA_BYTES)) };
       this.queueStream(id, encode({ generation: this.generation, id, body }, 'to_front'));
@@ -440,7 +442,7 @@ export class FrontChannel extends EventEmitter<{ fault: [FrontFault]; shutdown: 
   }
 
   private sendEnd(id: bigint): void {
-    if (this.ended || !this.check(() => this.table.send(id, { kind: 'end' }))) return;
+    if (this.ended || this.finished || !this.check(() => this.table.send(id, { kind: 'end' }))) return;
     this.queueStream(id, encode({ generation: this.generation, id, body: { kind: 'end' } }, 'to_front'));
     // Ending the second direction closes the connection once every byte is covered; until then it drains.
     if (!this.table.isOpen(id)) this.settle(id);
@@ -452,6 +454,7 @@ export class FrontChannel extends EventEmitter<{ fault: [FrontFault]; shutdown: 
     // An abort discards the connection's queued bytes; the front forgets its grants on close too.
     this.dropStream(id);
     this.settle(id);
+    if (this.finished) return;
     const wire = encode({ generation: this.generation, id, body: { kind: 'abort', reason: 'destroy' } }, 'to_front');
     // An abort from the front that crosses this one closes the connection there too; this one is then unneeded.
     this.queuedAborts.add(id);
@@ -476,6 +479,7 @@ export class FrontChannel extends EventEmitter<{ fault: [FrontFault]; shutdown: 
 
   private sendControl(body: Body): void {
     if (this.ended) throw this.ended;
+    if (this.finished) throw new FrontFault('CHANNEL_CLOSED');
     const wire = encode({ generation: this.generation, id: 0n, body }, 'to_front');
     this.queueControl(wire.length, () => wire);
     this.pump();
@@ -535,7 +539,7 @@ export class FrontChannel extends EventEmitter<{ fault: [FrontFault]; shutdown: 
 
   /** Writes while the channel accepts: all priority control first, then one stream frame per turn. */
   private pump(): void {
-    while (this.writable && !this.ended) {
+    while (this.writable && !this.ended && !this.finished) {
       let wire: Buffer | undefined;
       const item = this.control.shift();
       if (item) {

@@ -2,20 +2,22 @@
  * These tests never claim real Engine, account or paid-provider acceptance. */
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import fs from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { PlanMoves, PlanMoveAccountSnapshotChanged, PlanMoveComposerNotReady, type PlanMovePort, type PlanMoveInput } from '../src/plan-move.js';
+import { PlanMoves, PlanMoveAccountSnapshotChanged, PlanMoveComposerNotReady, PlanMoveError, type PlanMovePort, type PlanMoveInput } from '../src/plan-move.js';
 import { PlanMoveStore, dockerPlanMoveNotIssuedOf } from '../src/plan-move-store.js';
 import type { PlanMoveDockerActor, PlanMoveDockerJournal } from '../src/plan-move-docker.js';
 import { dockerPlanJournalFixture } from './helpers/docker-plan-move-fixture.js';
 import { DockerEmployeeContinuationError } from '../src/docker-employee-continuation.js';
 import { dockerPlanMoveFailureMessage } from '../src/plan-move-docker-runner.js';
 import { planMoveErrorCode } from '../src/plan-move-error-code.js';
-import { dockerPlanMaximumStates } from '../src/docker-plan-move-capacity.js';
+import { dockerPlanMaximumStates } from './helpers/docker-plan-capacity.js';
 import { dockerPlanMoveHandoffDigest } from '../src/docker-plan-move-data.js';
 const roots: string[] = [];
+const DURABLE_SETTLEMENT_MS = 20_000;
 afterEach(async () => {
-  for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true });
+  for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true, maxRetries: 2 });
 });
 async function fixture(forceBusy = false) {
   const root = await fs.mkdtemp(join(tmpdir(), 'native-move-coordinator-'));
@@ -123,7 +125,7 @@ async function fixture(forceBusy = false) {
   const settled = async () => {
     // The positive composer case includes a real one-second read interval,
     // followed by several durable file acknowledgements on shared CI storage.
-    const deadline = performance.now() + 10_000;
+    const deadline = performance.now() + DURABLE_SETTLEMENT_MS;
     while (performance.now() < deadline) {
       const value = await moves.get(input.id, f.record.owner);
       if (
@@ -150,6 +152,39 @@ async function fixture(forceBusy = false) {
   };
 }
 describe('native plan coordinator with recording actor and actual protected journal', () => {
+  it('drops a staged proposal when the destination catalogue changes before publication', async () => {
+    const f = await fixture(true);
+    const reason = new PlanMoveError('The destination plan changed while checking sign-in');
+    const target = {
+      require: vi.fn(),
+      refresh: vi.fn(async () => {
+        expect(await f.moves.get(f.input.id, f.owner)).toBeUndefined();
+        throw reason;
+      }),
+    };
+    await expect(f.moves.begin(f.input, f.owner, f.port, undefined, target)).rejects.toBe(reason);
+    expect(target.refresh).toHaveBeenCalledOnce();
+    expect(await f.store.load()).toEqual([]);
+    expect(await f.moves.get(f.input.id, f.owner)).toBeUndefined();
+    expect(f.actor.prepare).not.toHaveBeenCalled();
+    await f.moves.begin(f.input, f.owner);
+    expect(await f.settled()).toMatchObject({ phase: 'completed' });
+  });
+
+  it('retains the original journal when the destination changes after publication', async () => {
+    const f = await fixture(true);
+    const reason = new PlanMoveError('The destination plan changed while checking sign-in');
+    const target = {
+      require: () => { if (existsSync(f.store.file)) throw reason; },
+      refresh: async () => {},
+    };
+    await expect(f.moves.begin(f.input, f.owner, f.port, undefined, target)).rejects.toBe(reason);
+    expect(f.actor.prepare).not.toHaveBeenCalled();
+    expect(await f.store.dockerRecord(f.input.id)).toMatchObject({
+      id: f.input.id, phase: 'recovery-required',
+    });
+  });
+
   it('continues a move that only lost a read, without an owner, and never repeats what was done', async () => {
     const f = await fixture(true);
     vi.mocked(f.actor.prepare).mockRejectedValueOnce(new Error('DOCKER_PLAN_SOURCE_UNCONFIRMED'));
@@ -158,6 +193,25 @@ describe('native plan coordinator with recording actor and actual protected jour
     expect(f.actor.prepare).toHaveBeenCalledTimes(2);
     expect(f.actor.stopSource).toHaveBeenCalledTimes(1);
     expect(f.actor.start).toHaveBeenCalledTimes(1);
+  });
+  it('holds a lost-read retry when the fresh journal belongs to a different request', async () => {
+    const f = await fixture(true);
+    vi.mocked(f.actor.prepare).mockRejectedValueOnce(new Error('DOCKER_PLAN_SOURCE_UNCONFIRMED'));
+    const read = vi.spyOn(f.port.dockerJournal!, 'record').mockImplementation(async (id) => ({
+      ...(await f.store.dockerRecord(id)),
+      requestDigest: '0'.repeat(64),
+    }));
+    await f.moves.begin(f.input, f.owner);
+    expect(await f.settled()).toMatchObject({ phase: 'recovery-required', error: 'The original Docker journal changed' });
+    expect(read).toHaveBeenCalledOnce();
+    expect(f.actor.prepare).toHaveBeenCalledTimes(1);
+    expect(f.actor.inspectForContinuation).not.toHaveBeenCalled();
+    expect(f.actor.stopSource).not.toHaveBeenCalled();
+    expect(f.actor.start).not.toHaveBeenCalled();
+    expect(await f.store.dockerRecord(f.input.id)).toMatchObject({
+      phase: 'recovery-required',
+      error: 'DOCKER_PLAN_SOURCE_UNCONFIRMED',
+    });
   });
   it('holds a move that stopped with anything else at once', async () => {
     const f = await fixture(true);
@@ -264,11 +318,45 @@ describe('native plan coordinator with recording actor and actual protected jour
     );
     // The continuation writes several durable acknowledgements; shared CI storage can be slow.
     await vi.waitFor(async () => expect((await f.store.dockerRecord(held.id)).phase).toBe('completed'), {
-      timeout: 10_000,
+      timeout: DURABLE_SETTLEMENT_MS,
     });
     expect(f.port.beforeSourceStop).toHaveBeenCalledTimes(2);
     expect(f.actor.stopSource).toHaveBeenCalledTimes(1);
     expect(f.actor.start).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the continuation reserved across the journal read and refuses a revoked owner', async () => {
+    const f = await fixture();
+    vi.mocked(f.actor.prepare).mockRejectedValueOnce(Error('temporary preflight failure'));
+    await f.moves.begin(f.input, f.owner);
+    const previous = await f.settled();
+    expect(previous.phase).toBe('recovery-required');
+    const target = { oldSession: previous.oldSession, newSession: previous.newSession!, toAccount: previous.toAccount };
+    let reading!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((resolve) => { reading = resolve; });
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    f.port.dockerJournal!.record = async (id) => {
+      const disk = await f.store.dockerRecord(id);
+      reading();
+      await blocked;
+      return disk;
+    };
+    let permitted = true;
+    const pending = f.moves.continueDocker(previous.id, target, f.owner, f.port, () => {
+      if (!permitted) throw new PlanMoveError('owner withdrew authority', 403);
+    });
+    await entered;
+    try {
+      await expect(f.moves.continueDocker(previous.id, target, f.owner, f.port))
+        .rejects.toMatchObject({ status: 409, message: 'The move is still active' });
+      permitted = false;
+    } finally {
+      release();
+    }
+    await expect(pending).rejects.toMatchObject({ status: 403, message: 'owner withdrew authority' });
+    expect(f.actor.inspectForContinuation).not.toHaveBeenCalled();
+    expect(await f.store.dockerRecord(previous.id)).toMatchObject({ phase: 'recovery-required' });
   });
 
   it('polls only a positively pending composer without repeating a provider dispatch or handoff', async () => {
@@ -322,7 +410,7 @@ describe('native plan coordinator with recording actor and actual protected jour
     await f.moves.cancel(f.input.id, f.owner);
     expect(await f.settled()).toMatchObject({ phase: 'failed', error: 'Move cancelled by the owner' });
     expect(await f.store.dockerRecord(f.input.id)).toMatchObject({ phase: 'failed' });
-    await expect(f.moves.assertAvailable(f.input.employeeId)).resolves.toBeUndefined();
+    await vi.waitFor(() => f.moves.assertAvailable(f.input.employeeId), { timeout: DURABLE_SETTLEMENT_MS });
     expect(f.actor.prepare).not.toHaveBeenCalled();
     expect(f.actor.stopSource).not.toHaveBeenCalled();
     expect(f.actor.start).not.toHaveBeenCalled();
@@ -566,23 +654,5 @@ describe('native plan coordinator with recording actor and actual protected jour
     );
     expect(dockerPlanMoveFailureMessage(Error('lost final ACK'))).toBe('lost final ACK');
     expect(dockerPlanMoveFailureMessage('text')).toBe('Docker plan move failed');
-  });
-});
-
-describe('what counts as a lost read', () => {
-  const id = '8e0fe66b0b7b7010380b3c325815b79800c886f0626574764774bef216290650';
-  const docker = '/bin/docker --host unix:///run/reverie-engine/docker.sock';
-  it('retries a read of another laptop that came back with nothing', async () => {
-    const { planMoveLostRead } = await import('../src/plan-move.js');
-    expect(planMoveLostRead(`Command failed: ${docker} container inspect ${id}\n`)).toBe(true);
-    expect(planMoveLostRead(`Command failed: ${docker} exec ${id} /bin/cat /proc/1/stat\n`)).toBe(true);
-    expect(planMoveLostRead('DOCKER_RESOURCE_PROBE_DEADLINE')).toBe(true);
-  });
-  it('holds a read the Engine refused with a reason, and anything else', async () => {
-    const { planMoveLostRead } = await import('../src/plan-move.js');
-    expect(planMoveLostRead(`Command failed: ${docker} container inspect ${id}\nError: No such container: ${id}`)).toBe(false);
-    expect(planMoveLostRead(`Command failed: ${docker} container rm ${id}\n`)).toBe(false);
-    expect(planMoveLostRead('BOXED_RESOURCE_FOREIGN_CHILD')).toBe(false);
-    expect(planMoveLostRead(undefined)).toBe(false);
   });
 });

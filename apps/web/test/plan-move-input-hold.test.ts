@@ -1,4 +1,5 @@
 import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
+import { setPaneWorking } from './helpers/session-terminal.js';
 import Fastify from 'fastify';
 import fastifyCookie from '@fastify/cookie';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -19,9 +20,7 @@ afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!();
 });
 
-// `holdAt`: where a plan move takes the composer after the route's early check passed. 'probe': during the route's wake-target
-// await; 'settle': after the agent's text went in, while it settles before Enter.
-async function harness(holdAt?: 'probe' | 'settle') {
+async function harness(holdAt?: 'settle') {
   let hold: (() => void) | undefined;
   let composer = '';
   const screen = () => CLAUDE_EMPTY.replace('❯ ', `❯ ${composer}`);
@@ -51,12 +50,7 @@ async function harness(holdAt?: 'probe' | 'settle') {
   ctx.sessions.set(session.id, session as never);
   const pty = { write: vi.fn() };
   Object.assign(session, { ptyProcess: pty });
-  const hasWakeTarget = vi.fn(async () => {
-    if (holdAt === 'probe') hold ??= session.pauseCapacityRetry();
-    await Promise.resolve();
-    return false;
-  });
-  registerSessionRoutes(app, ctx as never, { verifiedOwner: trustedFixtureOwner, remoteWake: { hasWakeTarget } as never });
+  registerSessionRoutes(app, ctx as never, { verifiedOwner: trustedFixtureOwner });
   installRouteErrorHandler(app);
   await app.ready();
   cleanups.push(async () => {
@@ -73,8 +67,6 @@ async function harness(holdAt?: 'probe' | 'settle') {
   return { session, keys, input, pty, service: ctx.terminalInput, release: () => hold?.(), seq: () => seq };
 }
 
-const BUSY = { status: 200, code: 'SESSION_BUSY' }; // the /api/v1 adapter maps it to 409
-const shape = (r: { statusCode: number; json(): { errorCode?: string } }) => ({ status: r.statusCode, code: r.json().errorCode });
 
 it('refuses an agent\'s send and wake while a plan move owns the composer, so its handoff is not appended to them', async () => {
   const { session, keys, input } = await harness();
@@ -101,27 +93,30 @@ it('refuses an agent\'s send and wake while a plan move owns the composer, so it
   expect(keys.slice(-2)).toEqual(['agent note', 'Enter']);
 });
 
-it('refuses an agent\'s send whose move hold began after the route\'s early check, on every write path, and hands its seq back', async () => {
-  for (const extra of [{}, { useMux: true }, { useMux: false }, { wait: true, waitTimeout: 1000 }]) {
-    const { session, keys, input, pty, release, seq } = await harness('probe');
-    const response = await input('agent note', true, false, extra);
-    if (extra.useMux === true) {
-      expect(response.json()).toEqual({pending: true});
-      await vi.waitFor(() => expect(session.inputSeqSpent('review', seq())).toBe(false));
-    } else expect(shape(response)).toEqual(BUSY);
-    expect(keys).toEqual([]); // zero text, zero Enter
-    expect(pty.write).not.toHaveBeenCalled(); // no raw fallback either
-    expect(session.shouldApplyInput('review', seq())).toBe(true); // nothing was typed, so the retry is not a duplicate
-    release();
-  }
-});
+it('keeps overlapping move holds and later owner recovery independent across repeated release', async () => {
+  const { session, pty } = await harness();
+  const releaseFirstMove = session.pauseCapacityRetry();
+  const releaseSecondMove = session.pauseCapacityRetry();
+  releaseFirstMove();
+  releaseFirstMove();
+  expect(session.composerHeldByMove).toBe(true);
+  expect(session.write('agent text', { agentInput: true })).toBe(false);
+  expect(session.write('person text', { fromUser: true })).toBe(true);
 
-it('refuses an agent\'s wake whose move hold began during the wake-target await', async () => {
-  const { session, keys, input, release, seq } = await harness('probe');
-  expect(shape(await input('wake', true, true))).toEqual(BUSY);
-  expect(keys).toEqual([]);
-  expect(session.shouldApplyInput('review', seq())).toBe(true);
-  release();
+  const releaseFirstRecovery = session.holdInputForRecovery();
+  expect(releaseFirstRecovery).toBeDefined();
+  expect(session.holdInputForRecovery()).toBeUndefined();
+  expect(session.write('blocked text', { fromUser: true })).toBe(false);
+  releaseFirstRecovery?.();
+  const releaseSecondRecovery = session.holdInputForRecovery();
+  expect(releaseSecondRecovery).toBeDefined();
+  releaseFirstRecovery?.();
+  releaseSecondMove();
+  expect(session.composerHeldByMove).toBe(false);
+  expect(session.write('still blocked', { fromUser: true })).toBe(false);
+  releaseSecondRecovery?.();
+  expect(session.write('released text', { fromUser: true })).toBe(true);
+  expect(pty.write.mock.calls).toEqual([['person text'], ['released text']]);
 });
 
 it('withholds Enter when a move takes the composer while the agent\'s text settles: typed-unsent, never replayed', async () => {
@@ -144,16 +139,9 @@ it('withholds Enter when a move takes the composer while the agent\'s text settl
   }
 });
 
-it('leaves a person\'s typing alone when a move takes the composer after the early check', async () => {
-  const { keys, input, release } = await harness('probe');
-  expect((await input('owner line', false)).json().success).not.toBe(false);
-  expect(keys).toEqual(['owner line', 'Enter']);
-  release();
-});
-
 it('keeps an agent\'s ordinary send ordinary with no move hold: not idle-only, and any key shape', async () => {
   const { session, keys, input, pty } = await harness();
-  Object.assign(session, { _isWorking: true }); // a turn is running: a wake would refuse, a send does not
+  setPaneWorking(session, true); // a turn is running: a wake would refuse, a send does not
   expect((await input('agent note', true)).json().success).not.toBe(false);
   expect(keys).toEqual(['agent note', 'Enter']);
   // Text with no Enter is a shape the key gate cannot follow: it goes out as a single write, not refused.

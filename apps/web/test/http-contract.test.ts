@@ -10,16 +10,18 @@ import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { flattenOwnerSessionOrder, type TabLayout } from '../src/tab-layout.js';
 import { WebServer } from '../src/web/server.js';
 import { SseEvent } from '../src/web/sse-events.js';
-import type {Session} from '../src/session.js';
+import { Session } from '../src/session.js';
+import type { StateStore } from '../src/state-store.js';
 import { StoreHold } from '../src/held-store.js';
 
+import { startBehindFront } from './helpers/front.js';
 describe('Stable HTTP contract (live server)', () => {
   let server: WebServer;
   let base: string;
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     base = `http://localhost:${server.boundPort}`;
   });
 
@@ -43,33 +45,140 @@ describe('Stable HTTP contract (live server)', () => {
     expect(body.data).not.toHaveProperty('tabLayouts');
   });
 
-  it('filters status order for regular users while admins and single-user mode retain the global projection', () => {
-    type FakeSession = {
-      id: string;
-      owner: string;
-      inputTokens: number;
-      outputTokens: number;
-      totalCost: number;
-      toLightDetailedState(): { id: string; owner: string };
+  it('updates a stopped session pin without rewriting its other saved fields', async () => {
+    const { store } = server as unknown as { store: StateStore };
+    const session = new Session({ workingDir: process.cwd(), mode: 'shell', name: 'Stopped fixture' });
+    const id = session.id;
+    const saved = {
+      ...session.toState(), status: 'stopped' as const, pinned: true, pinnedAt: 123,
+      legacyNote: { title: '\ud800', choices: [1, null] },
     };
+    store.setSession(id, saved);
+    try {
+      const update = (pinned: boolean) => fetch(`${base}/api/v1/sessions/${id}/pin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pinned }),
+      });
+      const unpinned = await update(false);
+      expect(unpinned.status).toBe(200);
+      expect(await unpinned.json()).toEqual({ success: true, data: { pinned: false } });
+      const { pinned: _oldPin, pinnedAt: _oldPinTime, ...otherFields } = saved;
+      expect(store.getSession(id)).toEqual(JSON.parse(JSON.stringify(otherFields)));
+
+      const pinned = await update(true);
+      expect(pinned.status).toBe(200);
+      const { data } = await pinned.json();
+      expect(data).toEqual({ pinned: true, pinnedAt: expect.any(Number) });
+      expect(store.getSession(id)).toEqual({
+        ...JSON.parse(JSON.stringify(otherFields)), pinned: true, pinnedAt: data.pinnedAt,
+      });
+    } finally {
+      store.removeSession(id);
+    }
+  });
+
+  it('serves live settings changes and their old error codes through the paired front', async () => {
+    const session = new Session({ workingDir: process.cwd(), mode: 'shell', name: 'Settings fixture' });
+    const { store, sessions } = server as unknown as { store: StateStore; sessions: Map<string, Session> };
+    sessions.set(session.id, session);
+    const change = async (setting: string, method: 'PUT' | 'POST', body: object) => {
+      const response = await fetch(`${base}/api/v1/sessions/${session.id}/${setting}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', 'x-reverie-session-settings': 'unrecognized' },
+        body: JSON.stringify(body),
+      });
+      expect(response.headers.has('x-reverie-session-settings')).toBe(false);
+      return { status: response.status, body: await response.json() };
+    };
+    try {
+      expect(await change('name', 'PUT', { name: 'Renamed \ud800' })).toEqual({
+        status: 200, body: { success: true, data: { name: 'Renamed \ud800' } },
+      });
+      expect(await change('color', 'PUT', { color: 'invalid-color' })).toEqual({
+        status: 400, body: { success: false, error: 'Invalid color', errorCode: 'INVALID_INPUT' },
+      });
+      expect(await change('auto-compact', 'POST', { enabled: true, threshold: 5500, prompt: 'Keep decisions' })).toEqual({
+        status: 200, body: { success: true, data: { autoCompact: {
+          enabled: true, threshold: 5500, prompt: 'Keep decisions',
+        } } },
+      });
+      await vi.waitFor(() => expect(store.getSession(session.id)).toMatchObject({
+        name: 'Renamed \ud800', autoCompactEnabled: true, autoCompactThreshold: 5500, autoCompactPrompt: 'Keep decisions',
+      }));
+    } finally {
+      sessions.delete(session.id);
+      store.removeSession(session.id);
+      await session.stop();
+    }
+  });
+
+  it('serves the native light session view on list, detail, and status reads', async () => {
+    const session = new Session({ workingDir: process.cwd(), mode: 'shell', name: 'Read fixture',
+      envOverrides: { OPENCODE_TEST_SECRET: 'private fixture value' } });
+    const restore = server.preparePersistedSessionRestore(session, {
+      ...session.toState(), inputTokens: 17, outputTokens: 5, totalCost: 0.125,
+    }, { target: 'surviving-pane' });
+    await restore.beforeSpawn();
+    restore.afterSpawn();
+    session.setAutoClear(true, 12_000);
+    session.setNice({ enabled: true, niceValue: -7 });
+    const internals = server as unknown as {
+      sessions: Map<string, Session>; cachedLightState: unknown; sessionListCache: { clear(): void };
+    };
+    const resetCaches = () => {
+      internals.cachedLightState = null;
+      internals.sessionListCache.clear();
+    };
+    internals.sessions.set(session.id, session);
+    resetCaches();
+    try {
+      const detail = await fetch(`${base}/api/v1/sessions/${session.id}`, {
+        headers: { 'x-reverie-session-read': 'unrecognized' },
+      });
+      expect(detail.status).toBe(200);
+      expect(detail.headers.has('x-reverie-session-read')).toBe(false);
+      const { data: row } = await detail.json();
+      expect(row).toMatchObject({
+        id: session.id, name: 'Read fixture', claudeSessionId: session.claudeSessionId,
+        watching: null, paneDialog: null, totalCost: 0.125, messageCount: 0,
+        bufferStats: { terminalBufferSize: 0, textOutputSize: 0, messageCount: 0 },
+        tokens: { input: 17, output: 5, total: 22 },
+        autoClear: { enabled: true, threshold: 12_000 },
+        nice: { enabled: true, niceValue: -7 },
+        taskStats: { total: 0, running: 0, completed: 0, failed: 0 }, taskTree: [],
+      });
+      for (const key of ['envOverrides', '__envOverrides', 'textOutput', 'terminalBuffer', 'state', 'observation', 'buffers'])
+        expect(row).not.toHaveProperty(key);
+      expect(JSON.stringify(row)).not.toContain('private fixture value');
+      const listed = await fetch(`${base}/api/sessions`);
+      expect(listed.headers.has('x-reverie-session-read')).toBe(false);
+      expect((await listed.json()).data).toContainEqual(row);
+      const status = await fetch(`${base}/api/status`);
+      expect((await status.json()).data.sessions).toContainEqual(row);
+      const absent = await fetch(`${base}/api/sessions/not-a-live-session`);
+      expect(absent.status).toBe(404);
+      expect(absent.headers.has('x-reverie-session-read')).toBe(false);
+    } finally {
+      internals.sessions.delete(session.id);
+      resetCaches();
+      await session.stop();
+    }
+  });
+
+  it('filters status order for regular users while admins and single-user mode retain the global projection', () => {
     type StatusInternals = {
-      sessions: Map<string, FakeSession>;
+      sessions: Map<string, Session>;
       store: { getSessionOrder(): string[]; setSessionOrder(order: string[]): void };
       cachedLightState: unknown;
-      cachedSessionsList: unknown;
+      sessionListCache: { clear(): void };
       getLightState(identity?: { username: string; role: 'admin' | 'user' }): Record<string, unknown>;
     };
     const internals = server as unknown as StatusInternals;
     const previousOrder = internals.store.getSessionOrder();
     const previousSessions = new Map(internals.sessions);
-    const fakeSession = (id: string, owner: string): FakeSession => ({
-      id,
-      owner,
-      inputTokens: 0,
-      outputTokens: 0,
-      totalCost: 0,
-      toLightDetailedState: () => ({ id, owner }),
-    });
+    const fakeSession = (id: string, owner: string): Session =>
+      new Session({ id, owner, mode: 'shell', workingDir: process.cwd(), useMux: false });
 
     try {
       internals.sessions.clear();
@@ -78,10 +187,17 @@ describe('Stable HTTP contract (live server)', () => {
       internals.sessions.set('a2', fakeSession('a2', 'alice'));
       internals.store.setSessionOrder(['b1', 'a1', 'a2']);
       internals.cachedLightState = null;
-      internals.cachedSessionsList = null;
+      internals.sessionListCache.clear();
 
       vi.stubEnv('REVERIE_MULTIUSER', '1');
-      expect(internals.getLightState({ username: 'alice', role: 'user' }).sessionOrder).toEqual(['a1', 'a2']);
+      const alice = { username: 'alice', role: 'user' as const };
+      const visible = internals.getLightState(alice);
+      expect(visible.sessionOrder).toEqual(['a1', 'a2']);
+      expect((visible.sessions as Session[]).map(({ id }) => id)).toEqual(['a1', 'a2']);
+      internals.sessions.get('a1')!.owner = 'bob';
+      const afterTransfer = internals.getLightState(alice);
+      expect((afterTransfer.sessions as Session[]).map(({ id }) => id)).toEqual(['a2']);
+      internals.sessions.get('a1')!.owner = 'alice';
       expect(internals.getLightState({ username: 'root', role: 'admin' }).sessionOrder).toEqual(['b1', 'a1', 'a2']);
 
       vi.stubEnv('REVERIE_MULTIUSER', '0');
@@ -92,7 +208,7 @@ describe('Stable HTTP contract (live server)', () => {
       for (const [id, session] of previousSessions) internals.sessions.set(id, session);
       internals.store.setSessionOrder(previousOrder);
       internals.cachedLightState = null;
-      internals.cachedSessionsList = null;
+      internals.sessionListCache.clear();
     }
   });
 
@@ -157,12 +273,27 @@ describe('Stable HTTP contract (live server)', () => {
     try {
       expect(internals.store.getTabLayout('@single')).toBeNull();
 
+      const malformed = await fetch(`${base}/api/v1/tab-layout`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'x-reverie-tab-layout': 'project' },
+        body: JSON.stringify({ baseVersion: 0, layout: requested, owner: 'foreign' }),
+      });
+      expect(malformed.status).toBe(400);
+      expect(malformed.headers.has('x-reverie-tab-layout')).toBe(false);
+      expect(await malformed.json()).toEqual({
+        success: false,
+        error: 'body must contain exactly baseVersion and layout',
+        errorCode: 'INVALID_INPUT',
+      });
+      expect(commit).not.toHaveBeenCalled();
+
       const direct = await fetch(`${base}/api/tab-layout`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ baseVersion: 0, layout: requested }),
       });
       expect(direct.status).toBe(200);
+      expect(direct.headers.has('x-reverie-tab-layout')).toBe(false);
       expect((await direct.json()).data.layout.version).toBe(1);
       expect(commit).toHaveBeenCalledTimes(1);
       expect(layoutEvent).toHaveBeenCalledTimes(1);
@@ -182,7 +313,13 @@ describe('Stable HTTP contract (live server)', () => {
         body: JSON.stringify({ baseVersion: 0, layout: requested }),
       });
       expect(stale.status).toBe(409);
-      expect((await stale.json()).errorCode).toBe('CONFLICT');
+      expect(stale.headers.has('x-reverie-tab-layout')).toBe(false);
+      expect(await stale.json()).toEqual({
+        success: false,
+        error: 'Tab layout version conflict',
+        errorCode: 'CONFLICT',
+        data: { layout: layoutBeforeConflict },
+      });
       expect(internals.store.getTabLayout('@single')).toEqual(layoutBeforeConflict);
       expect(internals.store.getSessionOrder()).toEqual(orderBeforeConflict);
       expect(commit).toHaveBeenCalledTimes(writesBeforeConflict);
@@ -192,6 +329,7 @@ describe('Stable HTTP contract (live server)', () => {
 
       const ownerGet = await fetch(`${base}/api/tab-layout`);
       expect(ownerGet.status).toBe(200);
+      expect(ownerGet.headers.has('x-reverie-tab-layout')).toBe(false);
       expect((await ownerGet.json()).data.layout.version).toBe(1);
 
       const firstId = 'tab-layout-smoke-a';

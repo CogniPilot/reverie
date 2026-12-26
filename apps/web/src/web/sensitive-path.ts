@@ -42,7 +42,7 @@ const PRIVATE_RUNTIME_FILE =
 const PRIVATE_RUNTIME_LOG = /^(?:chatrooms\.json\.audit|admin-audit)\.jsonl(?:\.(?:bak|[^/]*tmp))?$/;
 // Native document publication uses random temporary leaves in the same directory.
 const PRIVATE_NATIVE_DOCUMENT =
-  /^(?:\.(?:subscription-profiles|chat-cursors|plan-usage-history)-[a-f0-9]{32}|(?:chat-last-seen|chat-digest-cursor|plan-usage-marks)\.json|(?:subscription-profiles|chat-last-seen|chat-digest-cursor|plan-usage-history)\.lock)$/;
+  /^(?:\.(?:subscription-profiles|chat-cursors|plan-usage-history|state(?:-backup)?)-[a-f0-9]{32}|(?:chat-last-seen|chat-digest-cursor|plan-usage-marks)\.json|(?:subscription-profiles|chat-last-seen|chat-digest-cursor|plan-usage-history|state[^/]*\.json)\.lock)$/;
 // chatroom-files-deleted holds the files of deleted channels (kept for the audit log, never cleaned up automatically).
 const PRIVATE_RUNTIME_TREE =
   /^(?:certs|accounts|embassy-guest|docker-seeds|cred-seeds|custom-model-configs|chatroom-files-deleted)(?:\/|$)/;

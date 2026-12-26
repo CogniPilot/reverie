@@ -142,7 +142,7 @@ describe('Grok spawn command', () => {
 });
 
 describe('Grok mode gates', () => {
-  it('is an external CLI mode (readiness/ralph/respawn gating)', () => {
+  it('is an external CLI mode (readiness gating)', () => {
     expect(isExternalCliMode('grok')).toBe(true);
   });
 

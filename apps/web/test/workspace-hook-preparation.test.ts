@@ -5,6 +5,7 @@ import {join} from 'node:path';
 import Fastify from 'fastify';
 import cookie from '@fastify/cookie';
 import {Session, ProviderDispatchUnconfirmedError, NativeProviderRetirementRequiredError} from '../src/session.js';
+import {StateStore} from '../src/state-store.js';
 import {spawn as spawnPty} from 'node-pty';
 import {sessionProviderLeaseCurrent} from '../src/session-provider-lease.js';
 import {prepareWorkspaceHooks, consumeWorkspaceHookPreparation, type WorkspaceHookPreparation} from '../src/workspace-hook-policy.js';
@@ -22,17 +23,26 @@ import {CASES_DIR} from '../src/web/route-helpers.js';
 import {CompanyStore} from '../src/company-store.js';
 import {CompanyService} from '../src/company-service.js';
 import {TmuxManager} from '../src/tmux-manager.js';
-import * as workerExecution from '../src/worker-execution.js';
+import { ProviderLaunchPublication } from '../src/provider-launch-publication.js';
 import {ChatroomStore} from '../src/chatroom-store.js';
 import type {AuthUser} from '../src/types.js';
 import type {SseStreamManager} from '../src/web/sse-stream-manager.js';
 import type {CleanupManager} from '../src/utils/index.js';
 import type {MuxSession, CreateSessionOptions, RespawnPaneOptions} from '../src/mux-interface.js';
 import {acknowledgeMuxFixture} from './helpers/acknowledged-mux-fixture.js';
+import {TerminalLaneFault} from '../src/rust-front/terminal-lane-fault.js';
+import {generateHooksConfig} from '../src/hooks-config.js';
+import {nativeOffice} from '../src/owner-auth/native-module.js';
 
 // Only process transport is fake: actual start owner, filesystem executor,
 // single-use receipt, HTTP routes and wait registry remain real.
 const transport = vi.hoisted(() => ({envs: [] as Array<Record<string, string | undefined>>, writes: [] as string[]}));
+vi.mock('../src/rust-front/direct-pty.js', async (importOriginal) => {
+  const native = await importOriginal<typeof import('../src/rust-front/direct-pty.js')>();
+  const { spawn } = await import('node-pty');
+  const { directPtySpawnFixture } = await import('./helpers/direct-pty-fixture.js');
+  return { ...native, spawnDirectPty: directPtySpawnFixture(spawn) };
+});
 vi.mock('node-pty', () => ({spawn: vi.fn((_file, _args, options) => {
   transport.envs.push(options.env);
   return {pid: 999_999_997, onData: vi.fn(), onExit: vi.fn(), kill: vi.fn(), write: vi.fn((data: string) => transport.writes.push(data)), resize: vi.fn()};
@@ -44,11 +54,102 @@ vi.mock('../src/utils/claude-cli-resolver.js', async original => ({
 }));
 let workspace: string;
 const sessions: Session[] = [];
-beforeEach(async () => {workspace = await mkdtemp(join(tmpdir(), 'hook-preparation-')); transport.envs.length = 0; transport.writes.length = 0;});
+beforeEach(async () => {
+  workspace = await mkdtemp(join(tmpdir(), 'hook-preparation-'));
+  vi.mocked(spawnPty).mockReset();
+  transport.envs.length = 0;
+  transport.writes.length = 0;
+});
 afterEach(async () => {
   for (const session of sessions.splice(0)) {sessionWaits.cancelAll(session.id); approvalInbox.resolveForSession(session.id, 'session_ended'); await session.stop(false);}
   await rm(workspace, {recursive: true, force: true}); vi.restoreAllMocks(); vi.unstubAllEnvs();
 });
+
+it.each([0, 1])('settles a prompt when the recording closes before PTY exit %s', async exitCode => {
+  const session = new Session({workingDir: workspace, mode: 'claude'});
+  sessions.push(session);
+  const recording = (session as unknown as {_textOutput: {readonly value: string}})._textOutput;
+  const closed = new TerminalLaneFault(503, 'Terminal recording is unavailable');
+  vi.spyOn(recording, 'value', 'get').mockImplementation(() => { throw closed; });
+  const exited = vi.fn();
+  session.on('exit', exited);
+  vi.mocked(spawnPty).mockClear();
+  const pending = session.runPrompt('read the terminal result');
+  const rejected = expect(pending).rejects.toBe(closed);
+  await vi.waitFor(() => expect(spawnPty).toHaveBeenCalledOnce());
+  const client = vi.mocked(spawnPty).mock.results[0]!.value;
+  const onExit = vi.mocked(client.onExit).mock.calls[0]![0];
+  expect(() => onExit({exitCode})).not.toThrow();
+  await rejected;
+  expect(exited).toHaveBeenCalledExactlyOnceWith(exitCode);
+  expect(session.pid).toBeNull();
+});
+
+it('publishes prompt observations and completes from the first structured result', async () => {
+  const session = new Session({ workingDir: workspace, mode: 'claude' });
+  sessions.push(session);
+  const message = vi.fn(), completion = vi.fn();
+  session.on('message', message);
+  session.on('completion', completion);
+  const pending = session.runPrompt('read text and usage');
+  await vi.waitFor(() => expect(spawnPty).toHaveBeenCalledOnce());
+  const client = vi.mocked(spawnPty).mock.results[0]!.value;
+  const data = vi.mocked(client.onData).mock.calls[0]![0];
+  const exit = vi.mocked(client.onExit).mock.calls[0]![0];
+  const assistant = {
+    type: 'assistant', session_id: 'observed-thread',
+    message: { content: [{ type: 'text', text: 'text \uD800' }], usage: { input_tokens: 6, output_tokens: 4 } },
+  };
+  const first = { type: 'result', result: 'first \uD800', total_cost_usd: 0.25 };
+  const later = { type: 'result', result: 'later', is_error: true };
+  data([assistant, first, later].map(value => JSON.stringify(value) + '\n').join(''));
+  exit({ exitCode: 1 });
+  const result = { result: first.result, cost: 0.25 };
+  await expect(pending).resolves.toEqual(result);
+  expect(session.messages).toEqual([assistant, first, later]);
+  expect(message.mock.calls).toEqual([[assistant], [first], [later]]);
+  expect(completion).toHaveBeenCalledExactlyOnceWith(result.result, result.cost);
+  expect(session.claudeSessionId).toBe('observed-thread');
+  expect(session.getOutput()).toContain(assistant.message.content[0]!.text);
+  expect([session.inputTokens, session.outputTokens]).toEqual([6, 4]);
+});
+
+it('publishes native background tasks from the active direct prompt and clears them with the session buffers', async () => {
+  const session = new Session({ workingDir: workspace, mode: 'claude' });
+  sessions.push(session);
+  const events: string[] = [];
+  const failed = vi.fn();
+  session.on('message', () => events.push('message'));
+  session.on('taskCreated', () => events.push('taskCreated'));
+  session.on('taskFailed', (task, error) => { events.push('taskFailed'); failed(task, error); });
+  const pending = session.runPrompt('read task status');
+  await vi.waitFor(() => expect(spawnPty).toHaveBeenCalledOnce());
+  const client = vi.mocked(spawnPty).mock.results[0]!.value;
+  const data = vi.mocked(client.onData).mock.calls[0]![0];
+  const exit = vi.mocked(client.onExit).mock.calls[0]![0];
+  const start = { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Task', id: 'read' }] } };
+  const done = {
+    type: 'user',
+    message: { content: [{ type: 'tool_result', tool_use_id: 'read', content: { cause: 'fixture' }, is_error: true }] },
+  };
+  data(JSON.stringify(start) + '\n');
+  expect(session.runningTaskCount).toBe(1);
+  data(JSON.stringify(done) + '\n');
+  expect(events).toEqual(['message', 'taskCreated', 'message', 'taskFailed']);
+  expect(failed).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ id: 'read', output: '{"cause":"fixture"}' }), '{"cause":"fixture"}',
+  );
+  expect(session.runningTaskCount).toBe(0);
+  expect(session.lightReadSnapshot().observation.taskTree[0]).not.toHaveProperty('output');
+
+  exit({ exitCode: 0 });
+  await pending;
+  session.clearBuffers();
+  expect(session.taskTree).toEqual([]);
+  data(JSON.stringify(start) + '\n');
+  expect(session.taskTree).toEqual([]);
+});
+
 async function start(extra: Partial<ConstructorParameters<typeof Session>[0]> = {}) {
   const proof = await prepareWorkspaceHooks(workspace, 'install', {scaffold: false, enabled: async () => true});
   const session = new Session({workingDir: workspace, workspaceHookPreparation: proof,
@@ -110,12 +211,14 @@ it.each(['interactive','shell'] as const)('a live original worker %s pane permit
   } finally {mux.destroy();}
 });
 
-it.each(['epoch','mode-aba','owner','registry'] as const)('worker launch cannot settle an awaited original observation after %s changes', async change => {
+it.each(['epoch','mode-aba','owner','registry','broker endpoint','initial launch policy'] as const)('worker launch cannot settle an awaited original observation after %s changes', async change => {
   vi.stubEnv('REVERIE_WORKER_SOCKET','/synthetic/worker.sock');
   const transport = workerLaunchTransport(), {mux,reader} = transport;
   const entered = deferred<void>(), release = deferred<void>();
   reader.mockImplementation(async () => {entered.resolve();await release.promise;return '0 999999991 reverie-abcdef\n';});
   const session = new Session({workingDir:workspace,useMux:true,mux});sessions.push(session);
+  let initialAllowed = true;
+  if (change === 'initial launch policy') session.bindInitialLaunchAdmission(() => initialAllowed);
   let successor: MuxSession | undefined;
   const pending = session.startInteractive();void pending.catch(() => {});
   try {
@@ -124,14 +227,17 @@ it.each(['epoch','mode-aba','owner','registry'] as const)('worker launch cannot 
     if (change === 'mode-aba') {session.setMode('shell');session.setMode('claude');}
     if (change === 'owner') transport.subject.owner = 'different-owner';
     if (change === 'registry') {successor = {...transport.subject};mux.registerSession(successor);}
+    if (change === 'broker endpoint') vi.stubEnv('REVERIE_WORKER_SOCKET', '/synthetic/replacement.sock');
+    if (change === 'initial launch policy') initialAllowed = false;
     release.resolve();await expect(pending).rejects.toBeInstanceOf(ProviderDispatchUnconfirmedError);
     expect(session.providerDispatchHeld).toBe(true);
+    expect(session.workspaceHookConfiguration).toBe('unknown');
     expect((session as unknown as {_muxSession:MuxSession})._muxSession).toBe(transport.subject);
     if (successor) expect(mux.getSession(session.id)).toBe(successor);
   } finally {release.resolve();mux.destroy();}
 });
 
-it.each(['dead','live'] as const)('worker restart uses the same strict post-dispatch %s observation', async state => {
+it.each(['dead','live','different-dispatch-pid'] as const)('worker restart uses the same strict post-dispatch %s observation', async state => {
   vi.stubEnv('REVERIE_WORKER_SOCKET','/synthetic/worker.sock');
   const transport = workerLaunchTransport(), {mux,reader} = transport;
   const record: MuxSession = {sessionId:`synthetic-existing-worker-${state}`,muxName:'reverie-abcdef',pid:999_999_991,
@@ -139,8 +245,11 @@ it.each(['dead','live'] as const)('worker restart uses the same strict post-disp
   mux.registerSession(record);
   const session = new Session({id:record.sessionId,workingDir:workspace,useMux:true,mux,muxSession:record});sessions.push(session);
   try {
+    vi.spyOn(mux, 'observeStartupPane').mockResolvedValue('live');
     const respawn = vi.spyOn(mux,'respawnPane').mockImplementation(async options => {
-      await acknowledgeMuxFixture(options);record.pid = 999_999_990;return record.pid;
+      await acknowledgeMuxFixture(options);
+      record.pid = 999_999_990;
+      return state === 'different-dispatch-pid' ? record.pid + 1 : record.pid;
     });
     reader.mockResolvedValue(`${state === 'dead'?'1':'0'} 999999990 reverie-abcdef\n`);
     if (state === 'live') {expect(await session.restartCli()).toBe(true);expect(session.providerDispatchHeld).toBe(false);}
@@ -151,6 +260,7 @@ it.each(['dead','live'] as const)('worker restart uses the same strict post-disp
       expect(session.providerDispatchHeld).toBe(true);
     }
     expect(respawn).toHaveBeenCalledOnce();expect(record.pid).toBe(999_999_990);
+    if (state === 'different-dispatch-pid') expect(reader).not.toHaveBeenCalled();
   } finally {mux.destroy();}
 });
 
@@ -163,14 +273,23 @@ it('viewer-only attachment does not acquire a provider-launch hold from this set
   finally {mux.destroy();}
 });
 
-it('worker refusal before physical dispatch does not acquire a provider-launch hold', async () => {
+it('releases the workspace start after a worker refusal before dispatch', async () => {
   vi.stubEnv('REVERIE_WORKER_SOCKET','/synthetic/worker.sock');
   const {mux,reader,create} = workerLaunchTransport();
   let allowed = true;
-  create.mockImplementation(async () => {allowed = false;throw new Error('synthetic pre-dispatch refusal');});
+  create.mockImplementationOnce(async () => {allowed = false;throw new Error('synthetic pre-dispatch refusal');});
   const session = new Session({workingDir:workspace,useMux:true,mux});sessions.push(session);
-  try {await expect(session.startInteractive(() => allowed)).rejects.toThrow();expect(reader).not.toHaveBeenCalled();expect(session.providerDispatchHeld).toBe(false);expect(spawnPty).not.toHaveBeenCalled();}
-  finally {mux.destroy();}
+  try {
+    await expect(session.startInteractive(() => allowed)).rejects.toThrow();
+    expect(reader).not.toHaveBeenCalled();
+    expect(session.providerDispatchHeld).toBe(false);
+    expect(spawnPty).not.toHaveBeenCalled();
+    allowed = true;
+    await session.startInteractive(() => allowed);
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(reader).toHaveBeenCalledOnce();
+    expect(session.providerDispatchHeld).toBe(false);
+  } finally {mux.destroy();}
 });
 
 it.each(['owner','self'] as const)('HTTP quick-start keeps unapproved self requests effect-free and preserves the owner’s unconfirmed candidate (%s)', async actor => {
@@ -243,7 +362,7 @@ it.each(['interactive-mux','interactive-direct','shell-mux','shell-direct'] as c
     const create = vi.spyOn(mux,'createSession');
     const session = new Session({workingDir:workspace,mode:kind.startsWith('shell')?'shell':'claude',
       useMux:kind.endsWith('mux'),mux,workerAttachOnly:true});sessions.push(session);
-    const provider = vi.spyOn(workerExecution,'workerPtyCommand');
+    const provider = vi.spyOn(ProviderLaunchPublication.prototype, 'directPtyExecution');
     vi.mocked(spawnPty).mockClear();
     try {
       await expect(kind.startsWith('shell') ? session.startShell() : session.startInteractive()).rejects.toThrow();
@@ -277,15 +396,103 @@ it.each(['interactive','shell'] as const)('a dead attach-only %s pane uses atomi
   expect((session as unknown as {_muxSession:MuxSession})._muxSession).toBe(record);
 });
 
-it('an attach-only Session cannot turn explicit restart, runPrompt or malformed remote attachment into provider control', async () => {
+it('preserves the original mux record and refuses direct fallback after an unreadable startup observation', async () => {
+  const id = '33333333-3333-4333-8333-333333333333';
+  const record = {sessionId:id,muxName:'reverie-33333333',pid:999_999_995,workingDir:workspace} as MuxSession;
+  const mux = { isAvailable: () => true, muxSessionExists: () => false, isPaneDead: () => false,
+    getSession: () => record, observeStartupPane: vi.fn(async () => 'unknown'),
+    respawnPane: vi.fn(), createSession: vi.fn() };
+  const session = new Session({id, workingDir: workspace, mode: 'shell',
+    useMux: true, mux: mux as never, muxSession: record});
+  sessions.push(session);
+  vi.mocked(spawnPty).mockClear();
+  await expect(session.startShell()).rejects.toThrow('current terminal pane could not be confirmed');
+  expect(mux.respawnPane).not.toHaveBeenCalled();
+  expect(mux.createSession).not.toHaveBeenCalled();
+  expect(spawnPty).not.toHaveBeenCalled();
+  expect((session as unknown as {_muxSession:MuxSession})._muxSession).toBe(record);
+});
+
+it.each(['interactive', 'shell'] as const)(
+  '%s startup falls back only when the attempted creation target is confirmed missing', async kind => {
+    vi.stubEnv('REVERIE_WORKER_SOCKET', '');
+    const id = '33333333-3333-4333-8333-333333333333';
+    const createError = new Error('synthetic failure before provider dispatch');
+    const observe = vi.fn<() => Promise<'missing' | 'live' | 'unknown'>>()
+      .mockResolvedValueOnce('unknown').mockResolvedValueOnce('live').mockResolvedValueOnce('missing');
+    const mux = {
+      backend: 'tmux', isAvailable: () => true, getSession: () => undefined,
+      capturePaneRegistration: vi.fn(), observeStartupPane: observe,
+      muxSessionExists: vi.fn(() => false), isPaneDead: vi.fn(() => false),
+      createSession: vi.fn(async () => { throw createError; }),
+    };
+    const session = new Session({id, workingDir: workspace, mode: kind === 'shell' ? 'shell' : 'claude',
+      useMux: true, mux: mux as never, publicationStore: new StateStore(join(workspace, 'state.json'))});
+    sessions.push(session);
+    const start = () => kind === 'shell' ? session.startShell() : session.startInteractive();
+    vi.mocked(spawnPty).mockClear();
+    await expect(start()).rejects.toThrow('current terminal pane could not be confirmed');
+    await expect(start()).rejects.toBe(createError);
+    expect(spawnPty).not.toHaveBeenCalled();
+    await start();
+    expect(spawnPty).toHaveBeenCalledOnce();
+    expect(mux.createSession).toHaveBeenCalledTimes(3);
+    expect(observe.mock.calls).toEqual([['reverie-33333333'], ['reverie-33333333'], ['reverie-33333333']]);
+    expect(mux.muxSessionExists).not.toHaveBeenCalled();
+    expect(mux.isPaneDead).not.toHaveBeenCalled();
+  }
+);
+
+it('preserves the saved pane when its registration changes during the fallback probe', async () => {
+  const id = '33333333-3333-4333-8333-333333333333';
+  const record = {sessionId:id, muxName:'reverie-aaaaaaaa', pid:999_999_995, workingDir:workspace} as MuxSession;
+  let current = true;
+  const observe = vi.fn(async (name: string) => {
+    if (name === 'reverie-33333333') current = false;
+    return 'missing' as const;
+  });
+  const mux = {
+    backend: 'tmux', isAvailable: () => true, getSession: () => record, capturePaneRegistration: () => () => current,
+    observeStartupPane: observe, createSession: vi.fn(async () => { throw new Error('synthetic pre-dispatch failure'); }),
+  };
+  const session = new Session({id, workingDir:workspace, mode:'shell', useMux:true, mux:mux as never, muxSession:record,
+    publicationStore: new StateStore(join(workspace, 'state.json'))});
+  sessions.push(session);
+  vi.mocked(spawnPty).mockClear();
+  await expect(session.startShell()).rejects.toThrow('original terminal changed');
+  expect(observe.mock.calls).toEqual([[record.muxName], [record.muxName], ['reverie-33333333'], [record.muxName]]);
+  expect((session as unknown as {_muxSession:MuxSession})._muxSession).toBe(record);
+  expect(spawnPty).not.toHaveBeenCalled();
+});
+
+it('rechecks a refused dead-pane respawn before replacing its mux session', async () => {
+  const id = '33333333-3333-4333-8333-333333333333';
+  const record = {sessionId:id,muxName:'reverie-33333333',pid:999_999_995,workingDir:workspace} as MuxSession;
+  const observe = vi.fn<() => Promise<'dead' | 'live'>>().mockResolvedValueOnce('dead').mockResolvedValue('live');
+  const mux = { isAvailable: () => true, muxSessionExists: () => true, isPaneDead: () => true,
+    getSession: () => record, observeStartupPane: observe,
+    respawnPane: vi.fn(async () => null), createSession: vi.fn() };
+  const session = new Session({id, workingDir: workspace, mode: 'shell',
+    useMux: true, mux: mux as never, muxSession: record, publicationStore: new StateStore(join(workspace, 'state.json'))});
+  sessions.push(session);
+  vi.mocked(spawnPty).mockClear();
+  await expect(session.startShell()).rejects.toThrow('current terminal pane could not be confirmed');
+  expect(mux.respawnPane).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({onlyIfDead: true}));
+  expect(observe).toHaveBeenCalledTimes(2);
+  expect(mux.createSession).not.toHaveBeenCalled();
+  expect(spawnPty).not.toHaveBeenCalled();
+  expect((session as unknown as {_muxSession:MuxSession})._muxSession).toBe(record);
+});
+
+it('an attach-only Session cannot turn explicit restart, runPrompt or an archived remote start into provider control', async () => {
   vi.stubEnv('REVERIE_WORKER_SOCKET','/synthetic/worker.sock');
   const mux = {isAvailable:()=>true,muxSessionExists:()=>true,isPaneDead:()=>true,respawnPane:vi.fn()};
   const session = new Session({workingDir:workspace,useMux:true,mux:mux as never,workerAttachOnly:true,
     remote:{host:'synthetic',user:'synthetic'} as never});sessions.push(session);
-  const provider = vi.spyOn(workerExecution,'workerPtyCommand');vi.mocked(spawnPty).mockClear();
+  const provider = vi.spyOn(ProviderLaunchPublication.prototype, 'directPtyExecution');vi.mocked(spawnPty).mockClear();
   await expect(session.restartCli()).rejects.toThrow('Attach-only worker sessions');
   await expect(session.runPrompt('never execute')).rejects.toThrow('Attach-only worker sessions');
-  expect(await session.reattachRemote()).toBe(false);
+  await expect(session.startInteractive()).rejects.toThrow('Remote SSH sessions are retired');
   expect(mux.respawnPane).not.toHaveBeenCalled();expect(provider).not.toHaveBeenCalled();expect(spawnPty).not.toHaveBeenCalled();
 });
 
@@ -311,7 +518,8 @@ it('an attach-only shell may attach its existing provider without automatically 
     mode:'shell',createdAt:Date.now(),attached:false};
   const mux = {isAvailable:()=>true,muxSessionExists:()=>true,isPaneDead:()=>false,getSession:()=>record,setAttached:vi.fn(),
     createSession:vi.fn(async options=>{await acknowledgeMuxFixture(options);return record;}),clearPaneExit:vi.fn()};
-  const session = new Session({id,workingDir:workspace,mode:'shell',useMux:true,mux:mux as never,workerAttachOnly:true});sessions.push(session);
+  const session = new Session({id,workingDir:workspace,mode:'shell',useMux:true,mux:mux as never,workerAttachOnly:true,
+    publicationStore: new StateStore(join(workspace, 'state.json'))});sessions.push(session);
   vi.mocked(spawnPty).mockClear();
   await session.startShell();await new Promise(resolve=>setTimeout(resolve,150));
   expect(mux.createSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({workerAttachOnly:true}));
@@ -322,7 +530,7 @@ it.each([true,false])('the run HTTP route preflights actual Session attach-only=
   vi.stubEnv('REVERIE_WORKER_SOCKET','');vi.stubEnv('REVERIE_WORKER_VIEWER_SOCKET','');
   const session = new Session({workingDir:workspace,useMux:false,workerAttachOnly:attachOnly});sessions.push(session);
   const {app,ctx} = await hookHarness(session);
-  const run = vi.spyOn(session,'runPrompt'), provider = vi.spyOn(workerExecution,'workerPtyCommand');
+  const run = vi.spyOn(session,'runPrompt'), provider = vi.spyOn(ProviderLaunchPublication.prototype, 'directPtyExecution');
   vi.mocked(spawnPty).mockClear();ctx.broadcast.mockClear();
   try {
     const response = await app.inject({method:'POST',url:`/api/sessions/${session.id}/run`,payload:{prompt:'synthetic prompt'}});
@@ -393,6 +601,24 @@ it('requires native retirement before parsing damaged restart settings or changi
   expect(active.session.admitHookReport(active.token)).toBe('current');
   expect(active.session.providerDispatchHeld).toBe(false);
 });
+it('issues launch evidence only through the native Claude workspace recipe', async () => {
+  const settings = await nativeOffice().officeEditWorkspaceSettings(workspace, JSON.stringify({
+    kind: 'hooks',
+    provider: 'claude',
+    install: true,
+    generated: JSON.stringify(generateHooksConfig().hooks),
+  }));
+  expect(settings.state).toBe('completed');
+  expect(settings.preparation).toBeUndefined();
+
+  const proof = await prepareWorkspaceHooks(workspace, 'install', {scaffold: false, enabled: async () => true});
+  const session = new Session({workingDir: workspace, mode: 'claude', workspaceHookPreparation: proof});
+  sessions.push(session);
+  await session.startInteractive();
+  expect(transport.envs.at(-1)?.REVERIE_HOOK_GENERATION).toBeTruthy();
+  expect(consumeWorkspaceHookPreparation(proof, workspace)).toBe('unknown');
+});
+
 it('consumes proof once and refuses serialized lookalikes', async () => {
   const proof = await prepareWorkspaceHooks(workspace, 'install', {scaffold: false, enabled: async () => true});
   expect(Object.isFrozen(proof)).toBe(true);
@@ -463,7 +689,8 @@ function restartTransport(session: Session) {
   // from the live Session during admission or silently mirror owner changes.
   const registered = new Map([[session.id, subject]]);
   Object.assign(session, {_useMux: true, _muxSession: subject,
-    _mux: {getSession: (id: string) => registered.get(id), muxSessionExists: () => true, respawnPane: respawn, clearPaneExit: vi.fn()}});
+    _mux: {getSession: (id: string) => registered.get(id), observeStartupPane: async () => 'live',
+      respawnPane: respawn, clearPaneExit: vi.fn()}});
   return respawn;
 }
 it('validates again before an actual restart and exports a fresh generation only after dispatch', async () => {
@@ -550,30 +777,32 @@ async function hookHarness(session: Session, principal?: () => AuthUser) {
   const app = Fastify(); await app.register(cookie);
   if (principal) app.addHook('onRequest', async req => {Object.assign(req, {authUser: principal()});});
   const ctx = createMockRouteContext(); ctx.sessions.set(session.id, session as never);
-  const controller = {signalStopHook: vi.fn(), signalIdlePrompt: vi.fn(), signalElicitation: vi.fn()};
-  ctx.respawnControllers.set(session.id, controller as never);
   registerSessionRoutes(app, ctx as never, {verifiedOwner: trustedFixtureOwner});
   registerHookEventRoutes(app, ctx as never); registerApprovalRoutes(app, ctx as never); installResponseEnvelope(app); installRouteErrorHandler(app); await app.ready();
-  return {app, ctx, controller, post: (token: string | undefined, event = 'stop') => app.inject({method: 'POST', url: '/api/hook-event',
+  return {app, ctx, post: (token: string | undefined, event = 'stop') => app.inject({method: 'POST', url: '/api/hook-event',
     headers: token ? {'x-reverie-hook-generation': token} : {},
     payload: {event, sessionId: session.id, data: {session_id: 'untrusted-predecessor', transcript_path: '/tmp/synthetic-transcript'}}})};
 }
 it.each(['success', 'failure', 'stop'] as const)('rejects all predecessor mutations during controlled start and after %s', async outcome => {
   const start = await controlledMuxStart();
-  const {app, ctx, controller, post} = await hookHarness(start.session);
-  const adopt = vi.spyOn(start.session, 'adoptClaudeSessionId');
+  const {app, ctx, post} = await hookHarness(start.session);
+  const observe = vi.spyOn(start.session, 'observeProviderHookConversation');
   const compaction = vi.spyOn(start.session, 'noteCompaction');
   try {
     expect(start.token).toBeTruthy(); expect(start.session.workspaceHookConfiguration).toBe('unknown');
     expect(start.session.admitHookReport(start.token)).toBe('preparing');
     for (const token of [undefined, 'old-generation', start.token])
       for (const event of ['stop', 'prompt_submitted', 'compact_started', 'permission_prompt']) await post(token, event);
-    for (const effect of [adopt, compaction, ctx.persistSessionState, ctx.startTranscriptWatcher, ctx.broadcast,
-      controller.signalStopHook, controller.signalElicitation]) expect(effect).not.toHaveBeenCalled();
+    for (const effect of [observe, compaction, ctx.persistSessionState, ctx.startTranscriptWatcher, ctx.broadcast])
+      expect(effect).not.toHaveBeenCalled();
     if (outcome === 'failure') {
       start.fail(); await expect(start.starting).rejects.toBeInstanceOf(ProviderDispatchUnconfirmedError);
     } else {
-      if (outcome === 'stop') await start.session.stop(false);
+      if (outcome === 'stop') {
+        await start.session.stop(false);
+        expect(compaction).toHaveBeenCalledExactlyOnceWith('interrupted');
+        compaction.mockClear();
+      }
       start.succeed();
       if (outcome === 'stop') await expect(start.starting).rejects.toBeInstanceOf(ProviderDispatchUnconfirmedError);
       else await start.starting;
@@ -581,11 +810,14 @@ it.each(['success', 'failure', 'stop'] as const)('rejects all predecessor mutati
     if (outcome !== 'success') {
       expect(start.session.admitHookReport(start.token)).toBe('refused');
       for (const event of ['stop', 'prompt_submitted', 'compact_started', 'permission_prompt']) await post(start.token, event);
-      for (const effect of [adopt, compaction, ctx.persistSessionState, ctx.startTranscriptWatcher, ctx.broadcast,
-        controller.signalStopHook, controller.signalElicitation]) expect(effect).not.toHaveBeenCalled();
+      for (const effect of [observe, compaction, ctx.persistSessionState, ctx.startTranscriptWatcher, ctx.broadcast])
+        expect(effect).not.toHaveBeenCalled();
     } else {
       expect(start.session.admitHookReport(start.token)).toBe('current');
-      await post(start.token, 'prompt_submitted'); expect(adopt).toHaveBeenCalledOnce();
+      expect((await post(start.token, 'prompt_submitted')).statusCode).toBe(200);
+      expect(observe).toHaveBeenCalledExactlyOnceWith('prompt_submitted', 'untrusted-predecessor');
+      expect(start.session.claudeSessionId).toBe('untrusted-predecessor');
+      expect(start.session.claudeSessionIdIsFirstHand).toBe(true);
     }
   } finally {await app.close();}
 });
@@ -606,13 +838,15 @@ it('explicit restored attachment retains legacy non-wait reports until invalidat
   const session = new Session({workingDir: workspace, muxSession: {muxName: 'synthetic-legacy', sessionId: 'synthetic-legacy'} as never});
   sessions.push(session);
   const {app, post} = await hookHarness(session);
-  const adopt = vi.spyOn(session, 'adoptClaudeSessionId');
+  const observe = vi.spyOn(session, 'observeProviderHookConversation');
   try {
     expect(session.admitHookReport(undefined)).toBe('legacy-attachment');
     expect(resolveWaitSignals('stop', {mode: 'claude', ...sessionHookOptions(session)}).error).toContain('unknown');
-    await post(undefined, 'prompt_submitted'); expect(adopt).toHaveBeenCalledOnce();
+    expect((await post(undefined, 'prompt_submitted')).statusCode).toBe(200);
+    expect(observe).toHaveBeenCalledExactlyOnceWith('prompt_submitted', 'untrusted-predecessor');
+    expect(session.claudeSessionId).toBe('untrusted-predecessor');
     session.setMode('shell'); session.setMode('claude');
-    await post(undefined, 'prompt_submitted'); expect(adopt).toHaveBeenCalledOnce();
+    await post(undefined, 'prompt_submitted'); expect(observe).toHaveBeenCalledOnce();
     expect(session.admitHookReport(undefined)).toBe('refused');
   } finally {await app.close();}
 });
@@ -622,23 +856,23 @@ it.each([true, false])('controlled respawn success=%s cannot admit old or unsett
   const settlement = deferred<number | null>();
   const respawn = restartTransport(session);
   respawn.mockImplementation(async options => {await acknowledgeMuxFixture(options); reached.resolve(options as never); return settlement.promise as never;});
-  const {app, ctx, controller, post} = await hookHarness(session);
+  const {app, ctx, post} = await hookHarness(session);
   const wait = app.inject({method: 'GET', url: `/api/sessions/${session.id}/wait?until=stop&fresh=1&timeout=2000`});
   await vi.waitFor(() => expect(sessionWaits.signalWaiterCount(session.id)).toBe(1));
   const restarting = session.restartCli(); const options = await reached.promise;
   const token = options.envOverrides.REVERIE_HOOK_GENERATION; expect(token).not.toBe(old);
   expect((await wait).json().data.wait.ended).toBe(true);
-  const adopt = vi.spyOn(session, 'adoptClaudeSessionId'); const compaction = vi.spyOn(session, 'noteCompaction');
+  const observe = vi.spyOn(session, 'observeProviderHookConversation'); const compaction = vi.spyOn(session, 'noteCompaction');
   try {
     for (const value of [old, token]) for (const event of ['stop', 'prompt_submitted', 'compact_started']) await post(value, event);
-    for (const effect of [adopt, compaction, ctx.broadcast, controller.signalStopHook]) expect(effect).not.toHaveBeenCalled();
+    for (const effect of [observe, compaction, ctx.broadcast]) expect(effect).not.toHaveBeenCalled();
     settlement.resolve(success ? 999_999_994 : null);
     if (success) expect(await restarting).toBe(true);
     else await expect(restarting).rejects.toBeInstanceOf(ProviderDispatchUnconfirmedError);
     expect(session.admitHookReport(old)).toBe('refused');
     expect(session.admitHookReport(token)).toBe(success ? 'current' : 'refused');
     if (!success) {
-      await post(token, 'prompt_submitted'); expect(adopt).not.toHaveBeenCalled();
+      await post(token, 'prompt_submitted'); expect(observe).not.toHaveBeenCalled();
     }
   } finally {await app.close();}
 });
@@ -861,8 +1095,8 @@ it('failed owned dispatch followed by same-pane attachment stays fenced instead 
   await start.session.startInteractive();
   expect(start.mux.createSession).toHaveBeenCalledOnce(); expect(start.mux.respawnPane).not.toHaveBeenCalled();
   expect(start.session.admitHookReport(undefined)).toBe('refused'); expect(start.session.admitHookReport(start.token)).toBe('refused');
-  const {app, post} = await hookHarness(start.session); const adopt = vi.spyOn(start.session, 'adoptClaudeSessionId');
-  try {await post(undefined, 'prompt_submitted'); await post(start.token, 'prompt_submitted'); expect(adopt).not.toHaveBeenCalled();}
+  const {app, post} = await hookHarness(start.session); const observe = vi.spyOn(start.session, 'observeProviderHookConversation');
+  try {await post(undefined, 'prompt_submitted'); await post(start.token, 'prompt_submitted'); expect(observe).not.toHaveBeenCalled();}
   finally {await app.close();}
 });
 it.each(['busy', 'authority'] as const)('known pre-effect %s refusal preserves working provider epoch, conversation and parked wait', async reason => {
@@ -910,7 +1144,8 @@ it.each(['null', 'throw'] as const)('holds uncertain dispatched provider without
   expect(session.mode).toBe(mode);
   // Public DTO values are deny-only and cannot clear an existing private hold.
   Object.assign(saved, {providerDispatchHeld: false});
-  await WebServer.prototype.reapplyPersistedSessionState.call({} as WebServer, session, saved, 'before-spawn');
+  const restore = WebServer.prototype.preparePersistedSessionRestore.call({} as WebServer, session, saved);
+  await restore.beforeSpawn();
   expect(session.providerDispatchHeld).toBe(true);
   const restored = new Session({workingDir: workspace, providerDispatchHeld: true}); sessions.push(restored);
   expect(restored.providerDispatchHeld).toBe(true);
@@ -998,10 +1233,10 @@ it('restored uncertain legacy metadata cannot admit reports or consent but still
   sessions.push(session);
   expect(session.admitHookReport(undefined)).toBe('refused'); expect(session.captureApprovalProviderLease()).toBeUndefined();
   const {app, ctx, post} = await hookHarness(session);
-  const adopt = vi.spyOn(session, 'adoptClaudeSessionId');
+  const observe = vi.spyOn(session, 'observeProviderHookConversation');
   try {
     await post(undefined, 'permission_prompt'); await post(undefined, 'prompt_submitted');
-    expect(approvalInbox.getForSession(session.id)).toBeUndefined(); expect(adopt).not.toHaveBeenCalled();
+    expect(approvalInbox.getForSession(session.id)).toBeUndefined(); expect(observe).not.toHaveBeenCalled();
     expect(ctx.broadcast).not.toHaveBeenCalled();
     await session.startInteractive();
     expect(session.providerDispatchHeld).toBe(true); expect(session.pid).toBe(999_999_997);
@@ -1071,14 +1306,16 @@ it('positive initial adapter result without physical dispatch proof is held and 
   expect(mux.createSession).toHaveBeenCalledOnce(); expect(mux.respawnPane).not.toHaveBeenCalled();
 });
 
-it('held owned remote recovery refuses a missing original registry subject', async () => {
+it('owner-held archived remote recovery does not invoke a multiplexer', async () => {
   const respawn = vi.fn();
   const mux = {isAvailable: () => true, backend: 'tmux', muxSessionExists: () => true, getSession: () => undefined, respawnPane: respawn};
   const session = new Session({workingDir: workspace, providerDispatchHeld: true, useMux: true, mux: mux as never,
     remote: {hostId: 'synthetic-remote', label: 'Synthetic remote', host: '192.0.2.1', owned: true},
     muxSession: {sessionId: 'synthetic-remote-session', muxName: 'synthetic-remote-pane', pid: 999_999_987} as never});
   sessions.push(session);
-  expect(await session.reattachRemote()).toBe(false); expect(respawn).not.toHaveBeenCalled();
+  await expect(session.restartCli()).rejects.toBeInstanceOf(ProviderDispatchUnconfirmedError);
+  await expect(session.startInteractive()).rejects.toThrow('Remote SSH sessions are retired');
+  expect(respawn).not.toHaveBeenCalled();
   expect(session.providerDispatchHeld).toBe(true); expect(session.captureApprovalProviderLease()).toBeUndefined();
 });
 
@@ -1098,13 +1335,15 @@ it.each((['interactive', 'shell', 'restart', 'run'] as const).flatMap(action => 
 
 it('held attachment preserves the original subject when consecutive mux observations disagree', async () => {
   let observations = 0;
-  const mux = {isAvailable: () => true, backend: 'tmux', muxSessionExists: vi.fn(() => ++observations === 1),
-    isPaneDead: () => false, setAttached: vi.fn(), createSession: vi.fn(), respawnPane: vi.fn()};
   const original = {sessionId: 'synthetic-changing-observation', muxName: 'synthetic-original-pane', pid: 999_999_984};
-  const session = new Session({workingDir: workspace, providerDispatchHeld: true, useMux: true, mux: mux as never, muxSession: original as never});
+  const mux = {isAvailable: () => true, backend: 'tmux', muxSessionExists: vi.fn(() => ++observations === 1),
+    getSession: () => original, isPaneDead: () => false, setAttached: vi.fn(), createSession: vi.fn(), respawnPane: vi.fn()};
+  const session = new Session({id: original.sessionId, workingDir: workspace, providerDispatchHeld: true, useMux: true,
+    mux: mux as never, muxSession: original as never, publicationStore: new StateStore(join(workspace, 'state.json'))});
   sessions.push(session);
   await expect(session.startInteractive()).rejects.toBeInstanceOf(ProviderDispatchUnconfirmedError);
   expect(mux.muxSessionExists).toHaveBeenCalledTimes(2);
   expect((session as unknown as {_muxSession: object})._muxSession).toBe(original);
   expect(mux.createSession).not.toHaveBeenCalled(); expect(mux.respawnPane).not.toHaveBeenCalled();
+  expect(spawnPty).not.toHaveBeenCalled();
 });

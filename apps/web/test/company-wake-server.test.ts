@@ -1,16 +1,16 @@
 import { describe, it, expect, vi } from 'vitest';
 import { WebServer } from '../src/web/server.js';
+import { LiveSessionMap, type LiveSessionCleanup } from '../src/rust-front/live-session-map.js';
 import { SseEvent } from '../src/web/sse-events.js';
-import type { Session } from '../src/session.js';
+import { Session } from '../src/session.js';
 import type { StateStore } from '../src/state-store.js';
 import type { TabLayoutService } from '../src/tab-layout-service.js';
 import type { FastifyInstance } from 'fastify';
 
 type CleanupServer = {
   app: FastifyInstance;
-  sessions: Map<string, Session>;
+  sessions: LiveSessionMap;
   store: StateStore;
-  cleaningUp: Set<string>;
   companyService: {setDesiredRunning: (...args: unknown[]) => Promise<void>};
   tabLayouts: Pick<TabLayoutService, 'markRestorationComplete'> & {withOwner: (owner: string, task: () => Promise<void>) => Promise<void>};
   cleanupSession: (id: string, kill: boolean, reason: string, expected: {session: Session; owner: string | undefined}) => Promise<void>;
@@ -19,16 +19,17 @@ type CleanupServer = {
 };
 
 function serverFixture() {
-  const markClosing = vi.fn();
+  const runtime = new Session({ id: 'runtime', workingDir: '/synthetic-cleanup', mode: 'claude' });
+  const markClosing = vi.spyOn(runtime, 'markClosing');
   const save = vi.fn(async () => {});
-  const stop = vi.fn(async () => {});
-  const runtime = { markClosing };
+  const stop = vi.fn(async (_id: string, { claim }: { claim: LiveSessionCleanup }) => {
+    claim.publish();
+  });
   const server = Object.assign(Object.create(WebServer.prototype), {
-    cleaningUp: new Set(),
-    killingSessions: new Set(),
-    sessions: new Map([['runtime', runtime]]),
+    sessions: new LiveSessionMap().set('runtime', runtime),
     companyService: { setDesiredRunning: save },
-    _doCleanupSession: stop,
+    removeSessionWithLayout: stop,
+    broadcast: vi.fn(),
   });
   return { server, save, stop, markClosing };
 }
@@ -39,26 +40,54 @@ describe('company recovery server stop boundary', () => {
     f.save.mockImplementation(async () => {
       order.push('saved');
     });
-    f.stop.mockImplementation(async () => {
+    f.stop.mockImplementation(async (_id, { claim }) => {
       order.push('terminated');
+      claim.publish();
     });
     await f.server.cleanupSession('runtime', true);
     expect(order).toEqual(['saved', 'terminated']);
-    expect(f.save).toHaveBeenCalledWith('runtime', false);
+    expect(f.save).toHaveBeenCalledWith('runtime', false, expect.any(Function));
   });
   it('refuses process termination if the stop ledger cannot be committed', async () => {
     const f = serverFixture();
     f.save.mockRejectedValue(new Error('disk full'));
     await expect(f.server.cleanupSession('runtime', true)).rejects.toThrow('disk full');
     expect(f.stop).not.toHaveBeenCalled();
-    expect(f.server.cleaningUp.size).toBe(0);
+    expect(f.server.sessions.cleanupPending('runtime')).toBe(false);
     expect(f.markClosing).toHaveBeenLastCalledWith(false);
   });
   it('normal console shutdown preserves running intent for the next outer-supervisor start', async () => {
     const f = serverFixture();
     await f.server.cleanupSession('runtime', false);
     expect(f.save).not.toHaveBeenCalled();
-    expect(f.stop).toHaveBeenCalledWith('runtime', false, undefined);
+    expect(f.stop).toHaveBeenCalledWith('runtime', expect.objectContaining({ claim: expect.any(Object) }));
+  });
+  it('does not stop a replacement installed while saving an ordinary deletion', async () => {
+    const f = serverFixture();
+    const successor = { markClosing: vi.fn() } as unknown as Session;
+    f.save.mockImplementationOnce(async () => { f.server.sessions.set('runtime', successor); });
+    await expect(f.server.cleanupSession('runtime', true)).rejects.toThrow(/original session changed/);
+    expect(f.stop).not.toHaveBeenCalled();
+    expect(f.server.sessions.get('runtime')).toBe(successor);
+    expect(f.server.sessions.cleanupPending('runtime')).toBe(false);
+  });
+  it('spends a deletion selection only on its original registration', async () => {
+    const f = serverFixture();
+    const session = f.server.sessions.get('runtime');
+    const before = f.server.captureSessionDeletion(session);
+    f.server.sessions.delete('runtime');
+    f.server.sessions.set('runtime', session);
+
+    expect(await before(true, 'user_bulk_delete')).toBe(false);
+    expect(f.save).not.toHaveBeenCalled();
+    expect(f.stop).not.toHaveBeenCalled();
+    expect(f.server.sessions.get('runtime')).toBe(session);
+
+    const current = f.server.captureSessionDeletion(session);
+    expect(await current(true, 'user_delete')).toBe(true);
+    expect(f.save).toHaveBeenCalledOnce();
+    expect(f.stop).toHaveBeenCalledOnce();
+    expect(f.server.sessions.has('runtime')).toBe(false);
   });
 });
 
@@ -92,7 +121,7 @@ describe('candidate cleanup retains its original asynchronous subject', () => {
         const cleanup = server._doCleanupSession.bind(server);
         vi.spyOn(server, '_doCleanupSession').mockImplementation(async (...args: unknown[]) => {
           const result = await cleanup(...args);
-          if (args[3] === false) server.sessions.set(original.id, successor);
+          server.sessions.set(original.id, successor);
           return result;
         });
       }
@@ -102,7 +131,7 @@ describe('candidate cleanup retains its original asynchronous subject', () => {
     try {
       const cleaning = server.cleanupSession(original.id, true, 'spawn_failed', { session: original, owner: original.owner });
       if (boundary === 'desired-state' || boundary === 'transport-stop') await waiting;
-      else if (boundary === 'layout-lock') await vi.waitFor(() => expect(server.cleaningUp.has(original.id)).toBe(true));
+      else if (boundary === 'layout-lock') await vi.waitFor(() => expect(server.sessions.cleanupPending(original.id)).toBe(true));
       if (boundary !== 'layout-publish') server.sessions.set(original.id, successor);
       release();
       await lock;
@@ -111,8 +140,7 @@ describe('candidate cleanup retains its original asynchronous subject', () => {
       expect(newStop).not.toHaveBeenCalled();
       expect(oldStop).toHaveBeenCalledTimes(boundary === 'transport-stop' || boundary === 'layout-publish' ? 1 : 0);
       expect(layoutWrite).not.toHaveBeenCalled();
-      expect(deletion.mock.calls.filter(([event]: [string]) => event === SseEvent.SessionDeleted))
-        .toHaveLength(boundary === 'layout-publish' ? 1 : 0);
+      expect(deletion.mock.calls.filter(([event]: [string]) => event === SseEvent.SessionDeleted)).toHaveLength(0);
     } finally {
       release();
       await lock;
@@ -140,17 +168,19 @@ describe('candidate cleanup retains its original asynchronous subject', () => {
       expect(save).not.toHaveBeenCalled(); expect(stop).not.toHaveBeenCalled();
       expect(mux.killSession).not.toHaveBeenCalled(); expect(mux.killSessionIfCurrent).not.toHaveBeenCalled();
       expect(server.sessions.get(original.id)).toBe(original);
-      expect(server.cleaningUp.size).toBe(0);
+      expect(server.sessions.cleanupPending(original.id)).toBe(false);
     } finally {
       server.sessions.clear(); await server.app.close(); vi.unstubAllEnvs(); vi.restoreAllMocks();
       await original.stop(false);
     }
   });
 
-  it('cleans an unchanged, unstarted local candidate through the actual canonical path', async () => {
+  it.each([false, true])('retires a stopped local registration and its saved row (pinned=%s)', async (pinned) => {
     const { Session } = await import('../src/session.js');
     const server = new WebServer(0, false, true, '127.0.0.1') as unknown as CleanupServer;
-    const original = new Session({id: 'unstarted-original', workingDir: '/synthetic', mode: 'claude'});
+    const original = new Session({id: `unstarted-original-${pinned}`, workingDir: '/synthetic', mode: 'claude'});
+    if (pinned) original.setPinned(true);
+    server.store.setSession(original.id, original.toState());
     const save = vi.fn(async () => {}); server.companyService = {setDesiredRunning: save};
     server.sessions.set(original.id, original);
     const stop = vi.spyOn(original, 'stop');
@@ -158,7 +188,40 @@ describe('candidate cleanup retains its original asynchronous subject', () => {
       await server.cleanupSession(original.id, true, 'spawn_failed', {session: original, owner: undefined});
       expect(save).toHaveBeenCalledOnce(); expect(stop).toHaveBeenCalledOnce();
       expect(server.sessions.has(original.id)).toBe(false);
-      expect(server.cleaningUp.size).toBe(0);
-    } finally {server.sessions.clear(); await server.app.close(); vi.restoreAllMocks();}
+      expect(server.sessions.cleanupPending(original.id)).toBe(false);
+      const retired = server.store.getSession(original.id);
+      if (pinned) expect(retired).toMatchObject({ pinned: true, status: 'stopped' });
+      else expect(retired).toBeNull();
+    } finally {
+      server.store.removeSession(original.id);
+      server.sessions.clear();
+      await server.app.close();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('keeps the original registration and saved row if retirement fails during native removal', async () => {
+    const server = new WebServer(0, false, true, '127.0.0.1') as unknown as CleanupServer;
+    const original = new Session({ id: 'retirement-failure', workingDir: '/synthetic', mode: 'claude' });
+    const saved = original.toState();
+    server.store.setSession(original.id, saved);
+    server.sessions.set(original.id, original);
+    server.companyService = { setDesiredRunning: vi.fn(async () => {}) };
+    const refusal = new Error('synthetic retirement storage failure');
+    vi.spyOn(server.store, 'publishSessionRetirement').mockImplementationOnce(() => { throw refusal; });
+    const broadcast = vi.spyOn(server, 'broadcast');
+    try {
+      await expect(server.cleanupSession(original.id, true, 'spawn_failed', { session: original, owner: undefined }))
+        .rejects.toBe(refusal);
+      expect(server.sessions.get(original.id)).toBe(original);
+      expect(server.sessions.cleanupPending(original.id)).toBe(false);
+      expect(server.store.getSession(original.id)).toEqual(saved);
+      expect(broadcast).not.toHaveBeenCalledWith(SseEvent.SessionDeleted, { id: original.id });
+    } finally {
+      server.store.removeSession(original.id);
+      server.sessions.clear();
+      await server.app.close();
+      vi.restoreAllMocks();
+    }
   });
 });

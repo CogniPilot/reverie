@@ -1,5 +1,7 @@
-import {TerminalInputAttempt} from '../src/terminal-input-outcome.js';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { TmuxManager } from '../src/tmux-manager.js';
+import { fakeTerminalInput } from './helpers/fake-tmux-effects.js';
+import { fakeTerminalOwner } from './helpers/fake-terminal-owner.js';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -8,9 +10,6 @@ import { PendingDeliveryStore } from '../src/chatroom-pending-delivery.js';
 import { ChatroomDelivery, MAX_PENDING_PER_SESSION, type DeliverySession } from '../src/chatroom-delivery.js';
 import { wakePayload } from './helpers/wake-payload.js';
 import { sqlite } from '../src/node-sqlite.js';
-import ts from 'typescript';
-import { runInNewContext } from 'node:vm';
-import { typeAndSubmit, writeGateActive, writeGateOpen, pastesInsteadOfKeys } from '../src/submit-settle.js';
 
 const services = new Set<ChatroomService>();
 afterEach(async () => {
@@ -622,63 +621,36 @@ for (const database of [false, true])
     );
   });
 
-// Run the actual mux method in an isolated VM: all command IO is mocked, with no pane access.
-function partialMuxFailure() {
-  const source = ts.createSourceFile(
-    'tmux-manager.ts',
-    readFileSync(new URL('../src/tmux-manager.ts', import.meta.url), 'utf8'),
-    ts.ScriptTarget.Latest,
-    true
-  );
-  const klass = source.statements.find(
-    (node): node is ts.ClassDeclaration => ts.isClassDeclaration(node) && node.name?.text === 'TmuxManager'
-  )!;
-  const method = klass.members.find(
-    (node) => ts.isMethodDeclaration(node) && node.name.getText(source) === 'sendInput'
-  )!;
+async function partialMuxFailure() {
+  // Use the production input path with observation and terminal I/O confined to this fixture.
+  const input = fakeTerminalInput();
+  const mux = new TmuxManager(fakeTerminalOwner({ effects: input.transport }));
+  (mux as unknown as { sessions: Map<string, unknown> }).sessions.set('alice', {
+    muxName: 'reverie-a11ce', sessionId: 'alice', mode: 'claude',
+  });
+  vi.spyOn(mux, 'capturePaneText').mockReturnValue(null);
+  vi.spyOn(mux, 'capturePaneTextAsync').mockResolvedValue(null);
   const textWrites: string[] = [];
+  let enterAttempts = 0;
   let failEnter = true;
-  const sendInput = runInNewContext(
-    ts.transpileModule(`(class { ${method.getText(source)} }).prototype.sendInput`, {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-    }).outputText,
-    {
-      IS_TEST_MODE: false,
-      TerminalInputAttempt,
-      EXEC_TIMEOUT_MS: 1000,
-      isValidMuxName: () => true,
-      shellescape: (value: string) => JSON.stringify(value),
-      typeAndSubmit,
-      writeGateActive,
-      writeGateOpen,
-      pastesInsteadOfKeys,
-      execAsync: async (command: string) => {
-        if (command === 'mock-tmux send-keys -t "fixture-alice" Enter') {
-          if (failEnter) throw new Error('Enter failed after text was typed');
-          return;
-        }
-        if (!command.includes(' send-keys ') || !command.includes(' -l '))
-          throw new Error('Unexpected owned mux command: ' + command);
-        textWrites.push(command);
-      },
-      console: { log() {}, warn() {}, error() {} },
+  const send = input.mockImplementation((_socket, target, _pid, command) => {
+    expect(target).toBe('reverie-a11ce');
+    if (command.kind === 'literal') {
+      textWrites.push(command.text);
+      return { outcome: async () => 'applied' };
     }
-  ) as (this: unknown, id: string, text: string) => Promise<boolean>;
-  const mux = {
-    sessions: new Map([['alice', { muxName: 'fixture-alice', mode: 'claude' }]]),
-    tmux: () => 'mock-tmux',
-    turnSignals: () => ({}),
-    submitIo: () => ({
-      capture: () => null,
-      sleep: async () => {},
-    }),
-  };
+    expect(command.kind).toBe('enter');
+    enterAttempts++;
+    return { outcome: async () => failEnter ? 'unconfirmed' : 'applied' };
+  });
+  onTestFinished(() => { send.mockRestore(); mux.destroy(); });
   return {
     textWrites,
+    get enterAttempts() { return enterAttempts; },
     allowEnter: () => {
       failEnter = false;
     },
-    write: (text: string) => sendInput.call(mux, 'alice', text),
+    write: (text: string) => mux.sendInput('alice', text),
   };
 }
 
@@ -750,7 +722,7 @@ describe('pending delivery durability', () => {
     const a = await f.create();
     const room = a.createRoom('Workshop', undefined);
     a.addMember(room.id, 'alice', {});
-    const mux = partialMuxFailure();
+    const mux = await partialMuxFailure();
     let current = a;
     f.sessions.get('alice')!.writeViaMux = (text) => {
       f.writes.alice.push(wakePayload(current, 'alice', text));
@@ -760,6 +732,7 @@ describe('pending delivery durability', () => {
     f.ready();
     await a.delivery.flushAll();
     expect(mux.textWrites).toHaveLength(1);
+    expect(mux.enterAttempts).toBe(1);
     const journal = PendingDeliveryStore.open(join(f.dir, 'chat-pending-delivery.db'));
     expect(journal.list()).toMatchObject([{ state: 'uncertain' }]);
     journal.close();
@@ -851,6 +824,36 @@ describe('pending delivery durability', () => {
     expect(store.list()).toEqual([]);
     d.stop();
     store.close();
+  });
+
+  it('does not wake the pane for a delivery acknowledged by another ledger handle', async () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'pending-delivery-')), 'pending.db');
+    const store = PendingDeliveryStore.open(file);
+    const other = PendingDeliveryStore.open(file);
+    const write = vi.fn<DeliverySession['writeViaMux']>(async (_text, options) => {
+      options?.onOutcome?.('submitted');
+      return true;
+    });
+    const session: DeliverySession = {
+      id: 'alice', name: 'Alice', mode: 'claude', pid: 1, isWorking: false, writeViaMux: write,
+    };
+    const d = new ChatroomDelivery({ getSession: () => session, pendingStore: () => store });
+    const room = { id: 'room', name: 'Workshop' };
+    try {
+      d.enqueue('alice', room, 'Already read', { messageId: 'old', durable: true });
+      d.enqueue('alice', room, 'Still queued', { messageId: 'new', durable: true });
+      other.acknowledge('alice', room.id, ['old']);
+      expect(await d.flush('alice')).toBe(false);
+      expect(write).not.toHaveBeenCalled();
+      expect(store.list()).toMatchObject([{ messageId: 'new', state: 'queued' }]);
+      expect(await d.flush('alice')).toBe(true);
+      expect(write).toHaveBeenCalledOnce();
+      expect(store.list()).toEqual([]);
+    } finally {
+      d.stop();
+      other.close();
+      store.close();
+    }
   });
 
   it('a failed durable write stops delivery before any pane input and keeps the identity owed', async () => {
@@ -962,7 +965,9 @@ describe('pending delivery durability', () => {
         { id: 'second', sessionId: 'bob', roomId: 'room', messageId: 'post', passive: false, at: 43, state: 'queued' },
       ]);
       store.acknowledge('alice', 'room', ['post']);
-      store.state(['second'], 'uncertain');
+      expect(store.claim('bob', ['second'])).toEqual({
+        prompt: 'Reverie: new chat messages are waiting. Read them with reverie agent chat read.',
+      });
       store.probe();
     } finally {
       store.close();

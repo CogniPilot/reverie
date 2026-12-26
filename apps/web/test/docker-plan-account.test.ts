@@ -4,6 +4,7 @@ import os from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { DockerPlanAccountSnapshot } from '../src/docker-plan-account.js';
+import { dockerContinuationDigest } from '../src/docker-employee-continuation.js';
 import type { PlanAccount } from '../src/plan-accounts.js';
 const roots: string[] = [];
 afterEach(() => {
@@ -40,11 +41,23 @@ describe('protected selected account snapshot', () => {
         s = await DockerPlanAccountSnapshot.capture(f.plans, 'account-b', () => {});
       expect(s.authText()).toBe(f.auth);
       const stat = fs.statSync(f.root, { bigint: true });
+      const auth = fs.statSync(f.file, { bigint: true });
+      const { id, configDir, realDir, profileId, isDefault, profile } = f.account;
+      const selectionDigest = dockerContinuationDigest({ id, provider, configDir, realDir, profileId, isDefault, profile });
+      const authDigest = createHash('sha256').update(f.auth).digest('hex');
+      const canonicalSnapshotDigest = dockerContinuationDigest({
+        selectionDigest,
+        authDigest,
+        root: [stat.dev, stat.ino, stat.uid, stat.gid, stat.mode].join(':'),
+        auth: [auth.dev, auth.ino, auth.uid, auth.gid, auth.mode, auth.nlink, auth.size, auth.mtimeNs, auth.ctimeNs].join(':'),
+      });
       expect(s.rootIdentity()).toMatchObject({ dev: String(stat.dev), ino: String(stat.ino), uid: Number(stat.uid) });
       expect(s.descriptor).toMatchObject({
         id: 'account-b',
         provider,
-        authDigest: createHash('sha256').update(f.auth).digest('hex'),
+        selectionDigest,
+        authDigest,
+        canonicalSnapshotDigest,
       });
       expect(JSON.stringify(s.descriptor)).not.toContain(f.auth);
       expect(fs.readFileSync(f.file)).toEqual(before);
@@ -114,30 +127,11 @@ describe('protected selected account snapshot', () => {
     expect(() => fresh.require()).toThrow();
     fresh.close();
   });
-  it('consumes both exact held FDs once even if an actual close reports unknown, and publishes no usable snapshot afterward', async () => {
-    const f = fixture(),
-      open = fs.openSync.bind(fs),
-      close = fs.closeSync.bind(fs);
-    const held: number[] = [];
-    vi.spyOn(fs, 'openSync').mockImplementation((...args: Parameters<typeof fs.openSync>) => {
-      const fd = open(...args);
-      if (String(args[0]) === f.root || String(args[0]).endsWith('/' + f.name)) held.push(fd);
-      return fd;
-    });
+  it('cannot reuse a closed native snapshot through the paired adapter', async () => {
+    const f = fixture();
     const s = await DockerPlanAccountSnapshot.capture(f.plans, 'account-b', () => {});
-    expect(held).toHaveLength(2);
-    const closed: number[] = [];
-    vi.spyOn(fs, 'closeSync').mockImplementation((fd) => {
-      if (held.includes(fd)) {
-        closed.push(fd);
-        close(fd);
-        if (fd === held[1]) throw Error('actual close reply unknown');
-      } else close(fd);
-    });
-    expect(() => s.close()).toThrow();
-    expect(closed.sort()).toEqual([...held].sort());
+    s.close();
     expect(() => s.authText()).toThrow();
     expect(() => s.close()).toThrow();
-    expect(closed).toHaveLength(2);
   });
 });

@@ -4,13 +4,26 @@ use std::{fs::OpenOptions, io, path::Path, time::Duration};
 
 const SCHEMA: &str = include_str!("schema.sql");
 
+pub(super) fn open_read_only(path: &Path) -> Result<Connection, Error> {
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(Duration::from_millis(250))?;
+    Ok(db)
+}
+
 pub(super) fn open(path: &Path) -> Result<Connection, Error> {
+    open_with_wait(path, Duration::from_secs(5))
+}
+
+pub(super) fn open_with_wait(path: &Path, wait: Duration) -> Result<Connection, Error> {
     let mut db = if path == Path::new(":memory:") {
         Connection::open_in_memory()?
     } else {
         open_file(path)?
     };
-    db.busy_timeout(Duration::from_secs(5))?;
+    db.busy_timeout(wait)?;
     db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(SCHEMA)?;

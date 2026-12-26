@@ -1,20 +1,34 @@
-import { guardedCallback } from './utils/guarded-callback.js';
-import { DockerPlanLocalClient } from './docker-plan-local-client.js';
+import { sameCopyStep, type CrossAccountCopyDecision } from './cross-account-decision.js';
+import { nativeOffice, type ConversationChange, type HookAdmission, type NativeHookDispatch, type NativeManagedPollLease, type NativeCompactionReport, type NativeConsolePty, type NativeInputIdentity, type NativeMuxRestartKind, type NativeMuxStartup, type NativeMuxStartupPane, type NativeMuxStartupRefusal, type NativeMuxWrite, type NativePaneDeadline, type NativePaneOperation, type NativeProviderCheck, type NativeReplayInput, type NativeRuntimeThread, type NativeSessionClock, type NativeSessionContextReset, type NativeSessionConversation, type NativeSessionTab, type NativeSessionTerminal, type NativeTerminalReplay, type NativeTerminalClientKind, type NativeViewerProbe, type NativeWorkspaceStart } from './owner-auth/native-module.js';
+import type { NativePaneStop, NativePromptLine, NativeRestoreTarget, NativeSessionRuntime, NativeStopMuxEffect, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
+import type { NativeLaunchSettle, NativeProviderPreparation, NativeProviderPreparationTurn } from './owner-auth/native-module.js';
+import type { NativeSessionStartKind, NativeSessionStartRoute, NativeStoppedHookPublication, PaneInspectionResult, NativeWorkspaceCompletion, NativeWorkspaceCompletionTurn } from './owner-auth/native-module.js';
+import type { CapacityObservation, NativeCapacityRetry, NativeComposerHold } from './owner-auth/native-module.js';
+import type { MaintenanceMode, NativeAutomationTurn, NativeResumeSchedule } from './owner-auth/native-module.js';
+import { runNativeTurns, runSessionEffects } from './rust-front/session-effects.js';
+import { FrontTerminalRecording, stageReplayCapture, terminalRecording } from './rust-front/terminal-recording.js';
+import { DirectConsolePty, spawnDirectPty } from './rust-front/direct-pty.js';
+import { environmentEntries, sessionRestoreEffects } from './rust-front/session-restore.js';
+import { TerminalLaneFault } from './rust-front/terminal-lane-fault.js';
+import { terminalStateInFront } from './rust-front/terminal-state.js';
+import { FrontAttachment, type AttachmentDisplay, type AttachmentPolicy, type HookSignal, type MuxInputClaim, type MuxInputEnd, type MuxInputTicket, type RawInputOutcome, type RawInputReceiptTag } from './rust-front/terminal-attachments.js';
+import type { NewlineSequence } from './config/cli-registry/types.js';
+import type { Effected } from './rust-front/tmux-effects.js';
+import { DockerPlanLocalClient, FrontDockerPlanLocalClient, type DockerLocalClient } from './docker-plan-local-client.js';
 import { dockerProviderHookPolicy } from './docker-employee-provider-hooks.js';
 import { DockerEmployeeProviderView } from './docker-employee-engine.js';
 import { DockerViewerPane } from './docker-viewer-pane.js';
 import { dockerPlanSourceRetirementMatches, requireDockerPlanSourceRetirement } from './docker-plan-source-retirement.js';
-import { readFileSync } from 'node:fs';
 import {DockerEmployeeProviderLaunch} from './docker-employee-provider-launch.js';
 import type { DockerEmployeeBinding } from './docker-employee-continuation-data.js';
 import { getStore, type StateStore } from './state-store.js';
-import { ProviderLaunchPublication, type ProviderLaunchTransport } from './provider-launch-publication.js';
-import { captureLaunchProtocolAdmission, completeInitialLaunchAdmission, initialLaunchAdmitted } from './initial-launch-admission.js';
+import { ProviderLaunchPublication, type DirectPtyExecution, type ProviderLaunchExecution, type ProviderLaunchTransport } from './provider-launch-publication.js';
+import { captureLaunchProtocolAdmission } from './initial-launch-admission.js';
 import {EmployeeRecoveryAttempt} from './employee-recovery-attempt.js';
 import { legacySubscriptionThreadKey, legacyThreadBinding } from './legacy-thread-binding.js';
-import {issueInputAdmission, TerminalInputUnconfirmedError} from './terminal-input-outcome.js';
+import {inputObjectIdentity, issueInputAdmission, TerminalInputUnconfirmedError, TerminalPaneRefusedError} from './terminal-input-outcome.js';
 import {issueSessionProviderLease, type SessionProviderLease} from './session-provider-lease.js';
-import {prepareWorkspaceHooks, workspaceHookPolicy, consumeWorkspaceHookPreparation, type WorkspaceHookPreparation, type WorkspaceHookConfiguration} from './workspace-hook-policy.js';
+import {prepareWorkspaceHooks, workspaceHookPolicy, type WorkspaceHookPreparation, type WorkspaceHookConfiguration} from './workspace-hook-policy.js';
 import { prepareWorkspaceSummaryHooks } from './workspace-summary-hooks.js';
 import { cliConfigContent } from './cli-config-content.js';
 import { prepareSelectedClaudeProfile } from './selected-claude-profile.js';
@@ -40,35 +54,32 @@ import type {ResourceWorkerLaunch} from './resource-worker-launch.js';
  *
  * Key methods: `runPrompt()`, `startInteractive()`, `startShell()`,
  * `writeViaMux()`, `toState()`, `stop()`, `resize()`, `isIdle()`,
- * `setAutoCompact()`, `findTaskDescriptionNear()`, `getTerminalBuffer()`
+ * `setAutoCompact()`, `getTerminalBuffer()`
  *
- * @dependencies session-cli-builder (args/env), session-auto-ops (auto-compact/clear),
- *   ralph-tracker (todo/completion parsing), bash-tool-parser (tool invocation tracking),
- *   task-tracker (background tasks), mux-interface (tmux abstraction)
- * @consumedby session-manager, web/server, respawn-controller
+ * @dependencies native launch renderer (args/env), session-auto-ops (auto-compact/clear),
+ *   bash-tool-parser (tool invocation tracking),
+ *   native session output (background tasks), mux-interface (tmux abstraction)
+ * @consumedby web/server
  * @emits session:terminal, session:idle, session:working, session:completion, session:promptSubmitted, session:exit
  *
  * @module session
  */
 
 import { guardShellKey } from './opencode-input.js';
-import { captureCliInputProtocol, cliInputProtocol } from './cli-input-protocol.js';
+import { cliInputProtocol } from './cli-input-protocol.js';
 import { EventEmitter } from 'node:events';
-import { basename } from 'node:path';
+import { basename, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { execSync, execFileSync } from 'node:child_process';
+import { execSync } from 'node:child_process';
 import { v4 as uuidv4 } from 'uuid';
 import * as pty from 'node-pty';
-import { workerPtyCommand, WorkerViewerEndpointCustodyError, WorkerViewerProviderLaunchError } from './worker-execution.js';
+import { WorkerViewerEndpointCustodyError, WorkerViewerProviderLaunchError } from './worker-execution.js';
 import {
   SessionState,
   SessionStatus,
   SessionConfig,
-  RalphTrackerState,
-  RalphTodoItem,
   ActiveBashTool,
   NiceConfig,
-  DEFAULT_NICE_CONFIG,
   ApiErrorCode,
   getErrorMessage,
   isAdvisorModel,
@@ -84,6 +95,7 @@ import {
   type AntigravityConfig,
   type PiConfig,
   type GrokConfig,
+  type HookEventType,
   type DeepSeekConfig,
   type OmpConfig,
   type SessionRemote,
@@ -94,55 +106,27 @@ import {
   type PromptCacheStatus,
 } from './types.js';
 import { resolveAndClaimOmpSessionId } from './utils/omp-session-resolver.js';
-import { claudeTranscriptExists } from './utils/claude-transcript.js';
+import { claudeProjectsDir } from './utils/claude-transcript.js';
 import { locateClaudeTranscript } from './claude-delivery-evidence.js';
 import { resumeAlias } from './web/resume-guard.js';
-import { matchesPattern } from './config/cli-registry/patterns.js';
 import { probeDockerCliVersion } from './docker-hosts.js';
-import { probeRemoteCliVersion } from './remote-hosts.js';
-import type { TerminalMultiplexer, MuxSession } from './mux-interface.js';
-import { MuxMutationRefusedError } from './mux-interface.js';
-import { TaskTracker, type BackgroundTask } from './task-tracker.js';
-import { RalphTracker } from './ralph-tracker.js';
-import { BashToolParser } from './bash-tool-parser.js';
+import type { CapturedMuxEnd, ProviderLaunchOptions, TerminalMultiplexer, MuxSession } from './mux-interface.js';
+import { muxNameForSession, MuxMutationRefusedError, REMOTE_SSH_SESSIONS_RETIRED } from './mux-interface.js';
+import type { BackgroundTask, BackgroundTaskStats } from './types/tools.js';
 import {
-  FirstRunScan,
-  readStartupScreen,
+  nativeScreenOptions,
   screenShape,
-  showsComposer,
   SCREEN_KEY_CONFIRM,
-  FIRST_RUN_RETRY_MS,
-  FIRST_RUN_SCAN_BYTES,
   type StartupScreenStatus,
 } from './session-first-run-screens.js';
+import { crossAccountResumeFor } from './cross-account-resume-policy.js';
 import {
-  trackActivityStreak,
-  isSustainedActivity,
-  isPaneQuiet,
-  watchingLabel,
-  paneDialogFooter,
-  PANE_DIALOG_SCAN_MS,
-  PANE_DIALOG_RECHECK_MS,
-  isAwaitingWorkers,
-  WATCHING_TAIL_LINES,
-  IDLE_RECHECK_MS,
-  PANE_PROBE_MIN_INTERVAL_MS,
-  PANE_PROBE_RECHECK_MS,
-  type ActivityStreak,
-} from './session-activity.js';
-import {
-  BufferAccumulator,
   ANSI_ESCAPE_PATTERN_FULL,
-  TOKEN_PATTERN,
   SPINNER_PATTERN,
-  CLAUDE_WORKING_LINE_PATTERN,
-  MAX_SESSION_TOKENS,
-  execPattern,
   getClaudeCliVersion,
   getClaudeBinaryPath,
   spawnPtyWithHelperRepair,
   resolveLocalShell,
-  waitForProcessesExit,
 } from './utils/index.js';
 import {
   MAX_TERMINAL_BUFFER_SIZE,
@@ -150,43 +134,30 @@ import {
   MAX_TEXT_OUTPUT_SIZE,
   TRIM_TEXT_TO as TEXT_OUTPUT_TRIM_SIZE,
   MAX_MESSAGES,
-  MAX_LINE_BUFFER_SIZE,
 } from './config/buffer-limits.js';
 import { DEFAULT_TMUX_HISTORY_LIMIT } from './config/terminal-history.js';
 import { EXEC_TIMEOUT_MS } from './config/exec-timeout.js';
 import { getCli } from './config/cli-registry/registry.js';
+import { shippedCli } from './config/cli-registry/stock.js';
+import { getDataDir } from './config/instance.js';
+import type { BoxedRecoveryOffer } from './boxed-recovery-adoption.js';
 import { accountReplacementProfile } from './utils/account-replacement-profile.js';
 import { resolvedStockProtocol } from './utils/resolved-stock-protocol.js';
-import { composerGlyphVerified, composerIsEmpty, promptStillInComposer, SUBMIT_SETTLE_MS, SubmitVerifier } from './session-submit-verifier.js';
+import { composerGlyphVerified, composerIsEmpty, promptStillInComposer, type SubmitOutcome, SubmitVerifier } from './session-submit-verifier.js';
 import { withWriteGate } from './submit-settle.js';
-import { compileVersionRegex } from './config/cli-registry/patterns.js';
 import { resolveSessionCliVersion } from './utils/cli-resolver.js';
 import {
-  buildInteractiveArgs,
-  buildPromptArgs,
-  buildClaudeEnv,
-  buildMuxAttachEnv,
-  buildShellEnv,
-} from './session-cli-builder.js';
-import { SessionAutoOps } from './session-auto-ops.js';
-import { CapacityRetry } from './capacity-stall.js';
-import { detectUsageLimitPause } from './usage-limit-patterns.js';
-import { SessionTaskCache } from './session-task-cache.js';
-import { InteractivePtyExitBreaker } from './session-pty-exit-breaker.js';
-import { isGeneratedSessionName, SubmittedPromptTracker } from './session-auto-name.js';
+  directPtyEnvironmentWire,
+  muxAttachEnvironment,
+} from './config/cli-registry/startup.js';
 import { parseTerminalAttachmentRequests } from './attachment-magic.js';
-import {
-  sanitizeAttachmentHistory,
-  upsertAttachmentHistory as upsertAttachmentHistoryList,
-} from './session-attachment-history.js';
 import type { SessionAttachmentHistoryItem, DisplayModel } from './types/session.js';
 import { resolveConfigModel } from './model-config-resolvers.js';
 import { legacyConfigForMode } from './session-cli-registry-bridge.js';
 import { checkFullAccessFlags, fullAccessByDefault, withFullAccessDefault, type FullAccessCheck } from './full-access-default.js';
 import { canUsernameRunPrivilegedCommands } from './user-store.js';
-import { readProcStat, stopPtyChild, type PaneLiveness } from './signal-target.js';
+import type { PaneLiveness } from './signal-target.js';
 import {
-  decideProviderHold,
   providerScreenEvidence,
   type ProviderHoldClaim,
   type ProviderHoldReconciliation,
@@ -194,75 +165,28 @@ import {
 } from './provider-hold-reconcile.js';
 import { getLifecycleLog } from './session-lifecycle-log.js';
 import { ownerStopPending } from './owner-stop-journal.js';
-import {
-  launchModelFor,
-  readScreenModel,
-  resolveDisplayModel,
-  restoredReportedModel,
-  sanitizeModelName,
-  type ReportedModel,
-  type ReportedModelSource,
-} from './session-display-model.js';
+import { launchModelFor, type ReportedModelSource } from './session-display-model.js';
 
-export type { BackgroundTask } from './task-tracker.js';
-export type { RalphTrackerState, RalphTodoItem, ActiveBashTool } from './types.js';
+export type { BackgroundTask } from './types/tools.js';
+export type { ActiveBashTool } from './types.js';
 
 export type ResizeViewportType = 'mobile' | 'tablet' | 'desktop';
-
-/** Line buffer flush interval (100ms) - forces processing of partial lines */
-const LINE_BUFFER_FLUSH_INTERVAL = 100;
 
 // ============================================================================
 // Timing Constants
 // ============================================================================
 
-/** Delay after mux session creation before sending commands (300ms) */
-const MUX_STARTUP_DELAY_MS = 300;
-
 /** Delay before declaring session idle after last output (2 seconds) */
-const IDLE_DETECTION_DELAY_MS = 2000;
-
-// How long after construction a RECOVERED session's wire activity stamp keeps
-// its restored previous-run value. Recovery attaches every pane at boot and the
-// attach repaint arrives as ordinary PTY output; without this window that
-// repaint would overwrite every restored stamp within the same second, which is
-// exactly the restart flattening the restore exists to prevent. Real actions
-// (input, task assignment, respawn) always stamp through it.
-const WIRE_ACTIVITY_SETTLE_MS = 15_000;
 
 // Note: Auto-compact/clear timing constants moved to session-auto-ops.ts
 
-/**
- * Longest the PTY process gets to exit on SIGTERM before SIGKILL when stopping a
- * session. A deadline, not a sleep: stop() moves on as soon as it has exited.
- */
-const GRACEFUL_SHUTDOWN_DELAY_MS = 100;
+/** Time to join node-pty's exit callback after the native stop wait. */
+
+/** First look for office lines left unsent in an idle composer, and the longest wait between looks (_sweepOfficeText). */
 
 // Conversations kept in a pane's chain. A pane that /clears repeatedly would
 // otherwise grow state.json without bound; 32 covers any real session's history
 // and the oldest entries are the ones whose transcripts Claude Code has pruned.
-const MAX_CLAUDE_SESSION_CHAIN = 32;
-
-// Filter out terminal focus escape sequences (focus in/out reports)
-// ^[[I (focus in), ^[[O (focus out), and the enable/disable sequences
-// eslint-disable-next-line no-control-regex
-const FOCUS_ESCAPE_FILTER = /\x1b\[\?1004[hl]|\x1b\[[IO]/g;
-
-// Pattern to match Task tool invocations in terminal output
-// Matches: "Explore(Description)", "Task(Description)", "Bash(Description)", etc.
-// The prefix characters vary (●, ·, ✶, etc.) so we don't require them
-// We look for the tool name followed by (description)
-const TASK_TOOL_PATTERN = /\b(Explore|Task|Bash|Plan|general-purpose)\(([^)]+)\)/g;
-
-// Pre-compiled patterns for hot paths (avoid regex compilation per call)
-/** Pattern to strip leading ANSI escapes and whitespace from terminal buffer */
-// eslint-disable-next-line no-control-regex
-const LEADING_ANSI_WHITESPACE_PATTERN = /^(\x1b\[\??[\d;]*[A-Za-z]|[\s\r\n])+/;
-/** Pattern to match Ctrl+L (form feed) characters */
-// eslint-disable-next-line no-control-regex
-const CTRL_L_PATTERN = /\x0c/g;
-/** Pattern to split by newlines (CR or LF) */
-const NEWLINE_SPLIT_PATTERN = /\r?\n/;
 
 /**
  * True for external-CLI run modes (non-Claude) that use their own TUI and output format:
@@ -293,13 +217,7 @@ export function isExternalCliMode(mode: SessionMode): boolean {
  * any CLI where it does not.
  */
 /** The newest new or shortened context of a session's agent (`Session.contextReset`). */
-export interface SessionContextReset {
-  readonly count: number;
-  readonly at: number;
-  readonly cause: 'none' | 'compaction' | 'new-conversation' | 'session-start';
-  /** When the newest new conversation or session start was (never a compaction), 0 when none. */
-  readonly conversationAt: number;
-}
+export type SessionContextReset = NativeSessionContextReset;
 
 export function cliTakesSessionModel(mode: SessionMode): boolean {
   return getCli(mode)?.capabilities.model.source === 'claude-settings-file';
@@ -325,7 +243,7 @@ function cliNeedsVersionProbe(mode: SessionMode): boolean {
 /**
  * Does this CLI ask for `COLORTERM=truecolor`?
  *
- * Read off the SAME `env.exports` list that `buildEnvExports()` emits into the tmux
+ * Read off the same `env.exports` list the Rust startup renderer emits into the tmux
  * session, so the attach client and the pane cannot disagree about colour depth. These
  * used to be two hand-maintained lists of mode names in two files that had to be edited
  * together, with a comment in each asking the next person to remember.
@@ -334,99 +252,24 @@ function cliExportsTruecolor(mode: SessionMode): boolean {
   return (getCli(mode)?.env.exports ?? []).some((entry) => entry.name === 'COLORTERM' && entry.value === 'truecolor');
 }
 
-/**
- * Modes whose TUI emits alt-screen / scrollback-erase / mouse-tracking sequences
- * that we strip so the browser keeps everything in the main buffer with scrollback
- * reachable (the strip runs on both the live stream and the buffer replay).
- *
- * Codex, Claude Code, and Gemini are known, controlled (Ink/React) TUIs that
- * repaint via cursor positioning, so dropping the alt-screen switch is safe —
- * content stays in the normal buffer. Excluded: `shell` (arbitrary programs like
- * vim/less/htop legitimately need the alt screen), `opencode` (its own MIDDLE strip,
- * isMuxMouseStripMode), `pi` (below) and `grok` (a fullscreen alt-screen TUI with
- * mouse support). Keep parity with the replay-side strip (`stripReplayBuffer` in
- * session-routes.ts); the table in `CliCapabilities.altScreen` is pinned for every
- * stock CLI in test/claude-scrollback-strip.test.ts.
- *
- * ⚠️ Being excluded here does NOT preserve the alt screen. Every excluded mode
- * falls through to isMuxAltScreenOnlyStripMode(), which strips the alt-screen
- * toggles too whenever the session is tmux-backed, and pi/opencode ALWAYS are
- * (both refuse the direct-PTY fallback). What exclusion actually buys is the rest
- * of the full strip: `\x1b[3J` and the mouse-tracking DECSETs survive. That is the
- * real reason pi is out: its default TUI renders into the MAIN screen with
- * terminal-owned scrollback and is mouse-aware, so it is a `3J`/mouse consumer in
- * a way an Ink TUI repainting in place is not. Consequence to know before
- * debugging it: pi's runtime-switchable fullscreen TUI (`/settings`, 0.84.0+)
- * still gets its `?1049h` stripped and paints into the main buffer, exactly like
- * vim inside a tmux `shell` session.
- */
+/** Whether the live stream suppresses alternate-screen, mouse, and scrollback controls. */
 export function isAltScreenStripMode(mode: SessionMode): boolean {
-  return getCli(mode)?.capabilities.altScreen === 'strip-full';
+  return nativeOffice().officeTerminalControlPolicy(getCli(mode)?.capabilities.altScreen, false) === 'full';
 }
 
-/**
- * Modes that need the NARROW strip: alt-screen toggles only, leaving `\x1b[3J`
- * and the mouse-tracking DECSETs alone. Applies to every mode that is neither
- * `strip-full` (isAltScreenStripMode) nor `strip-mux-and-mouse` (isMuxMouseStripMode),
- * so `strip-mux-only` and `preserve` alike, but ONLY when the session is tmux-backed
- * (`useMux`).
- *
- * The bug (issue #205): the tmux CLIENT emits `smcup` (`\x1b[?1049h`) as its first
- * bytes on attach, before any program has run. Unstripped, xterm.js parks in the
- * alternate buffer for the whole session, where `baseY` is pinned at 0 (no
- * scrollback to reach, so touch scrolling is a no-op) and xterm's own wheel handler
- * translates the wheel into `\x1bOA`/`\x1bOB` cursor keys — which readline receives
- * as shell history navigation. Both reported symptoms, one sequence.
- *
- * Why this is safe under tmux, despite the old "shell must keep the alt screen for
- * vim/less/htop" reasoning: tmux is a full terminal emulator and NEVER forwards a
- * pane's alt-screen toggles to its client, it repaints instead. Captured from a real
- * attach, `\x1b[?1049h` appears exactly once (at attach) and vim/less/htop sessions
- * inside the pane emit zero. So the only thing stripped here is tmux's own smcup.
- *
- * Why it is gated on `useMux`: `startShell()`/`startInteractive()` fall back to a
- * DIRECT PTY when mux creation fails. There the inner program's `\x1b[?1049h` really
- * does reach xterm, and stripping it would break vim/less/htop for real.
- *
- * Why it is narrower than the full strip: with tmux `mouse off`, a mouse-aware
- * program in the pane (htop, vim with `set mouse=a`) still gets its DECSETs passed
- * through to the client, so stripping those would break its mouse support. And
- * `\x1b[3J` from a user's own `clear` is a deliberate "wipe my scrollback".
- */
+/** Whether the live stream suppresses only alternate-screen toggles. */
 export function isMuxAltScreenOnlyStripMode(mode: SessionMode, useMux: boolean): boolean {
-  if (!useMux) return false;
-  const altScreen = getCli(mode)?.capabilities.altScreen;
-  return altScreen !== 'strip-full' && altScreen !== 'strip-mux-and-mouse';
+  return nativeOffice().officeTerminalControlPolicy(getCli(mode)?.capabilities.altScreen, useMux) === 'alternate-screen';
 }
 
-/**
- * Modes whose mouse-tracking DECSETs must be stripped, leaving `3J` alone:
- * `altScreen: 'strip-mux-and-mouse'`, i.e. a mouse-capable full-screen TUI.
- *
- * Why this exists (opencode, measured 2026-09-16): the TUI enables tracking
- * DECSETs, tmux runs with `mouse off` and therefore passes the PANE's DECSETs
- * straight through to the tmux client, and the browser's xterm obeyed them —
- * `mouseTrackingMode` flipped to `'any'` and xterm then reported DRAGS to the TUI
- * instead of selecting locally. "Mark text, copy on select" silently did nothing
- * (measured 62 `none` / 18 `any` over 16s, and 5/5 dead drags while `any`), and
- * the obvious fallback — Ctrl+C — is opencode's `app_exit`, so the failure also
- * ended sessions. Stripping at the source keeps xterm in selection mode; clicks
- * still reach the CLI through the browser's hand-encoded tap, which this strip
- * publishes as `cliMouseTracking` (`_recordStrippedMouseMode`).
- *
- * Gated on `useMux` for the same reason as the narrow strip: on the direct-PTY
- * fallback the program's own DECSETs really do reach xterm and must be honoured.
- */
+/** Whether the live stream suppresses alternate-screen and mouse toggles. */
 export function isMuxMouseStripMode(mode: SessionMode, useMux: boolean): boolean {
-  return useMux && getCli(mode)?.capabilities.altScreen === 'strip-mux-and-mouse';
+  return nativeOffice().officeTerminalControlPolicy(getCli(mode)?.capabilities.altScreen, useMux) === 'alternate-screen-and-mouse';
 }
 
-// Note: Claude CLI PATH resolution moved to session-cli-builder.ts (buildClaudeEnv)
 
 /** PTY fallback geometry when tmux can't be queried (matches pre-#80 hardcoded values). */
-const DEFAULT_PTY_COLS = 120;
-const DEFAULT_PTY_ROWS = 40;
-const TMUX_DISPLAY_TIMEOUT_MS = 2000;
+const DEFAULT_PTY_SIZE = { cols: 120, rows: 40 };
 const IS_TEST_MODE = !!process.env.VITEST;
 /**
  * Echo transport for the test-mode PTY attach. Raw mode disables the tty line
@@ -434,44 +277,6 @@ const IS_TEST_MODE = !!process.env.VITEST;
  * it, tty echo doubles every line and canonical buffering holds bytes until Enter.
  */
 const TEST_PTY_SCRIPT = 'if (process.stdin.isTTY) process.stdin.setRawMode(true); process.stdin.pipe(process.stdout);';
-/** Delay before the in-container Claude CLI version probe (lets the container start). */
-const DOCKER_CLI_VERSION_PROBE_DELAY_MS = 3000;
-/** Delay before the over-ssh Claude CLI version probe (keeps session start off the ssh round-trip). */
-const REMOTE_CLI_VERSION_PROBE_DELAY_MS = 3000;
-
-/**
- * Ask tmux for the current window geometry of `muxName` so a re-attaching PTY
- * client can spawn at the same size and avoid the resize-flicker / scrollback
- * loss documented in #80. Returns `{ cols: 120, rows: 40 }` on any failure
- * (tmux dead, muxName unknown, malformed output) — caller never has to
- * differentiate "tmux unreachable" from "size 120x40".
- *
- * `socket` MUST be the same dedicated socket the session lives on (`mux.muxSocket`);
- * querying the default server would never find the session and silently fall back.
- *
- * Argv form (execFileSync, not execSync) keeps `muxName` out of any shell so
- * a hostile session name can't inject options.
- */
-export function queryTmuxWindowSize(muxName: string, socket: string): { cols: number; rows: number } {
-  try {
-    const sizeStr = execFileSync(
-      'tmux',
-      ['-L', socket, 'display', '-t', muxName, '-p', '#{window_width} #{window_height}'],
-      {
-        timeout: TMUX_DISPLAY_TIMEOUT_MS,
-        encoding: 'utf8',
-      }
-    ).trim();
-    const [w, h] = sizeStr.split(' ').map(Number);
-    if (w > 0 && h > 0) {
-      return { cols: w, rows: h };
-    }
-  } catch {
-    /* fall back below */
-  }
-  return { cols: DEFAULT_PTY_COLS, rows: DEFAULT_PTY_ROWS };
-}
-
 export function resolveMuxAttachCwd(workingDir: string, remote?: SessionRemote, docker?: SessionDocker): string {
   // Remote and docker sessions run the CLI elsewhere (ssh / docker exec); the LOCAL
   // wrapper pane never needs the workspace as its cwd, so launch it in /tmp.
@@ -505,6 +310,22 @@ export interface ClaudeMessage {
   total_cost_usd?: number;
   /** Total duration in milliseconds (on result messages) */
   duration_ms?: number;
+}
+
+type PaneScreenFrame = string | null | undefined;
+
+/** Rust retains this guard without keeping the session alive on its own. */
+function weakPaneScreenGuard(current: () => boolean): () => boolean {
+  const ref = new WeakRef(current);
+  return () => ref.deref()?.() === true;
+}
+
+function runtimeThreadEntries(saved?: Record<string, string>): NativeRuntimeThread[] {
+  return Object.entries(saved ?? {}).flatMap<NativeRuntimeThread>(([key, thread]) => {
+    if (typeof thread === 'string') return [{ key, thread }];
+    const legacyJson = JSON.stringify(thread);
+    return legacyJson === undefined ? [] : [{ key, legacyJson }];
+  });
 }
 
 /**
@@ -574,335 +395,173 @@ interface HookProviderDispatch {
   attempted(): boolean;
   providerAttempted(): boolean;
   current(): boolean;
+  confirmPane(stillCurrent: () => boolean, returnedPid?: number): Promise<void>;
   settle(success: boolean): boolean;
+  startup?: {
+    reserve(): NativeWorkspaceCompletion;
+    observe(): Promise<void>;
+    authorize(turn: NativeWorkspaceCompletionTurn): NativeWorkspaceStartStep;
+    abort(): NativeWorkspaceStartFailure;
+  };
+}
+
+interface MuxStartupResult {
+  isRestored: boolean;
+  respawnedResumeId?: string;
+  respawnedDeadPane: boolean;
+}
+
+interface MuxStartupRespawn {
+  resumeId?: string;
+  registration?: () => boolean;
 }
 
 interface HookStartAttempt {
-  configuration: WorkspaceHookConfiguration;
-  mode: string;
-  initialEpoch: number;
+  lease: NativeWorkspaceStart;
   operation?: HookProviderDispatch;
 }
+
+type SessionClient = pty.IPty | DirectConsolePty | FrontAttachment;
+
+interface CandidateStop {
+  transportCurrent: () => boolean;
+  pty: SessionClient | null;
+  record: MuxSession | undefined;
+}
+
+interface SessionStopOptions {
+  admitted?: () => boolean;
+  expected?: CandidateStop;
+  transport?: {
+    mux: TerminalMultiplexer | null;
+    pty: SessionClient | null;
+    endMux: CapturedMuxEnd | undefined;
+  };
+}
+
+function attachedDisplayPolicy(mode: SessionMode): AttachmentPolicy {
+  const policy = nativeOffice().officeTerminalControlPolicy(getCli(mode)?.capabilities.altScreen, true);
+  return policy === 'preserve' ? 'alternate-screen' : policy;
+}
+/** A Docker viewer repair that attached a website client the owner has not yet confirmed. */
+type DockerViewerRepair = { client: SessionClient; pane: MuxSession; outer?: DockerViewerPane; descriptor: DockerEmployeeProviderView['descriptor'] };
+
+const legacyProviderFields = [
+  'openCodeConfig', 'codexConfig', 'geminiConfig', 'antigravityConfig',
+  'piConfig', 'grokConfig', 'deepSeekConfig', 'ompConfig',
+] as const satisfies readonly (keyof SessionState)[];
+type LegacyProviderField = (typeof legacyProviderFields)[number];
+const fullAccessFields: ReadonlySet<string> = new Set<LegacyProviderField>([
+  'codexConfig', 'antigravityConfig', 'piConfig', 'grokConfig', 'openCodeConfig', 'deepSeekConfig',
+]);
 
 export class Session extends EventEmitter {
   readonly id: string;
   readonly workingDir: string;
   readonly createdAt: number;
-  private _mode: SessionMode;
-  subscriptionProfile?: SessionState['subscriptionProfile'];
-  private _runtimeThreads: Record<string, string> = {};
+  readonly #runtime: NativeSessionRuntime;
 
-  // Task description cache (extracted to SessionTaskCache)
-  private _taskCache = new SessionTaskCache();
-
-  private _name: string;
-  private _nameSource: SessionNameSource;
+  private readonly tab: NativeSessionTab;
   /**
    * Reconstructs the composer draft from USER keystrokes so the first real
    * prompt can name the tab. Fed only when a write says `fromUser`, and never
    * for a CLI whose Enter runs a command rather than submitting a prompt
    * (`startMode: 'shell'`), so a shell tab is not renamed after every `ls`.
    */
-  private readonly _submittedPromptTracker = new SubmittedPromptTracker();
-  private _acceptsPrompts: boolean;
-  private ptyProcess: pty.IPty | null = null;
-  #dockerPlanLocalClient?: DockerPlanLocalClient;
-  private _pid: number | null = null;
-  private _status: SessionStatus = 'idle';
-  private _currentTaskId: string | null = null;
+  private readonly _submittedPromptTracker = new (nativeOffice().OfficeSubmittedPromptTracker)();
+  #ptyProcess: SessionClient | null = null;
 
-  // COD-118: bound repeated non-zero interactive-PTY exits. Recorded in the
-  // interactive PTY onExit handler; when it trips, the session flips to 'error'
-  // and startInteractive() refuses to respawn until an explicit user restart
-  // calls resetRespawnBreaker(). Defense-in-depth over the COD-115 crash-loop.
-  private readonly _ptyExitBreaker = new InteractivePtyExitBreaker();
-  private _respawnBlocked = false;
-  // Use BufferAccumulator for hot-path buffers to reduce GC pressure
-  private _terminalBuffer = new BufferAccumulator(MAX_TERMINAL_BUFFER_SIZE, TERMINAL_BUFFER_TRIM_SIZE);
-  private _textOutput = new BufferAccumulator(MAX_TEXT_OUTPUT_SIZE, TEXT_OUTPUT_TRIM_SIZE);
-  private _errorBuffer: string = '';
-  private _lastActivityAt: number;
-  private _lastOutputAt?: number;
-  get lastOutputAt(): number | undefined { return this._lastOutputAt; }
-  // Display twin of _lastActivityAt, reported by toState()/the getter. It can
-  // lag behind on recovery: the restored previous-run stamp survives the attach
-  // repaint (see _markActivity), so a restart does not flatten the home
-  // screens' quiet ordering. Idle detection never reads it.
-  private _wireActivityAt: number;
-  private _wireActivitySettleUntil: number;
-  private _claudeSessionId: string | null = null;
-  private _claudeSessionIdPending = false;
-  // Set only when the id came from the CLI's own UserPromptSubmit/Stop hook
-  // payload, keyed on this pane's $REVERIE_SESSION_ID. That binding is a fact,
-  // not a correlation: it never consults cwd, so a sibling pane on the same
-  // folder cannot steal it. Runtime-only — a restart must re-earn it from the
-  // next hook rather than trust a persisted claim.
-  private _claudeSessionIdIsFirstHand = false;
-  // Conversations this pane has been on, oldest first, current last. Grows only
-  // through a first-hand adoption, so it can never splice in a foreign
-  // conversation. Persisted, because `/clear` is otherwise unrecoverable: the
-  // predecessor id exists nowhere else once the pane moves on.
-  private _claudeSessionChain: string[] = [];
-  private _totalCost: number = 0;
-  private _messages: ClaudeMessage[] = [];
-  private _lineBuffer: string = '';
-  private _lineBufferFlushTimer: NodeJS.Timeout | null = null;
-  // Alt-screen-strip modes (Codex/Claude): trailing partial CSI held back so
-  // sequences split across PTY chunks can't slip past the alt-screen/scrollback
-  // strip (see _handleTerminalOutput / isAltScreenStripMode)
-  private _altScreenSeqCarry: string = '';
+  private get ptyProcess(): SessionClient | null {
+    return this.#ptyProcess;
+  }
 
-  /**
-   * Mouse-tracking DECSET modes the CLI currently has ON, as observed while
-   * STRIPPING them out of the stream below. Kept as a set rather than a boolean
-   * because a TUI may enable 1002 and later disable 1000 (a mode it never
-   * enabled); tracking is on while any of them is.
-   */
-  private _cliMouseModes = new Set<number>();
-  private _cliMouseTracking = false;
-  private resolvePromise: ((value: { result: string; cost: number }) => void) | null = null;
-  private rejectPromise: ((reason: Error) => void) | null = null;
-  private _promptResolved: boolean = false; // Guard against race conditions in runPrompt
-  private _isWorking: boolean = false;
-  private _lastPromptTime: number = 0;
-  private activityTimeout: NodeJS.Timeout | null = null;
-  private _awaitingIdleConfirmation: boolean = false; // Prevents timeout reset during idle detection
-  private _activityStreak: ActivityStreak | null = null; // Unbroken run of PTY repaints (working detection)
-  private _lastPaneProbeAt = 0; // Throttle for the tmux screen probe
-  private _lastPaneProbeWorking: boolean | null = null; // Its last verdict (null = could not read)
-  private _paneStatusRead: Promise<string | null | undefined> | undefined;
-  private _paneWorkProbe: Promise<boolean | null | undefined> | undefined;
-  /**
-   * Background work the pane's own footer reports, e.g. `1 monitor`; null for none.
-   *
-   * Cached BESIDE `_lastPaneProbeWorking` and refreshed only by a capture that really
-   * happened, so it goes stale exactly as that verdict does. The probe returns its
-   * cached boolean without re-capturing inside `PANE_PROBE_MIN_INTERVAL_MS`, and a
-   * label derived from a capture nobody took would be a guess wearing a fact's clothes.
-   *
-   * ⚠️ It then FREEZES once `_confirmIdle()` concludes: `activityTimeout` is null from
-   * there, and nothing looks at the pane again until it produces output. That is
-   * correct rather than merely tolerable, because work ending repaints the pane either
-   * way — a monitor firing wakes the agent, and codex drops its background-terminal row
-   * on its own. Do not add a timer to keep this fresh; it would spend a `capture-pane`
-   * per idle session per tick to learn nothing.
-   *
-   * A server restart is not a hole in that either, though it looks like one: this field
-   * is live state and starts empty. Reconciliation re-attaches the pane, the attach
-   * repaint carries the composer glyph, and the idle confirmation that arms on it probes
-   * and re-reads the label with no input from anyone — measured 2026-09-23 on a restarted
-   * instance, back within ~20 s for a session whose background terminal was still
-   * running. A session that comes back with no label has no chip on its screen.
-   */
-  private _watching: string | null = null;
-  /** Key-hint footer of a dialog the CLI is showing while no turn runs (paneDialogFooter), else null. */
-  private _paneDialog: string | null = null;
-  /** Re-reads an idle pane for a dialog that opened while nothing else probed it. */
-  private _paneDialogScanTimer: ReturnType<typeof setInterval> | null = null;
-  /** One-shot re-read after input reaches a pane that shows a dialog. */
-  private _paneDialogRecheck: ReturnType<typeof setTimeout> | null = null;
+  private set ptyProcess(client: SessionClient | null) {
+    if (this.#ptyProcess === client) return;
+    this._endClaudeStartup();
+    this.terminalState.clearClient();
+    this.#ptyProcess = client;
+  }
+  readonly #consolePtys = new WeakMap<pty.IPty, NativeConsolePty>();
+  #dockerPlanLocalClient?: DockerPlanLocalClient | FrontDockerPlanLocalClient;
+
+  private readonly _terminalBuffer = terminalRecording(
+    MAX_TERMINAL_BUFFER_SIZE, TERMINAL_BUFFER_TRIM_SIZE,
+  );
+  private readonly _textOutput = terminalRecording(
+    MAX_TEXT_OUTPUT_SIZE, TEXT_OUTPUT_TRIM_SIZE,
+  );
+  readonly #clock: NativeSessionClock;
+  get lastOutputAt(): number | undefined { return this.#clock.outputAt ?? undefined; }
+  readonly #conversation: NativeSessionConversation;
+  readonly #usage = new (nativeOffice().OfficeSessionUsage)();
+  private readonly _sessionOutput = new (nativeOffice().OfficeSessionOutput)(MAX_MESSAGES);
+  private readonly _paneActivity = new (nativeOffice().OfficePaneActivity)();
+  private readonly _activityStreak = new (nativeOffice().OfficeActivityStreak)();
+  private readonly _paneDialogWatch = new (nativeOffice().OfficePaneDialogWatch)();
   /** Last `prompt_cache` report from the statusline exporter; null until Claude sends one. */
-  private _promptCache: PromptCacheStatus | null = null;
-  /** Lazily compiled `capabilities.workDetect.workingLine`. See _workingLinePattern(). */
-  private _workingLineRe: RegExp | undefined = undefined;
-  /** Lazily compiled `capabilities.workDetect.watchingLine`. See _watchingLinePattern(). */
-  private _watchingLineRe: RegExp | null | undefined = undefined;
-  /** Resolved with the pattern above: how many rows at the foot of the screen to search. */
-  private _watchingWindow = WATCHING_TAIL_LINES;
-  /** Lazily compiled `capabilities.workDetect.awaitingLine`. See _awaitingLinePattern(). */
-  private _awaitingLineRe: RegExp | null | undefined = undefined;
-  /**
-   * The newest model the running CLI reported for itself (its statusline, or its own
-   * footer read off the probe's capture), or null when none has. Feeds `displayModel`
-   * (src/session-display-model.ts). Persisted through `toState()` and restored after a
-   * restart, so an idle session keeps naming its model until the next report.
-   */
-  private _reportedModel: ReportedModel | null = null;
-  /**
-   * The model the CLI's own config pins for this session (`modelDetect.configResolver`),
-   * read at each pane start, attach or relaunch; null when it pins none. Below any
-   * report from the running CLI in `displayModel`. Not persisted: the next start reads it.
-   */
-  private _configModel: string | null = null;
-  /** Bumped per config read, so a read that lands after a newer one is dropped. */
-  private _configModelGen = 0;
-  /** Lazily compiled `capabilities.modelDetect.screenLine`. See _modelLinePattern(). */
-  private _modelLineRe: RegExp | null | undefined = undefined;
-  /** Resolved with the pattern above: how many rows at the foot of the screen it sees. */
-  private _modelLineRows = 1;
-  /** Resolved with the pattern above: the fields it shows that are never the model. */
-  private _modelRejectWords: readonly string[] = [];
-  /** When the office may still type at a first-run screen; armed only by a launch (session-first-run-screens.ts). */
-  private readonly _firstRunScan = new FirstRunScan();
-  private _firstRunTimer: NodeJS.Timeout | null = null; // The scan's own next read (see _answerFirstRunScreen)
-  /** Re-sends Enter while a programmatic prompt still sits in the composer (session-submit-verifier.ts). */
+  private _paneRules?: {
+    cli: ReturnType<typeof getCli>;
+    rules: InstanceType<ReturnType<typeof nativeOffice>['OfficePaneRules']>;
+  };
+  /** Console callbacks for the native composer verification. */
   private _submitVerifier: SubmitVerifier | null = null;
-  private _taskTracker: TaskTracker;
 
-  // Token tracking for auto-clear
-  private _totalInputTokens: number = 0;
-  private _totalOutputTokens: number = 0;
-
-  // Auto-compact/auto-clear automation (extracted to SessionAutoOps)
-  private _autoOps!: SessionAutoOps;
-  /** Resumes a Codex turn that ended on a model-capacity error (capacity-stall.ts); null when turned off. */
-  private _capacityRetry: CapacityRetry | null = null;
-  /** A capacity retry's "continue" is being typed, or was typed and its Enter fenced (left unsent): until the composer
-   *  reads empty again, no other empty-composer write (a plan move's handoff, chat) may type after it. */
-  private _capacityTextPending = false;
-
-  // Image watcher setting (per-session toggle)
-  private _imageWatcherEnabled: boolean = false;
-
-  // Pin state (COD-139) — pinned sessions float to the top of the session
-  // manager list, ordered by pinnedAt descending (most-recently-pinned first).
-  private _pinned: boolean = false;
-  private _pinnedAt: number | null = null;
-
-  // Flicker filter setting (per-session toggle, applied on frontend)
-  private _flickerFilterEnabled: boolean = false;
+  /** Native recovery for a Codex turn that ended at model capacity. */
+  readonly #capacityRetry: NativeCapacityRetry | null;
 
   // Claude Code CLI info (parsed from terminal startup)
-  private _cliVersion: string = '';
-  private _cliModel: string = '';
-  private _cliAccountType: string = '';
-  private _cliLatestVersion: string = '';
-  private _cliInfoParsed: boolean = false; // Only parse once per session
 
   // Timer tracking for cleanup (prevents memory leaks)
-  private _promptCheckInterval: NodeJS.Timeout | null = null;
-  private _promptCheckTimeout: NodeJS.Timeout | null = null;
-  private _shellIdleTimer: NodeJS.Timeout | null = null;
+  private _cancelClaudeStartup?: () => void;
 
   // Multiplexer session support (tmux)
   private _mux: TerminalMultiplexer | null = null;
   private _muxSession: MuxSession | null = null;
   private _useMux: boolean = false;
-  /**
-   * The agent in this session's local tmux pane has exited (Ark0N/Codeman#446).
-   * `null` is the UNKNOWN arm of the tri-state and is what {@link setPaneExit}
-   * stores for every session shape the field does not apply to. See
-   * {@link PaneExit} for the shapes and for why an unknown answer must never be
-   * rendered as "alive".
-   */
-  private _paneExit: PaneExit | null = null;
-  private _viewerInputHeld = false;
-  private _viewerInspectionRequested = false;
-  private _viewerClientLost = false;
-  private _muxWritesInFlight = 0;
-  /** One id per mux write in flight (the counter above is always its size): a gated write's gate counts only the OTHER
-   *  writes, and its id leaves this set in that write's finally, so its delayed verifier cannot take a different write's
-   *  keys for its own. */
-  private _muxWriteIds = new Set<number>();
-  private _nextMuxWriteId = 0;
-  private readonly _workerBacked: boolean;
-  /**
-   * How many starts, attaches or relaunches are running for this session's
-   * pane. While one is, a dead-pane reading may describe a pane that is being
-   * revived on purpose, so the exited-agent sweep leaves the session alone
-   * (Ark0N/Codeman#446). A counter rather than a flag, so two overlapping
-   * operations cannot clear each other's mark.
-   */
-  private _paneLifecycleOps = 0;
-  /** When the last pane start, attach or relaunch finished (ms), 0 when none has run. */
-  private _paneStartedAt = 0;
-  /**
-   * The server has started closing this session, so no start or attach may
-   * begin (see {@link markClosing}).
-   */
-  private _closing = false;
-  /**
-   * This session was rebuilt from the tmux socket rather than from Reverie's
-   * own records, so its `remote`/`docker` metadata is missing rather than known
-   * to be absent. See {@link MuxSession.discovered}.
-   */
-  private _discoveredMuxSession = false;
+  private readonly terminalState: NativeSessionTerminal;
   // Flag to prevent new timers after session is stopped
-  private _isStopped: boolean = false;
-
-  // Ralph tracking (Ralph Wiggum loops and todo lists inside Claude Code)
-  private _ralphTracker: RalphTracker;
 
   // Agent tree tracking
   private _parentAgentId: string | null = null;
   private _childAgentIds: string[] = [];
 
-  // Bounded dedup set for terminal attachment magic-links already requested.
-  private _attachmentMagicSeen = new Set<string>();
-  private _attachmentHistory: SessionAttachmentHistoryItem[] = [];
-
-  // Nice prioritying configuration
-  private _niceConfig: NiceConfig = { ...DEFAULT_NICE_CONFIG };
-
-  // Claude model override (e.g., 'opus', 'sonnet', 'haiku')
-  private _model: string | undefined;
-
-  // Claude CLI startup permission mode
-  private _claudeMode: ClaudeMode = 'dangerously-skip-permissions';
   private _codexTrustWorkspace?: string;
   /** Launch-only --config value trusting Reverie's own handlers in the workspace's Codex hooks.json. */
   private _codexHookTrust?: string;
-  private _allowedTools: string | undefined;
-
-  // OpenCode configuration (only for mode === 'opencode')
-  private _openCodeConfig: OpenCodeConfig | undefined;
-  // Codex configuration (only for mode === 'codex')
-  private _codexConfig: CodexConfig | undefined;
-  // Gemini configuration (only for mode === 'gemini')
-  private _geminiConfig: GeminiConfig | undefined;
-  // Antigravity configuration (only for mode === 'antigravity')
-  private _antigravityConfig: AntigravityConfig | undefined;
-  // Pi configuration (only for mode === 'pi')
-  private _piConfig: PiConfig | undefined;
-  // Grok configuration (only for mode === 'grok')
-  private _grokConfig: GrokConfig | undefined;
-
-  // DeepSeek Harness configuration (only for mode === 'deepseek')
-  private _deepSeekConfig: DeepSeekConfig | undefined;
-  // OMP configuration (only for mode === 'omp')
-  private _ompConfig: OmpConfig | undefined;
-  private _resumeSessionId: string | undefined;
 
   // Ephemeral env overrides (e.g., CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS). Exported by tmux
   // at spawn, preserved across respawns via persisted state. Not written to .claude/settings.local.json.
-  private _envOverrides: Record<string, string> | undefined;
-  #workspaceHookPreparation?: WorkspaceHookPreparation;
-  #providerDenial?: { readonly kind: 'loaded-intent' | 'intrinsic'; readonly error: ProviderDispatchUnconfirmedError };
-  get #providerDispatchUncertainty(): ProviderDispatchUnconfirmedError | undefined { return this.#providerDenial?.error; }
-  set #providerDispatchUncertainty(error: ProviderDispatchUnconfirmedError | undefined) {
-    this.#providerDenial = error ? {kind:'intrinsic',error} : undefined;
+  readonly #environment = new (nativeOffice().OfficeSessionEnvironment)();
+  #initialLaunchProtocol?: () => boolean;
+  #providerDispatchUncertainty?: ProviderDispatchUnconfirmedError;
+  private _replaceProviderHold(...[error, kind]: [] | [ProviderDispatchUnconfirmedError, 'loaded-intent' | 'intrinsic']): void {
+    this.terminalState.replaceProviderHold(kind);
+    this.#providerDispatchUncertainty = error;
   }
-  #employeeRecoveryHold:EmployeeRecoveryAttempt|undefined;
-  retainEmployeeRecovery(attempt:EmployeeRecoveryAttempt):void {
-    EmployeeRecoveryAttempt.prototype.assertSession.call(attempt,this);
-    if(this.#employeeRecoveryHold&&this.#employeeRecoveryHold!==attempt)
+  retainEmployeeRecovery(attempt: EmployeeRecoveryAttempt): void {
+    if (!EmployeeRecoveryAttempt.prototype.retainSessionRecovery.call(attempt, this, this.terminalState))
       throw Error('An original employee recovery already owns this Session');
-    this.#employeeRecoveryHold=attempt;
   }
-  releaseUnissuedEmployeeRecovery(attempt:EmployeeRecoveryAttempt):void {
-    EmployeeRecoveryAttempt.prototype.assertSession.call(attempt,this);
-    EmployeeRecoveryAttempt.prototype.assertUnissuedRefusal.call(attempt);
-    if(this.#employeeRecoveryHold!==attempt)throw Error('Original employee recovery owner changed');
-    this.#employeeRecoveryHold=undefined;
+  releaseUnissuedEmployeeRecovery(attempt: EmployeeRecoveryAttempt): void {
+    if (!EmployeeRecoveryAttempt.prototype.releaseRefusedSessionRecovery.call(attempt, this, this.terminalState))
+      throw Error('Original employee recovery owner changed');
   }
-  #stoppedRetirements = new WeakMap<
+  readonly #stoppedRetirementEvidence = new WeakMap<
     EmployeeRecoveryAttempt,
     {
       pending: ProviderLaunchPublication | undefined;
       last: ProviderLaunchPublication | undefined;
       providerError: ProviderDispatchUnconfirmedError | undefined;
-      hook: HookStartAttempt | undefined;
-      epoch?: { from: number; to: number };
-      released: boolean;
+      start: NativeWorkspaceStart | undefined;
+      stoppedPublication?: NativeStoppedHookPublication;
     }
   >();
-  #stoppedEpoch: { owner: EmployeeRecoveryAttempt; from: number; to: number } | undefined;
-  #retiredStartAttempts = new WeakSet<HookStartAttempt>();
   captureStoppedEmployeeRetirement(attempt: EmployeeRecoveryAttempt): void {
     EmployeeRecoveryAttempt.prototype.assertSession.call(attempt, this);
     const root = EmployeeRecoveryAttempt.prototype.stoppedMetadataOwner.call(attempt);
-    if (this.#employeeRecoveryHold !== root) throw Error('Original stopped recovery claim changed');
-    const previous = this.#stoppedRetirements.get(root);
+    if (!EmployeeRecoveryAttempt.prototype.ownsSessionRecovery.call(root, this, this.terminalState))
+      throw Error('Original stopped recovery claim changed');
+    const previous = this.#stoppedRetirementEvidence.get(root);
     if (previous) {
       if (
         previous.pending !== this.#pendingProviderLaunch ||
@@ -921,14 +580,15 @@ export class Session extends EventEmitter {
       const pending = this.#pendingProviderLaunch;
       if (pending && pending !== last && !this.#providerLaunchStore.unusedProviderIntentRetired(this, pending))
         throw Error('An independent provider preparation remains unresolved');
-      this.#stoppedRetirements.set(root, {
+      this.#stoppedRetirementEvidence.set(root, {
         pending,
         last,
         providerError: this.#providerDispatchUncertainty,
-        hook: this.#hookStartAttempt,
-        released: false,
+        start: this.#hookStartAttempt?.lease,
       });
     }
+    if (!EmployeeRecoveryAttempt.prototype.stoppedSessionRecovery.call(attempt, this, this.terminalState, 'capture'))
+      throw Error('Original stopped recovery claim changed');
     this.#providerLaunchStore.captureStoppedProviderRetirement(this, attempt);
   }
   retainedStoppedProviderPublication(
@@ -937,24 +597,22 @@ export class Session extends EventEmitter {
   ): ProviderLaunchPublication | undefined {
     EmployeeRecoveryAttempt.prototype.assertSession.call(attempt, this);
     const root = EmployeeRecoveryAttempt.prototype.stoppedMetadataOwner.call(attempt),
-      plan = this.#stoppedRetirements.get(root);
+      plan = this.#stoppedRetirementEvidence.get(root);
     if (
       store !== this.#providerLaunchStore ||
-      this.#employeeRecoveryHold !== root ||
+      !EmployeeRecoveryAttempt.prototype.ownsSessionRecovery.call(root, this, this.terminalState) ||
       !plan ||
       plan.pending !== this.#pendingProviderLaunch ||
       plan.last !== this.#lastProviderLaunch ||
       plan.providerError !== this.#providerDispatchUncertainty ||
-      (this.#hookStartAttempt && this.#hookStartAttempt !== plan.hook)
+      !this.#hooks.workspaceStartRetirementCurrent(plan.start)
     )
       throw Error('Original stopped Session changed');
     return plan.last;
   }
   stoppedEmployeeSnapshot(attempt: EmployeeRecoveryAttempt): import('./types.js').SessionState {
     this.retainedStoppedProviderPublication(attempt, this.#providerLaunchStore);
-    const snapshot = this.toPersistedState();
-    Reflect.deleteProperty(snapshot, 'providerDispatchHeld');
-    return snapshot;
+    return this.#persistedSnapshot('stopped-employee');
   }
   async retireStoppedEmployeeLaunch(attempt: EmployeeRecoveryAttempt): Promise<void> {
     this.retainedStoppedProviderPublication(attempt, this.#providerLaunchStore);
@@ -969,15 +627,17 @@ export class Session extends EventEmitter {
     if (!this.stoppedEmployeeRetirementKnown(attempt))
       throw Error('Original stopped main publication is not acknowledged');
     const root = EmployeeRecoveryAttempt.prototype.stoppedMetadataOwner.call(attempt),
-      plan = this.#stoppedRetirements.get(root)!;
-    plan.epoch = { from: this.#workspaceHookEpoch, to: this.#workspaceHookEpoch + 1 };
-    this.#stoppedEpoch = { owner: root, ...plan.epoch };
-    this._invalidateWorkspaceHooks();
+      plan = this.#stoppedRetirementEvidence.get(root)!;
+    const stopped = this.#hooks.fenceStoppedPublication();
+    plan.stoppedPublication = stopped;
+    this._noticeWorkspaceHookFence();
     // Listener code is allowed to run, but cannot turn a changed owner/epoch
     // into a completion acknowledgement or a revived old input lease.
     this.retainedStoppedProviderPublication(attempt, this.#providerLaunchStore);
     EmployeeRecoveryAttempt.prototype.assertCurrent.call(attempt);
-    if (this.#workspaceHookEpoch !== plan.epoch.to) throw Error('Stopped lifecycle epoch changed');
+    if (!this.#hooks.stoppedPublicationCurrent(stopped) ||
+      !EmployeeRecoveryAttempt.prototype.stoppedSessionRecovery.call(attempt, this, this.terminalState, 'fence'))
+      throw Error('Stopped lifecycle epoch changed');
   }
   releaseStoppedEmployeeRecovery(
     attempt: EmployeeRecoveryAttempt,
@@ -985,33 +645,32 @@ export class Session extends EventEmitter {
   ): void {
     EmployeeRecoveryAttempt.prototype.assertCurrent.call(attempt);
     const root = EmployeeRecoveryAttempt.prototype.stoppedMetadataOwner.call(attempt),
-      plan = this.#stoppedRetirements.get(root);
+      plan = this.#stoppedRetirementEvidence.get(root);
     if (
-      !plan?.epoch ||
-      this.#workspaceHookEpoch !== plan.epoch.to ||
+      !plan?.stoppedPublication ||
       !EmployeeRecoveryAttempt.prototype.completedStoppedFor.call(attempt, company) ||
-      !this.stoppedEmployeeRetirementKnown(attempt)
+      !this.stoppedEmployeeRetirementKnown(attempt) ||
+      !this.#hooks.stoppedPublicationCurrent(plan.stoppedPublication) ||
+      !EmployeeRecoveryAttempt.prototype.stoppedSessionRecovery.call(attempt, this, this.terminalState, 'can-release')
     )
       throw Error('Original stopped acknowledgement is unavailable');
-    if (plan.hook) {
-      this.#retiredStartAttempts.add(plan.hook);
-      if (this.#hookStartAttempt === plan.hook) this.#hookStartAttempt = undefined;
+    if (plan.start) {
+      if (!this.#hooks.retireWorkspaceStart(plan.start)) throw Error('Original stopped acknowledgement is unavailable');
+      if (this.#hookStartAttempt?.lease === plan.start) this.#hookStartAttempt = undefined;
     }
-    if (this.#providerDispatchUncertainty === plan.providerError) this.#providerDispatchUncertainty = undefined;
-    plan.released = true;
-    this.#employeeRecoveryHold = undefined;
+    if (this.#providerDispatchUncertainty === plan.providerError) this._replaceProviderHold();
+    if (!EmployeeRecoveryAttempt.prototype.stoppedSessionRecovery.call(attempt, this, this.terminalState, 'release'))
+      throw Error('Original stopped acknowledgement is unavailable');
   }
   stoppedEmployeeRecoveryReleased(attempt: EmployeeRecoveryAttempt): boolean {
-    EmployeeRecoveryAttempt.prototype.assertSession.call(attempt, this);
-    const root = EmployeeRecoveryAttempt.prototype.originalRecoveryOwner.call(attempt);
-    return this.#stoppedRetirements.get(root)?.released === true && this.#employeeRecoveryHold !== root;
+    return EmployeeRecoveryAttempt.prototype.stoppedSessionRecovery.call(attempt, this, this.terminalState, 'released');
   }
   readonly #providerLaunchStore: StateStore;
   #lastProviderLaunch?: ProviderLaunchPublication;
   // Prepared but unused is distinct from the provider that may still be running.
   #pendingProviderLaunch?: ProviderLaunchPublication;
   #dockerContinuationView?: DockerEmployeeProviderView;
-  #dockerViewerRepair?: { client: pty.IPty; pane: MuxSession; outer: DockerViewerPane; descriptor: DockerEmployeeProviderView['descriptor'] };
+  #dockerViewerRepair?: DockerViewerRepair;
 
   static retainProviderLaunchPublication(subject: Session, store: StateStore, publication: ProviderLaunchPublication): void {
     if (!Session.usesProviderLaunchStore(subject, store) || !store.ownsProviderLaunchStaging(subject, publication) || !publication.owns(subject))
@@ -1116,104 +775,89 @@ export class Session extends EventEmitter {
     return typeof subject === 'object' && subject !== null && #providerLaunchStore in subject &&
       subject.#providerLaunchStore === store;
   }
-  #terminalInputUncertainty?: TerminalInputUnconfirmedError;
-  #inputSubject?: {identity: () => boolean; token: object};
-  get terminalInputHeld(): boolean {return this.#terminalInputUncertainty !== undefined;}
+  #terminalInputDiagnostic?: TerminalInputUnconfirmedError;
+  get terminalInputHeld(): boolean {return this.terminalState.unconfirmedInputHeld;}
   /** Deny-only evidence of a possibly issued input; neither health nor a new client clears it. */
   holdUnconfirmedInput(cause?: unknown): TerminalInputUnconfirmedError {
-    if (!this.#terminalInputUncertainty) {
-      this.#terminalInputUncertainty = cause instanceof TerminalInputUnconfirmedError ? cause : new TerminalInputUnconfirmedError(cause);
-      this._submitVerifier?.cancel();
+    const held = this.terminalState.holdUnconfirmedInput();
+    const error = this.#terminalInputDiagnostic ??= held && cause instanceof TerminalInputUnconfirmedError
+      ? cause : new TerminalInputUnconfirmedError(held ? cause : undefined);
+    if (held) {
+      this._cancelSubmitVerification();
       this.emit('needsRefresh');
     }
-    return this.#terminalInputUncertainty;
+    return error;
   }
-  get providerDispatchHeld(): boolean {return this.#providerDispatchUncertainty !== undefined;}
+  #unconfirmedInputError(): TerminalInputUnconfirmedError | undefined {
+    if (!this.terminalInputHeld) return undefined;
+    return this.#terminalInputDiagnostic ??= new TerminalInputUnconfirmedError();
+  }
+  get providerDispatchHeld(): boolean {return this.providerDispatchHoldKind !== undefined;}
   /** Input to a freshly verified existing provider is separate from a new-provider dispatch. */
-  get providerDispatchHoldKind(): 'loaded-intent' | 'intrinsic' | undefined { return this.#providerDenial?.kind; }
-  get providerInputHeld(): boolean { return !this._existingProviderObservationAdmitted(); }
-  /** Website-side confirmation that the provider the denial doubts is in this pane now. It admits INPUT to that
-   * existing provider only: the denial, and every reader of `providerDispatchHeld`, stays in force, no launch is
-   * admitted, and it lapses with the pane, the mode, a new dispatch or a new denial. */
-  #providerPresence?: {
-    readonly source: ProviderPresenceSource;
-    readonly evidence: 'working-line' | 'composer' | 'owner-attested';
-    readonly denial: object;
-    readonly current: () => boolean;
-  };
-  #providerHoldLast?: { readonly denial: object; readonly result: ProviderHoldReconciliation };
-  #providerHoldReconciling?: Promise<ProviderHoldReconciliation>;
-  private _currentProviderPresence() {
-    const presence = this.#providerPresence;
-    if (!presence) return undefined;
-    if (presence.denial === this.#providerDenial && presence.current()) return presence;
-    this.#providerPresence = undefined;
-    return undefined;
+  get providerDispatchHoldKind(): 'loaded-intent' | 'intrinsic' | undefined { return this.terminalState.providerHoldKind ?? undefined; }
+  get providerInputHeld(): boolean { return this.providerDispatchHeld && !this._existingProviderObservationAdmitted(); }
+  private _providerPresenceIdentity(): NativeInputIdentity | undefined {
+    return !this._isStopped && this.terminalState.hasProviderPresence ? this.inputIdentity() : undefined;
   }
-  get providerPresence(): ProviderPresenceSource | undefined { return this._currentProviderPresence()?.source; }
+  get providerPresence(): ProviderPresenceSource | undefined {
+    return this.terminalState.providerPresence(this._providerPresenceIdentity()) ?? undefined;
+  }
   /** The last reconciliation of the CURRENT denial: what an input refusal reports. */
   get providerHoldLastReconciliation(): ProviderHoldReconciliation | undefined {
-    return this.#providerHoldLast && this.#providerHoldLast.denial === this.#providerDenial ? this.#providerHoldLast.result : undefined;
+    return this.terminalState.lastProviderCheck ?? undefined;
+  }
+  pollProviderHold(now: number): { first: boolean; result: Promise<ProviderHoldReconciliation> } | undefined {
+    const first = this.terminalState.takeProviderRecheck(now, this.providerInputHeld);
+    if (first == null) return undefined;
+    return { first, result: this.reconcileProviderHold() };
   }
   /**
    * Settle whether input may flow while a launch denial stands, from this session's own pane (provider-hold-reconcile.ts).
    * `auto` reads the pane; `running` / `not-running` are the verified owner's reading of the terminal (the caller
    * authenticates). Nothing is typed, replayed, launched or retired here.
    */
-  reconcileProviderHold(claim: ProviderHoldClaim = 'auto'): Promise<ProviderHoldReconciliation> {
-    if (claim !== 'auto') return this._reconcileProviderHold(claim);
-    if (this.#providerHoldReconciling) return this.#providerHoldReconciling;
-    const work = this._reconcileProviderHold(claim).finally(() => {
-      if (this.#providerHoldReconciling === work) this.#providerHoldReconciling = undefined;
-    });
-    this.#providerHoldReconciling = work;
-    return work;
+  async reconcileProviderHold(claim: ProviderHoldClaim = 'auto'): Promise<ProviderHoldReconciliation> {
+    const inspect = claim !== 'not-running' && this.#providerDispatchUncertainty !== undefined;
+    const pane = inspect ? this._captureMuxPaneObservation(() => !this._closing) : undefined;
+    const current = () => pane?.current() ? this.inputIdentity() : undefined;
+    const engineView = inspect && this._providerEngineViewCurrent();
+    const observation = current();
+    if (claim === 'auto') {
+      const read = this.terminalState.beginAutomaticProviderCheck(engineView, observation);
+      if ('outcome' in read) return read;
+      const capture = read.capture;
+      if (capture) {
+        void this._readProviderCheck(capture, true, pane, current).catch(() => undefined);
+      }
+      return read.result;
+    }
+    const check = this.terminalState.beginProviderCheck(claim, engineView, observation);
+    return 'outcome' in check ? check : this._readProviderCheck(check, false, pane, current);
   }
-  private async _reconcileProviderHold(claim: ProviderHoldClaim): Promise<ProviderHoldReconciliation> {
-    const denial = this.#providerDenial;
-    if (!denial) return { outcome: 'not-held' };
-    const settle = (result: ProviderHoldReconciliation): ProviderHoldReconciliation => {
-      if (this.#providerDenial === denial) this.#providerHoldLast = { denial, result };
-      return result;
-    };
-    if (claim === 'not-running') {
-      this.#providerPresence = undefined;
-      return settle({ outcome: 'not-running', evidence: 'owner-attested' });
-    }
-    if (denial.kind === 'loaded-intent' && this.dockerContinuationViewCurrent)
-      return settle({ outcome: 'confirmed', source: 'engine-view', evidence: 'engine-view' });
-    const present = this._currentProviderPresence();
-    if (present && claim === 'auto') return settle({ outcome: 'confirmed', source: present.source, evidence: present.evidence });
-    if (this._isStopped || this._closing) return settle({ outcome: 'held', reason: 'no-terminal' });
-    if (this.paneLifecycleInFlight) return settle({ outcome: 'held', reason: 'lifecycle-in-progress' });
-    const pane = this._captureMuxPaneObservation(() => this.#providerDenial === denial && !this._closing);
-    if (!pane || !pane.current()) return settle({ outcome: 'held', reason: 'no-terminal' });
-    let before: PaneLiveness, after: PaneLiveness, screen: string | null | undefined;
+  private async _readProviderCheck(
+    check: NativeProviderCheck,
+    captureScreen: boolean,
+    pane: ReturnType<Session['_captureMuxPaneObservation']>,
+    current: () => NativeInputIdentity | undefined,
+  ): Promise<ProviderHoldReconciliation> {
     try {
-      before = await pane.read();
-      // The owner's reading replaces the screen match, so only an automatic check captures the screen.
-      screen = before.state === 'live' && claim === 'auto' ? this._mux?.capturePaneText?.(pane.name) : null;
-      after = before.state === 'live' ? await pane.read() : before;
-    } catch {
-      return settle({ outcome: 'held', reason: 'pane-unreadable' });
+      if (!pane) return this.terminalState.finishProviderCheck(check);
+      const reading = await pane.mux.observeProviderPane?.(pane.subject, captureScreen).catch(() => undefined);
+      const identity = current();
+      if (!identity || !reading) return this.terminalState.finishProviderCheck(check, identity);
+      const cli = getCli(this.mode)?.capabilities;
+      return this.terminalState.finishProviderCheck(check, identity, {
+        before: reading.before,
+        after: reading.after,
+        screen: providerScreenEvidence(reading.screen, {
+          composerReadyMark: cli?.composerReadyMark,
+          workingLine: cli?.workDetect?.workingLine ? (text) => this._paneRulesForMode().workingLine(text) : undefined,
+        }),
+      });
+    } catch (error) {
+      this.terminalState.rejectProviderCheck(check, error);
+      throw error;
     }
-    if (!pane.current() || this.paneLifecycleInFlight) return settle({ outcome: 'held', reason: 'pane-changed' });
-    const cli = getCli(this.mode)?.capabilities;
-    const decision = decideProviderHold(claim, {
-      before,
-      after,
-      registeredPid: pane.pid,
-      screen: providerScreenEvidence(screen, {
-        composerReadyMark: cli?.composerReadyMark,
-        workingLine: cli?.workDetect?.workingLine ? this._workingLinePattern() : null,
-      }),
-      // Only a local pane runs the provider as its own command; a laptop, remote or worker pane is a viewer.
-      paneIsProvider: this.paneExitApplies && !this._workerBacked,
-    });
-    if (decision.outcome === 'confirmed')
-      this.#providerPresence = { source: decision.source, evidence: decision.evidence, denial, current: () => pane.current() && !this._paneExit };
-    else if (decision.outcome === 'not-running') this.#providerPresence = undefined;
-    return settle(decision);
   }
   private _holdUnconfirmedProvider(
     cause?: unknown,
@@ -1221,14 +865,19 @@ export class Session extends EventEmitter {
   ): ProviderDispatchUnconfirmedError {
     if (publication?.retiredStoppedFor(this)) return new ProviderDispatchUnconfirmedError(cause);
     const error = this.#providerDispatchUncertainty ?? (cause instanceof ProviderDispatchUnconfirmedError ? cause : new ProviderDispatchUnconfirmedError(cause));
-    this.#providerDenial = {kind:'intrinsic',error};
+    this._replaceProviderHold(error, 'intrinsic');
     return error;
   }
   /** Canonical deny-only provider-effect admission; viewer attachment is separate. */
-  private _providerEffectsAdmitted(): boolean {return this.#employeeRecoveryHold===undefined && this.#providerDispatchUncertainty === undefined && this.#terminalInputUncertainty === undefined && initialLaunchAdmitted(this);}
+  private _providerEffectsAdmitted(): boolean {
+    return !this.terminalState.employeeRecoveryHeld && !this.providerDispatchHeld &&
+      !this.terminalInputHeld && this.initialLaunchAdmitted() && !this._boxedRecoveryHeld();
+  }
   private _assertProviderEffectAdmission(): void {
-    if (!this._providerEffectsAdmitted()) throw this.#providerDispatchUncertainty ?? this.#terminalInputUncertainty ??
-      new Error(this.#employeeRecoveryHold?'Employee recovery requires original settlement before another provider start':
+    if (this._providerEffectsAdmitted()) return;
+    if (this._boxedRecoveryHeld()) throw new Error('Boxed provider recovery holds this session until the provider settles');
+    throw this.#providerDispatchUncertainty ?? this.#unconfirmedInputError() ??
+      new Error(this.terminalState.employeeRecoveryHeld?'Employee recovery requires original settlement before another provider start':
         'Initial launch protocol changed; no new provider was admitted');
   }
   /** Read-only denial before owner configuration or restart preparation. This
@@ -1236,7 +885,7 @@ export class Session extends EventEmitter {
   assertRestartCliPreflight(): void {
     // Keep the original live dispatch failure, including its cause and identity.
     // Saved history is denial data; it cannot relabel an unconfirmed effect.
-    if (this.#providerDenial?.kind === 'intrinsic') throw this.#providerDenial.error;
+    if (this.providerDispatchHoldKind === 'intrinsic') throw this.#providerDispatchUncertainty;
     const previous = this.#lastProviderLaunch;
     if (previous && previous.retainedDenial(this).transport === 'native-ordinary' &&
       !previous.retiredStoppedFor(this)) throw new NativeProviderRetirementRequiredError();
@@ -1251,92 +900,113 @@ export class Session extends EventEmitter {
     this._assertProviderEffectAdmission();
     if (this._workerAttachOnly) throw new WorkerViewerProviderLaunchError();
   }
-  #workspaceHookEvidence: {configuration: 'fenced' | 'legacy-attachment' | 'opted-out'}
-    | {configuration: 'preparing' | 'prepared'; generation: string} = {configuration: 'fenced'};
-  #workspaceHookEpoch = 0;
+  readonly #hooks = new (nativeOffice().OfficeHookAuthority)();
   #hookStartAttempt?: HookStartAttempt;
 
   /** Configuration evidence only; no provider-readiness or hook-emission claim. */
   get workspaceHookConfiguration(): WorkspaceHookConfiguration {
-    const configuration = this.#workspaceHookEvidence.configuration;
-    return configuration === 'prepared' || configuration === 'opted-out' ? configuration : 'unknown';
+    return this.#hooks.configuration;
+  }
+
+  get workspaceHookEpoch(): number {
+    return this.#hooks.epoch;
+  }
+
+  private get providerHooksObservable(): boolean {
+    return !this._isStopped && !this._closing && this._existingProviderObservationAdmitted();
   }
 
   /** Admission precedes every report effect; an unknown owned start is never a legacy attachment. */
-  admitHookReport(value: unknown): 'refused' | 'legacy-attachment' | 'preparing' | 'current' | 'supervised' {
-    if (this._isStopped || this._closing || !this._existingProviderObservationAdmitted()) return 'refused';
-    const capability = getCli(this.mode)?.capabilities.hooks;
-    if (capability === 'supervised') return 'supervised';
-    if (capability !== 'always') return 'refused';
-    const evidence = this.#workspaceHookEvidence;
-    switch (evidence.configuration) {
-      case 'legacy-attachment': return 'legacy-attachment';
-      case 'preparing': return value === evidence.generation ? 'preparing' : 'refused';
-      case 'prepared': return value === evidence.generation ? 'current' : 'refused';
-      case 'fenced':
-      case 'opted-out': return 'refused';
-    }
+  admitHookReport(value: unknown): HookAdmission {
+    return this.#hooks.admit(this.providerHooksObservable, getCli(this.mode)?.capabilities.hooks,
+      typeof value === 'string' ? value : undefined);
+  }
+
+  admitManagedHookPoll(generation: unknown) {
+    return this.#hooks.admitManagedPoll(this.providerHooksObservable, getCli(this.mode)?.capabilities.hooks,
+      typeof generation === 'string' ? generation : undefined);
+  }
+
+  managedHookPollCurrent(lease: NativeManagedPollLease): boolean {
+    return this.#hooks.managedPollCurrent(lease, this.providerHooksObservable, getCli(this.mode)?.capabilities.hooks);
   }
 
   /** A prompt may authorize input only to the same provider epoch and Session object. */
   captureApprovalProviderLease(currentOwner: () => boolean = () => true): SessionProviderLease | undefined {
-    const evidence = this.#workspaceHookEvidence;
-    if (this._isStopped || this._closing || !this._existingProviderObservationAdmitted() || (evidence.configuration !== 'prepared'
-      && evidence.configuration !== 'legacy-attachment' && getCli(this.mode)?.capabilities.hooks !== 'supervised')) return;
-    const epoch = this.#workspaceHookEpoch;
+    if (!this.providerHooksObservable
+      || !this.#hooks.permitsObservation(true, getCli(this.mode)?.capabilities.hooks)) return;
+    const epoch = this.#hooks.epoch;
     const mode = this.mode;
     const originalOwner = this.owner;
-    return issueSessionProviderLease(this, () => !this._isStopped && !this._closing
-      && this._existingProviderObservationAdmitted() && this.#workspaceHookEpoch === epoch && this.mode === mode && this.owner === originalOwner && currentOwner(), originalOwner, epoch);
+    return issueSessionProviderLease(this, () => this.providerHooksObservable
+      && this.#hooks.epoch === epoch && this.mode === mode && this.owner === originalOwner && currentOwner(), originalOwner, epoch);
   }
 
   private _invalidateWorkspaceHooks(): void {
-    this.#workspaceHookEpoch++;
-    this.#workspaceHookEvidence = {configuration: 'fenced'};
+    this.#hooks.fence();
+    this._noticeWorkspaceHookFence();
+  }
+
+  private _noticeWorkspaceHookFence(): void {
+    if (this.ptyProcess instanceof FrontAttachment) {
+      try { this.ptyProcess.fenceInput(); }
+      catch (cause) { this.holdUnconfirmedInput(cause); }
+    }
+    if (this._muxSession) this._mux?.clearLocalProviderHooks?.(this._muxSession);
     this.emit('workspaceHookGenerationChanged');
+  }
+
+  private _publishLocalWorkspaceHooks(): void {
+    const mux = this._mux, pane = this._muxSession, generation = this.#hooks.generation;
+    if (!mux?.publishLocalProviderHooks || !pane || !generation || getCli(this.mode)?.capabilities.hooks !== 'always') return;
+    const epoch = this.#hooks.epoch;
+    void mux.publishLocalProviderHooks(pane, generation, () =>
+      !this._closing && !this._isStopped && !this.providerDispatchHeld && this._mux === mux && this._muxSession === pane
+      && this.#hooks.epoch === epoch && this.#hooks.generation === generation
+    ).catch(() => console.warn('[hooks] Local launch evidence could not be published'));
+  }
+
+  private _environmentOverrides(): Record<string, string> | undefined {
+    const entries = this.#environment.entries();
+    return entries ? Object.fromEntries(entries.map(({ key, value }) => [key, value])) : undefined;
   }
 
   private _launchEnvOverrides(): Record<string, string> {
     // The reserved value outranks caller overrides and is never stored in them.
-    return {...this._envOverrides, REVERIE_HOOK_GENERATION: 'generation' in this.#workspaceHookEvidence
-      ? this.#workspaceHookEvidence.generation : ''};
-  }
-
-  private _sealWorkspaceHooks(configuration: WorkspaceHookConfiguration, exported: boolean): void {
-    const evidence = this.#workspaceHookEvidence;
-    if (evidence.configuration === 'legacy-attachment') return;
-    this.#workspaceHookEvidence = configuration === 'prepared' && exported && evidence.configuration === 'preparing'
-      ? {configuration: 'prepared', generation: evidence.generation}
-      : {configuration: configuration === 'opted-out' ? 'opted-out' : 'fenced'};
+    return {...this._environmentOverrides(), REVERIE_HOOK_GENERATION: this.#hooks.generation ?? ''};
   }
 
   private _hookStartCurrent(): boolean {
     const attempt = this.#hookStartAttempt;
-    return !this._isStopped && !this._closing && (!attempt || (attempt.mode === this.mode
-      && (attempt.operation ? attempt.operation.current() : attempt.initialEpoch === this.#workspaceHookEpoch)));
+    return !this._isStopped && !this._closing && (!attempt ||
+      (this.#hooks.workspaceStartCurrent(attempt.lease, this.mode, !attempt.operation) &&
+        (!attempt.operation || attempt.operation.current())));
   }
 
   /** Stage private env without revoking a provider that is still working during preparation. */
-  private _stageProviderHookDispatch(configuration: WorkspaceHookConfiguration,
-    authority: () => boolean, eligible: () => boolean = authority, viewerOnly = false): HookProviderDispatch {
-    const initialEpoch = this.#workspaceHookEpoch;
+  private _stageProviderHookDispatch(configuration: WorkspaceHookConfiguration | { preparation?: WorkspaceHookPreparation } | undefined,
+    authority: () => boolean, eligible: () => boolean = authority, kind: 'provider' | 'viewer' | 'prompt' = 'provider',
+    start?: NativeWorkspaceStart): HookProviderDispatch {
     const mode = this.mode;
-    const generation = configuration === 'prepared' && !viewerOnly && !this._remote && (!this._docker || !!this._dockerContinuationLaunch)
-      ? uuidv4() : undefined;
-    let phase: {state: 'staged'} | {state: 'dispatched'; epoch: number; handoff: 'pending' | 'adopted'}
-      | {state: 'refused' | 'failed' | 'succeeded'; epoch: number} = {state: 'staged'};
+    const viewerOnly = kind === 'viewer';
+    const workerPaneRequired = kind === 'provider' && this._workerBacked && !this._workerAttachOnly && !this._remote && !this._docker;
+    const exportable = !this._remote && (!this._docker || !!this._dockerContinuationLaunch);
+    const ticket = typeof configuration === 'object'
+      ? this.#hooks.stagePreparedWorkspace(this.workingDir, configuration.preparation, viewerOnly, exportable, workerPaneRequired)
+      : this.#hooks.stage(configuration, viewerOnly, exportable, workerPaneRequired, start);
     const originalMux = this._mux, originalSubject = this._muxSession;
     let identity = originalSubject ? this._captureMuxSessionIdentity() : undefined;
+    let workerPaneCurrent: (() => boolean) | undefined;
     const contextCurrent = () => authority() && (viewerOnly || this._providerEffectsAdmitted()) && !this._closing && !this._isStopped && mode === this.mode
       && this._mux === originalMux
-      && (phase.state === 'staged' ? initialEpoch : phase.epoch) === this.#workspaceHookEpoch;
+      && this.#hooks.current(ticket);
     const current = () => contextCurrent() && (identity ? identity.current() : !originalSubject);
     if (this.#lastProviderLaunch && !this.#lastProviderLaunch.owns(this)) throw new Error('Original launch owner changed');
     const resourceLaunch = this._workerResourceLaunch;
-    const configurationSnapshot = this._providerLaunchConfiguration();
+    const recipeCurrent = this._captureProviderLaunchRecipe();
     const protocolCurrent = captureLaunchProtocolAdmission(mode);
     const socket = process.env.REVERIE_WORKER_SOCKET;
-    const configurationCurrent = () => protocolCurrent() && configurationSnapshot === this._providerLaunchConfiguration()
+    const configurationCurrent = () => protocolCurrent() && recipeCurrent()
       && this._workerResourceLaunch === resourceLaunch && socket === process.env.REVERIE_WORKER_SOCKET;
     const transport: ProviderLaunchTransport = this._workerResourceLaunch ? 'protected-resource' :
       this._remote ? 'remote' : this._docker ? 'docker' : socket ? 'native-ordinary' : this._useMux ? 'local-mux' : 'local-pty';
@@ -1345,24 +1015,28 @@ export class Session extends EventEmitter {
       current: () => current() && configurationCurrent(),
       snapshot: () => this.toPersistedState(),
     });
+    const hooks = publication?.bindHooks(this.#hooks, ticket);
+    const confirmPane = async (stillCurrent: () => boolean, returnedPid?: number) => {
+      if (workerPaneRequired)
+        workerPaneCurrent = await this._confirmWorkerLaunchPane(ticket, () => current() && stillCurrent(), returnedPid);
+    };
     return {
       publication,
-      envOverrides: {...this._envOverrides, REVERIE_HOOK_GENERATION: generation ?? ''},
+      envOverrides: {...this._environmentOverrides(), REVERIE_HOOK_GENERATION: ticket.generation ?? ''},
       onDispatch: () => {
-        if (phase.state !== 'staged') throw new Error('Session launch dispatch was already settled');
-        if (!current() || !eligible()) {phase = {state: 'refused', epoch: initialEpoch}; throw new Error('Session launch generation changed');}
+        if (!ticket.staged) throw new Error('Session launch dispatch was already settled');
+        if (!current() || !eligible()) {ticket.refuse(); throw new Error('Session launch generation changed');}
         publication?.claim();
         if (publication) this.#lastProviderLaunch = publication;
-        const epoch = viewerOnly ? initialEpoch : initialEpoch + 1;
-        phase = {state: 'dispatched', epoch, handoff: 'pending'};
-        if (!viewerOnly) this._invalidateWorkspaceHooks();
-        if (!current()) throw new Error('Session launch generation changed');
-        if (generation) this.#workspaceHookEvidence = {configuration: 'preparing', generation};
+        const fenced = hooks ? hooks.begin() : this.#hooks.begin(ticket);
+        if (fenced == null) throw new Error('Session launch generation changed');
+        if (fenced) this._noticeWorkspaceHookFence();
+        if (!current() || !this.#hooks.prepare(ticket)) throw new Error('Session launch generation changed');
       },
       adoptCreatedMuxSession: (subject) => {
         const refused = () => viewerOnly ? new MuxMutationRefusedError('changed')
           : this._holdUnconfirmedProvider(new Error('The original mux creation result was not confirmed'));
-        if (phase.state !== 'dispatched' || phase.handoff !== 'pending' || !contextCurrent() || !configurationCurrent()
+        if (!this.#hooks.canAdopt(ticket) || !contextCurrent() || !configurationCurrent()
           || typeof subject !== 'object' || subject === null || this._muxSession !== originalSubject
           || !originalMux || originalMux.getSession?.(this.id) !== subject
           || subject.sessionId !== this.id || subject.owner !== this.owner || subject.mode !== mode
@@ -1372,30 +1046,31 @@ export class Session extends EventEmitter {
         // row. The row itself supplies no native readiness or execution permit.
         this._muxSession = subject;
         identity = this._captureMuxSessionIdentity();
-        if (!identity?.current()) throw refused();
-        phase = {...phase, handoff: 'adopted'};
+        if (!identity?.current() || !this.#hooks.adopt(ticket)) throw refused();
       },
-      attempted: () => publication?.fenced === true || phase.state === 'dispatched' || phase.state === 'failed' || phase.state === 'succeeded',
-      providerAttempted: () => !viewerOnly && (publication?.fenced === true || phase.state === 'dispatched' || phase.state === 'failed' || phase.state === 'succeeded'),
+      attempted: () => ticket.attempted(publication?.fenced === true, false),
+      providerAttempted: () => ticket.attempted(publication?.fenced === true, true),
       current,
+      confirmPane,
+      startup: start ? {
+        reserve: () => hooks ? hooks.reserveCompletion(start, this.mode)
+          : this.#hooks.reserveWorkspaceCompletion(start, this.mode, ticket),
+        observe: () => confirmPane(() => this.#hooks.workspaceStartCurrent(start, this.mode, false)),
+        authorize: turn => hooks ? hooks.authorizeCompletion(start, this.mode, turn)
+          : this.#hooks.authorizeWorkspaceCompletion(start, this.mode, ticket, turn),
+        abort: () => hooks ? hooks.abortCompletion(start) : this.#hooks.abortWorkspaceCompletion(start, ticket),
+      } : undefined,
       settle: (success) => {
-        publication?.settle(success);
-        if (phase.state !== 'staged' && phase.state !== 'dispatched') return phase.state === 'succeeded';
-        if (phase.state === 'staged') {
-          // A known refusal made no dispatch. An adapter claiming success without
-          // this boundary supplies no proof of what actually ran.
-          if (success) this._invalidateWorkspaceHooks();
-          phase = {state: success ? 'failed' : 'refused', epoch: this.#workspaceHookEpoch};
-          return false;
-        }
-        if (!success || !current()) {
-          if (!viewerOnly && phase.epoch === this.#workspaceHookEpoch) this._invalidateWorkspaceHooks();
-          phase = {state: 'failed', epoch: this.#workspaceHookEpoch};
-          return false;
-        }
-        if (!viewerOnly) this._sealWorkspaceHooks(configuration, generation !== undefined);
-        phase = {state: 'succeeded', epoch: this.#workspaceHookEpoch};
-        return true;
+        const observed = success && ticket.dispatched && current() && (!workerPaneRequired || workerPaneCurrent?.() === true);
+        const providerCurrent = !!hooks && observed && configurationCurrent();
+        const initialSubject = providerCurrent && start ? { mode: this.mode, owner: this.owner } : undefined;
+        const result = hooks
+          ? hooks.settle(success, providerCurrent, identity?.subject.pid, initialSubject)
+          : this.#hooks.settle(ticket, success, observed);
+        if (result.succeeded && hooks && start) this.#initialLaunchProtocol = undefined;
+        if (result.fenced) this._noticeWorkspaceHookFence();
+        if (result.succeeded && !viewerOnly && transport === 'local-mux') this._publishLocalWorkspaceHooks();
+        return result.succeeded;
       },
     };
   }
@@ -1406,15 +1081,17 @@ export class Session extends EventEmitter {
     else this._assertProviderEffectAdmission();
     if (!attempt || !this._hookStartCurrent()) throw new Error('Session launch generation changed');
     if (attempt.operation?.attempted()) throw new Error('A provider dispatch is already unsettled');
-    const operation = this._stageProviderHookDispatch(attempt.configuration,
-      () => this.#hookStartAttempt === attempt && this.mode === attempt.mode && (!this.#dockerContinuationView || this.dockerContinuationViewCurrent),
-      undefined, this._workerAttachOnly || this._remote?.owned === false || (!!this._docker?.continuation&&!this._dockerContinuationLaunch));
+    const viewerOnly = this._workerAttachOnly || this._remote?.owned === false || (!!this._docker?.continuation && !this._dockerContinuationLaunch);
+    const operation = this._stageProviderHookDispatch(undefined,
+      () => this.#hooks.workspaceStartCurrent(attempt.lease, this.mode, false) && (!this.#dockerContinuationView || this.dockerContinuationViewCurrent),
+      undefined, viewerOnly ? 'viewer' : 'provider', attempt.lease);
     attempt.operation = operation;
     return operation;
   }
-  private _muxDispatchOptions(dispatch: HookProviderDispatch) {
+  private _muxDispatchOptions(dispatch: HookProviderDispatch, onAdmitted?: () => void) {
     const notify = () => {
       dispatch.onDispatch();
+      onAdmitted?.();
       if (!this.#dockerContinuationView) this._beginClaudeConversationSelection();
     };
     return {
@@ -1425,69 +1102,93 @@ export class Session extends EventEmitter {
       onViewerDispatch: dispatch.publication ? undefined : notify,
     };
   }
-  private async _withWorkspaceHookStart(start: () => Promise<void>): Promise<void> {
-    if (!initialLaunchAdmitted(this)) throw new Error('Initial launch protocol changed; no new provider was admitted');
-    if (this.#hookStartAttempt) throw new Error('Session launch is already in progress');
-    const preparation = this.#workspaceHookPreparation;
-    this.#workspaceHookPreparation = undefined;
-    const attempt: HookStartAttempt = {
-      configuration: this.#dockerContinuationView ? (this._requireDockerContinuationView(),this.#workspaceHookEvidence.configuration === 'opted-out' ? 'opted-out' : 'prepared') : this._dockerContinuationLaunch && getCli(this.mode)?.capabilities.hooks==='always'
-        ? (this._dockerContinuationLaunch.requireFor(this),'prepared')
-        : consumeWorkspaceHookPreparation(preparation,this.workingDir),
-      mode: this.mode,
-      initialEpoch: this.#workspaceHookEpoch,
-    };
-    this.#hookStartAttempt = attempt;
+  bindInitialLaunchAdmission(admitted: () => boolean): void {
+    if (this.#hooks.initialLaunchBound) throw new Error('Initial launch admission was already bound');
+    if (!admitted()) throw new Error('Initial launch protocol changed before publication');
+    if (!this.#hooks.bindInitialLaunch(this.mode, this.owner)) throw new Error('Initial launch admission was already bound');
+    this.#initialLaunchProtocol = admitted;
+  }
+
+  initialLaunchAdmitted(): boolean {
+    if (!this.#hooks.checkInitialLaunch(this.mode, this.owner, true)) return false;
+    const protocol = this.#initialLaunchProtocol;
+    if (!protocol) return true;
+    const current = protocol();
+    return this.#hooks.checkInitialLaunch(this.mode, this.owner, current);
+  }
+
+  private async _withWorkspaceHookStart(
+    prepareProvider: boolean, start: () => Promise<void | 'retained-pane-restarted'>,
+  ): Promise<void> {
+    if (this._isStopped) throw new Error('Session is stopped');
+    if (!this.initialLaunchAdmitted()) throw new Error('Initial launch protocol changed; no new provider was admitted');
+    const lease = this.#hooks.beginWorkspaceStart(this.mode, prepareProvider);
+    if (!lease) throw new Error('Session launch is already in progress');
+    let attempt: HookStartAttempt | undefined;
     try {
-      await start();
-      if (this.#retiredStartAttempts.has(attempt)) throw new Error('Original provider launch was stopped');
-      const operation = attempt.operation;
-      if (operation?.providerAttempted()) await this._confirmWorkerLaunchPane(() => operation.current());
-      if (attempt.operation && !attempt.operation.settle(true)) {
-        if (attempt.operation.providerAttempted())
-          throw this._holdUnconfirmedProvider(undefined, attempt.operation.publication);
-        throw new Error('Terminal attachment outcome is unconfirmed');
+      let configuration: WorkspaceHookConfiguration | undefined;
+      if (this.#dockerContinuationView) {
+        this._requireDockerContinuationView();
+        configuration = this.#hooks.configuration === 'opted-out' ? 'opted-out' : 'prepared';
+      } else if (this._dockerContinuationLaunch && getCli(this.mode)?.capabilities.hooks === 'always') {
+        this._dockerContinuationLaunch.requireFor(this);
+        configuration = 'prepared';
       }
-      if (attempt.operation?.providerAttempted() && !completeInitialLaunchAdmission(this))
-        throw this._holdUnconfirmedProvider(undefined, attempt.operation.publication);
+      if (configuration !== undefined) this.#hooks.retainWorkspacePreparation();
+      const configured = configuration === undefined
+        ? this.#hooks.configurePreparedWorkspaceStart(lease, this.mode, this.workingDir)
+        : this.#hooks.configureWorkspaceStart(lease, this.mode, configuration);
+      if (!configured) {
+        throw new Error('Session launch authorization changed');
+      }
+      attempt = { lease };
+      this.#hookStartAttempt = attempt;
+      if (await start() === 'retained-pane-restarted') {
+        // The mux restart has already published its provider and advanced the hook epoch.
+        if (!this.#hooks.workspaceStartCurrent(lease, this.mode, false))
+          throw new Error('Session launch authorization changed');
+        return;
+      }
+      const step = await this._completeWorkspaceHookStart(attempt);
+      if (step === 'stopped') throw new Error('Original provider launch was stopped');
+      if (step === 'provider-unconfirmed') throw new ProviderDispatchUnconfirmedError();
+      if (step === 'attachment-unconfirmed')
+        throw new Error('Terminal attachment outcome is unconfirmed');
+      if (step !== 'complete') throw new Error('Session launch authorization changed');
     } catch (error) {
-      if (this.#retiredStartAttempts.has(attempt)) throw error;
-      const attempted = attempt.operation?.providerAttempted();
-      attempt.operation?.settle(false);
-      if (attempted) throw this._holdUnconfirmedProvider(error, attempt.operation?.publication);
+      if (!attempt) throw error;
+      const operation = attempt.operation;
+      const failure = operation?.startup?.abort() ?? this.#hooks.abortWorkspaceCompletion(lease);
+      if (failure === 'stopped') throw error;
+      operation?.settle(false);
+      if (failure === 'provider-unconfirmed') throw this._holdUnconfirmedProvider(error, operation?.publication);
       if (!this.#dockerContinuationView) this._assertProviderEffectAdmission();
       throw error;
     } finally {
-      if (this.#hookStartAttempt === attempt) this.#hookStartAttempt = undefined;
+      this.#hooks.finishWorkspaceStart(lease);
+      if (this.#hookStartAttempt?.lease === lease) this.#hookStartAttempt = undefined;
     }
+  }
+
+  private async _completeWorkspaceHookStart(attempt: HookStartAttempt): Promise<NativeWorkspaceStartStep> {
+    const operation = attempt.operation;
+    const completion = operation?.startup;
+    const reservation = completion?.reserve() ?? this.#hooks.reserveWorkspaceCompletion(attempt.lease, this.mode);
+    let step = reservation.step;
+    if (!operation || !completion || !reservation.driver) return step;
+    const finished = await runNativeTurns(reservation.driver, async turn => {
+      step = completion.authorize(turn);
+      switch (step) {
+        case 'observe-pane': await completion.observe(); return true;
+        case 'publish': operation.settle(true); return true;
+        default: return step === 'complete';
+      }
+    });
+    return finished || step !== 'complete' ? step : 'changed';
   }
 
   private readonly _workerAttachOnly: boolean;
   private readonly _workerResourceLaunch?: ResourceWorkerLaunch;
-
-  // Claude CLI effort level — injected as a `--settings` soft default at spawn so the
-  // user can still switch in-session via /effort (incl. ultracode). Never carried as
-  // the CLAUDE_CODE_EFFORT_LEVEL env var, which would hard-lock the session.
-  private _effort: EffortLevel | undefined;
-
-  // Claude advisor model (code.claude.com/docs/en/advisor), merged into the same launch
-  // `--settings` JSON as ultracode, never the `--advisor` flag (which exits on a refused
-  // pairing). A soft default: /advisor still switches or disables it in-session.
-  private _advisorModel: string | undefined;
-
-  // Custom Model Endpoint Profiles (docs/custom-model-endpoints-plan.md). `envKeys`,
-  // `configDir` and `launchModel` are internal bookkeeping ONLY (never surfaced via
-  // toState()/the customModel getter): they are what setCustomModel() needs to undo a
-  // previous injection (remove exactly the env keys it added, delete a previous isolated
-  // config dir) without guessing what it once wrote. Persisted disk-only (`__customModel`).
-  private _customModel: CustomModelBookkeeping | undefined;
-
-  // Env keys a retired custom-model selection injected that the NEXT respawn must
-  // `tmux setenv -u`. Deleting a key from `_envOverrides` alone does nothing to the
-  // tmux session, which keeps every `setenv` and hands it to `respawn-pane`, so the
-  // relaunched CLI would come back still pointed at the old endpoint (measured, see
-  // TmuxManager.applyEnvOverrides). Drained after a successful respawn.
-  private _pendingEnvUnsets = new Set<string>();
 
   // tmux history-limit (scrollback lines) allocated when this session's pane is created.
   private readonly _tmuxHistoryLimit: number;
@@ -1510,41 +1211,8 @@ export class Session extends EventEmitter {
   private readonly _parentSessionId?: string;
 
   // Session color for visual differentiation
-  private _color: import('./types.js').SessionColor = 'default';
 
-  // Store handler references for cleanup (prevents memory leaks)
-  private _taskTrackerHandlers: {
-    taskCreated: (task: BackgroundTask) => void;
-    taskUpdated: (task: BackgroundTask) => void;
-    taskCompleted: (task: BackgroundTask) => void;
-    taskFailed: (task: BackgroundTask, error: string) => void;
-  } | null = null;
-
-  private _ralphHandlers: {
-    loopUpdate: (state: RalphTrackerState) => void;
-    todoUpdate: (todos: RalphTodoItem[]) => void;
-    completionDetected: (phrase: string) => void;
-    statusBlockDetected: (block: import('./types.js').RalphStatusBlock) => void;
-    circuitBreakerUpdate: (status: import('./types.js').CircuitBreakerStatus) => void;
-    exitGateMet: (data: { completionIndicators: number; exitSignal: boolean }) => void;
-  } | null = null;
-
-  // Bash tool tracking (file paths for live log viewing)
-  private _bashToolParser: BashToolParser;
-  private _bashToolHandlers: {
-    toolStart: (tool: ActiveBashTool) => void;
-    toolEnd: (tool: ActiveBashTool) => void;
-    toolsUpdate: (tools: ActiveBashTool[]) => void;
-  } | null = null;
-
-  // Task descriptions parsed from terminal output — delegated to SessionTaskCache
-
-  // Throttle expensive PTY processing (Ralph, bash parser, task descriptions)
-  // Accumulates clean data between processing windows to avoid running regex on every chunk
-  private _lastExpensiveProcessTime: number = 0;
-  private _pendingCleanData: string = '';
-  private _expensiveProcessTimer: NodeJS.Timeout | null = null;
-  private static readonly EXPENSIVE_PROCESS_INTERVAL_MS = 150; // Process at most every 150ms
+  readonly #bashTools: InstanceType<ReturnType<typeof nativeOffice>['OfficeBashObserver']>;
 
   constructor(
     config: Partial<SessionConfig> & {
@@ -1626,7 +1294,7 @@ export class Session extends EventEmitter {
       promptCache?: PromptCacheStatus;
       /** This session was rebuilt from the tmux socket, so its metadata is a guess. */
       discoveredMuxSession?: boolean;
-      /** Restored wall-clock ms of the pane's last output (recovery only; see `_wireActivityAt`). */
+      /** Saved public activity timestamp from the previous Office run. */
       lastActivityAt?: number;
       /** Remote execution metadata for sessions launched through SSH inside local tmux. */
       remote?: SessionRemote;
@@ -1640,9 +1308,15 @@ export class Session extends EventEmitter {
   ) {
     super();
     this.setMaxListeners(25);
-    // Backend placement is exclusive: an explicit Docker binding never becomes
-    // a host-native viewer because another deployment endpoint is configured.
-    this._workerBacked = !config.docker && !config.remote && Boolean(process.env.REVERIE_WORKER_SOCKET);
+    this.terminalState = new (nativeOffice().OfficeSessionTerminal)({
+      docker: !!config.docker,
+      remote: !!config.remote,
+      workerSocket: Boolean(process.env.REVERIE_WORKER_SOCKET),
+      discovered: config.discoveredMuxSession === true,
+      dockerContinuation: !!config.docker?.continuation,
+      restoredHold: config.viewerInputHeld === true,
+      restoredUnconfirmedInput: config.terminalInputHeld === true,
+    });
 
     // Default error handler prevents unhandled 'error' events from crashing the process.
     // Server attaches its own handler after construction — this is a safety net for the gap.
@@ -1652,36 +1326,19 @@ export class Session extends EventEmitter {
 
     this.id = config.id || uuidv4();
     this._workerAttachOnly = config.workerAttachOnly === true;
-    this._viewerInputHeld = (this._workerBacked || !!config.docker?.continuation) && config.viewerInputHeld === true;
     this._workerResourceLaunch = config.workerResourceLaunch;
     if (config.providerDispatchHeld === true) this._holdUnconfirmedProvider();
-    if (config.terminalInputHeld === true) this.#terminalInputUncertainty = new TerminalInputUnconfirmedError();
     this.workingDir = config.workingDir;
-    this.#workspaceHookPreparation = config.workspaceHookPreparation;
+    this.#hooks.retainWorkspacePreparation(config.workspaceHookPreparation);
     this.createdAt = config.createdAt || Date.now();
-    this._mode = config.mode || 'claude';
+    const mode = config.mode || 'claude';
+    this.#runtime = new (nativeOffice().OfficeSessionRuntime)(
+      mode, getCli(mode)?.capabilities.startMode !== 'shell', config.resumeSessionId, config.niceConfig,
+    );
     this.subscriptionProfile = config.subscriptionProfile;
-    this._runtimeThreads = { ...config.runtimeThreads };
-    this._name = config.name || '';
-    this._nameSource =
-      config.nameSource ?? (!this._name || isGeneratedSessionName(this._name) ? 'placeholder' : 'manual');
-    this._acceptsPrompts = getCli(this.mode)?.capabilities.startMode !== 'shell';
-    this._resumeSessionId = config.resumeSessionId;
-    // NOW, not `createdAt`: recovery passes the ORIGINAL creation time of a
-    // days-old tmux session, and seeding last-activity from it would report a
-    // freshly re-attached pane as having been silent for days, which the idle
-    // confirmation reads as "already quiet". For a genuinely new session the
-    // two are the same instant.
-    this._lastActivityAt = Date.now();
-    // The WIRE copy of the stamp is allowed to be older: recovery threads the
-    // previous run's value so a restart does not flatten the home screens'
-    // most-recently-quiet ordering (every stamp otherwise resets to boot time,
-    // and the attach repaint re-bumps the rest within the same second). The
-    // settle window in _markActivity() carries the restored value through that
-    // repaint; the private stamp above stays boot-anchored because the idle
-    // confirmation reads it as "how long has the pane been quiet".
-    this._wireActivityAt = config.lastActivityAt || Date.now();
-    this._wireActivitySettleUntil = config.lastActivityAt ? Date.now() + WIRE_ACTIVITY_SETTLE_MS : 0;
+    this.tab = new (nativeOffice().OfficeSessionTab)(config.name || '', config.nameSource);
+    const restoredActivity = typeof config.lastActivityAt === 'number' ? config.lastActivityAt : undefined;
+    this.#clock = new (nativeOffice().OfficeSessionClock)(Date.now(), restoredActivity);
     // Set claudeSessionId — when resuming, the Claude conversation ID is the resumed one.
     // For omp and codex, `claudeSessionId` doubles as the generic "external
     // transcript id" alias key mergeUnifiedSessions() folds a history row into
@@ -1696,127 +1353,78 @@ export class Session extends EventEmitter {
     // fresh one learns its id only once codex writes the rollout, so it is folded
     // from the other side — see the originator stamping in `gatherUnifiedInputs()`.
     // Every CLI's resume field counts, so a successor resuming through any of them carries its thread for 82's same-thread check.
-    this._claudeSessionId =
-      config.resumeSessionId ||
-      config.ompConfig?.resumeSessionId ||
-      config.codexConfig?.resumeSessionId ||
-      resumeAlias(config as Parameters<typeof resumeAlias>[0]) ||
-      this.id;
-    // Restored from state.json on boot recovery. start() resets _claudeSessionId
+    // Restored from state.json on boot recovery. start() resets claudeSessionId
     // to the launch id even when re-attaching to a mux session whose CLI has
     // moved on (a `/clear` before the restart), so this anchor is what lets the
     // response viewer re-derive the live conversation without waiting for the
     // user to type again.
-    this._lastSubmitAt = config.lastSubmitAt ?? 0;
+    this.terminalState.restoreSubmission(config.lastSubmitAt ?? 0);
     // Restored chain: its tail is the conversation the CLI was actually on when
     // the server stopped, which outranks the launch id seeded just above. The
     // FIRST-HAND flag is deliberately NOT restored — a persisted claim is not a
     // fact, so the pane re-earns the guess-free path from its next hook.
-    this._claudeSessionChain = Array.isArray(config.claudeSessionChain) ? [...config.claudeSessionChain] : [];
-    const restoredConversation = this._claudeSessionChain[this._claudeSessionChain.length - 1];
-    if (restoredConversation) this._claudeSessionId = restoredConversation;
-    this._claudeSessionIdPending = !config.remote && config.claudeSessionIdPending === true &&
+    const pendingConversation = !config.remote && config.claudeSessionIdPending === true &&
       getCli(this.mode)?.launch.resumeSelection === 'claude-transcript';
-    if (this._claudeSessionIdPending) this._claudeSessionId = null;
+    this.#conversation = new (nativeOffice().OfficeSessionConversation)(
+      {
+        sessionId: this.id,
+        explicitResume: config.resumeSessionId,
+        ompResume: config.ompConfig?.resumeSessionId,
+        codexResume: config.codexConfig?.resumeSessionId,
+        configuredResume: resumeAlias(config as Parameters<typeof resumeAlias>[0]),
+      },
+      Array.isArray(config.claudeSessionChain) ? config.claudeSessionChain : [], pendingConversation,
+      runtimeThreadEntries(config.runtimeThreads),
+    );
     this._mux = config.mux || null;
     this._useMux = config.useMux ?? (this._mux !== null && this._mux.isAvailable());
     this._muxSession = config.muxSession || null;
     // Actual restore/attach metadata, never a serialized hook-readiness claim.
     if (config.muxSession || config.discoveredMuxSession || config.workerAttachOnly
       || (config.remote?.owned === false && config.remote.remoteSessionName))
-      this.#workspaceHookEvidence = {configuration: 'legacy-attachment'};
+      this.#hooks.restoreAttachment();
 
-    // Apply Nice priority configuration if provided
-    if (config.niceConfig) {
-      this._niceConfig = { ...config.niceConfig };
-    }
-
-    // Apply model override if provided
-    if (config.model) {
-      this._model = config.model;
+    if (config.model) this.#runtime.setLaunchText('model', config.model);
+    if (config.claudeMode) this.#runtime.setLaunchText('claude-mode', config.claudeMode);
+    if (config.allowedTools) this.#runtime.setLaunchText('allowed-tools', config.allowedTools);
+    for (const field of legacyProviderFields) {
+      const options = config[field];
+      if (options) this.#runtime.setProviderOptions(field, JSON.stringify(options));
     }
 
-    // Apply Claude CLI permission mode
-    if (config.claudeMode) {
-      this._claudeMode = config.claudeMode;
-    }
-    if (config.allowedTools) {
-      this._allowedTools = config.allowedTools;
-    }
-
-    // Apply OpenCode configuration
-    if (config.openCodeConfig) {
-      this._openCodeConfig = config.openCodeConfig;
-    }
-
-    // Apply Codex configuration
-    if (config.codexConfig) {
-      this._codexConfig = config.codexConfig;
-    }
-
-    // Apply Gemini configuration
-    if (config.geminiConfig) {
-      this._geminiConfig = config.geminiConfig;
-    }
-
-    // Apply Antigravity configuration
-    if (config.antigravityConfig) {
-      this._antigravityConfig = config.antigravityConfig;
-    }
-
-    // Apply Pi configuration
-    if (config.piConfig) {
-      this._piConfig = config.piConfig;
-    }
-    // Apply OMP configuration
-    if (config.ompConfig) {
-      this._ompConfig = config.ompConfig;
-    }
-
-    // Apply DeepSeek Harness configuration
-    if (config.deepSeekConfig) {
-      this._deepSeekConfig = config.deepSeekConfig;
-    }
-
-    // Apply Grok configuration
-    if (config.grokConfig) {
-      this._grokConfig = config.grokConfig;
-    }
-
-    // Apply env overrides (exported at spawn, not persisted to disk).
+    // Restore launch overrides. The native environment selects the disk-safe subset.
     // Legacy migration: pre-0.7.2 carried effort as the CLAUDE_CODE_EFFORT_LEVEL env var,
-    // which hard-locks /effort switching. Extract it into _effort (--settings soft default)
+    // which hard-locks /effort switching. Extract it as a --settings soft default
     // and never export it as an env var again. Explicit config.effort wins over legacy.
     if (config.envOverrides && Object.keys(config.envOverrides).length > 0) {
       const { CLAUDE_CODE_EFFORT_LEVEL: legacyEffort, ...restOverrides } = config.envOverrides;
-      this._envOverrides = Object.keys(restOverrides).length > 0 ? restOverrides : undefined;
+      this.#environment.update([], environmentEntries(restOverrides));
       if (legacyEffort && isEffortLevel(legacyEffort)) {
-        this._effort = legacyEffort;
+        this.#runtime.setLaunchText('effort', legacyEffort);
       }
     }
     if (
       this.subscriptionProfile?.provider === 'openai' &&
-      getCli(this.mode)?.capabilities.customModelInjection.kind === 'configContentEnv'
+      getCli(this.mode)?.capabilities.customModelInjection.kind === 'configContentEnv' &&
+      this.#environment.get('OPENCODE_CONFIG_CONTENT') == null
     ) {
-      this._envOverrides ??= {};
-      this._envOverrides.OPENCODE_CONFIG_CONTENT ??= JSON.stringify({ model: 'openai/gpt-5.4' });
+      this.#environment.update([], [{ key: 'OPENCODE_CONFIG_CONTENT', value: JSON.stringify({ model: 'openai/gpt-5.4' }) }]);
     }
     const contentKey = getCli(this.mode)?.env.configContentVar;
     if (contentKey) {
-      const content = cliConfigContent(this._openCodeConfig, this._envOverrides?.[contentKey]);
-      if (content) this._envOverrides = { ...this._envOverrides, [contentKey]: content };
+      const content = cliConfigContent(this._openCodeConfig, this.#environment.get(contentKey) ?? undefined);
+      if (content) this.#environment.update([], [{ key: contentKey, value: content }]);
     }
     if (config.effort && isEffortLevel(config.effort)) {
-      this._effort = config.effort;
+      this.#runtime.setLaunchText('effort', config.effort);
     }
     if (isAdvisorModel(config.advisorModel)) {
-      this._advisorModel = config.advisorModel;
+      this.#runtime.setLaunchText('advisor-model', config.advisorModel);
     }
     this._tmuxHistoryLimit = config.tmuxHistoryLimit ?? DEFAULT_TMUX_HISTORY_LIMIT;
     this._remote = config.remote;
     this._docker = config.docker;
     this._owner = config.owner;
-    this._discoveredMuxSession = config.discoveredMuxSession === true;
     // Restored so a record that says the agent exited survives a server restart
     // rather than being blanked by the first persist after boot. It runs here
     // because the scoping reads `_remote`, `_docker` and the mux fields, all of
@@ -1826,12 +1434,15 @@ export class Session extends EventEmitter {
     // replaces it with a first-hand reading. NOT the stats collector, which a
     // browser panel arms and disarms — see `startPaneExitWatcher`.
     this.setPaneExit(config.paneExit);
-    this._reportedModel = restoredReportedModel(config.displayModel) ?? null;
+    const previousModel = config.displayModel;
+    if (typeof previousModel?.model === 'string' && typeof previousModel.source === 'string')
+      this.#runtime.noteModelReport(previousModel.source, previousModel.model);
     // Last prompt-cache report, restored so the Session Options readout is not blank until
     // the pane's next statusline render. The readout is time-aware, so a value whose expiry
     // has passed renders as cold rather than stale-warm. Set directly, not via
     // setPromptCache, so recovery does not re-stamp a compaction it did not just observe.
-    this._promptCache = config.promptCache ?? null;
+    if (config.promptCache != null)
+      this.#conversation.restorePromptCache(JSON.stringify(config.promptCache));
     // Never self-parent: a session pointing at itself would draw a zero-length
     // lineage arc under its own tab. Only reachable via the recovery path, where
     // both the id and the saved parent come from disk.
@@ -1841,158 +1452,134 @@ export class Session extends EventEmitter {
     }
 
     // Initialize task tracker and forward events (store handlers for cleanup)
-    this._taskTracker = new TaskTracker();
-    this._taskTrackerHandlers = {
-      taskCreated: (task) => this.emit('taskCreated', task),
-      taskUpdated: (task) => this.emit('taskUpdated', task),
-      taskCompleted: (task) => this.emit('taskCompleted', task),
-      taskFailed: (task, error) => this.emit('taskFailed', task, error),
-    };
-    this._taskTracker.on('taskCreated', this._taskTrackerHandlers.taskCreated);
-    this._taskTracker.on('taskUpdated', this._taskTrackerHandlers.taskUpdated);
-    this._taskTracker.on('taskCompleted', this._taskTrackerHandlers.taskCompleted);
-    this._taskTracker.on('taskFailed', this._taskTrackerHandlers.taskFailed);
+    this.#bashTools = new (nativeOffice().OfficeBashObserver)(
+      this.id, this.workingDir || process.cwd(), process.env.HOME || '/home/user',
+    );
 
-    // Initialize Ralph tracker and forward events (store handlers for cleanup)
-    this._ralphTracker = new RalphTracker();
-    this._ralphHandlers = {
-      loopUpdate: (state) => this.emit('ralphLoopUpdate', state),
-      todoUpdate: (todos) => this.emit('ralphTodoUpdate', todos),
-      completionDetected: (phrase) => this.emit('ralphCompletionDetected', phrase),
-      statusBlockDetected: (block) => this.emit('ralphStatusBlockDetected', block),
-      circuitBreakerUpdate: (status) => this.emit('ralphCircuitBreakerUpdate', status),
-      exitGateMet: (data) => this.emit('ralphExitGateMet', data),
-    };
-    this._ralphTracker.on('loopUpdate', this._ralphHandlers.loopUpdate);
-    this._ralphTracker.on('todoUpdate', this._ralphHandlers.todoUpdate);
-    this._ralphTracker.on('completionDetected', this._ralphHandlers.completionDetected);
-    this._ralphTracker.on('statusBlockDetected', this._ralphHandlers.statusBlockDetected);
-    this._ralphTracker.on('circuitBreakerUpdate', this._ralphHandlers.circuitBreakerUpdate);
-    this._ralphTracker.on('exitGateMet', this._ralphHandlers.exitGateMet);
-
-    // Initialize Bash tool parser and forward events (store handlers for cleanup)
-    this._bashToolParser = new BashToolParser({ sessionId: this.id, workingDir: this.workingDir });
-    this._bashToolHandlers = {
-      toolStart: (tool) => this.emit('bashToolStart', tool),
-      toolEnd: (tool) => this.emit('bashToolEnd', tool),
-      toolsUpdate: (tools) => this.emit('bashToolsUpdate', tools),
-    };
-    this._bashToolParser.on('toolStart', this._bashToolHandlers.toolStart);
-    this._bashToolParser.on('toolEnd', this._bashToolHandlers.toolEnd);
-    this._bashToolParser.on('toolsUpdate', this._bashToolHandlers.toolsUpdate);
-
-    // Initialize auto-compact/auto-clear automation and forward events
-    this._autoOps = new SessionAutoOps({
-      writeCommand: (cmd) => this.writeViaMux(cmd),
-      isWorking: () => this._isWorking,
-      isStopped: () => this._isStopped,
-      getTotalTokens: () => this._totalInputTokens + this._totalOutputTokens,
-      getSessionId: () => this.id,
-    });
-    this._autoOps.on('autoCompact', (data) => this.emit('autoCompact', data));
-    this._autoOps.on('autoClear', (data) => {
-      // Reset token counts on clear
-      this._totalInputTokens = 0;
-      this._totalOutputTokens = 0;
-      this.emit('autoClear', data);
-    });
-    this._autoOps.on('limitPauseScheduled', (data) => this.emit('limitPauseScheduled', data));
-    this._autoOps.on('limitResume', (data) => this.emit('limitResume', data));
-    this._autoOps.on('limitResumeCancelled', (data) => this.emit('limitResumeCancelled', data));
-
-    // On unless REVERIE_CAPACITY_RETRY=0. It only ever acts on a Codex composer, whatever the mode is now.
-    if (process.env.REVERIE_CAPACITY_RETRY !== '0') {
-      this._capacityRetry = new CapacityRetry({
-        capture: () => (this._mux && this._muxSession ? this._mux.capturePaneText?.(this._muxSession.muxName, undefined, { escapes: true }) : null),
-        glyph: () => getCli(this.mode)?.capabilities.workDetect?.promptGlyph ?? '',
-        isWorking: () => this._isWorking,
-        isStopped: () => this._isStopped,
-        // A plan move that pauses retries mid-write (during paste settlement) also fences that write's pending Enter.
-        send: async (prompt) => {
-          this._capacityTextPending = true;
-          let unsent = false;
-          try {
-            return await this.writeViaMux(`${prompt}\r`, { requireEmptyComposer: true, capacityRetry: true,
-              writeGate: () => !this._capacityRetry?.paused, onTypedUnsent: () => { unsent = true; } });
-          } finally {
-            // Fenced after typing: the text stays (never cleared, never typed again) and keeps later writes off it.
-            this._capacityTextPending = unsent;
-            if (unsent) console.log(`[Session ${this.id.slice(0, 8)}] capacity retry: "${prompt}" typed, Enter withheld (a plan move took the composer); left unsent, not retried`);
-          }
-        },
-        onEvent: (event) => this.emit('capacityRetry', event),
-        log: (message) => console.log(`[Session ${this.id.slice(0, 8)}] ${message}`),
-      });
-    }
+    this.#capacityRetry = process.env.REVERIE_CAPACITY_RETRY === '0'
+      ? null : new (nativeOffice().OfficeCapacityRetry)();
     this.#providerLaunchStore = config.publicationStore ?? getStore();
     if (this.#providerLaunchStore.providerLaunchHeldFor(this)) {
-      if (!this.#providerDenial) this.#providerDenial = {kind:'loaded-intent',error:new ProviderDispatchUnconfirmedError()};
+      if (!this.providerDispatchHeld) this._replaceProviderHold(new ProviderDispatchUnconfirmedError(), 'loaded-intent');
     }
   }
 
   get status(): SessionStatus {
-    return this._status;
+    return this.terminalState.status;
   }
 
   get currentTaskId(): string | null {
-    return this._currentTaskId;
+    return this.terminalState.task ?? null;
   }
 
   get pid(): number | null {
-    return this._pid;
+    return this.terminalState.clientPid ?? null;
+  }
+
+  private get _status(): SessionStatus {
+    return this.status;
+  }
+
+  private set _status(status: SessionStatus) {
+    this.terminalState.updateStatus(status);
+  }
+
+  private get _pid(): number | null {
+    return this.pid;
+  }
+
+  private set _pid(pid: number | null) {
+    this.terminalState.updateClientPid(pid ?? undefined);
   }
 
   get terminalBuffer(): string {
     return this._terminalBuffer.value;
   }
 
-  get terminalBufferLength(): number {
-    return this._terminalBuffer.length;
+  /** The current paired recording stays with the front when matching wait history. */
+  terminalWaitRecording(): number | undefined {
+    return this._terminalBuffer instanceof FrontTerminalRecording ? this._terminalBuffer.displayHandle() : undefined;
+  }
+
+  frontWaitAttachment(): number | undefined {
+    const client = this.ptyProcess;
+    return client instanceof FrontAttachment && client.recordsDisplay && !client.exitConfirmed
+      ? client.handle : undefined;
+  }
+
+  /** Route an admitted observation through the current terminal attachment, if native. */
+  notifyAttachedHook(signal: HookSignal): boolean {
+    if (!(this.ptyProcess instanceof FrontAttachment)) return false;
+    this.ptyProcess.notifyHook(signal);
+    return true;
+  }
+
+  prepareTerminalReplay(replay: NativeTerminalReplay, input: NativeReplayInput) {
+    if (this._terminalBuffer instanceof FrontTerminalRecording) {
+      if (!replay.usesRecording(Boolean(input.capture?.text))) return replay.compose(input);
+      return this._terminalBuffer.snapshot().then((recording) => replay.compose({ ...input, recording }));
+    }
+    return replay.compose(input, this._terminalBuffer);
+  }
+
+  frontTerminalReplaySnapshot(replay: NativeTerminalReplay, paneHasOutput: boolean): number | 'empty' | undefined {
+    if (!(this._terminalBuffer instanceof FrontTerminalRecording)) return undefined;
+    if (!replay.usesRecording(paneHasOutput)) return 'empty';
+    return this._terminalBuffer.openSnapshot()?.id ?? 'empty';
+  }
+
+  stageFrontReplayCapture(text: string, current: () => boolean): Promise<number | undefined> {
+    return stageReplayCapture(text, current);
+  }
+
+  frontTerminalStreamHandle(): number | undefined {
+    return this._terminalBuffer instanceof FrontTerminalRecording ? this._terminalBuffer.selectDisplay() : undefined;
+  }
+
+  prepareFrontTerminalDisplay(): number | undefined {
+    return this._terminalBuffer instanceof FrontTerminalRecording ? this._terminalBuffer.prepareDisplay() : undefined;
+  }
+
+  frontTerminalResizeScope(): { handle: number; view: number } | undefined {
+    if (!(this.ptyProcess instanceof FrontAttachment)) return undefined;
+    const view = this.frontTerminalStreamHandle();
+    return view === undefined ? undefined : { handle: this.ptyProcess.handle, view };
   }
 
   get textOutput(): string {
     return this._textOutput.value;
   }
 
+  snapshotTextOutput(): number | undefined {
+    return this._textOutput instanceof FrontTerminalRecording ? this._textOutput.openSnapshot()?.id : undefined;
+  }
+
   get errorBuffer(): string {
-    return this._errorBuffer;
+    return '';
   }
 
   get lastActivityAt(): number {
-    return this._wireActivityAt;
+    return this.#clock.publishedAt;
   }
 
-  /**
-   * Stamp activity NOW. The private stamp (idle detection's "how long has the
-   * pane been quiet") always moves; the wire stamp holds its restored value
-   * through the post-recovery attach-repaint window unless the activity is a
-   * real action (input, task assignment, respawn), which always writes through.
-   */
   private _markActivity(realAction = false): void {
-    this._lastActivityAt = Date.now();
-    if (realAction || Date.now() >= this._wireActivitySettleUntil) {
-      this._wireActivityAt = this._lastActivityAt;
-      this._wireActivitySettleUntil = 0;
-    }
+    this.#clock.recordActivity(Date.now(), realAction);
   }
 
   get claudeSessionId(): string | null {
-    return this._claudeSessionId;
+    return this.#conversation.id ?? null;
   }
 
   /** Selection is intentionally unknown until the actual provider's hook. */
   get claudeSessionIdPending(): boolean {
-    return this._claudeSessionIdPending;
+    return this.#conversation.pending;
   }
 
   private _beginClaudeConversationSelection(): void {
     // An SSH pane can merely attach an existing remote CLI. Its local
     // transport lifecycle cannot establish that the provider was relaunched.
     if (this._remote || getCli(this.mode)?.launch.resumeSelection !== 'claude-transcript') return;
-    this._claudeSessionIdPending = true;
-    this._claudeSessionId = null;
-    this._claudeSessionIdIsFirstHand = false;
-    this._promptCache = null;
+    this.#conversation.beginSelection();
   }
 
   /**
@@ -2001,12 +1588,12 @@ export class Session extends EventEmitter {
    * to skip guessing entirely — see resolveActiveClaudeSessionIdFromHistory().
    */
   get claudeSessionIdIsFirstHand(): boolean {
-    return this._claudeSessionIdIsFirstHand;
+    return this.#conversation.firstHand;
   }
 
   /** Conversations this pane has been on, oldest first, current last. */
   get claudeSessionChain(): readonly string[] {
-    return this._claudeSessionChain;
+    return this.#conversation.chain;
   }
 
   /** Docker execution metadata when this session runs inside a container, else undefined. */
@@ -2017,7 +1604,7 @@ export class Session extends EventEmitter {
   }
   /** Only an actual Engine-owned view may attach an existing boxed provider. */
   bindDockerContinuationView(view: DockerEmployeeProviderView, mux: TerminalMultiplexer | null = this._mux): void {
-    if (!(view instanceof DockerEmployeeProviderView) || this.#dockerContinuationView || this._dockerContinuationLaunch || !this._docker?.continuation || !mux || this._isStopped || this._closing || (this.providerDispatchHeld && !(this.#providerDenial?.kind === 'loaded-intent')) || this.ptyProcess || this.paneLifecycleInFlight || this._muxSession || (this._mux && this._mux !== mux))
+    if (!(view instanceof DockerEmployeeProviderView) || this.#dockerContinuationView || this._dockerContinuationLaunch || !this._docker?.continuation || !mux || this._isStopped || this._closing || this.providerDispatchHoldKind === 'intrinsic' || this.ptyProcess || this.paneLifecycleInFlight || this._muxSession || (this._mux && this._mux !== mux))
       throw Error('Original unopened Docker provider view required');
     const hooks = view.descriptor.hooks;
     if (view.descriptor.mode !== this.mode || (hooks.kind === 'none' && (hooks.mode !== this.mode || dockerProviderHookPolicy(this.mode)?.kind !== 'none')))
@@ -2026,9 +1613,9 @@ export class Session extends EventEmitter {
     DockerEmployeeProviderView.prototype.require.call(view, this.id, this._docker);
     this._mux = mux;
     this._useMux = true;
-    this.#workspaceHookEvidence = hooks.kind === 'none' || getCli(this.mode)?.capabilities.hooks === 'none'
-      ? { configuration: 'opted-out' }
-      : { configuration: 'prepared', generation: hooks.generation };
+    this.#hooks.attachVerifiedWorker(
+      hooks.kind === 'none' || getCli(this.mode)?.capabilities.hooks === 'none' ? undefined : hooks.generation
+    );
   }
   /** Readiness of the old local viewer only. The native proof independently
    * verifies its stopped worker and the employee's current running target. */
@@ -2041,24 +1628,12 @@ export class Session extends EventEmitter {
       !dockerPlanSourceRetirementMatches(this._docker, scope)
     )
       throw Error('The original Docker source viewer changed');
-    if (this.paneLifecycleInFlight || this._muxWritesInFlight > 0) return false;
+    if (this.paneLifecycleInFlight || this.terminalState.muxWriting) return false;
     // A PID or wrapper never authorizes a signal. If its process is still
     // present, wait for normal exit; even a reused PID is never touched here.
     const pid = this.ptyProcess?.pid ?? this._pid;
     if (!this.ptyProcess && pid === null) return true;
-    if (process.platform !== 'linux') throw Error('The old viewer process namespace is unavailable');
-    const self = readFileSync('/proc/self/stat', 'utf8');
-    if (Number(self.match(/^(\d+) \(/)?.[1]) !== process.pid)
-      throw Error('The old viewer process namespace is unconfirmed');
-    if (pid === null || !Number.isSafeInteger(pid) || pid <= 0)
-      throw Error('The old viewer process identity is unavailable');
-    try {
-      readFileSync(`/proc/${pid}/stat`, 'utf8');
-      return false;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
-      throw Error('The old viewer process state is unconfirmed');
-    }
+    return nativeOffice().officeLocalPlanViewerExited(pid ?? undefined);
   }
   /** Detach only this website's captured local attach client, never its pane. */
   async detachDockerPlanSourceClient(proof: unknown): Promise<void> {
@@ -2070,7 +1645,7 @@ export class Session extends EventEmitter {
     if (!captured && this.canRetireDockerPlanSourceView(proof)) return;
     const current = () => {
       requireDockerPlanSourceRetirement(proof, this);
-      if (this.paneLifecycleInFlight || this._muxWritesInFlight > 0 ||
+      if (this.paneLifecycleInFlight || this.terminalState.muxWriting ||
         captured !== this.#dockerPlanLocalClient || mux !== this._mux || record !== this._muxSession ||
         (this.ptyProcess !== pty && this.ptyProcess !== null) || (!this.ptyProcess && this._pid !== null))
         throw Error('The original local source transport changed');
@@ -2080,8 +1655,14 @@ export class Session extends EventEmitter {
       this.canRetireDockerPlanSourceView(proof);
     };
     current();
-    if (!captured || !mux || !record) throw Error('The original local source client was not captured');
-    await captured.detach(pty, mux, record, current);
+    if (!captured || !mux || !record || pty instanceof DirectConsolePty)
+      throw Error('The original local source client was not captured');
+    if (captured instanceof FrontDockerPlanLocalClient) {
+      await FrontDockerPlanLocalClient.prototype.detach.call(captured, pty, mux, record, current);
+    } else {
+      if (pty instanceof FrontAttachment) throw Error('The original Docker client custody changed');
+      await DockerPlanLocalClient.prototype.detach.call(captured, pty, mux, record, current);
+    }
     current();
     if (!this.canRetireDockerPlanSourceView(proof)) throw Error('The original local source client has not exited');
   }
@@ -2091,7 +1672,7 @@ export class Session extends EventEmitter {
     requireDockerPlanSourceRetirement(proof, this);
     this._holdUnconfirmedProvider(new Error('The original Docker plan source is retired'));
     this.holdUnconfirmedInput(new Error('The original Docker plan source is retired'));
-    this._isStopped = true;
+    this.terminalState.markStopped();
     this._clearAllTimers();
     this.#dockerPlanLocalClient = undefined;
     this.ptyProcess = null;
@@ -2109,7 +1690,7 @@ export class Session extends EventEmitter {
       pane = this._muxSession;
     const lifetime = this.captureRuntimePublicationCurrent();
     const descriptor = original?.descriptor,
-      recipe = this._providerLaunchConfiguration();
+      recipeCurrent = this._captureProviderLaunchRecipe();
     const paneFields = pane && structuredClone(pane),
       dockerFields = docker && structuredClone(docker);
     const current = () => {
@@ -2131,14 +1712,14 @@ export class Session extends EventEmitter {
         this._muxSession !== pane ||
         mux.getSession(this.id) !== pane ||
         !isDeepStrictEqual(pane, paneFields) ||
-        !isDeepStrictEqual(this._providerLaunchConfiguration(), recipe) ||
+        !recipeCurrent() ||
         this._dockerContinuationLaunch ||
         this._remote ||
         this._workerBacked ||
         this._isStopped ||
         this._closing ||
-        this._paneExit ||
-        this._viewerClientLost ||
+        this.paneExit ||
+        this.terminalState.clientLost ||
         this.paneLifecycleInFlight ||
         !lifetime()
       )
@@ -2152,6 +1733,43 @@ export class Session extends EventEmitter {
     DockerEmployeeProviderView.prototype.require.call(view, this.id, docker!);
     current();
     this.#dockerContinuationView = view;
+  }
+
+  /** Switch the inner provider of the original attachment while the Rust recovery journal holds input. */
+  adoptBoxedRecoveryView(view: DockerEmployeeProviderView, offer: BoxedRecoveryOffer): void {
+    const docker = this._docker, original = this.#dockerContinuationView;
+    const identity = this._captureMuxSessionIdentity();
+    if (!docker?.continuation || !identity?.current() || !isDeepStrictEqual(identity.subject.docker, docker) ||
+        !this.ptyProcess || this._pid !== this.ptyProcess.pid || this.mode !== 'claude' ||
+        this._remote || this._workerBacked || this._closing || this._isStopped || this.paneExit ||
+        this.terminalState.clientLost || this.paneLifecycleInFlight || this.terminalInputHeld ||
+        !this._boxedRecoveryHeld()) throw Error('Original boxed recovery attachment changed');
+
+    DockerEmployeeProviderView.prototype.require.call(view, this.id, docker);
+    const descriptor = view.descriptor;
+    const matches = (seen: typeof descriptor, pane: BoxedRecoveryOffer['replacement'] | BoxedRecoveryOffer['original'], generation: string) =>
+      seen.nativeProbe && seen.mode === 'claude' && seen.operationId === offer.continuation &&
+      seen.paneId === pane.paneId && seen.panePid === pane.panePid && seen.paneStartTicks === pane.paneStartTicks &&
+      seen.hooks.kind === 'generation' && seen.hooks.generation === generation;
+    if (!matches(descriptor, offer.replacement, offer.receipt.generation) ||
+        !DockerEmployeeProviderView.prototype.matchesIncarnation.call(view, offer.replacement.incarnation))
+      throw Error('Observed boxed recovery provider changed');
+    if (original) {
+      if (!matches(original.descriptor, offer.original, offer.original.generation) &&
+          !matches(original.descriptor, offer.replacement, offer.receipt.generation))
+        throw Error('Original boxed recovery provider changed');
+    } else {
+      if (!this._dockerContinuationLaunch) throw Error('Original boxed recovery view is unavailable');
+      this._dockerContinuationLaunch.requireFor(this);
+    }
+    this.#dockerContinuationView = view;
+    this._dockerContinuationLaunch = undefined;
+    if (this.#hooks.generation !== offer.receipt.generation) {
+      this._invalidateWorkspaceHooks();
+      this.#hooks.attachVerifiedWorker(offer.receipt.generation);
+    }
+    this.#conversation.observeRecovery(offer.receipt.conversation, offer.originalConversation ?? undefined);
+    if (this.terminalInputHeld) throw Error('The boxed recovery input fence is unconfirmed');
   }
   get dockerContinuationViewCurrent(): boolean {
     const view = this.#dockerContinuationView;
@@ -2168,7 +1786,7 @@ export class Session extends EventEmitter {
       !!this._muxSession &&
       !this._isStopped &&
       !this._closing &&
-      !this._viewerClientLost &&
+      !this.terminalState.clientLost &&
       DockerEmployeeProviderLaunch.prototype.issuedFor.call(launch, this, binding)
     );
   }
@@ -2176,8 +1794,11 @@ export class Session extends EventEmitter {
     if (!this.dockerContinuationViewCurrent) throw Error('Original Docker provider view changed');
   }
   private _existingProviderObservationAdmitted(): boolean {
-    return !this.#providerDispatchUncertainty || ((this.#providerDenial?.kind === 'loaded-intent') && this.dockerContinuationViewCurrent)
-      || this._currentProviderPresence() !== undefined;
+    return this.terminalState.admitsProviderInput(this._providerEngineViewCurrent(),
+      this.#providerDispatchUncertainty ? this._providerPresenceIdentity() : undefined);
+  }
+  private _providerEngineViewCurrent(): boolean {
+    return !!this.#providerDispatchUncertainty && this.providerDispatchHoldKind === 'loaded-intent' && this.dockerContinuationViewCurrent;
   }
   get docker(): SessionDocker | undefined {
     return this._docker;
@@ -2212,7 +1833,7 @@ export class Session extends EventEmitter {
    * this exposes.
    */
   get deepSeekHomeOverride(): string | undefined {
-    const value = this._envOverrides?.DSH_HOME;
+    const value = this.#environment.get('DSH_HOME');
     return value && value.trim() ? value.trim() : undefined;
   }
 
@@ -2228,8 +1849,12 @@ export class Session extends EventEmitter {
 
   /** Set the owning username (used by recovery to restore ownership). */
   set owner(username: string | undefined) {
-    if (username !== this._owner) this._invalidateWorkspaceHooks();
+    if (username !== this._owner) {
+      if (this._terminalBuffer instanceof FrontTerminalRecording) this._terminalBuffer.revokeDisplay();
+      this._invalidateWorkspaceHooks();
+    }
     this._owner = username;
+    this.#hooks.checkInitialLaunch(this.mode, this.owner, true);
   }
 
   // Adopt a Claude conversation ID observed from an external source (e.g. hook
@@ -2241,37 +1866,14 @@ export class Session extends EventEmitter {
   // payload whose delivery was keyed on this pane's $REVERIE_SESSION_ID. Only
   // those extend the chain: a history-correlated guess must never be able to
   // write a foreign conversation into this pane's permanent record.
-  adoptClaudeSessionId(newId: string, options: { firstHand?: boolean } = {}): void {
-    if (!newId || (this._claudeSessionIdPending && !options.firstHand)) return;
-    if (options.firstHand) {
-      this._claudeSessionIdPending = false;
-      this._claudeSessionIdIsFirstHand = true;
-      this._recordClaudeSessionInChain(newId);
-    }
-    if (newId === this._claudeSessionId) return;
-    this._claudeSessionId = newId;
-    // The conversation itself changed (a post-/clear switch), so the old prefix's cache
-    // report and its compaction baseline belong to a conversation that is gone. Drop them
-    // rather than show the previous conversation's "warm until" against the new one; the
-    // next statusline render repopulates. A same-id reattach returned above, untouched.
-    this._promptCache = null;
+  adoptClaudeSessionId(newId: string, options: { firstHand?: boolean } = {}): ConversationChange {
+    return this.#conversation.observe(newId, options.firstHand === true);
   }
 
-  /**
-   * Append to the conversation chain, oldest first. A repeat of the current tail
-   * is a no-op (every prompt in a conversation reports the same id), and an id
-   * already in the chain moves to the tail rather than duplicating, which is
-   * what a `/resume` back to an earlier conversation does.
-   */
-  private _recordClaudeSessionInChain(id: string): void {
-    if (this._claudeSessionChain[this._claudeSessionChain.length - 1] === id) return;
-    const existing = this._claudeSessionChain.indexOf(id);
-    if (existing !== -1) this._claudeSessionChain.splice(existing, 1);
-    this._claudeSessionChain.push(id);
-    // A pane that /clears in a loop must not grow this without bound.
-    if (this._claudeSessionChain.length > MAX_CLAUDE_SESSION_CHAIN) {
-      this._claudeSessionChain.splice(0, this._claudeSessionChain.length - MAX_CLAUDE_SESSION_CHAIN);
-    }
+  observeProviderHookConversation(event: HookEventType, id?: string) {
+    return this.#conversation.observeProviderHook(
+      this.terminalState, event, Date.now(), performance.now(), id,
+    );
   }
 
   /** The tmux session name, if the session is running inside a mux */
@@ -2279,52 +1881,31 @@ export class Session extends EventEmitter {
     return this._muxSession?.muxName ?? null;
   }
 
-  /**
-   * True when a tmux pane's death would mean THIS session's agent has exited.
-   *
-   * Four shapes fail the test, and each would otherwise publish a death that is
-   * not the agent's. A direct-PTY session owns no pane at all. A remote SSH
-   * session's local pane holds the ssh client, whose death means a transport
-   * drop OR an exit, which is the ambiguity PR #355 was about. A docker case's
-   * local pane holds a `docker exec` into the container's own tmux.
-   *
-   * The fourth is a session rebuilt from the socket. Absent `remote`/`docker`
-   * normally means "this is local", but on a discovered record it only means
-   * "Reverie never found the metadata": the synthetic `restored-<fragment>` id
-   * matches no `state.json` entry, so a remote session rediscovered after
-   * `mux-sessions.json` was lost arrives looking local, and its next transport
-   * drop would be published as an agent exit. Unproven locality fails closed.
-   */
+  private get hasMuxPane(): boolean {
+    return this._useMux && this._muxSession !== null;
+  }
+
   private get paneExitApplies(): boolean {
-    if (this._discoveredMuxSession) return false;
-    return this._useMux && this._muxSession !== null && !this._remote && !this._docker;
+    return this.terminalState.canObserveExit(this.hasMuxPane);
   }
 
-  /** What Reverie last observed of this pane's agent, or undefined for UNKNOWN. */
-  get paneExit(): PaneExit | undefined {
-    return this._paneExit ?? undefined;
-  }
+  private get _workerBacked(): boolean { return this.terminalState.workerBacked; }
+  private get _closing(): boolean { return this.terminalState.closing; }
+  private get _isStopped(): boolean { return this.terminalState.stopped; }
 
-  /** Safety fence; restoring it grants no input or provider authority. */
-  get viewerInputHeld(): boolean { return this._viewerInputHeld; }
-  /** An explicit inspection request, never attached transport or provider proof. */
-  get viewerInspectionRequested(): boolean {
-    return this._viewerInspectionRequested && this._viewerInputHeld;
-  }
+  /** What Reverie last observed of this pane’s agent, or undefined for unknown. */
+  get paneExit(): PaneExit | undefined { return this.terminalState.paneExit ?? undefined; }
 
-  /** A worker pane observes terminal transport, not the provider inside its laptop. */
-  get runtimeHealthScope(): 'provider' | 'terminal' {
-    return this._workerBacked || this._remote || this._docker ? 'terminal' : 'provider';
-  }
-
+  get viewerInputHeld(): boolean { return this.terminalState.inputHeld; }
+  get viewerInspectionRequested(): boolean { return this.terminalState.inspectionRequested; }
+  get runtimeHealthScope(): 'provider' | 'terminal' { return this.terminalState.healthScope; }
   get runtimeHealth(): 'healthy' | 'dead' | 'disconnected' | 'unknown' {
-    if (!this._paneExit && !this._viewerClientLost) return 'unknown';
-    return this.runtimeHealthScope === 'terminal' ? 'disconnected' : 'dead';
+    return this.terminalState.health;
   }
 
   /** Fresh positive evidence only; unknown observations cannot authorize recovery. */
   hasDeadPane(): boolean {
-    return this.paneExitApplies && !this.paneLifecycleInFlight && !this._closing &&
+    return this.paneExitApplies && !this.paneLifecycleInFlight && !this._closing && !this._isStopped &&
       !!this._mux && !!this._muxSession && this._mux.muxSessionExists(this._muxSession.muxName) &&
       this._mux.isPaneDead(this._muxSession.muxName);
   }
@@ -2336,7 +1917,7 @@ export class Session extends EventEmitter {
    * until it finishes and clears the exit, the pane still reads as dead.
    */
   get paneLifecycleInFlight(): boolean {
-    return this._paneLifecycleOps > 0;
+    return this.terminalState.lifecycleInFlight;
   }
 
   /**
@@ -2348,7 +1929,7 @@ export class Session extends EventEmitter {
    * `/exit`s within seconds of a server restart a row to close by hand.
    */
   get paneStartedAt(): number {
-    return this._paneStartedAt;
+    return this.terminalState.startedAt;
   }
 
   /**
@@ -2358,20 +1939,19 @@ export class Session extends EventEmitter {
    * tmux session whose record is about to be deleted (Ark0N/Codeman#446).
    */
   markClosing(closing: boolean): void {
-    this._closing = closing;
+    this.terminalState.markClosing(closing);
   }
 
   /** Run one pane start, attach or relaunch with {@link paneLifecycleInFlight} raised. */
-  private async _withPaneLifecycle<T>(op: () => Promise<T>): Promise<T> {
-    this._paneLifecycleOps++;
+  private async _withPaneLifecycle<T>(op: (permit: NativePaneOperation) => Promise<T>): Promise<T> {
+    const permit = this.terminalState.beginLifecycle();
+    if (!permit) throw new Error(this._isStopped ? 'Session is stopped' : 'Session is being closed');
     try {
-      return await op();
+      return await op(permit);
     } finally {
-      this._paneLifecycleOps--;
-      this._paneStartedAt = Date.now();
       // A start, attach or relaunch is when the CLI read its config, so it is when
       // the model that config pins is read here too.
-      this._refreshConfigModel();
+      if (this.terminalState.finishLifecycle(permit, Date.now())) this._refreshConfigModel();
     }
   }
 
@@ -2389,11 +1969,7 @@ export class Session extends EventEmitter {
    * Ark0N/Codeman#446 review; both now persist on their success path.
    */
   private clearPaneExitForNewPane(holdInput = false): void {
-    this._viewerInputHeld = false;
-    this._viewerInspectionRequested = false;
-    this._viewerClientLost = false;
-    this.setPaneExit(undefined);
-    this._viewerInputHeld = holdInput;
+    this.terminalState.resetPane(holdInput);
     if (this._muxSession) this._mux?.clearPaneExit?.(this._muxSession.muxName);
   }
 
@@ -2406,22 +1982,12 @@ export class Session extends EventEmitter {
    * free to report the raw pane reading its own remote-reconnect watcher needs.
    */
   setPaneExit(next: PaneExit | undefined): boolean {
-    // A repaired outer command has not yet proved a usable viewer.
-    if (this._viewerInputHeld && next === undefined) return false;
-    const resolved = this.paneExitApplies ? (next ?? null) : null;
-    const prev = this._paneExit;
-    if (prev === resolved) return false;
-    if (
-      prev !== null &&
-      resolved !== null &&
-      prev.status === resolved.status &&
-      prev.signal === resolved.signal &&
-      prev.at === resolved.at
-    ) {
-      return false;
-    }
-    this._paneExit = resolved;
-    return true;
+    return this.terminalState.recordExit(this.hasMuxPane, next);
+  }
+
+  /** The native pane state admits at most one close per observed provider exit. */
+  takeCleanExitClose(confirmingReads: number, closing: boolean): boolean {
+    return this.terminalState.takeCleanClose(confirmingReads, closing);
   }
 
   /**
@@ -2434,30 +2000,28 @@ export class Session extends EventEmitter {
   }
 
   get totalCost(): number {
-    return this._totalCost;
+    return this.#usage.totals.totalCost;
   }
 
   get messages(): ClaudeMessage[] {
-    return this._messages;
+    return this._sessionOutput.promptMessages().map((wire) => JSON.parse(wire) as ClaudeMessage);
   }
 
   get isWorking(): boolean {
-    return this._isWorking;
+    return this._paneActivity.working;
+  }
+
+  /** Footer of an open dialog that is waiting on the user (e.g. "Enter to continue · Esc to cancel"), or null. */
+  get paneDialog(): string | null {
+    return this._paneDialogWatch.footer ?? null;
   }
 
   /**
-   * What the pane says is still running in the background, e.g. `1 monitor`, or null when
-   * nothing is. A session with a label here has ended its turn without wanting anything
-   * from the user, so a surface that would otherwise file it under "needs you" can say
-   * what it is waiting for instead.
+   * Background work shown on the last admitted pane capture, such as `1 monitor`.
+   * An idle pane's next repaint triggers a fresh read, including after reattachment.
    */
-  /** Footer of an open dialog that is waiting on the user (e.g. "Enter to continue · Esc to cancel"), or null. */
-  get paneDialog(): string | null {
-    return this._paneDialog;
-  }
-
   get watching(): string | null {
-    return this._watching;
+    return this._paneActivity.watching ?? null;
   }
 
   /**
@@ -2469,35 +2033,13 @@ export class Session extends EventEmitter {
    * as cold rather than as a stale warm.
    */
   get promptCache(): PromptCacheStatus | null {
-    return this._promptCache;
+    const report = this.#conversation.promptCacheJson();
+    return report == null ? null : JSON.parse(report) as PromptCacheStatus;
   }
 
-  /**
-   * Replace the prompt-cache report; true when it differs from the previous one. Stamps
-   * `compactedAt` when this report ENTERS the window in which Claude Code reads
-   * `recacheTokensIfCold` as null: a compaction (`/compact` or its own idle compaction) or
-   * a clearing of old tool results opened it, and the previous report still had a known
-   * value. Claude Code closes the window on the next request (that request is the one that
-   * counts as an expected rebuild), so `expectedRebuilds` never rises inside it and is not
-   * read here. The stamp is carried while the window holds and dropped once it closes; a
-   * first report already inside the window gets none. It is never an alert.
-   */
+  /** Publish a normalized statusline report to the original conversation. */
   setPromptCache(status: PromptCacheStatus): boolean {
-    const prev = this._promptCache;
-    const inWindow = status.warm && status.recacheTokensIfCold == null;
-    let compactedAt: number | undefined;
-    if (inWindow && prev?.recacheTokensIfCold != null) {
-      compactedAt = Date.now();
-    } else if (inWindow && prev?.compactedAt != null) {
-      compactedAt = prev.compactedAt;
-    }
-    // A NEW object when a stamp applies, never a mutation of the caller's parsed report: the
-    // route broadcasts the STORED object, so the stamp lives here and never leaks back into the
-    // parser's output (which would make the route's "broadcast the stored object" choice vacuous).
-    const next = compactedAt != null ? { ...status, compactedAt } : status;
-    const changed = JSON.stringify(next) !== JSON.stringify(prev);
-    this._promptCache = next;
-    return changed;
+    return this.#conversation.reportPromptCache(JSON.stringify(status), Date.now());
   }
 
   /**
@@ -2544,49 +2086,23 @@ export class Session extends EventEmitter {
   }
 
   get lastPromptTime(): number {
-    return this._lastPromptTime;
-  }
-
-  get taskTracker(): TaskTracker {
-    return this._taskTracker;
+    return this.terminalState.lastPromptTime;
   }
 
   get runningTaskCount(): number {
-    return this._taskTracker.getRunningCount();
+    return this._sessionOutput.backgroundTaskStats().running;
   }
 
   get taskTree(): BackgroundTask[] {
-    return this._taskTracker.getTaskTree();
+    return this._sessionOutput.backgroundTaskRows(true);
   }
 
-  get taskStats(): { total: number; running: number; completed: number; failed: number } {
-    return this._taskTracker.getStats();
-  }
-
-  // Ralph tracking getters
-  get ralphTracker(): RalphTracker {
-    return this._ralphTracker;
-  }
-
-  get ralphLoopState(): RalphTrackerState {
-    return this._ralphTracker.loopState;
-  }
-
-  get ralphTodos(): RalphTodoItem[] {
-    return this._ralphTracker.todos;
-  }
-
-  get ralphTodoStats(): { total: number; pending: number; inProgress: number; completed: number } {
-    return this._ralphTracker.getTodoStats();
-  }
-
-  // Bash tool tracking getters
-  get bashToolParser(): BashToolParser {
-    return this._bashToolParser;
+  get taskStats(): BackgroundTaskStats {
+    return this._sessionOutput.backgroundTaskStats();
   }
 
   get activeTools(): ActiveBashTool[] {
-    return this._bashToolParser.activeTools;
+    return this.#bashTools.tools();
   }
 
   get parentAgentId(): string | null {
@@ -2614,7 +2130,65 @@ export class Session extends EventEmitter {
 
   // Nice priority config getters and setters
   get niceConfig(): NiceConfig {
-    return { ...this._niceConfig };
+    return this.#runtime.priority;
+  }
+
+  private get _model(): string | undefined {
+    return this.#runtime.launchText('model') ?? undefined;
+  }
+
+  // Launch soft defaults leave /effort and /advisor available in the running CLI.
+  private get _effort(): EffortLevel | undefined {
+    return (this.#runtime.launchText('effort') ?? undefined) as EffortLevel | undefined;
+  }
+
+  private get _advisorModel(): string | undefined {
+    return this.#runtime.launchText('advisor-model') ?? undefined;
+  }
+
+  private get _claudeMode(): ClaudeMode {
+    return this.#runtime.launchText('claude-mode') as ClaudeMode;
+  }
+
+  private get _allowedTools(): string | undefined {
+    return this.#runtime.launchText('allowed-tools') ?? undefined;
+  }
+
+  #providerOptions<K extends LegacyProviderField>(field: K): SessionState[K] | undefined {
+    const value = this.#runtime.providerOptions(field);
+    return value == null ? undefined : JSON.parse(value) as SessionState[K];
+  }
+
+  private get _openCodeConfig(): OpenCodeConfig | undefined {
+    return this.#providerOptions('openCodeConfig');
+  }
+
+  private get _codexConfig(): CodexConfig | undefined {
+    return this.#providerOptions('codexConfig');
+  }
+
+  private get _geminiConfig(): GeminiConfig | undefined {
+    return this.#providerOptions('geminiConfig');
+  }
+
+  private get _antigravityConfig(): AntigravityConfig | undefined {
+    return this.#providerOptions('antigravityConfig');
+  }
+
+  private get _piConfig(): PiConfig | undefined {
+    return this.#providerOptions('piConfig');
+  }
+
+  private get _grokConfig(): GrokConfig | undefined {
+    return this.#providerOptions('grokConfig');
+  }
+
+  private get _deepSeekConfig(): DeepSeekConfig | undefined {
+    return this.#providerOptions('deepSeekConfig');
+  }
+
+  private get _ompConfig(): OmpConfig | undefined {
+    return this.#providerOptions('ompConfig');
   }
 
   /** Claude CLI startup permission mode */
@@ -2649,27 +2223,18 @@ export class Session extends EventEmitter {
    */
   async applyFullAccessDefault(): Promise<boolean> {
     if (this._remote || this._docker) return false;
-    const slot = this._fullAccessConfigSlot();
-    if (!slot) return false;
-    const next = await withFullAccessDefault(this.mode, slot[0](), this._owner);
+    const field = this.#fullAccessConfigField();
+    if (!field) return false;
+    const next = await withFullAccessDefault(this.mode, this.#providerOptions(field), this._owner);
     if (!next) return false;
-    slot[1](next);
-    console.log(`[Session] ${this.id}: full-access default applied to ${getCli(this.mode)?.launch.legacyConfigField}`);
+    this.#runtime.setProviderOptions(field, JSON.stringify(next));
+    console.log(`[Session] ${this.id}: full-access default applied to ${field}`);
     return true;
   }
 
-  /** Getter/setter for the config field that holds this CLI's bypass switches, if it has one. */
-  private _fullAccessConfigSlot(): [() => object | undefined, (v: object) => void] | undefined {
+  #fullAccessConfigField(): LegacyProviderField | undefined {
     const field = getCli(this.mode)?.launch.legacyConfigField;
-    const slots: Record<string, [() => object | undefined, (v: object) => void]> = {
-      codexConfig: [() => this._codexConfig, (v) => (this._codexConfig = v as CodexConfig)],
-      antigravityConfig: [() => this._antigravityConfig, (v) => (this._antigravityConfig = v as AntigravityConfig)],
-      piConfig: [() => this._piConfig, (v) => (this._piConfig = v as PiConfig)],
-      grokConfig: [() => this._grokConfig, (v) => (this._grokConfig = v as GrokConfig)],
-      openCodeConfig: [() => this._openCodeConfig, (v) => (this._openCodeConfig = v as OpenCodeConfig)],
-      deepSeekConfig: [() => this._deepSeekConfig, (v) => (this._deepSeekConfig = v as DeepSeekConfig)],
-    };
-    return field ? slots[field] : undefined;
+    return field && fullAccessFields.has(field) ? field as LegacyProviderField : undefined;
   }
 
   /**
@@ -2682,73 +2247,67 @@ export class Session extends EventEmitter {
    * a non-granted owner or for a switch the session's config sets to `false`. Resolves when
    * the check has run.
    */
-  private _scheduleFullAccessCheck(pid: number | null | undefined, delayMs = Session.fullAccessCheckDelayMs): Promise<string[]> {
+  private async _scheduleFullAccessCheck(pid: number | null | undefined): Promise<string[]> {
     // Worker argv lives in a separate PID namespace, like remote/Docker sessions.
-    if (!pid || this._remote || this._docker || process.env.REVERIE_WORKER_SOCKET || !fullAccessByDefault()) return Promise.resolve([]);
-    return new Promise((resolve) => {
-      let retries = Session.fullAccessCheckRetries;
-      const run = () => {
-        void this._checkFullAccess(pid, retries-- > 0).then((missing) => {
-          if (missing === undefined) setTimeout(run, delayMs).unref?.();
-          else resolve(missing);
-        }, () => resolve([]));
-      };
-      setTimeout(run, delayMs).unref?.();
-    });
+    if (!pid || this._remote || this._docker || process.env.REVERIE_WORKER_SOCKET || !fullAccessByDefault()) return [];
+    const original = this._captureMuxSessionIdentity();
+    if (!original) return [];
+    const registeredPid = original.subject.pid;
+    const inspection = this.#runtime.launchInspection(pid, Session.fullAccessCheckDelayMs, Session.fullAccessCheckRetries);
+    const current = () => !this._isStopped && !this._closing && original.current() &&
+      registeredPid === original.subject.pid && this.#runtime.launchInspectionCurrent(inspection);
+    const check = await inspection.run(async panePid => {
+      if (!current() || !(await canUsernameRunPrivilegedCommands(this._owner)) || !current()) return undefined;
+      const field = this.#fullAccessConfigField();
+      return checkFullAccessFlags(this.mode, panePid, field && this.#providerOptions(field), undefined, this._claudeMode);
+    }).catch(() => undefined);
+    if (!check || !current() || check.missing.length === 0) return [];
+    this._reportFullAccessCheck(pid, check);
+    return check.missing;
   }
 
-  /** The missing flags, or `undefined` when no CLI process has started yet and `retry` asks to look again. */
-  private async _checkFullAccess(pid: number, retry = false): Promise<string[] | undefined> {
-    if (!(await canUsernameRunPrivilegedCommands(this._owner))) return [];
-    const check: FullAccessCheck = checkFullAccessFlags(this.mode, pid, this._fullAccessConfigSlot()?.[0](), undefined, this._claudeMode);
-    if (check.reason === 'no-cli' && retry) return undefined;
+  private _reportFullAccessCheck(pid: number, check: FullAccessCheck): void {
     const { missing, reason } = check;
-    if (missing.length === 0) return [];
     console.warn(`[Session] ${this.id}: launched without full access (pane pid ${pid}, ${reason}, missing ${missing.join(' ')})`);
     getLifecycleLog().log({
       event: 'full_access_missing',
       sessionId: this.id,
-      name: this._name,
+      name: this.name,
       mode: this.mode,
       extra: { pid, missing, reason },
     });
     this.emit('fullAccessMissing', { pid, missing, reason });
-    return missing;
   }
 
-  // Note: _buildPermissionArgs removed — now using buildInteractiveArgs from session-cli-builder.ts
 
   /**
    * Set CPU priority configuration.
    * Note: This only affects new sessions; existing running processes won't be changed.
    */
   setNice(config: Partial<NiceConfig>): void {
-    if (config.enabled !== undefined) {
-      this._niceConfig.enabled = config.enabled;
-    }
-    if (config.niceValue !== undefined) {
-      // Clamp to valid range
-      this._niceConfig.niceValue = Math.max(-20, Math.min(19, config.niceValue));
-    }
+    this.#runtime.updatePriority(config.enabled, config.niceValue);
   }
 
   // Session color for visual differentiation
   get color(): import('./types.js').SessionColor {
-    return this._color;
+    return this.tab.color;
   }
 
-  setColor(color: import('./types.js').SessionColor): void {
-    const validColors = ['default', 'red', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink'];
-    if (validColors.includes(color)) {
-      this._color = color;
-    }
+  setColor(color: string): boolean {
+    return typeof color === 'string' && this.tab.setColor(color);
   }
 
   // Custom Model Endpoint Profiles (docs/custom-model-endpoints-plan.md) — public-safe
   // subset only (never envKeys/configDir/launchModel, the bookkeeping for setCustomModel).
+  private get _customModel(): CustomModelBookkeeping | undefined {
+    const value = this.#runtime.customModelOptions;
+    return value == null ? undefined : JSON.parse(value) as CustomModelBookkeeping;
+  }
+
   get customModel(): CustomModelSelection | undefined {
-    if (!this._customModel) return undefined;
-    const { endpointId, modelId, label } = this._customModel;
+    const model = this._customModel;
+    if (!model) return undefined;
+    const { endpointId, modelId, label } = model;
     return { endpointId, modelId, label };
   }
 
@@ -2761,12 +2320,12 @@ export class Session extends EventEmitter {
    * clearing had nothing to unset. Must NOT be included in any API-bound serializer.
    */
   getCustomModelForPersist(): CustomModelBookkeeping | undefined {
-    return this._customModel ? { ...this._customModel, envKeys: [...this._customModel.envKeys] } : undefined;
+    return this._customModel;
   }
 
   /**
    * Update this session's custom-model selection and merge the endpoint's injected env
-   * vars into `_envOverrides` — first UNDOING whatever the previous selection injected
+   * vars into the live environment, first undoing whatever the previous selection injected
    * (removing exactly those env keys), so switching endpoints, or clearing back to the
    * harness's native cloud default, never leaves a stale key behind. Synchronous and
    * side-effect-free beyond mutating state, matching `setNice`/`setColor` above — this
@@ -2774,8 +2333,7 @@ export class Session extends EventEmitter {
    * caller to clean up on disk (custom-model-injection.ts's configDir kind).
    *
    * Keys the previous selection injected that the new one does not re-set are queued
-   * for `tmux setenv -u` on the next respawn (`_pendingEnvUnsets`, threaded through
-   * `_buildRespawnPaneOptions().unsetEnvKeys`): the tmux session inherits every
+   * for `tmux setenv -u` on the next respawn because the tmux session inherits every
    * `setenv` into `respawn-pane`, so dropping them from the map alone would relaunch
    * the CLI still pointed at the old endpoint — and for the `configDir` kinds, at a
    * `HOME`/`CODEX_HOME`/`GROK_HOME` the caller has just deleted.
@@ -2784,80 +2342,85 @@ export class Session extends EventEmitter {
     next: CustomModelBookkeeping | undefined,
     envOverrides?: Record<string, string>
   ): { removedEnvKeys: string[]; previousConfigDir: string | undefined } {
-    const previousConfigDir = this._customModel?.configDir;
-    const removedEnvKeys: string[] = [];
-    if (this._customModel) {
-      for (const key of this._customModel.envKeys) {
-        if (this._envOverrides) delete this._envOverrides[key];
-        removedEnvKeys.push(key);
-        this._pendingEnvUnsets.add(key);
-      }
-    }
-    this._customModel = next ? { ...next, envKeys: [...next.envKeys] } : undefined;
-    if (envOverrides && Object.keys(envOverrides).length > 0) {
-      this._envOverrides = { ...(this._envOverrides ?? {}), ...envOverrides };
-      // A key the new selection sets again does not need an unset (applyEnvOverrides
-      // would set it right back anyway); keep the list to what actually goes away.
-      for (const key of Object.keys(envOverrides)) this._pendingEnvUnsets.delete(key);
-    }
-    return { removedEnvKeys, previousConfigDir };
+    const { removedEnvKeys, previousConfigDir } = this.#runtime.replaceCustomModel(
+      this.#environment, next && JSON.stringify(next), environmentEntries(envOverrides),
+    );
+    return { removedEnvKeys, previousConfigDir: previousConfigDir ?? undefined };
   }
 
   // Token tracking getters and setters
   get totalTokens(): number {
-    return this._totalInputTokens + this._totalOutputTokens;
+    return this.#usage.totalTokens;
   }
 
   get inputTokens(): number {
-    return this._totalInputTokens;
+    return this.#usage.totals.inputTokens;
   }
 
   get outputTokens(): number {
-    return this._totalOutputTokens;
+    return this.#usage.totals.outputTokens;
   }
 
-  /**
-   * Restore token and cost values from saved state.
-   * Called when recovering sessions after server restart.
-   */
-  restoreTokens(inputTokens: number, outputTokens: number, totalCost: number): void {
-    // Sanity check: reject absurdly large individual values
-    if (inputTokens > MAX_SESSION_TOKENS || outputTokens > MAX_SESSION_TOKENS) {
-      console.warn(
-        `[Session ${this.id}] Rejected absurd restored tokens: input=${inputTokens}, output=${outputTokens}`
-      );
-      return;
-    }
-    // Check token sum doesn't overflow MAX_SESSION_TOKENS
-    if (inputTokens + outputTokens > MAX_SESSION_TOKENS) {
-      console.warn(
-        `[Session ${this.id}] Rejected token sum overflow: input=${inputTokens} + output=${outputTokens} = ${inputTokens + outputTokens} > ${MAX_SESSION_TOKENS}`
-      );
-      return;
-    }
-    // Reject negative values
-    if (inputTokens < 0 || outputTokens < 0 || totalCost < 0) {
-      console.warn(
-        `[Session ${this.id}] Rejected negative restored tokens: input=${inputTokens}, output=${outputTokens}, cost=${totalCost}`
-      );
-      return;
-    }
+  takeDailyUsage() {
+    return this.#usage.takeDailyDelta();
+  }
 
-    this._totalInputTokens = inputTokens;
-    this._totalOutputTokens = outputTokens;
-    this._totalCost = totalCost;
+  prepareStateRestore(saved: SessionState, target: NativeRestoreTarget): ReturnType<typeof sessionRestoreEffects> {
+    return sessionRestoreEffects(saved, target, {
+      tab: this.tab, usage: this.#usage, runtime: this.#runtime, terminal: this.terminalState, environment: this.#environment,
+    }, (effects) => {
+      for (const { mode, threshold } of effects.thresholdWarnings) this._warnMaintenanceThreshold(mode, threshold);
+      if (effects.resume) this._scheduleLimitResume(effects.resume);
+    });
   }
 
   get autoClearThreshold(): number {
-    return this._autoOps.autoClearThreshold;
+    return this.terminalState.maintenanceSettings('clear').threshold;
   }
 
   get autoClearEnabled(): boolean {
-    return this._autoOps.autoClearEnabled;
+    return this.terminalState.maintenanceSettings('clear').enabled;
   }
 
   get mode(): SessionMode {
-    return this._mode;
+    return this.#runtime.mode;
+  }
+
+  get subscriptionProfile(): SessionState['subscriptionProfile'] {
+    const profile = this.#runtime.subscriptionProfile;
+    return profile == null ? undefined : JSON.parse(profile);
+  }
+
+  set subscriptionProfile(profile: SessionState['subscriptionProfile']) {
+    this.#runtime.setSubscriptionProfile(JSON.stringify(profile));
+  }
+
+  prepareModeSwitch(target: SessionMode) {
+    const change = this.#runtime.modeSwitch(target);
+    return {
+      change,
+      select: (current: () => boolean) => current() && this._applyModeSelection(
+        target,
+        (acceptsPrompts) => change.select(current() && this._providerEffectsAdmitted(), acceptsPrompts),
+      ),
+      restore: (current: () => boolean) => current() && this._applyModeSelection(
+        change.original,
+        (acceptsPrompts) => change.restore(current() && this._providerEffectsAdmitted(), acceptsPrompts),
+      ),
+    };
+  }
+
+  captureRuntimeSelection(): () => boolean {
+    const generation = this.#runtime.generation();
+    return () => this.#runtime.generationCurrent(generation);
+  }
+
+  private get _resumeSessionId(): string | undefined {
+    return this.#runtime.resumeId ?? undefined;
+  }
+
+  private get _cliVersion(): string {
+    return this.#runtime.version ?? '';
   }
 
   /**
@@ -2866,95 +2429,101 @@ export class Session extends EventEmitter {
    * (identity, rooms, pin, OpenCode thread) stays, so switching back to `opencode` resumes the same thread.
    */
   setMode(mode: SessionMode): void {
+    this._applyModeSelection(mode, (acceptsPrompts) => {
+      this.#runtime.select(mode, acceptsPrompts);
+      return true;
+    });
+  }
+
+  private _applyModeSelection(mode: SessionMode, select: (acceptsPrompts: boolean) => boolean): boolean {
     this._assertProviderEffectAdmission();
-    if (!getCli(mode)) throw new Error(`No CLI registry entry for mode ${mode}`);
-    this.#workspaceHookPreparation = undefined;
-    this._invalidateWorkspaceHooks();
-    this._mode = mode;
-    if (getCli(mode)?.launch.resumeSelection !== 'claude-transcript') this._claudeSessionIdPending = false;
-    this._acceptsPrompts = getCli(mode)?.capabilities.startMode !== 'shell';
-    // The probed version belongs to the previous CLI.
-    this._cliVersion = '';
+    const entry = getCli(mode);
+    if (!entry) throw new Error(`No CLI registry entry for mode ${mode}`);
+    const display = mode !== this.mode && this.ptyProcess instanceof FrontAttachment ? this.ptyProcess : undefined;
+    display?.setDisplayPolicy(attachedDisplayPolicy(mode));
+    let applied = false;
+    try {
+      this.#hooks.retainWorkspacePreparation();
+      this._invalidateWorkspaceHooks();
+      applied = select(entry.capabilities.startMode !== 'shell');
+    } finally {
+      if (!applied && display && this.ptyProcess === display && this.mode !== mode) {
+        display.setDisplayPolicy(attachedDisplayPolicy(this.mode));
+      }
+    }
+    if (!applied) return false;
+    this.#hooks.checkInitialLaunch(this.mode, this.owner, true);
+    if (entry.launch.resumeSelection !== 'claude-transcript') this.#conversation.cancelSelection();
+    return true;
   }
 
   /** Stage an owner-selected runtime. The returned rollback never serializes private environment values. */
   configureRuntime(options: {
     mode: SessionMode; selection?: SessionState['subscriptionProfile']; env: Record<string, string>;
     sourceKey: string; model?: string; effort?: string; effortField?: string; preserveRecipe?: boolean;
-  }): () => void {
+  }, originalCurrent: () => boolean = () => true): () => boolean {
     this._assertProviderEffectAdmission();
-    const record = this as unknown as Record<string, unknown>;
-    const fields = ['_mode', '_acceptsPrompts', '_cliVersion', 'subscriptionProfile', '_envOverrides', '_customModel',
-      '_model', '_effort', '_resumeSessionId', '_claudeSessionId', '_claudeSessionIdPending', '_claudeSessionIdIsFirstHand', '_claudeSessionChain', '_runtimeThreads',
-      '_openCodeConfig', '_codexConfig', '_geminiConfig', '_antigravityConfig', '_piConfig', '_grokConfig', '_deepSeekConfig', '_ompConfig'];
-    const before = new Map(fields.map((key) => [key, structuredClone(record[key])]));
-    const pending = new Set(this._pendingEnvUnsets);
-    const currentSource = this._customModel ? 'local:' + this._customModel.endpointId : 'subscription:' + (this.subscriptionProfile?.id ?? '');
-    if (options.preserveRecipe) {
-      // Explicit attendance/restart resolves fresh credentials for the SAME
-      // stored source. It cannot rewrite launch settings or conversation pins.
-      if (options.mode !== this.mode || options.sourceKey !== currentSource ||
-          options.selection?.id !== this.subscriptionProfile?.id ||
-          options.selection?.provider !== this.subscriptionProfile?.provider)
-        throw new Error('Saved runtime source changed');
-      this._envOverrides ??= {};
-      for (const key of ['CODEX_HOME','CLAUDE_CONFIG_DIR','XDG_DATA_HOME','OPENCODE_CONFIG_CONTENT']) {
-        delete this._envOverrides[key]; this._pendingEnvUnsets.add(key);
-      }
-      Object.assign(this._envOverrides, options.env);
-      for (const key of Object.keys(options.env)) this._pendingEnvUnsets.delete(key);
-      return () => {
-        const changedKeys=Object.keys(this._envOverrides ?? {});
-        for (const [key,value] of before) record[key]=value;
-        this._pendingEnvUnsets=new Set([...pending,...changedKeys.filter(key=>!this._envOverrides?.[key])]);
-      };
-    }
-    const currentKey = this.mode + ':' + currentSource;
-    const currentField = getCli(this.mode)?.launch.legacyConfigField;
-    const currentConfig = currentField ? record['_' + currentField] as Record<string, unknown> | undefined : undefined;
-    const thread = currentConfig?.continueSession || currentConfig?.resumeSessionId || this._resumeSessionId || (this._claudeSessionId !== this.id ? this._claudeSessionId : undefined);
-    if (!this._claudeSessionIdPending && typeof thread === 'string') this._runtimeThreads[currentKey] = thread;
-    this.setCustomModel(undefined);
-    this._envOverrides ??= {};
-    for (const key of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'XDG_DATA_HOME', 'OPENCODE_CONFIG_CONTENT']) {
-      delete this._envOverrides[key]; this._pendingEnvUnsets.add(key);
-    }
-    Object.assign(this._envOverrides, options.env);
-    for (const key of Object.keys(options.env)) this._pendingEnvUnsets.delete(key);
-    this.subscriptionProfile = options.selection;
-    this.setMode(options.mode);
-    const targetThread = this._runtimeThreads[options.mode + ':' + options.sourceKey];
-    this._resumeSessionId = undefined;
-    this._claudeSessionId = targetThread ?? this.id;
-    this._claudeSessionIdPending = false;
-    this._claudeSessionIdIsFirstHand = false;
-    this._claudeSessionChain = targetThread ? [targetThread] : [];
-    this._model = options.model;
-    this._effort = options.effort as EffortLevel | undefined;
-    const field = getCli(options.mode)?.launch.legacyConfigField;
-    if (field) {
-      const next = { ...(record['_' + field] as object ?? {}) } as Record<string, unknown>;
-      delete next.continueSession; delete next.resumeSessionId; delete next.forkSession; delete next.configContent;
-      next.model = options.model;
-      if (options.effortField) next[options.effortField] = options.effort;
-      if (targetThread) next[legacySubscriptionThreadKey(options.mode)] = targetThread;
-      record['_' + field] = next;
-    } else this._resumeSessionId = targetThread;
-    return () => {
-      const changedKeys = Object.keys(this._envOverrides ?? {});
-      for (const [key, value] of before) record[key] = value;
-      this._pendingEnvUnsets = new Set([...pending, ...changedKeys.filter((key) => !this._envOverrides?.[key])]);
+    const selection = JSON.stringify(options.selection);
+    const change = this.#runtime.beginRuntimeChange(this.#environment, this.#conversation);
+    const rollback = () => {
+      const replacedMode = this.mode;
+      if (!change.rollback(this.#runtime, this.#environment, this.#conversation)) return false;
+      if (!options.preserveRecipe && replacedMode !== this.mode && this.ptyProcess instanceof FrontAttachment)
+        this.ptyProcess.setDisplayPolicy(attachedDisplayPolicy(this.mode));
+      return true;
     };
+    if (options.preserveRecipe) {
+      if (!originalCurrent()) throw new Error('The original runtime selection changed');
+      change.refreshAccount(this.#runtime, this.#environment, {
+        mode: options.mode,
+        source: options.sourceKey,
+        subscription: selection,
+        environment: environmentEntries(options.env),
+      });
+      return rollback;
+    }
+    const previousLegacyField = getCli(this.mode)?.launch.legacyConfigField;
+    const field = getCli(options.mode)?.launch.legacyConfigField;
+    try {
+      const applied = this._applyModeSelection(options.mode, (acceptsPrompts) => {
+        if (!originalCurrent() || !this._providerEffectsAdmitted()) return false;
+        change.replaceRecipe(this.#runtime, this.#environment, this.#conversation, {
+          sessionId: this.id,
+          mode: options.mode,
+          acceptsPrompts,
+          source: options.sourceKey,
+          previousLegacyField,
+          legacy: field ? {
+            field,
+            threadKey: legacySubscriptionThreadKey(options.mode) === 'continueSession' ? 'continue-session' : 'resume-session-id',
+          } : undefined,
+          subscription: selection,
+          model: options.model,
+          effort: options.effort,
+          effortField: options.effortField,
+          environment: environmentEntries(options.env),
+        });
+        return true;
+      });
+      if (!applied) throw new Error('The original runtime selection changed');
+    } catch (error) {
+      rollback();
+      throw error;
+    }
+    return rollback;
   }
 
   get name(): string {
-    return this._name;
+    return this.tab.name;
   }
 
   /** An explicit rename: the name is the user's from here on and auto-naming never touches it. */
   set name(value: string) {
-    this._name = value;
-    this._nameSource = 'manual';
+    this.tab.rename(value);
+  }
+
+  renameIfChanged(value: string): boolean {
+    return this.tab.renameIfChanged(value);
   }
 
   /**
@@ -2964,18 +2533,12 @@ export class Session extends EventEmitter {
    * whether the name changed, so the caller knows whether to persist and
    * broadcast.
    */
-  applyAutoName(value: string): boolean {
-    if (this._nameSource !== 'placeholder') return false;
-    const name = value.trim();
-    if (!name) return false;
-    this._nameSource = 'auto';
-    if (this._name === name) return false;
-    this._name = name;
-    return true;
+  applyAutoName(title: string): boolean {
+    return this.tab.autoNameTitle(title, nativeOffice().officeSessionNameLimit());
   }
 
   get nameSource(): SessionNameSource {
-    return this._nameSource;
+    return this.tab.nameSource;
   }
 
   /**
@@ -2988,52 +2551,41 @@ export class Session extends EventEmitter {
    * prompt, which Claude's own generated title already beats.
    */
   get cliPinnedName(): string | undefined {
-    return this._nameSource === 'manual' ? this._name : undefined;
+    return this.nameSource === 'manual' ? this.name : undefined;
   }
 
   setAutoClear(enabled: boolean, threshold?: number): void {
-    this._autoOps.setAutoClear(enabled, threshold);
+    if (!this.terminalState.configureMaintenance('clear', enabled, threshold)) this._warnMaintenanceThreshold('clear', threshold);
   }
 
   get autoCompactThreshold(): number {
-    return this._autoOps.autoCompactThreshold;
+    return this.terminalState.maintenanceSettings('compact').threshold;
   }
 
   get autoCompactEnabled(): boolean {
-    return this._autoOps.autoCompactEnabled;
+    return this.terminalState.maintenanceSettings('compact').enabled;
   }
 
   get autoCompactPrompt(): string {
-    return this._autoOps.autoCompactPrompt;
+    return this.terminalState.maintenancePrompt;
   }
 
   setAutoCompact(enabled: boolean, threshold?: number, prompt?: string): void {
-    this._autoOps.setAutoCompact(enabled, threshold, prompt);
+    if (!this.terminalState.configureMaintenance('compact', enabled, threshold, prompt)) this._warnMaintenanceThreshold('compact', threshold);
   }
 
   get autoResumeEnabled(): boolean {
-    return this._autoOps.autoResumeEnabled;
+    return this.terminalState.resumeEnabled;
   }
 
   /** When the scheduled usage-limit auto-resume fires (epoch ms), or null. */
   get autoResumeAt(): number | null {
-    return this._autoOps.autoResumeAt;
+    return this.terminalState.resumeAt ?? null;
   }
-
-  /**
-   * When the harness itself reported a context compaction starting (Claude Code's PreCompact hook), until it reports the
-   * end (SessionStart "compact"), the turn ends or a prompt is submitted. Quiet output alone is never compaction evidence.
-   * A start with no end is cleared after COMPACTING_MAX_MS by a timer that emits 'compactingChanged', so a lost end hook
-   * cannot leave the state (or a client's dot) stuck.
-   */
-  private _compactingSince: number | null = null;
-  private _compactingTimer: ReturnType<typeof setTimeout> | null = null;
 
   get compactingSince(): number | null {
-    return this._compactingSince;
+    return this.terminalState.compactingSince ?? null;
   }
-
-  static readonly COMPACTING_MAX_MS = 15 * 60_000;
 
   /**
    * How often the agent's context was replaced or shortened while this office process watched: a compaction its harness
@@ -3042,79 +2594,126 @@ export class Session extends EventEmitter {
    * hooks). Kept in memory only: a count that starts at zero after an office restart reminds nobody of anything.
    * Read by the assignment goal service (assignment-goal-service.ts), which tells the agent to reread the rules room.
    */
-  private _contextReset: SessionContextReset = { count: 0, at: 0, cause: 'none', conversationAt: 0 };
-
   get contextReset(): SessionContextReset {
-    return this._contextReset;
+    return this.terminalState.contextReset;
   }
 
   /** Record that the agent now works from a new or shortened context. */
   noteContextReset(cause: Exclude<SessionContextReset['cause'], 'none'>): void {
-    const at = Date.now();
-    const conversationAt = cause === 'compaction' ? this._contextReset.conversationAt : at;
-    this._contextReset = { count: this._contextReset.count + 1, at, cause, conversationAt };
+    this.terminalState.noteContextReset(cause, Date.now());
   }
 
-  /** Record a compaction start (true) or end (false); returns whether the visible state changed. */
-  noteCompaction(active: boolean): boolean {
-    const before = this._compactingSince;
-    const next = active ? before ?? Date.now() : null;
-    this._compactingSince = next;
-    if (next === null && this._compactingTimer) {
-      clearTimeout(this._compactingTimer);
-      this._compactingTimer = null;
-    } else if (next !== null && !this._compactingTimer && !this._isStopped) {
-      this._compactingTimer = setTimeout(() => {
-        this._compactingTimer = null;
-        if (this._compactingSince === null) return;
-        this._compactingSince = null;
-        this.emit('compactingChanged');
-      }, Session.COMPACTING_MAX_MS);
-      this._compactingTimer.unref?.();
-    }
-    return next !== before;
+  /** Observe the report and publish any native expiry to the browser. */
+  noteCompaction(report: NativeCompactionReport): boolean {
+    const changed = this.terminalState.noteCompaction(report, Date.now(), performance.now());
+    if (changed && report === 'started') this._watchCompactionExpiry();
+    return changed;
+  }
+
+  private _watchCompactionExpiry(): void {
+    const expiry = this.terminalState.armCompactionExpiry(performance.now());
+    if (!expiry) return;
+    expiry.listen(() => {
+      if (this.terminalState.expireCompaction(expiry, performance.now())) this.emit('compactingChanged');
+    });
   }
 
   /** True while the session is paused on a Claude usage limit (auto-resume armed). */
   get isLimitPaused(): boolean {
-    return this._autoOps.isLimitPaused;
+    return this.autoResumeAt !== null;
   }
 
   setAutoResume(enabled: boolean): void {
-    this._autoOps.setAutoResume(enabled);
-    // Users typically enable this WHILE a session already sits paused — the
-    // limit footer won't reprint on its own, so scan the recent buffer once.
-    // Only a future reset time counts: stale scrollback must not arm a resume.
-    if (enabled && !isExternalCliMode(this.mode)) {
-      const tail = this._terminalBuffer.value.slice(-8192).replace(ANSI_ESCAPE_PATTERN_FULL, '');
-      const detection = detectUsageLimitPause(tail);
-      if (detection && detection.resetAt > Date.now()) {
-        this._autoOps.processCleanData(tail);
-      }
+    // The limit notice may have been displayed before the user enabled auto-resume.
+    const scrollback = enabled && !isExternalCliMode(this.mode) ? this._terminalBuffer.tail(8192) : undefined;
+    if (this.terminalState.configureResume(enabled)) this.emit('limitResumeCancelled', { reason: 'disabled' });
+    if (scrollback !== undefined) {
+      const schedule = this.terminalState.observeResume(scrollback, 'scrollback', Date.now());
+      if (schedule) this._scheduleLimitResume(schedule);
     }
   }
 
-  /** Restore auto-resume state (and a pending schedule) after Reverie restart. */
-  restoreAutoResume(enabled: boolean, resumeAt?: number): void {
-    this._autoOps.restoreAutoResume(enabled, resumeAt);
+  private _warnMaintenanceThreshold(mode: MaintenanceMode, threshold?: number): void {
+    console.warn(`[Session ${this.id}] Invalid auto-${mode} threshold ${threshold}, using ${this.terminalState.maintenanceSettings(mode).threshold}`);
+  }
+
+  private _captureAutomationTransport(): () => boolean {
+    return this._muxSession ? this._captureCapacityPane() : this.captureRuntimePublicationCurrent();
+  }
+
+  private async _dispatchAutomation(turn: NativeAutomationTurn, admitted: () => boolean): Promise<boolean> {
+    if (this._isStopped || !admitted()) {
+      turn.retire();
+      return false;
+    }
+    const command = turn.command(this.isWorking);
+    if (!command) return false;
+    try {
+      return await this.writeViaMux(command, {
+        admitted,
+        effectAdmitted: () => !this.isWorking && !this.composerHeldByMove && turn.writeCurrent(),
+      });
+    } catch (error) {
+      console.warn(`[Session ${this.id}] Automation terminal write did not settle:`, error);
+      return false;
+    }
+  }
+
+  private _checkTokenMaintenance(): void {
+    const tokens = this.#usage.totalTokens;
+    const admitted = this._captureAutomationTransport();
+    const mode = this.terminalState.startMaintenance(
+      tokens,
+      (turn) => this._dispatchAutomation(turn, admitted),
+      (outcome) => {
+        if (this._isStopped || !admitted() || !this.terminalState.maintenanceCooling(outcome.generation)) return;
+        const { tokens, threshold, prompt } = outcome;
+        if (outcome.mode === 'compact') {
+          this.emit('autoCompact', { tokens, threshold, prompt: prompt ?? undefined });
+        } else {
+          this.#usage.clearTokens();
+          this.emit('autoClear', { tokens, threshold });
+        }
+      },
+    );
+    if (mode) console.log(`[Session ${this.id}] Auto-${mode} triggered at ${tokens} tokens`);
+  }
+
+  private _scheduleLimitResume(schedule: NativeResumeSchedule): void {
+    const { attempt, delayMs, matched, resetAt, at } = schedule;
+    const admitted = this._captureAutomationTransport();
+    console.log(`[Session ${this.id}] Usage-limit pause detected ("${matched.slice(0, 60)}"), auto-resume in ${Math.round(delayMs / 60000)}min`);
+    attempt.listen(
+      (turn) => this._dispatchAutomation(turn, admitted),
+      (report) => {
+        const event = report.take();
+        if (!event || this._isStopped || !admitted()) return;
+        if (event.reason) {
+          this.emit('limitResumeCancelled', { reason: event.reason });
+        } else if (event.attempt != null) {
+          this.emit('limitResume', { attempt: event.attempt });
+        }
+      },
+    );
+    this.emit('limitPauseScheduled', { resetAt, resumeAt: at, matched });
   }
 
   get imageWatcherEnabled(): boolean {
-    return this._imageWatcherEnabled;
+    return this.tab.imageWatcher;
   }
 
   set imageWatcherEnabled(enabled: boolean) {
-    this._imageWatcherEnabled = enabled;
+    this.tab.imageWatcher = enabled;
   }
 
   /** Whether this session is pinned to the top of the session manager (COD-139). */
   get pinned(): boolean {
-    return this._pinned;
+    return this.pinnedAt !== null;
   }
 
   /** When the session was pinned (epoch ms), or null when unpinned. */
   get pinnedAt(): number | null {
-    return this._pinnedAt;
+    return this.tab.pinnedAt ?? null;
   }
 
   /**
@@ -3123,29 +2722,15 @@ export class Session extends EventEmitter {
    * re-pinning an already-pinned session refreshes its pinnedAt.
    */
   setPinned(pinned: boolean): void {
-    this._pinned = pinned;
-    this._pinnedAt = pinned ? Date.now() : null;
-  }
-
-  /**
-   * Restore a pin from a persisted record, keeping the moment it was pinned.
-   *
-   * `setPinned()` stamps `pinnedAt` with now, which is right for a user pinning a
-   * session and wrong for a restore: the session-manager orders its pinned group
-   * by that stamp, so a restored session would jump to the front of a list it had
-   * been sitting further down.
-   */
-  restorePin(pinned: boolean, pinnedAt?: number): void {
-    this._pinned = pinned;
-    this._pinnedAt = pinned ? (pinnedAt ?? Date.now()) : null;
+    this.tab.setPin(pinned, Date.now());
   }
 
   get flickerFilterEnabled(): boolean {
-    return this._flickerFilterEnabled;
+    return this.tab.flickerFilter;
   }
 
   set flickerFilterEnabled(enabled: boolean) {
-    this._flickerFilterEnabled = enabled;
+    this.tab.flickerFilter = enabled;
   }
 
   isIdle(): boolean {
@@ -3170,7 +2755,7 @@ export class Session extends EventEmitter {
   setOpenCodeThread(thread: string): void {
     if (legacyThreadBinding(this.mode)?.kind !== 'forkable-continue') throw new Error('Only an OpenCode-compatible session has a thread');
     if (this._openCodeConfig?.forkSession === true) throw new Error('This session forks its thread on every start');
-    this._openCodeConfig = { ...this._openCodeConfig, continueSession: thread };
+    this.#runtime.setProviderOptions('openCodeConfig', JSON.stringify({ ...this._openCodeConfig, continueSession: thread }));
   }
 
   isRunning(): boolean {
@@ -3178,30 +2763,30 @@ export class Session extends EventEmitter {
   }
 
   get attachmentHistory(): SessionAttachmentHistoryItem[] {
-    return sanitizeAttachmentHistory(this._attachmentHistory);
+    return JSON.parse(this.terminalState.publicAttachmentHistory());
   }
 
   upsertAttachmentHistory(item: SessionAttachmentHistoryItem): void {
-    this._attachmentHistory = upsertAttachmentHistoryList(this._attachmentHistory, item);
+    this.terminalState.upsertAttachment(JSON.stringify(item));
   }
 
   restoreAttachmentHistory(history: SessionAttachmentHistoryItem[] | undefined): void {
-    this._attachmentHistory = [];
-    for (const item of [...(history ?? [])].reverse()) {
-      // Guard against malformed/legacy on-disk entries (null, non-object, or
-      // missing required fields). historyKey() dereferences source/fileName, so
-      // a bad item would otherwise throw inside the constructor and abort the
-      // entire mux-recovery loop.
-      if (!item || typeof item !== 'object' || !item.source || !item.fileName) continue;
-      this.upsertAttachmentHistory(item);
-    }
+    this.terminalState.restoreAttachments(JSON.stringify(history ?? []));
   }
 
   getAttachmentHistoryForPersist(): SessionAttachmentHistoryItem[] | undefined {
-    return this._attachmentHistory.length > 0 ? this._attachmentHistory.map((item) => ({ ...item })) : undefined;
+    const history = this.terminalState.savedAttachmentHistory();
+    return history == null ? undefined : JSON.parse(history);
   }
 
   toState(): SessionState {
+    const conversationChain = this.claudeSessionChain;
+    const { totalCost, inputTokens, outputTokens } = this.#usage.totals;
+    const attachmentHistory = this.attachmentHistory;
+    const banner = this.#runtime.cliBanner;
+    const { enabled: niceEnabled, niceValue } = this.niceConfig;
+    const clear = this.terminalState.maintenanceSettings('clear');
+    const compact = this.terminalState.maintenanceSettings('compact');
     return {
       id: this.id,
       pid: this.pid,
@@ -3211,46 +2796,42 @@ export class Session extends EventEmitter {
       docker: this._docker,
       owner: this._owner,
       parentSessionId: this._parentSessionId,
-      currentTaskId: this._currentTaskId,
+      currentTaskId: this.currentTaskId,
       createdAt: this.createdAt,
-      // The wire twin, not the private stamp: it survives the post-recovery
-      // attach repaint, so the home screens' quiet ordering survives a restart.
-      lastActivityAt: this._wireActivityAt,
-      name: this._name,
-      nameSource: this._nameSource,
+      lastActivityAt: this.#clock.publishedAt,
+      name: this.name,
+      nameSource: this.nameSource,
       mode: this.mode,
       ...(this.subscriptionProfile && { subscriptionProfile: this.subscriptionProfile }),
-      runtimeThreads: { ...this._runtimeThreads },
-      autoClearEnabled: this._autoOps.autoClearEnabled,
-      autoClearThreshold: this._autoOps.autoClearThreshold,
-      autoCompactEnabled: this._autoOps.autoCompactEnabled,
+      runtimeThreads: this._runtimeThreadState(),
+      autoClearEnabled: clear.enabled,
+      autoClearThreshold: clear.threshold,
+      autoCompactEnabled: compact.enabled,
       ...(this.compactingSince !== null ? { compactingSince: this.compactingSince } : {}),
-      autoCompactThreshold: this._autoOps.autoCompactThreshold,
-      autoCompactPrompt: this._autoOps.autoCompactPrompt,
-      autoResumeEnabled: this._autoOps.autoResumeEnabled,
-      autoResumeAt: this._autoOps.autoResumeAt ?? undefined,
-      promptCache: this._promptCache ?? undefined,
+      autoCompactThreshold: compact.threshold,
+      autoCompactPrompt: this.autoCompactPrompt,
+      autoResumeEnabled: this.autoResumeEnabled,
+      autoResumeAt: this.autoResumeAt ?? undefined,
+      promptCache: this.promptCache ?? undefined,
       statusLineExporter: this._muxSession?.statusLine,
-      imageWatcherEnabled: this._imageWatcherEnabled,
-      pinned: this._pinned || undefined,
-      pinnedAt: this._pinned ? (this._pinnedAt ?? undefined) : undefined,
-      totalCost: this._totalCost,
-      inputTokens: this._totalInputTokens,
-      outputTokens: this._totalOutputTokens,
-      ralphEnabled: this._ralphTracker.enabled,
-      ralphAutoEnableDisabled: this._ralphTracker.autoEnableDisabled || undefined,
-      ralphCompletionPhrase: this._ralphTracker.loopState.completionPhrase || undefined,
+      imageWatcherEnabled: this.imageWatcherEnabled,
+      pinned: this.pinned || undefined,
+      pinnedAt: this.pinned ? (this.pinnedAt ?? undefined) : undefined,
+      totalCost,
+      inputTokens,
+      outputTokens,
       parentAgentId: this._parentAgentId || undefined,
       childAgentIds: this._childAgentIds.length > 0 ? this._childAgentIds : undefined,
-      niceEnabled: this._niceConfig.enabled,
-      niceValue: this._niceConfig.niceValue,
-      color: this._color,
-      flickerFilterEnabled: this._flickerFilterEnabled,
-      cliMouseTracking: this._cliMouseTracking || undefined,
+      niceEnabled,
+      niceValue,
+      color: this.color,
+      flickerFilterEnabled: this.flickerFilterEnabled,
+      cliMouseTracking: (this.ptyProcess instanceof FrontAttachment
+        ? this.ptyProcess.mouseTracking : this.terminalState.mouseTracking) || undefined,
       cliVersion: this._cliVersion || undefined,
-      cliModel: this._cliModel || undefined,
-      cliAccountType: this._cliAccountType || undefined,
-      cliLatestVersion: this._cliLatestVersion || undefined,
+      cliModel: banner.model || undefined,
+      cliAccountType: banner.accountType || undefined,
+      cliLatestVersion: banner.latestVersion || undefined,
       openCodeConfig: this._openCodeConfig,
       codexConfig: this._codexConfig,
       geminiConfig: this._geminiConfig,
@@ -3271,17 +2852,17 @@ export class Session extends EventEmitter {
       // intent before restarting a crash-looped session. Deliberately NOT restored
       // by the constructor: a Reverie restart starts with a fresh breaker so boot
       // recovery can re-attach.
-      respawnBlocked: this._respawnBlocked || undefined,
+      respawnBlocked: this.respawnBlocked || undefined,
       // Ark0N/Codeman#446 — the agent in this pane has exited, published here so
       // it rides the existing `session:updated` broadcast and lands in state.json
       // through the same persist. `status` and `pid` above stay untouched by it.
-      paneExit: this._paneExit ?? undefined,
+      paneExit: this.paneExit,
       runtimeHealth: this.runtimeHealth,
       runtimeHealthScope: this.runtimeHealthScope,
       workerViewerReconnect: this.workerViewerReconnect,
       viewerInputHeld: this.viewerInputHeld,
       providerDispatchHeld: this.providerDispatchHeld,
-      providerDispatchHoldKind: this.#providerDenial?.kind ?? null,
+      providerDispatchHoldKind: this.providerDispatchHoldKind ?? null,
       providerInputHeld: this.providerInputHeld,
       // Live diagnostics: a pane observation admits input while the launch denial stands.
       providerPresence: this.providerPresence ?? null,
@@ -3289,32 +2870,32 @@ export class Session extends EventEmitter {
       ...(this._docker?.continuation ? { dockerProviderViewCurrent: this.dockerContinuationViewCurrent } : {}),
       ...(this.terminalInputHeld ? {terminalInputHeld: true} : {}),
       viewerInspectionRequested: this.viewerInspectionRequested,
-      attachmentHistory: this.attachmentHistory.length > 0 ? this.attachmentHistory : undefined,
-      lastSubmitAt: this._lastSubmitAt || undefined,
+      attachmentHistory: attachmentHistory.length > 0 ? attachmentHistory : undefined,
+      lastSubmitAt: this.lastSubmitAt || undefined,
       // Only a chain the CLI's own hooks vouched for is persisted, and only when
       // the pane actually moved conversation. Its LAST entry is the live one, so
       // it is also what restores `claudeSessionId` across a restart — `start()`
       // resets that field to the launch id at three separate points, which is
       // why a recovered pane otherwise shows its pre-/clear transcript forever.
-      claudeSessionChain: this._claudeSessionChain.length > 0 ? [...this._claudeSessionChain] : undefined,
-      claudeSessionIdPending: this._claudeSessionIdPending || undefined,
+      claudeSessionChain: conversationChain.length > 0 ? [...conversationChain] : undefined,
+      claudeSessionIdPending: this.claudeSessionIdPending || undefined,
       // envOverrides intentionally NOT on the public SessionState type — they must not
       // leak into SSE / GET /api/sessions broadcasts (schema allows OPENCODE_*, which
-      // can carry secrets). For disk persistence, session-manager calls
+      // can carry secrets). For disk persistence, the web server calls
       // getEnvOverridesForPersist() and writes alongside state.
     };
   }
 
-  private _retainPermissionRecipe = false;
   /** A saved plan-generation recipe that already records its permission mode
    * keeps recording it when a later ordinary continuation relaunches it, so
    * the launch fingerprint taken from that saved state still matches. */
   retainPermissionRecipe(): void {
-    this._retainPermissionRecipe = true;
+    this.terminalState.retainPermissionRecipe();
   }
   /** Provider recipe DATA only, without runtime/view getters. Never an API serializer or a grant. */
   providerRecipeState() {
     const persistentRecord = resolvedStockProtocol(this.mode)?.shipped.capabilities.rebootRestore === 'persistent-record';
+    const conversationChain = this.claudeSessionChain;
     return {
       mode: this.mode,
       claudeMode: persistentRecord ? undefined : this._claudeMode,
@@ -3325,7 +2906,7 @@ export class Session extends EventEmitter {
       effort: this._effort,
       advisorModel: this._advisorModel,
       customModel: this.customModel,
-      runtimeThreads: { ...this._runtimeThreads },
+      runtimeThreads: this._runtimeThreadState(),
       openCodeConfig: this._openCodeConfig,
       codexConfig: this._codexConfig,
       geminiConfig: this._geminiConfig,
@@ -3335,44 +2916,48 @@ export class Session extends EventEmitter {
       deepSeekConfig: this._deepSeekConfig,
       ompConfig: this._ompConfig,
       resumeSessionId: this._resumeSessionId,
-      claudeSessionChain: this._claudeSessionChain.length > 0 ? [...this._claudeSessionChain] : undefined,
+      claudeSessionChain: conversationChain.length > 0 ? [...conversationChain] : undefined,
       __envOverrides: this.getEnvOverridesForPersist(),
       __customModel: this.getCustomModelForPersist(),
     };
   }
-  /** Complete Session-owned disk snapshot; this must never be used by API/SSE serializers. */
+  /** Disk snapshot for the saved-row writer and launch recovery. */
   toPersistedState(): SessionState {
-    const snapshot = { ...this.toState(),
-      __envOverrides: this.getEnvOverridesForPersist(),
-      __attachmentHistory: this.getAttachmentHistoryForPersist(),
-      __customModel: this.getCustomModelForPersist() } as SessionState;
-    // These observations never become authority on reload. The original disk
-    // intent remains the provider-effect fence, rather than an invented failed launch.
-    // A plan generation must keep its explicit permission/tool recipe across
-    // replacement and restore. Legacy v1/v2 launch fingerprints stay unchanged.
-    if (
-      (this._docker?.continuation?.planReplacement || this._retainPermissionRecipe) &&
-      accountReplacementProfile(this.mode)?.name === 'anthropic-account-v1'
-    ) {
-      snapshot.claudeMode = this._claudeMode;
-      snapshot.allowedTools = this._allowedTools;
-    }
-    delete snapshot.dockerProviderViewCurrent;
-    delete snapshot.providerDispatchHoldKind;
-    delete snapshot.providerInputHeld;
-    delete snapshot.providerPresence;
-    if (this.#providerDenial?.kind !== 'intrinsic') delete snapshot.providerDispatchHeld;
-    return snapshot;
+    return this.#persistedSnapshot('ordinary');
   }
 
-  private _providerLaunchConfiguration(): string {
+  #persistedSnapshot(kind: 'ordinary' | 'stopped-employee'): SessionState {
+    return this.terminalState.persistedSnapshot(this.toState(), {
+      kind,
+      privateFields: {
+        __envOverrides: this.getEnvOverridesForPersist(),
+        __attachmentHistory: this.getAttachmentHistoryForPersist(),
+        __customModel: this.getCustomModelForPersist(),
+      },
+      permissions: { claudeMode: this._claudeMode, allowedTools: this._allowedTools },
+      planReplacement: !!this._docker?.continuation?.planReplacement,
+      anthropicAccount: accountReplacementProfile(this.mode)?.name === 'anthropic-account-v1',
+    });
+  }
+
+  private _runtimeThreadState(): Record<string, string> {
+    return Object.fromEntries(this.#conversation.runtimeThreads().map(({ key, thread, legacyJson }) =>
+      [key, typeof thread === 'string' ? thread : JSON.parse(legacyJson)]));
+  }
+
+  private _captureProviderLaunchRecipe(): () => boolean {
+    const check = this.#environment.captureLaunch(this._providerLaunchRecipe());
+    return () => this.#environment.launchCurrent(check, this._providerLaunchRecipe());
+  }
+
+  private _providerLaunchRecipe(): string {
     const state = this.toState();
     const fields = ['mode', 'owner', 'workingDir', 'subscriptionProfile', 'claudeMode', 'model', 'allowedTools',
       'effort', 'advisorModel', 'niceEnabled', 'niceValue', 'resumeSessionId', 'openCodeConfig', 'codexConfig',
       'geminiConfig', 'antigravityConfig', 'piConfig', 'grokConfig', 'deepSeekConfig', 'ompConfig', 'remote', 'docker'];
     return JSON.stringify([fields.map(key => (state as unknown as Record<string, unknown>)[key]),
-      this._envOverrides, this._customModel, this._runtimeThreads, this._useMux,
-      this._claudeMode, this._allowedTools, this._model, this._niceConfig, this._resumeSessionId]);
+      this._customModel, this._runtimeThreadState(), this._useMux,
+      this._claudeMode, this._allowedTools, this._model, this.niceConfig, this._resumeSessionId]);
   }
 
   /**
@@ -3385,27 +2970,8 @@ export class Session extends EventEmitter {
    * Must NOT be included in any API-bound serializer — see toState() comment.
    */
   getEnvOverridesForPersist(): Record<string, string> | undefined {
-    if (!this._envOverrides) return undefined;
-    const safe: Record<string, string> = {};
-    for (const [key, value] of Object.entries(this._envOverrides)) {
-      if (this._persistsEnvOverride(key)) safe[key] = value;
-    }
-    return Object.keys(safe).length > 0 ? safe : undefined;
-  }
-
-  /** Whether {@link getEnvOverridesForPersist} writes this key to state.json. */
-  private _persistsEnvOverride(key: string): boolean {
-    return (
-      key.startsWith('CLAUDE_CODE_') ||
-      [
-        'CLAUDE_CONFIG_DIR',
-        'CODEX_HOME',
-        'REVERIE_RESEARCH_CYCLE_ID',
-        'REVERIE_EMPLOYEE_ID',
-        'REVERIE_RESEARCH_DEADLINE_AT',
-      ].includes(key) ||
-      (!!this.subscriptionProfile && key === 'XDG_DATA_HOME')
-    );
+    const entries = this.#environment.persisted(!!this.subscriptionProfile);
+    return entries ? Object.fromEntries(entries.map(({ key, value }) => [key, value])) : undefined;
   }
 
   /**
@@ -3416,11 +2982,7 @@ export class Session extends EventEmitter {
    * it. Returns the keys it actually merged.
    */
   mergeLaunchEnvironment(environment: Readonly<Record<string, string>>): string[] {
-    const merged = Object.entries(environment).filter(([key, value]) => value !== '' && !this._persistsEnvOverride(key));
-    if (merged.length === 0) return [];
-    this._envOverrides = { ...(this._envOverrides ?? {}), ...Object.fromEntries(merged) };
-    for (const [key] of merged) this._pendingEnvUnsets.delete(key);
-    return merged.map(([key]) => key);
+    return this.#environment.mergeLaunch(environmentEntries(environment), !!this.subscriptionProfile);
   }
 
   toDetailedState() {
@@ -3437,48 +2999,31 @@ export class Session extends EventEmitter {
    * Full buffers are fetched on-demand via /api/sessions/:id/terminal.
    */
   toLightDetailedState() {
+    const { state, observation, buffers } = this.lightReadSnapshot();
+    return nativeOffice().officeLightSessionRead(state, observation, buffers);
+  }
+
+  /** Public session state and live observations for the front's HTTP projection. */
+  lightReadSnapshot() {
     return {
-      ...this.toState(),
-      name: this._name,
-      mode: this.mode,
-      claudeSessionId: this._claudeSessionId,
-      totalCost: this._totalCost,
-      messageCount: this._messages.length,
-      isWorking: this._isWorking,
-      watching: this._watching,
-      paneDialog: this._paneDialog,
-      lastPromptTime: this._lastPromptTime,
-      // Buffer statistics for monitoring long-running sessions
-      bufferStats: {
+      state: this.toState(),
+      observation: {
+        claudeSessionId: this.claudeSessionId,
+        isWorking: this.isWorking,
+        watching: this.watching,
+        paneDialog: this.paneDialog,
+        lastPromptTime: this.lastPromptTime,
+        taskStats: this.taskStats,
+        taskTree: this._sessionOutput.backgroundTaskRows(false),
+      },
+      buffers: {
         terminalBufferSize: this._terminalBuffer.length,
         textOutputSize: this._textOutput.length,
-        messageCount: this._messages.length,
+        messageCount: this._sessionOutput.promptMessageCount,
         maxTerminalBuffer: MAX_TERMINAL_BUFFER_SIZE,
         maxTextOutput: MAX_TEXT_OUTPUT_SIZE,
         maxMessages: MAX_MESSAGES,
       },
-      // Background task tracking (light tree strips large output strings)
-      taskStats: this._taskTracker.getStats(),
-      taskTree: this._taskTracker.getTaskTreeLight(),
-      // Token tracking
-      tokens: {
-        input: this._totalInputTokens,
-        output: this._totalOutputTokens,
-        total: this._totalInputTokens + this._totalOutputTokens,
-      },
-      autoClear: {
-        enabled: this._autoOps.autoClearEnabled,
-        threshold: this._autoOps.autoClearThreshold,
-      },
-      // CPU priority configuration
-      nice: {
-        enabled: this._niceConfig.enabled,
-        niceValue: this._niceConfig.niceValue,
-      },
-      // Ralph tracking state
-      ralphLoop: this._ralphTracker.loopState,
-      ralphTodos: this._ralphTracker.todos,
-      ralphTodoStats: this._ralphTracker.getTodoStats(),
     };
   }
 
@@ -3500,163 +3045,255 @@ export class Session extends EventEmitter {
    * ```
    */
   private async _setupOrAttachMuxSession(options: {
-    respawnPaneOptions: import('./mux-interface.js').RespawnPaneOptions;
     createSessionOptions: import('./mux-interface.js').CreateSessionOptions;
     spawnErrLabel: string;
     admitted?: () => boolean;
-  }): Promise<{ isRestored: boolean; respawnedResumeId?: string; respawnedDeadPane: boolean }> {
-    return this._withPaneLifecycle(() => this._doSetupOrAttachMuxSession(options));
+  }): Promise<MuxStartupResult | undefined> {
+    return this._withPaneLifecycle(async (permit) => {
+      const mux = this._mux!;
+      const original = this._muxSession;
+      const owner = this.owner;
+      const mode = this.mode;
+      const terminal = this.terminalState;
+      const capture = (pane: MuxSession | null) => pane ? mux.capturePaneRegistration?.(this.id, pane) : undefined;
+      const witness = capture(original);
+      const registered = (receipt: (() => boolean) | undefined) =>
+        !mux.capturePaneRegistration || (receipt ? receipt() : !mux.getSession(this.id));
+      const current = () => (!options.admitted || options.admitted()) && this._hookStartCurrent() &&
+        this._mux === mux && this.owner === owner && this.mode === mode && terminal.lifecycleCurrent(permit);
+      const originalCurrent = () => current() && this._muxSession === original && registered(witness);
+      const requireCurrent = (admitted: () => boolean) => {
+        if (!admitted()) throw new MuxMutationRefusedError('changed');
+      };
+      requireCurrent(originalCurrent);
+      const pane = original ? await this._observeMuxStartupPane(mux, original.muxName) : undefined;
+      requireCurrent(originalCurrent);
+      const plan = terminal.planMuxStartup(permit, {
+        pane,
+        provider: this._providerEffectsAdmitted(),
+        boxedViewer: this.dockerContinuationViewCurrent,
+        ownerStop: ownerStopPending(this.id),
+        attachOnly: this._workerAttachOnly,
+      });
+      if (!plan) throw new MuxMutationRefusedError('changed');
+      let createdPane: { pane: MuxSession; registration?: () => boolean } | undefined;
+      const create = async (recreating: boolean) => {
+        requireCurrent(originalCurrent);
+        const launch = { ...options.createSessionOptions };
+        const pinned = recreating ? await this._buildRespawnPaneOptionsWithResumePin() : undefined;
+        requireCurrent(originalCurrent);
+        const replacement = recreating && original ? await this._observeMuxStartupPane(mux, original.muxName) : undefined;
+        requireCurrent(originalCurrent);
+        const refusal = terminal.takeMuxStartupCreation(plan, replacement, ownerStopPending(this.id));
+        if (refusal) this._refuseMuxStartup(refusal);
+        if (pinned) {
+          launch.claudeResumeCandidates = pinned.claudeResumeCandidates;
+          if (pinned.resumeSessionId && !pinned.claudeResumeCandidates) {
+            launch.resumeSessionId = pinned.resumeSessionId;
+            this.#runtime.setResumeId(pinned.resumeSessionId);
+          }
+        }
+        this._requireMuxStartupProcess();
+        const dispatch = this._stageStartHookDispatch();
+        Object.assign(launch, this._muxDispatchOptions(dispatch,
+          () => this.clearPaneExitForNewPane(this.viewerInputHeld)));
+        let created: MuxSession;
+        try {
+          created = await mux.createSession({ ...launch, admitted: () =>
+            originalCurrent() && !ownerStopPending(this.id) && (!launch.admitted || launch.admitted()) });
+        } catch (error) {
+          await this._fallbackAfterMuxCreation(error, plan, dispatch, mux, originalCurrent);
+          return undefined;
+        }
+        dispatch.adoptCreatedMuxSession(created);
+        requireCurrent(current);
+        if (!terminal.acknowledgeMuxStartupCreation(plan)) throw new MuxMutationRefusedError('changed');
+        createdPane = { pane: created, registration: capture(created) };
+        console.log('[Session] Created mux session:', created.muxName);
+      };
+      let respawn: MuxStartupRespawn | undefined;
+      let result: MuxStartupResult | undefined;
+      const attach = async () => {
+        const attachment = terminal.takeMuxStartupAttachment(plan);
+        const selected = attachment?.restored ? original : createdPane?.pane;
+        const receipt = attachment?.respawned ? respawn?.registration : attachment?.restored ? witness : createdPane?.registration;
+        if (!attachment || !selected || (mux.capturePaneRegistration && !receipt))
+          throw new MuxMutationRefusedError('changed');
+        const selectedCurrent = () => current() && this._muxSession === selected && registered(receipt);
+        requireCurrent(selectedCurrent);
+        if (attachment.restored) this.clearPaneExitForNewPane(this.viewerInputHeld);
+        await this._attachExistingMuxClient(options.spawnErrLabel, () => requireCurrent(selectedCurrent), () => {
+          if (!terminal.acknowledgeMuxStartupAttachment(plan)) throw new MuxMutationRefusedError('changed');
+        });
+        result = {
+          isRestored: attachment.restored || this.#dockerContinuationView !== undefined,
+          respawnedResumeId: respawn?.resumeId,
+          respawnedDeadPane: attachment.respawned,
+        };
+      };
+      const complete = await runNativeTurns(plan, async action => {
+        switch (action) {
+          case 'confirm-held-viewer': {
+            requireCurrent(originalCurrent);
+            if (!original) throw new MuxMutationRefusedError('changed');
+            const confirmed = await this._observeMuxStartupPane(mux, original.muxName);
+            requireCurrent(originalCurrent);
+            return terminal.confirmMuxStartupView(plan, confirmed);
+          }
+          case 'respawn':
+            requireCurrent(originalCurrent);
+            respawn = await this._respawnMuxStartup(plan, mux, originalCurrent, current);
+            break;
+          case 'create':
+          case 'recreate':
+            await create(action === 'recreate');
+            break;
+          case 'attach':
+            await attach();
+            break;
+          default:
+            this._refuseMuxStartup(action);
+        }
+        return true;
+      });
+      if (!complete) throw new MuxMutationRefusedError('changed');
+      return result;
+    });
   }
 
-  private async _doSetupOrAttachMuxSession(options: {
-    respawnPaneOptions: import('./mux-interface.js').RespawnPaneOptions;
-    createSessionOptions: import('./mux-interface.js').CreateSessionOptions;
-    spawnErrLabel: string;
-    admitted?: () => boolean;
-  }): Promise<{ isRestored: boolean; respawnedResumeId?: string; respawnedDeadPane: boolean }> {
-    const mux = this._mux!;
-    const admitted = () => this._hookStartCurrent() && !ownerStopPending(this.id) && (!options.admitted || options.admitted());
-    const assertAdmission = () => { if (!this._hookStartCurrent() || (options.admitted && !options.admitted())) throw new Error('Session launch authorization changed'); };
-    assertAdmission();
-    // A held outcome may attach an unchanged live viewer, but must preserve the
-    // original subject when observation would otherwise discard or replace it.
-    if (!this._providerEffectsAdmitted() && (!this._muxSession || !mux.muxSessionExists(this._muxSession.muxName)
-      || mux.isPaneDead(this._muxSession.muxName))) { if (this.#dockerContinuationView) this._requireDockerContinuationView(); else this._assertProviderEffectAdmission(); }
-    // An unsettled owner stop (owner-stop-journal) could still signal whatever holds this agent's pane, so until the
-    // laptop settles it no new process goes there: only an existing live pane may be attached to.
-    if (ownerStopPending(this.id) && (!this._muxSession || !mux.muxSessionExists(this._muxSession.muxName) || mux.isPaneDead(this._muxSession.muxName)))
-      throw new Error(OWNER_STOP_HELD);
+  private async _fallbackAfterMuxCreation(error: unknown, plan: NativeMuxStartup,
+    dispatch: HookProviderDispatch, mux: TerminalMultiplexer, current: () => boolean): Promise<void> {
+    if (error instanceof MuxMutationRefusedError || dispatch.attempted()) throw error;
+    if (!current()) throw new MuxMutationRefusedError('changed');
+    const target = muxNameForSession(this.id);
+    const original = this._muxSession?.muxName;
+    const observe = (name: string) => this._observeMuxStartupPane(mux, name).catch(() => 'unknown' as const);
+    const [targetPane, distinctOriginal] = await Promise.all([
+      observe(target),
+      original && original !== target ? observe(original) : undefined,
+    ]);
+    if (!current()) throw new MuxMutationRefusedError('changed');
+    const fallback = this.terminalState.takeMuxStartupFallback(plan, {
+      target: targetPane,
+      original: original === target ? targetPane : distinctOriginal,
+      provider: this._providerEffectsAdmitted(),
+      ownerStop: ownerStopPending(this.id),
+      originalTransportRequired: Boolean(this._docker?.continuation || this._workerResourceLaunch || this._remote?.owned === false),
+      dispatchAttempted: dispatch.attempted(),
+    });
+    if (fallback === 'unconfirmed-pane') throw new MuxMutationRefusedError('unconfirmed');
+    if (fallback !== 'direct') throw error;
+    this._requireDirectPtyMode();
+    console.error('[Session] Failed to create mux session, falling back to direct PTY:', error);
+    this.clearPaneExitForNewPane(this.viewerInputHeld);
+    this._useMux = false;
+    this._muxSession = null;
+  }
 
-    // Verify stale mux session — tmux may have been destroyed (e.g., killed externally).
-    // A session that HAD a mux session relaunches its CLI below just like a failed
-    // respawn does (tmux kill-server, a tmux crash, an external kill-session), so
-    // its transcript collides with the bare `--session-id` the same way. A
-    // genuinely new session starts with `_muxSession` null and never sets this.
-    let muxSessionVanished = false;
-    if (this._muxSession && !mux.muxSessionExists(this._muxSession.muxName)) {
-      this._assertProviderEffectAdmission();
-      if (this._workerAttachOnly) throw new WorkerViewerEndpointCustodyError();
-      console.log('[Session] Stale mux session detected (tmux gone):', this._muxSession.muxName);
-      this._muxSession = null;
-      muxSessionVanished = true;
+  private async _observeMuxStartupPane(mux: TerminalMultiplexer, name: string): Promise<NativeMuxStartupPane> {
+    if (mux.observeStartupPane) return mux.observeStartupPane(name);
+    if (!mux.muxSessionExists(name)) return 'missing';
+    return mux.isPaneDead(name) ? 'dead' : 'live';
+  }
+
+  private _requireDirectPtyMode(): void {
+    // Mux-only CLIs depend on socket-scoped environment and status reporting.
+    if (getCli(this.mode)?.capabilities.requiresMux) {
+      throw new Error(`${getModeLabel(this.mode)} sessions require tmux. Direct PTY fallback is not supported.`);
     }
+  }
 
-    // Check if session exists but pane is dead (remain-on-exit keeps it alive)
-    // Respawn the pane instead of creating a whole new session — preserves tmux scrollback
-    let needsNewSession = false;
-    let respawnedDeadPane = false;
-    let respawnedResumeId: string | undefined;
-    if (this._muxSession && mux.isPaneDead(this._muxSession.muxName)) {
-      if (this.#dockerContinuationView) this._requireDockerContinuationView(); else this._refuseNewProviderWhileRecoveryHeld();
-      console.log('[Session] Dead pane detected, respawning:', this._muxSession.muxName);
-      // Confirmed dead — safe to resolve/pin now (see `_pinOmpRespawnId()`).
-      // `options.respawnPaneOptions` was built eagerly before this dead-pane
-      // check ran, so it still carries the pre-pin ompConfig; rebuild it.
-      this._pinOmpRespawnId();
-      const respawnOptions = await this._buildRespawnPaneOptionsWithResumePin();
-      assertAdmission();
-      // The pane may have read live at the guard above and dead here: check again, now and at the tmux command.
-      if (this.#dockerContinuationView) this._requireDockerContinuationView(); else this._refuseNewProviderWhileRecoveryHeld();
-      assertAdmission();
-      const dispatch = this._stageStartHookDispatch();
-      Object.assign(respawnOptions, this._muxDispatchOptions(dispatch));
-      const newPid = await mux.respawnPane({ ...respawnOptions, admitted: () => admitted() && (!respawnOptions.admitted || respawnOptions.admitted()) });
-      assertAdmission();
-      if (!newPid) {
-        if (dispatch.attempted()) throw new Error('Provider respawn outcome is unconfirmed');
-        dispatch.settle(false);
-        if (this._workerAttachOnly) throw new WorkerViewerEndpointCustodyError();
-        console.error('[Session] Failed to respawn pane, will create new session');
-        needsNewSession = true;
-      } else {
-        respawnedDeadPane = true;
-        respawnedResumeId = respawnOptions.resumeSessionId;
-        this._pendingEnvUnsets.clear();
-        // Wait a moment for the respawned process to fully start
-        await new Promise((resolve) => setTimeout(resolve, MUX_STARTUP_DELAY_MS));
-        assertAdmission();
-      }
+  private _refuseMuxStartup(action: NativeMuxStartupRefusal): never {
+    switch (action) {
+      case 'unconfirmed-pane': throw new MuxMutationRefusedError('unconfirmed');
+      case 'owner-stop-held': throw new Error(OWNER_STOP_HELD);
+      case 'viewer-endpoint': throw new WorkerViewerEndpointCustodyError();
+      case 'unconfirmed-respawn': throw new Error('Provider respawn outcome is unconfirmed');
+      case 'changed': throw new MuxMutationRefusedError('changed');
+      case 'provider-held':
+        if (this.#dockerContinuationView) this._requireDockerContinuationView();
+        this._assertProviderEffectAdmission();
+        throw new MuxMutationRefusedError('changed');
     }
+  }
 
-    // Whatever the last reading said about the OLD command in this pane is now
-    // history: the branch above either respawned the pane or found it alive, and
-    // the branch below creates a new one. The paths that reach here are boot
-    // recovery and an explicit start, NOT a click on an exited tab — the browser
-    // re-attaches only on a null pid, and the premise of Ark0N/Codeman#446 is
-    // that an exited pane keeps its pid. `restartCli()` clears separately.
-    // Restoring a readable terminal must not release a persisted input fence.
-    this.clearPaneExitForNewPane(this._viewerInputHeld);
+  private _requireMuxStartupProcess(): void {
+    if (this.#dockerContinuationView) this._requireDockerContinuationView();
+    else this._refuseNewProviderWhileRecoveryHeld();
+  }
 
-    // Check if we already have a mux session (restored session)
-    const isRestored = this._muxSession !== null && !needsNewSession;
-    if (isRestored) {
-      console.log('[Session] Attaching to existing mux session:', this._muxSession!.muxName);
-    } else {
-      // Create a new mux session. When this is the FALLBACK after a failed
-      // respawn, the eagerly-built create options still carry the unpinned
-      // launch seed, so a session whose transcript exists would meet the same
-      // `--session-id ... already in use` refusal the respawn just lost to —
-      // the recovery of last resort failing for the very reason it was needed.
-      // A genuinely new session has no transcript under any of its candidate
-      // ids, so nothing is pinned and its command shape is unchanged.
-      //
-      // `_resumeSessionId` is written alongside, not just the create options:
-      // this branch leaves `isRestored` false, so the block that sets
-      // `_claudeSessionId` below reads that field and would otherwise settle on
-      // `this.id` while the CLI resumes the chain tail. The response viewer,
-      // Read My Mind and the unified-list alias map all read `_claudeSessionId`
-      // until the next first-hand hook, so the two have to name the same
-      // conversation. The vanished-tmux-session branch above relaunches for the
-      // same reason and takes the same pin.
-      if (needsNewSession || muxSessionVanished) {
-        const launch = await this._buildRespawnPaneOptionsWithResumePin();
-        assertAdmission();
-        options.createSessionOptions.claudeResumeCandidates = launch.claudeResumeCandidates;
-        const pinned = launch.resumeSessionId;
-        if (pinned && !launch.claudeResumeCandidates) {
-          options.createSessionOptions.resumeSessionId = pinned;
-          this._resumeSessionId = pinned;
-        }
-      }
-      if (this.#dockerContinuationView) this._requireDockerContinuationView(); else this._refuseNewProviderWhileRecoveryHeld();
-      assertAdmission();
-      const dispatch = this._stageStartHookDispatch();
-      Object.assign(options.createSessionOptions, this._muxDispatchOptions(dispatch));
-      const created = await mux.createSession({ ...options.createSessionOptions,
-        admitted: () => admitted() && (!options.createSessionOptions.admitted || options.createSessionOptions.admitted()) });
-      dispatch.adoptCreatedMuxSession(created);
-      assertAdmission();
-      console.log('[Session] Created mux session:', created.muxName);
-      // No extra sleep — createSession() already waits for tmux readiness
-    }
-
-    assertAdmission();
-    this._attachExistingMuxClient(options.spawnErrLabel);
-
-    return { isRestored: isRestored || this.#dockerContinuationView !== undefined, respawnedResumeId, respawnedDeadPane };
+  private async _respawnMuxStartup(plan: NativeMuxStartup, mux: TerminalMultiplexer,
+    originalCurrent: () => boolean, current: () => boolean): Promise<MuxStartupRespawn | undefined> {
+    const original = this._muxSession!;
+    this._requireMuxStartupProcess();
+    this._pinOmpRespawnId();
+    const options = await this._buildRespawnPaneOptionsWithResumePin();
+    if (!originalCurrent()) throw new MuxMutationRefusedError('changed');
+    this._requireMuxStartupProcess();
+    if (!this.terminalState.takeMuxStartupRespawn(plan, ownerStopPending(this.id)))
+      throw new MuxMutationRefusedError('changed');
+    const dispatch = this._stageStartHookDispatch();
+    Object.assign(options, this._muxDispatchOptions(dispatch));
+    const removals = this.#environment.captureRemovals();
+    options.unsetEnvKeys = removals.keys ?? undefined;
+    const pid = await mux.respawnPane({ ...options, onlyIfDead: true, admitted: () =>
+      originalCurrent() && !ownerStopPending(this.id) && (!options.admitted || options.admitted()) });
+    const attempted = dispatch.attempted();
+    const confirmed = this.terminalState.settleMuxStartupRespawn(plan, pid ?? undefined, attempted);
+    if (confirmed == null || this._muxSession !== original) throw new MuxMutationRefusedError('changed');
+    if (!current()) throw new Error('Session launch authorization changed');
+    if (pid == null && !attempted) dispatch.settle(false);
+    if (!confirmed) return undefined;
+    const registration = mux.capturePaneRegistration?.(this.id, original);
+    if (mux.capturePaneRegistration && (!registration || original.pid !== pid))
+      throw new MuxMutationRefusedError('changed');
+    if (!options.workerAttachOnly && this._remote?.owned !== false) this.#environment.acknowledgeRemovals(removals);
+    return {resumeId: options.resumeSessionId, registration};
   }
 
   /** Attach only to the already selected local mux; never creates or respawns its command. */
-  private _attachExistingMuxClient(spawnErrLabel: string): void {
+  private async _attachExistingMuxClient(
+    spawnErrLabel: string, admitted: () => void, acknowledge?: () => void
+  ): Promise<SessionClient> {
     const mux = this._mux!;
-    // Integration tests need a live input/output transport without attaching to
-    // the host's tmux server or agent CLI. Production still uses the real mux.
-    if (!IS_TEST_MODE) {
-      // Prevent tmux from letting the newest browser attach dictate global window
-      // size; accepted Reverie resize events update it explicitly below.
-      mux.setManualWindowSize?.(this._muxSession!.muxName);
-    }
-    // Query existing tmux window size so re-attach matches (avoids flicker from 120x40 default).
-    // MUST go through the dedicated socket (mux.muxSocket); a bare `tmux display` hits the
-    // default server, always fails for our socketed sessions, and silently falls back to 120x40.
-    const { cols: ptyCols, rows: ptyRows } = IS_TEST_MODE
-      ? { cols: DEFAULT_PTY_COLS, rows: DEFAULT_PTY_ROWS }
-      : queryTmuxWindowSize(this._muxSession!.muxName, mux.muxSocket);
-    const attachCommand = IS_TEST_MODE ? process.execPath : mux.getAttachCommand();
-    const attachArgs = IS_TEST_MODE ? ['-e', TEST_PTY_SCRIPT] : mux.getAttachArgs(this._muxSession!.muxName);
+    const pane = this._muxSession!;
+    const truecolor = cliExportsTruecolor(this.mode);
+    const testTransport = IS_TEST_MODE && !terminalStateInFront();
     try {
-      this.ptyProcess = spawnPtyWithHelperRepair(() =>
-        pty.spawn(attachCommand, attachArgs, {
+      admitted();
+      let owned: FrontAttachment | undefined;
+      if (!testTransport && mux.attachClient) {
+        const recording = this._terminalBuffer instanceof FrontTerminalRecording
+          ? this._terminalBuffer.displayHandle() : undefined;
+        owned = await mux.attachClient(pane, DEFAULT_PTY_SIZE.cols, DEFAULT_PTY_SIZE.rows, truecolor, {
+          policy: attachedDisplayPolicy(this.mode), recording,
+        });
+      }
+      if (owned) {
+        try {
+          admitted();
+          if (this._mux !== mux || this._muxSession !== pane || mux.getSession(pane.sessionId) !== pane ||
+            pane.sessionId !== this.id || pane.owner !== this.owner || this.ptyProcess)
+            throw Error('The terminal registration changed during attach');
+          if (this._docker?.continuation && !isDeepStrictEqual(pane.docker, this._docker))
+            throw Error('The local attach placement changed');
+          acknowledge?.();
+        } catch (error) {
+          await owned.end();
+          throw error;
+        }
+        this.ptyProcess = owned;
+        this.#dockerPlanLocalClient = this._docker?.continuation
+          ? new FrontDockerPlanLocalClient(owned, mux, pane)
+          : undefined;
+        return owned;
+      }
+      if (!testTransport) throw new TerminalLaneFault(503, 'The native terminal attachment is unavailable');
+
+      // Isolated console tests use an echo child without starting a tmux client.
+      const { cols: ptyCols, rows: ptyRows } = DEFAULT_PTY_SIZE;
+      const client = this.#spawnConsolePty(() =>
+        pty.spawn(process.execPath, ['-e', TEST_PTY_SCRIPT], {
           name: 'xterm-256color',
           cols: ptyCols,
           rows: ptyRows,
@@ -3665,9 +3302,19 @@ export class Session extends EventEmitter {
           // client too. Both sides read the same registry entry, which is what stops the
           // attach client and the tmux session from disagreeing — they used to be two
           // hand-maintained lists of mode names that had to be edited in lockstep.
-          env: buildMuxAttachEnv(cliExportsTruecolor(this.mode)),
+          env: muxAttachEnvironment(truecolor),
         })
       );
+      if (acknowledge) {
+        try {
+          admitted();
+          acknowledge();
+        } catch (error) {
+          await this.#stopConsolePty(client, this.#stopAuthority(client), () => {}, false);
+          throw error;
+        }
+      }
+      this.ptyProcess = client;
       this.#dockerPlanLocalClient = undefined;
       if (this._docker?.continuation) {
         try {
@@ -3679,100 +3326,30 @@ export class Session extends EventEmitter {
           // Unknown capture never authorizes late PID adoption or a signal.
         }
       }
-      this._notePtySpawnGeometry(ptyCols, ptyRows);
+      this.terminalState.recordPtySize(ptyCols, ptyRows);
+      return this.ptyProcess;
     } catch (spawnErr) {
       console.error(`[Session] Failed to spawn PTY for ${spawnErrLabel}:`, spawnErr);
       this.emit('error', `Failed to attach to mux session: ${spawnErr}`);
       throw spawnErr;
     }
-
-  }
-
-  /**
-   * COD-108 — re-establish a dropped REMOTE session. Triggered by the
-   * `TmuxManager` remote-reconnect watcher (via `remoteSessionDropped`): the
-   * watcher detects a dead remote pane, the session owner reassembles the SAME
-   * `RespawnPaneOptions` used for Claude-idle respawns and calls
-   * `respawnPane()` directly with a strict attach-only remote command. It never
-   * creates a missing remote provider, and only replaces a dead local client.
-   *
-   * Deliberately does NOT route through the Claude-idle respawn-controller —
-   * this is a transport re-establish, not a `/clear`/`/compact` cycle.
-   *
-   * @returns true if the pane was respawned (reattach issued), false otherwise.
-   */
-  async reattachRemote(): Promise<boolean> {
-    if (this._workerAttachOnly) return false;
-    if (!this._remote) return false; // not a remote session
-    if (!this._useMux || !this._mux || !this._muxSession) return false;
-    const mux = this._mux;
-
-    // If tmux lost the whole session (not just a dead pane), there is nothing to
-    // respawn into — a genuine death, leave it for normal recovery/reconcile.
-    if (!mux.muxSessionExists(this._muxSession.muxName)) {
-      console.log('[Session] reattachRemote: mux session gone, skipping:', this._muxSession.muxName);
-      return false;
-    }
-
-    if (ownerStopPending(this.id)) return false;  // an unsettled owner stop: no new process in this pane yet
-    // Keep the existing local client and remote target bound across awaited
-    // command preparation. Reattachment must never select a new provider.
-    const originalRemote = this._remote, originalMode = this.mode, originalOwner = this.owner, originalWorkingDir = this.workingDir;
-    const originalSubject = this._muxSession;
-    const identity = this._captureMuxSessionIdentity();
-    if (!identity || originalSubject.workingDir !== originalWorkingDir || originalSubject.mode !== originalMode
-      || !isDeepStrictEqual(originalSubject.remote, originalRemote) || !isDeepStrictEqual(originalSubject.docker, this._docker)) return false;
-    const remoteSnapshot = JSON.stringify(originalRemote);
-    const subjectFingerprint = () => JSON.stringify([originalSubject.sessionId, originalSubject.owner, originalSubject.muxName,
-      originalSubject.workingDir, originalSubject.mode, originalSubject.remote, originalSubject.docker]);
-    const subjectSnapshot = subjectFingerprint();
-    const originalEpoch = this.#workspaceHookEpoch;
-    const current = () => !ownerStopPending(this.id) && !this._closing && !this._isStopped
-      && this._remote === originalRemote && this.mode === originalMode && this.owner === originalOwner
-      && this.workingDir === originalWorkingDir
-      && identity.current()
-      && JSON.stringify(this._remote) === remoteSnapshot
-      && subjectFingerprint() === subjectSnapshot
-      && this.#workspaceHookEpoch === originalEpoch;
-    if (!current()) return false;
-    let newPid: number | null;
-    try {newPid = await mux.respawnPane({ ...this._buildRespawnPaneOptions(), remoteAttachOnly: true, onlyIfDead: true, admitted: current });}
-    catch (error) {if (error instanceof MuxMutationRefusedError) return false; throw error;}
-    if (!current()) return false;
-    if (!newPid) {
-      console.error('[Session] reattachRemote: respawnPane failed for', this._muxSession.muxName);
-      return false;
-    }
-    // No-op for the record (a remote session's field is always UNKNOWN), but the
-    // mux layer's cache is keyed by muxName and this pane now runs a new client.
-    this.clearPaneExitForNewPane();
-    console.log('[Session] reattachRemote: reattached remote session', this._muxSession.muxName, 'pid', newPid);
-    return true;
   }
 
   /**
    * Kill and relaunch this session's CLI process IN PLACE — same pane, same tmux
    * session, fresh env/args from current state. Custom Model Endpoint Profiles
    * (docs/custom-model-endpoints-plan.md) is the first caller: after `setCustomModel()` merges new
-   * env vars into `_envOverrides`, the running CLI process still has the OLD env
+   * env vars into the live session environment, the running CLI still has the old env
    * (inherited at its own process start, not live-reloaded), so switching a
    * session's model/endpoint requires this restart to actually take effect.
    *
-   * A GENERALIZED {@link reattachRemote} with the `!this._remote` guard dropped —
-   * `_buildRespawnPaneOptions()` already passes `remote: this._remote` through
-   * unconditionally, so `mux.respawnPane()` builds the right command either way
-   * (a local session gets `respawn-pane -k` + the real launch line, which is the
-   * kill-and-relaunch this method exists for; a remote session gets the existing
-   * reattach-to-durable-tmux behavior). Deliberately does NOT check `isBusy()` —
-   * that's the caller's job (mirrors `/interactive`'s guard), since a raw restart
-   * primitive shouldn't itself decide when it's safe to use.
-   *
    * @returns true if the pane was respawned, false otherwise (no mux session, or
-   *   the mux session is gone — see {@link reattachRemote} for that reasoning).
+   *   the mux session is gone).
    */
   async restartCli(stillCurrent: () => boolean = () => true, admitted: () => boolean = stillCurrent): Promise<boolean> {
     this.assertRestartCliPreflight();
-    return this._withPaneLifecycle(() => this._doRestartCli(false, stillCurrent, false, admitted));
+    if (this._remote) return false;
+    return this._withPaneLifecycle(permit => this._doRestartCli(permit, 'force', stillCurrent, admitted));
   }
 
   /** An attach-only viewer is available only for a local isolated worker pane. */
@@ -3789,22 +3366,24 @@ export class Session extends EventEmitter {
     const docker = this._docker, mux = this._mux, pane = this._muxSession;
     if (!docker?.continuation || docker.owned !== false || !mux?.readPaneLiveness || !pane ||
       this._remote || this._workerBacked || this._isStopped || this._closing || this.paneLifecycleInFlight ||
-      this._muxWritesInFlight > 0 || (!this.ptyProcess && this._pid !== null)) return false;
+      this.terminalState.muxWriting || (!this.ptyProcess && this._pid !== null)) return false;
     const pending = this.#dockerViewerRepair;
-    if (!pending && (!this._viewerClientLost || this.ptyProcess !== null || this._pid !== null)) return false;
+    if (!pending && (!this.terminalState.clientLost || this.ptyProcess !== null || this._pid !== null)) return false;
     if (this.ptyProcess && (!pending || pending.client !== this.ptyProcess || pending.pane !== pane)) return false;
-    let outer = mux.dockerViewerPane?.(this.id, pane);
-    if (!outer || (pending && pending.outer !== outer)) return false;
-    const recipe = this._providerLaunchConfiguration(), placement = structuredClone(docker), paneName = pane.muxName;
+    const outer = mux.dockerViewerPane?.(this.id, pane);
+    if (!outer || (pending?.outer && pending.outer !== outer)) return false;
+    const recipeCurrent = this._captureProviderLaunchRecipe(), placement = structuredClone(docker), paneName = pane.muxName;
     const oldView = this.#dockerContinuationView, launch = this._dockerContinuationLaunch;
     const descriptor = view.descriptor;
     if ((oldView && !isDeepStrictEqual(oldView.descriptor, descriptor)) ||
       (pending && !isDeepStrictEqual(pending.descriptor, descriptor))) return false;
-    const current = () => admitted() && !this._isStopped && !this._closing && this._muxWritesInFlight === 0 &&
+    let attempt: NativePaneOperation | undefined;
+    const current = () => admitted() && !this._isStopped && !this._closing && !this.terminalState.muxWriting &&
+      (!attempt || this.terminalState.lifecycleCurrent(attempt)) &&
       this._docker === docker && isDeepStrictEqual(docker, placement) && this._mux === mux &&
       this._muxSession === pane && mux.getSession(this.id) === pane && pane.sessionId === this.id && pane.muxName === paneName &&
       pane.owner === this.owner && isDeepStrictEqual(pane.docker, docker) &&
-      this._dockerContinuationLaunch === launch && isDeepStrictEqual(this._providerLaunchConfiguration(), recipe);
+      this._dockerContinuationLaunch === launch && recipeCurrent();
     const requireView = (selected: DockerEmployeeProviderView) => {
       if (!current() || selected.descriptor.mode !== this.mode || !isDeepStrictEqual(descriptor, selected.descriptor))
         throw Error('Original Docker viewer binding changed');
@@ -3812,72 +3391,119 @@ export class Session extends EventEmitter {
       if (!current()) throw Error('Original Docker viewer binding changed');
     };
     requireView(view);
-    return this._withPaneLifecycle(async () => {
-      this._viewerInputHeld = true;
-      this._submitVerifier?.cancel(); // Unknown Enter is retained, never repeated.
-      const before = await mux.readPaneLiveness!(paneName);
+    // An attempt that does not end attached gives up the proof it worked under: a later attempt may respawn a dead pane
+    // under the original server and take a new proof (review finding 5). The client it attached is adopted by that
+    // attempt and checked again against the new proof, so a failure never leaves the viewer waiting for it to exit.
+    return this._withPaneLifecycle(async permit => {
+      attempt = permit;
+      let repaired = false;
+      try {
+        repaired = await this.#repairDockerViewer(permit, view, fresh, publish, current, requireView, pending, outer);
+        return repaired;
+      } finally {
+        const held = this.#dockerViewerRepair;
+        if (!repaired && held) this.#dockerViewerRepair = { ...held, outer: undefined };
+      }
+    });
+  }
+
+  async #repairDockerViewer(permit: NativePaneOperation, view: DockerEmployeeProviderView, fresh: () => Promise<DockerEmployeeProviderView>,
+    publish: (() => void) | undefined, current: () => boolean,
+    requireView: (selected: DockerEmployeeProviderView) => void,
+    pending: DockerViewerRepair | undefined, found: DockerViewerPane): Promise<boolean> {
+    const mux = this._mux!, pane = this._muxSession!;
+    let outer: DockerViewerPane | undefined = found;
+    {
+      const terminal = this.terminalState;
+      const proof = terminal.beginBoxedViewerProof(permit, !pending?.outer);
+      if (!proof) return false;
+      this._cancelSubmitVerification(); // Unknown Enter is retained, never repeated.
+      const before = await mux.readPaneLiveness!(pane.muxName);
       requireView(view);
-      let panePid = before.state === 'live' ? before.pid : undefined;
+      const action = terminal.selectBoxedViewerPane(proof, before.state, before.state === 'live' ? before.pid : undefined);
+      if (!action) return false;
       const requireOuter = () => {
-        if (!outer || mux.dockerViewerPane?.(this.id, pane) !== outer || pane.pid !== panePid)
+        if (!outer || mux.dockerViewerPane?.(this.id, pane) !== outer || !terminal.boxedViewerPaneMatches(proof, pane.pid))
           throw Error('Original Docker outer pane changed');
         DockerViewerPane.prototype.require.call(outer, mux, pane, current);
       };
-      if (before.state === 'dead' && !pending) {
+      if (action === 'respawn-ended') {
         if (mux.dockerViewerPane?.(this.id, pane) !== outer) return false;
-        DockerViewerPane.prototype.requireIssued.call(outer, mux, pane, current);
+        // The pane's own proof retired with it; the server it was launched under must still be the original one.
+        DockerViewerPane.prototype.requireServer.call(outer, mux, pane, current);
         const options = this._buildRespawnPaneOptions();
-        panePid = await mux.respawnPane({ ...options, dockerContinuationLaunch: undefined,
-          dockerContinuationView: view, onlyIfDead: true, stillCurrent: current, admitted: current }) ?? undefined;
+        const panePid = await mux.respawnPane({ ...options, dockerContinuationLaunch: undefined,
+          dockerContinuationView: view, onlyIfDead: true, stillCurrent: current, admitted: current });
         requireView(view);
+        if (!terminal.acknowledgeBoxedViewerRespawn(proof, panePid ?? undefined)) return false;
         outer = mux.dockerViewerPane?.(this.id, pane);
       }
-      if (!panePid || !current()) return false;
+      if (!current()) return false;
       requireOuter();
+      if (!terminal.claimBoxedViewerAttachment(proof, pane.pid)) return false;
       if (!this.ptyProcess) {
-        this._attachExistingMuxClient('Docker existing viewer reconnect');
+        const attached = await this._attachExistingMuxClient('Docker existing viewer reconnect', () => requireView(view));
         this._bindInteractivePty(false);
-        if (!this.ptyProcess) return false;
-        this.#dockerViewerRepair = { client: this.ptyProcess, pane, outer: outer!, descriptor };
+        this.#dockerViewerRepair = { client: attached, pane, outer: outer!, descriptor: view.descriptor };
       }
       const client = this.ptyProcess;
       const local = this.#dockerPlanLocalClient;
-      if (!local) return false;
+      if (!client || !local || client instanceof DirectConsolePty) return false;
       const requireClient = () => {
         requireOuter();
         if (this.ptyProcess !== client || this.#dockerPlanLocalClient !== local) throw Error('Original Docker website client changed');
-        DockerPlanLocalClient.prototype.requireAttached.call(local, client, mux, pane,
-          () => { if (!current() || this.ptyProcess !== client) throw Error('Original Docker website client changed'); },
-          scope => DockerViewerPane.prototype.requireClientServer.call(outer!, scope, current));
+        const stillAttached = () => {
+          if (!current() || this.ptyProcess !== client) throw Error('Original Docker website client changed');
+        };
+        const confirm = (identity: DockerLocalClient) => DockerViewerPane.prototype.requireClient.call(outer!, identity, current);
+        if (local instanceof FrontDockerPlanLocalClient) {
+          FrontDockerPlanLocalClient.prototype.requireAttached.call(local, client, mux, pane, stillAttached, confirm);
+        } else {
+          if (client instanceof FrontAttachment) throw Error('Original Docker website client custody changed');
+          DockerPlanLocalClient.prototype.requireAttached.call(local, client, mux, pane, stillAttached, confirm);
+        }
         requireOuter();
       };
-      const clientEnd = performance.now() + 2000;
-      for (;;) {
+      const readPane = this._capturePaneRead(mux, pane);
+      if (!readPane || !terminal.acknowledgeBoxedViewerClient(proof, client.pid)) return false;
+      let censusError: unknown;
+      const counted = await proof.waitForCensus(() => {
         requireView(view); requireOuter();
-        try { requireClient(); break; }
-        catch (error) {
-          if (!current() || this.ptyProcess !== client || performance.now() >= clientEnd) throw error;
-          await new Promise(resolveRead => setTimeout(resolveRead, 10)); // Read-only census wait; never respawn/retry input.
+        try {
+          requireClient();
+          return true;
+        } catch (error) {
+          if (!current() || this.ptyProcess !== client) throw error;
+          censusError = error;
+          return false;
         }
-      }
-      const after = await mux.readPaneLiveness!(pane.muxName);
+      });
+      if (!counted) throw censusError ?? new Error('Original Docker website client census did not settle');
       requireView(view);
       requireOuter();
-      if (after.state !== 'live' || after.pid !== panePid || this.ptyProcess !== client || this._pid !== client.pid) return false;
+      const after = await readPane();
+      requireView(view);
+      requireOuter();
+      if (this.ptyProcess !== client || this._pid !== client.pid ||
+        !terminal.observeBoxedViewer(proof, after.state === 'live' ? after.pid : undefined, client.pid)) return false;
       const confirmed = await fresh();
       requireView(confirmed);
-      const final = await mux.readPaneLiveness!(pane.muxName);
+      const final = await readPane();
       requireView(confirmed);
       requireOuter();
-      if (final.state !== 'live' || final.pid !== panePid || this.ptyProcess !== client || this._pid !== client.pid) return false;
+      if (this.ptyProcess !== client || this._pid !== client.pid ||
+        !terminal.observeBoxedViewer(proof, final.state === 'live' ? final.pid : undefined, client.pid)) return false;
       requireClient();
+      if (!terminal.claimBoxedViewerPublication(proof)) return false;
       publish?.(); // Transfer only this fully observed attachment, before releasing its viewer hold.
+      if (!current() || this.ptyProcess !== client || this.#dockerPlanLocalClient !== local || this._pid !== client.pid)
+        return false;
+      requireOuter();
+      if (!terminal.finishBoxedViewerPublication(proof, client.pid)) return false;
       this.#dockerContinuationView = confirmed;
       this.#dockerViewerRepair = undefined;
-      this._viewerClientLost = false;
-      this._viewerInputHeld = false;
       return true;
-    });
+    }
   }
 
   /** Repair only the disposable viewer. Never run provider setup, hooks or normal J. */
@@ -3885,7 +3511,7 @@ export class Session extends EventEmitter {
   get workerViewerReconnectBlocker(): 'viewer-closing' | 'lifecycle-in-progress' | 'input-in-progress' | undefined {
     if (this._closing) return 'viewer-closing';
     if (this.paneLifecycleInFlight) return 'lifecycle-in-progress';
-    if (this._muxWritesInFlight > 0) return 'input-in-progress';
+    if (this.terminalState.muxWriting) return 'input-in-progress';
     return undefined;
   }
   /** Original mux row identity; a manager-owned PID handoff is checked separately. */
@@ -3910,25 +3536,11 @@ export class Session extends EventEmitter {
   /** Denial-only continuity of this original application object. It supplies
    * neither input authority nor native process/readiness/death evidence. */
   private captureLifecyclePublication(followOwnStoppedEpoch: boolean): () => boolean {
-    const epoch = this.#workspaceHookEpoch,
-      mode = this.mode,
-      owner = this.owner;
-    const mux = this._mux,
-      subject = this._muxSession,
-      pty = this.ptyProcess;
-    let current = true;
-    return () =>
-      (current &&=
-        !this._closing &&
-        (this.#workspaceHookEpoch === epoch ||
-          (followOwnStoppedEpoch &&
-            this.#stoppedEpoch?.from === epoch &&
-            this.#stoppedEpoch.to === this.#workspaceHookEpoch)) &&
-        this.mode === mode &&
-        this.owner === owner &&
-        this._mux === mux &&
-        this._muxSession === subject &&
-        this.ptyProcess === pty);
+    const publication = this.#hooks.capturePublication(followOwnStoppedEpoch);
+    const { mode, owner, ptyProcess, _mux: mux, _muxSession: subject } = this;
+    return () => this.#hooks.publicationCurrent(publication,
+      !this._closing && this.mode === mode && this.owner === owner &&
+      this._mux === mux && this._muxSession === subject && this.ptyProcess === ptyProcess);
   }
   captureEmployeeRecoveryCurrent(): () => boolean {
     return this.captureLifecyclePublication(true);
@@ -3938,52 +3550,63 @@ export class Session extends EventEmitter {
     return this.captureLifecyclePublication(false);
   }
 
-  /** One original website-side pane read. No provider identity/readiness or action authority is supplied. */
-  private _captureMuxPaneObservation(stillCurrent: () => boolean) {
+  /** Keep observations on the original website-side pane and provider epoch. */
+  private _captureMuxPaneObservation(stillCurrent: () => boolean = () => true) {
     const identity = this._captureMuxSessionIdentity();
-    const epoch = this.#workspaceHookEpoch, mode = this.mode;
-    if (!identity || !identity.mux.readPaneLiveness) return undefined;
-    const pid = identity.subject.pid;
-    const current = () => stillCurrent() && identity.current() && !this._isStopped &&
-      this.#workspaceHookEpoch === epoch && this.mode === mode &&
-      identity.subject.pid === pid;
-    return {current, pid, name: identity.name, read: () => identity.mux.readPaneLiveness!(identity.name)};
+    if (!identity) return undefined;
+    const mode = this.mode, pid = identity.subject.pid;
+    const lease = this.#hooks.capturePublication(false);
+    const current = () => this.#hooks.publicationCurrent(lease,
+      stillCurrent() && identity.current() && !this._isStopped &&
+      this.mode === mode && identity.subject.pid === pid);
+    return { ...identity, current, pid };
+  }
+
+  private _capturePaneRead(mux: TerminalMultiplexer, pane: MuxSession): (() => Promise<PaneLiveness>) | undefined {
+    if (mux.captureRegisteredPaneRead) return mux.captureRegisteredPaneRead(pane);
+    const { muxName } = pane;
+    return mux.readPaneLiveness ? () => mux.readPaneLiveness!(muxName) : undefined;
   }
 
   /** A dispatched worker command cannot settle successfully with a dead or unconfirmed outer pane.
    * A live pane remains only a point-in-time observation, never native provider readiness. */
-  private async _confirmWorkerLaunchPane(stillCurrent: () => boolean, expectedPid?: number): Promise<void> {
-    if (!this._workerBacked || this._workerAttachOnly || this._remote || this._docker) return;
-    const original = this._captureMuxPaneObservation(stillCurrent);
-    if (!original || !original.current()) throw new Error('Original worker launch pane is unconfirmed');
-    const observed = await original.read();
-    if (!original.current() || observed.state !== 'live' || !Number.isSafeInteger(original.pid) || original.pid <= 0 ||
-      observed.pid !== original.pid || (expectedPid !== undefined && expectedPid !== original.pid))
+  private async _confirmWorkerLaunchPane(ticket: NativeHookDispatch, stillCurrent: () => boolean, returnedPid?: number): Promise<() => boolean> {
+    const original = this._captureMuxPaneObservation();
+    if (!original) throw new Error('Original worker launch pane is unconfirmed');
+    const registration = original.mux.capturePaneRegistration?.(this.id, original.subject);
+    const current = () => original.current() && (!original.mux.capturePaneRegistration || registration?.() === true);
+    if (!current() || !stillCurrent() || !this.#hooks.beginWorkerPaneCheck(ticket, original.pid, returnedPid))
       throw new Error('Original worker launch pane is unconfirmed');
+    const observed = await this._capturePaneRead(original.mux, original.subject)?.();
+    if (!this.#hooks.observeWorkerPane(ticket, observed?.state === 'live' ? observed.pid : undefined, current() && stillCurrent()))
+      throw new Error('Original worker launch pane is unconfirmed');
+    return current;
   }
 
   /** Read only the original website-side pane. This neither proves native
    * provider readiness nor clears input/stop holds or admits an attachment. */
-  async inspectWorkerViewer(stillCurrent: () => boolean, beforeRead: () => Promise<boolean>): Promise<
-    'outer-pane-responsive' | 'pane-observation-unconfirmed' | 'viewer-subject-changed'
-  > {
+  async inspectWorkerViewer(stillCurrent: () => boolean, beforeRead: () => Promise<boolean>): Promise<PaneInspectionResult> {
     const original = this._captureMuxPaneObservation(stillCurrent);
     if (!this.workerViewerReconnect || !original)
       return 'pane-observation-unconfirmed';
-    const current = original.current;
-    if (!current()) return 'viewer-subject-changed';
+    const read = this._capturePaneRead(original.mux, original.subject);
+    if (!read) return 'pane-observation-unconfirmed';
+    if (!original.current()) return 'viewer-subject-changed';
+    const terminal = this.terminalState;
+    const inspection = terminal.beginPaneInspection(original.pid);
+    if (!inspection) return 'pane-observation-unconfirmed';
+    const current = () => original.current() && terminal.paneInspectionCurrent(inspection);
     if (!await beforeRead()) return current() ? 'pane-observation-unconfirmed' : 'viewer-subject-changed';
     if (!current()) return 'viewer-subject-changed';
+
+    let seen: PaneLiveness;
     try {
-      const observation = await original.read();
-      if (!current()) return 'viewer-subject-changed';
-      return observation.state === 'live' && Number.isSafeInteger(original.pid) && original.pid > 0 &&
-        observation.pid === original.pid ? 'outer-pane-responsive' : 'pane-observation-unconfirmed';
+      seen = await read();
     } catch {
-      // No producer-owned timeout receipt exists here: an error is unknown,
-      // never evidence of a deadline, pressure, missing provider or death.
-      return current() ? 'pane-observation-unconfirmed' : 'viewer-subject-changed';
+      seen = { state: 'unreadable' };
     }
+    return terminal.finishPaneInspection(inspection, original.current(), seen.state,
+      seen.state === 'live' ? seen.pid : undefined);
   }
 
   /**
@@ -3995,147 +3618,240 @@ export class Session extends EventEmitter {
   async terminalPaneEnded(): Promise<boolean> {
     const mux = this._mux,
       pane = this._muxSession;
-    if (!mux?.readPaneLiveness || !pane || this._isStopped || this._closing || this.paneLifecycleInFlight) return false;
+    if (!mux || !pane) return false;
+    const terminal = this.terminalState;
+    const observation = terminal.beginPaneEndObservation();
+    if (!observation) return false;
+    const { pid, muxName } = pane;
     try {
-      const seen = await mux.readPaneLiveness(pane.muxName);
-      if (this._mux !== mux || this._muxSession !== pane || this.paneLifecycleInFlight) return false;
-      return seen.state === 'dead';
+      const read = this._capturePaneRead(mux, pane);
+      if (!read) return false;
+      const seen = await read();
+      const current = this._mux === mux && this._muxSession === pane && pane.pid === pid && pane.muxName === muxName;
+      return terminal.finishPaneEndObservation(observation, current, seen.state);
     } catch {
       return false;
     }
   }
 
+  /** Retain the pane that an owner-approved stop is about to target. */
+  captureOwnerStopPane(stillCurrent: () => boolean) {
+    const original = this._captureMuxPaneObservation(stillCurrent);
+    if (!original) return undefined;
+    const { mux, subject } = original;
+    const read = this._capturePaneRead(mux, subject);
+    const registration = mux.capturePaneRegistration?.(this.id, subject);
+    const terminal = this.terminalState;
+    const observation = terminal.beginPaneEndObservation();
+    if (!read || !observation) return undefined;
+    const current = () => original.current() && (!mux.capturePaneRegistration || registration?.() === true) &&
+      terminal.paneEndObservationCurrent(observation);
+    if (!current()) return undefined;
+    return {
+      current,
+      async wait(budgetMs: number): Promise<boolean> {
+        const confirmed = await observation.waitForExit(budgetMs, async () => {
+          if (!current()) return undefined;
+          const pane = await read().catch(() => undefined);
+          return current() ? pane?.state === 'dead' : undefined;
+        }).catch(() => false);
+        return confirmed && terminal.finishPaneEndObservation(observation, current(), 'dead');
+      },
+    };
+  }
+
   async reconnectWorkerViewer(stillCurrent: () => boolean, revalidateMove?: () => Promise<boolean>, diagnostic = false): Promise<boolean> {
-    const diagnosticEnd = performance.now() + 10_000;
+    const diagnosticStartedAt = diagnostic ? performance.now() : undefined;
     if (this._docker) return false; // Only the private boxed adapter consumes Engine-origin views.
-    if (!this.workerViewerReconnect || !stillCurrent() || this._closing || this.paneLifecycleInFlight || this._muxWritesInFlight > 0) return false;
-    if (!this._viewerInputHeld && !this._viewerClientLost && !this.hasDeadPane()) return false;
-    return this._withPaneLifecycle(async () => {
-      const mux = this._mux!, name = this._muxSession!.muxName;
+    if (!this.workerViewerReconnect || !stillCurrent() || this._closing || this.paneLifecycleInFlight || this.terminalState.muxWriting) return false;
+    if (!this.viewerInputHeld && !this.terminalState.clientLost && !this.hasDeadPane()) return false;
+    return this._withPaneLifecycle(async (permit) => {
+      const original = this._captureMuxSessionIdentity();
+      if (!original) return false;
+      const { mux, subject, name } = original;
+      if (!mux.readPaneLiveness) return false;
+      const mode = this.mode;
+      const sameSession = () => stillCurrent() && original.current() && this.mode === mode &&
+        this.terminalState.lifecycleCurrent(permit);
+      const captureRegistration = () => mux.capturePaneRegistration?.(this.id, subject);
+      const registration = captureRegistration();
+      if (mux.capturePaneRegistration && !registration) return false;
+      const initialCurrent = () => sameSession() && (registration?.() ?? true);
       const options = this._buildRespawnPaneOptions();
-      const mark = getCli(this.mode)?.capabilities.composerReadyMark;
-      if ((!diagnostic && !mark && getCli(this.mode)?.capabilities.workDetect) || !stillCurrent() || this._closing) return false;
-      this._viewerInputHeld = true;
-      this._viewerInspectionRequested = false;
-      // Previous unknown submissions belong to the old viewer; never retry their Enter here.
-      this._submitVerifier?.cancel();
-      this._submitVerifier = null;
-      const before = await mux.readPaneLiveness!(name);
-      if (!stillCurrent()) return false;
-      // A previous attempt may already have attached but not reached readiness.
-      const pid = before.state === 'live' ? before.pid : before.state === 'dead'
-        ? await mux.respawnPane({ ...options, workerAttachOnly: true, onlyIfDead: true, stillCurrent }) : null;
-      if (!pid || !stillCurrent()) return false;
+      const capabilities = getCli(mode)?.capabilities;
+      const composer = capabilities?.composerReadyMark;
+      if ((!diagnostic && !composer && capabilities?.workDetect) || !initialCurrent()) return false;
+      const terminal = this.terminalState;
+      const reconnect = terminal.beginViewerReconnect(permit, !!mux.capturePaneRegistration);
+      if (!reconnect) return false;
+      // Previous unknown submissions belong to the old viewer.
+      this._cancelSubmitVerification();
+      const before = await mux.readPaneLiveness(name);
+      if (!initialCurrent()) return false;
+      const action = terminal.observeViewerReconnect(reconnect, before.state, before.state === 'live' ? before.pid : undefined);
+      if (!action) return false;
+
+      let activeRegistration = registration;
+      if (action === 'respawn-ended') {
+        const pid = await mux.respawnPane({ ...options, workerAttachOnly: true, onlyIfDead: true, stillCurrent: initialCurrent });
+        if (!sameSession() || !terminal.acknowledgeViewerRespawn(reconnect, pid ?? undefined)) return false;
+        activeRegistration = captureRegistration();
+      }
+      if (mux.capturePaneRegistration && !activeRegistration) return false;
+      const paneCurrent = () => sameSession() && (activeRegistration?.() ?? true);
+      if (!paneCurrent() || !terminal.claimViewerReconnectAttachment(reconnect, activeRegistration && subject.pid)) return false;
       if (!this.ptyProcess) {
-        this._attachExistingMuxClient('worker viewer reconnect');
+        await this._attachExistingMuxClient('worker viewer reconnect', () => {
+          if (!paneCurrent()) throw Error('The terminal registration changed during attach');
+        });
         this._bindInteractivePty(false);
       }
       const client = this.ptyProcess;
-      if (!client || this._pid === null) return false;
-      if (diagnostic) {
-        const pane = await mux.readPaneLiveness!(name);
-        if (!stillCurrent() || performance.now() >= diagnosticEnd || pane.state !== 'live' || pane.pid !== pid) return false;
-        // Error output is not readiness. Even ordinary-looking scrollback cannot
-        // prove a fresh native attachment, so this path only reports a request.
-        if (/^Reverie worker(?: unavailable)?:\s*\S/m.test(mux.capturePaneText?.(name) ?? '')) return false;
-        if (revalidateMove && !await revalidateMove()) return false;
-        const final = await mux.readPaneLiveness!(name);
-        if (!stillCurrent() || performance.now() >= diagnosticEnd || final.state !== 'live' || final.pid !== pid ||
-          this.ptyProcess !== client || this._pid === null) return false;
-        this._viewerInspectionRequested = true;
-        this.emit('needsRefresh');
-        return true;
-      }
-      const deadline = performance.now() + 10_000;
-      do {
-        if (!stillCurrent() || this._closing) return false;
-        const pane = await mux.readPaneLiveness!(name);
-        if (!stillCurrent() || pane.state !== 'live' || pane.pid !== pid) return false;
-        const text = mux.capturePaneText?.(name);
-        const working = !!text && !!getCli(this.mode)?.capabilities.workDetect?.workingLine &&
-          this._workingLinePattern().test(text);
-        if (working || (mark ? text?.includes(mark) : !!text?.trim())) {
-          // A held move's actual account/source check must finish before input is released.
-          if (revalidateMove && !await revalidateMove()) return false;
-          const final = await mux.readPaneLiveness!(name);
-          if (!stillCurrent() || final.state !== 'live' || final.pid !== pid || this.ptyProcess !== client || this._pid === null) return false;
-          if (working) this._markWorking();
-          this.clearPaneExitForNewPane();
-          this._armPaneSettle(true);
-          this.emit('needsRefresh');
-          return true;
-        }
-        await new Promise(resolve => setTimeout(resolve, 250));
-      } while (performance.now() < deadline);
-      return false;
+      if (!client || this._pid === null || !paneCurrent()) return false;
+      const probe = terminal.finishViewerReconnectAttachment(reconnect, { diagnosticStartedAt, composer, monotonic: performance.now() });
+      const readPane = this._capturePaneRead(mux, subject);
+      const attached = () => paneCurrent() && this.ptyProcess === client && this._pid !== null;
+      return probe && readPane
+        ? this._confirmWorkerViewer(probe, mux, name, readPane, attached, revalidateMove)
+        : false;
     });
+  }
+
+  private async _confirmWorkerViewer(probe: NativeViewerProbe, mux: TerminalMultiplexer, name: string,
+    readPane: () => Promise<PaneLiveness>, current: () => boolean, revalidateMove?: () => Promise<boolean>): Promise<boolean> {
+    const terminal = this.terminalState;
+    while (current() && terminal.viewerProbeCanRead(probe, undefined, performance.now())) {
+      const pane = await readPane();
+      if (!current() || pane.state !== 'live' || !terminal.viewerProbeCanRead(probe, pane.pid, performance.now())) return false;
+      const screen = mux.capturePaneText?.(name) ?? undefined;
+      const working = !!screen && !!getCli(this.mode)?.capabilities.workDetect?.workingLine &&
+        this._paneRulesForMode().workingLine(screen);
+      if (!current()) return false;
+      const step = terminal.observeViewerProbe(probe, pane.pid, screen, working, performance.now());
+      if (step === 'refused') return false;
+      if (step !== 'revalidate') {
+        if (!await step.wait()) return false;
+        continue;
+      }
+      // The held move still requires its independent account/source check.
+      if (revalidateMove && !await revalidateMove()) return false;
+      if (!current()) return false;
+      const after = await readPane();
+      if (!current()) return false;
+      const result = terminal.finishViewerProbe(probe, after.state === 'live' ? after.pid : undefined, performance.now());
+      if (!result) return false;
+      if (result !== 'inspection') {
+        if (result === 'working') this._markWorking();
+        this.clearPaneExitForNewPane();
+        this._armPaneSettle(true);
+      }
+      this.emit('needsRefresh');
+      return true;
+    }
+    return false;
   }
 
   /** Explicit owner recovery; tmux atomically refuses a pane that became live. */
   async restartDeadCli(stillCurrent: () => boolean): Promise<boolean> {
-    if (!stillCurrent() || !this.hasDeadPane()) return false;
-    return this._withPaneLifecycle(() => this._doRestartCli(true, stillCurrent, true));
+    if (!stillCurrent() || !this.paneExitApplies || this.paneLifecycleInFlight || this._closing || this._isStopped)
+      return false;
+    return this._withPaneLifecycle(permit => this._doRestartCli(permit, 'owner-dead', stillCurrent));
   }
 
-  private async _doRestartCli(onlyIfDead = false, stillCurrent: () => boolean = () => true,
-    explicitRecovery = false, dispatchAdmitted: () => boolean = stillCurrent): Promise<boolean> {
+  private async _doRestartCli(permit: NativePaneOperation, kind: NativeMuxRestartKind,
+    stillCurrent: () => boolean = () => true, dispatchAdmitted: () => boolean = stillCurrent): Promise<boolean> {
     this.assertRestartCliPreflight();
-    if (!this._useMux || !this._mux || !this._muxSession) return false;
-    if (ownerStopPending(this.id)) {
-      console.log(`[Session ${this.id.slice(0, 8)}] restart refused: an unsettled owner stop holds this pane`);
-      return false;
-    }
-    const mux = this._mux;
-
-    if (!mux.muxSessionExists(this._muxSession.muxName)) {
-      console.log('[Session] restartCli: mux session gone, skipping:', this._muxSession.muxName);
-      return false;
-    }
-
+    const original = this._useMux && this._captureMuxSessionIdentity();
+    if (!original || ownerStopPending(this.id)) return false;
+    const { mux, subject, name } = original;
+    const terminal = this.terminalState;
     const originalMode = this.mode;
-    const current = () => stillCurrent() && this.mode === originalMode && !this._closing && !this._isStopped;
-    if (!current() || !dispatchAdmitted()) return false;
+    const registration = mux.capturePaneRegistration?.(this.id, subject);
+    const current = () => stillCurrent() && original.current() && this.mode === originalMode && terminal.lifecycleCurrent(permit);
+    const originalCurrent = () => current() && (!mux.capturePaneRegistration || registration?.() === true);
+    if (!originalCurrent() || !dispatchAdmitted()) return false;
+    const evidence = await this._observeMuxStartupPane(mux, name);
+    if (!originalCurrent() || !dispatchAdmitted()) return false;
+    const plan = terminal.planMuxRestart(permit, kind, evidence, ownerStopPending(this.id));
+    if (plan?.action === 'live' && kind === 'automatic-dead')
+      throw new Error('Session already has a running process');
+    if (!plan || !terminal.canDispatchMuxRestart(plan, ownerStopPending(this.id))) return false;
+    const admitted = () => current() && dispatchAdmitted() && terminal.canDispatchMuxRestart(plan, ownerStopPending(this.id));
     const preparation = !this._remote && !this._docker
       ? await prepareWorkspaceHooks(this.workingDir, workspaceHookPolicy(this.mode, 'sessionCreate'), {scaffold: false})
       : undefined;
     // Filesystem preparation cannot authorize a stop of a replacement provider.
-    if (!current() || !dispatchAdmitted() || ownerStopPending(this.id)) return false;
+    if (!originalCurrent() || !admitted()) return false;
     this._pinOmpRespawnId();
-    await this.applyFullAccessDefault();
-    await this._prepareSelectedClaudeProfile();
-    await this._prepareManagedCodexTrust();
-    await this._prepareWorkspaceSummaryHooks();
-    await this._prepareCodexHookTrust();
+    const prepared = await this._prepareProviderLaunch(
+      terminal.reserveMuxRestartPreparation(plan, ownerStopPending(this.id)),
+      turn => {
+        const current = originalCurrent() && admitted();
+        return terminal.authorizeMuxRestartPreparation(plan, turn, ownerStopPending(this.id), current);
+      },
+    );
+    if (!prepared) return false;
     const options = await this._buildRespawnPaneOptionsWithResumePin();
-    if (!current() || !dispatchAdmitted() || (onlyIfDead && this._respawnBlocked && !explicitRecovery)) return false;
-    // Preparation above awaited: an owner stop may have been recorded meanwhile. Check now and at the tmux command.
-    if (ownerStopPending(this.id)) {
-      console.log(`[Session ${this.id.slice(0, 8)}] restart refused after preparation: an unsettled owner stop holds this pane`);
-      return false;
-    }
-    const admitted = () => !ownerStopPending(this.id) && current() && dispatchAdmitted();
-    this.#workspaceHookPreparation = undefined;
-    const configuration = consumeWorkspaceHookPreparation(preparation, this.workingDir);
-    const dispatch = this._stageProviderHookDispatch(configuration, current, admitted, this._remote?.owned === false);
+    if (!originalCurrent() || !admitted()) return false;
+    this.#hooks.retainWorkspacePreparation();
+    const dispatch = this._stageProviderHookDispatch({preparation}, current, admitted, this._remote?.owned === false ? 'viewer' : 'provider');
     Object.assign(options, this._muxDispatchOptions(dispatch));
-    let newPid: number | null;
+    const removals = this.#environment.captureRemovals();
+    options.unsetEnvKeys = removals.keys ?? undefined;
+    let newPid: number | null = null;
+    let outcome: 'confirmed' | 'refused' | 'unconfirmed';
     try {
-      newPid = await mux.respawnPane(onlyIfDead ? { ...options, onlyIfDead: true, stillCurrent, admitted } : { ...options, admitted });
-      if (newPid && dispatch.providerAttempted())
-        await this._confirmWorkerLaunchPane(() => dispatch.current() && admitted(), newPid);
+      const execution = terminal.reserveMuxRestartExecution(plan, ownerStopPending(this.id));
+      const completed = await runNativeTurns(execution, async turn => {
+        const command = terminal.authorizeMuxRestartTurn(plan, turn, {
+          current: current(),
+          mayDispatch: turn.dispatching && originalCurrent() && admitted(),
+          ownerStop: ownerStopPending(this.id),
+        });
+        switch (command) {
+          case 'force':
+          case 'dead-only':
+            // The mux follows the original row through the generation published by its own mutation claim.
+            this.#runtime.cancelLaunchInspection();
+            this.#runtime.cancelDisplayConfig();
+            this._endClaudeStartup();
+            newPid = await mux.respawnPane(command === 'dead-only'
+              ? { ...options, onlyIfDead: true, stillCurrent, admitted }
+              : { ...options, admitted });
+            terminal.observeMuxRestart(plan, newPid ?? undefined, dispatch.attempted(),
+              dispatch.providerAttempted(), current());
+            return true;
+          case 'confirm-pane':
+            await dispatch.confirmPane(admitted, newPid ?? undefined);
+            terminal.confirmMuxRestartPane(plan, current());
+            return true;
+          case 'publish-hooks':
+            terminal.settleMuxRestartPublication(plan, dispatch.settle(true), current());
+            return true;
+          case 'refuse-hooks':
+            dispatch.settle(false);
+            return true;
+          case 'continue':
+            return true;
+          default:
+            return false;
+        }
+      });
+      if (!completed) {
+        outcome = terminal.abortMuxRestart(plan, newPid ?? undefined, dispatch.attempted());
+        dispatch.settle(false);
+      } else {
+        outcome = terminal.muxRestartOutcome(plan) ?? 'unconfirmed';
+      }
     } catch (error) {
-      const attempted = dispatch.attempted();
+      const result = terminal.abortMuxRestart(plan, newPid ?? undefined, dispatch.attempted());
       dispatch.settle(false);
-      if (attempted) throw this._holdUnconfirmedProvider(error);
+      if (result === 'unconfirmed') throw this._holdUnconfirmedProvider(error);
       throw error;
     }
-    const attempted = dispatch.attempted();
-    if (!dispatch.settle(!!newPid)) {
-      if (attempted || newPid) throw this._holdUnconfirmedProvider();
-      return false;
-    }
-    if (explicitRecovery) this._respawnBlocked = false;
-    this._pendingEnvUnsets.clear();
+    if (outcome === 'unconfirmed') throw this._holdUnconfirmedProvider();
+    if (outcome !== 'confirmed' || !current()) return false;
+    if (!options.workerAttachOnly && this._remote?.owned !== false) this.#environment.acknowledgeRemovals(removals);
     // A relaunch in the same pane, so any exit observed of the previous command
     // is history. Without this the caller's persist-and-broadcast writes the old
     // exit straight back onto a session that is running again.
@@ -4144,53 +3860,31 @@ export class Session extends EventEmitter {
     // config directory it has never seen. A viewer-only respawn started no CLI, so it arms nothing.
     if (newPid && !this._workerAttachOnly) this._armFirstRunScan();
     this.fullAccessCheck = this._scheduleFullAccessCheck(newPid);
-    console.log('[Session] restartCli: restarted CLI for', this._muxSession.muxName, 'pid', newPid);
+    console.log('[Session] restartCli: restarted CLI for', name, 'pid', newPid);
     return true;
   }
 
   /**
    * Assemble the {@link RespawnPaneOptions} for this session. Single source of
-   * truth shared by interactive start, shell start (via their inline copies),
-   * {@link reattachRemote}, and {@link restartCli} so no respawn path can drift from
-   * the spawn path.
+   * truth shared by interactive start, shell start and {@link restartCli}.
    */
   private _buildRespawnPaneOptions(): import('./mux-interface.js').RespawnPaneOptions {
-    const options: import('./mux-interface.js').RespawnPaneOptions = {
+    // Boot also projects options for live panes. OMP pins only after a respawn is confirmed.
+    return {
+      ...this._providerLaunchOptions(true),
       ...(this._workerAttachOnly ? {workerAttachOnly:true,onlyIfDead:true} : {}),
       codexTrustWorkspace: this._codexTrustWorkspace,
       codexHookTrust: this._codexHookTrust,
       sessionId: this.id,
       workingDir: this.workingDir,
       mode: this.mode,
-      name: this._name,
+      name: this.name,
       cliName: this.cliPinnedName,
-      niceConfig: this._niceConfig,
-      model: this._model,
-      claudeMode: this._claudeMode,
-      allowedTools: this._allowedTools,
-      openCodeConfig: this._openCodeConfig,
-      codexConfig: this._codexConfig,
-      geminiConfig: this._geminiConfig,
-      antigravityConfig: this._antigravityConfig,
-      piConfig: this._piConfig,
-      grokConfig: this._grokConfig,
-      deepSeekConfig: this._deepSeekConfig,
-      // OMP resolution/pinning does NOT happen here. This object is built
-      // EAGERLY — including on every boot-recovery reattach, before anyone
-      // knows whether the pane is actually dead — so resolving here mutated
-      // `_ompConfig`/`_claudeSessionId` even for a pane that was simply being
-      // reattached to, not respawned; with two omp tabs in the same case dir
-      // that mis-pinned the ALIVE session onto whichever file happened to be
-      // newest on disk (reported live in the Ark0N/Codeman#353 review). The
-      // real pin now happens in `_pinOmpRespawnId()`, called by callers ONLY
-      // once they've confirmed an actual respawn is about to happen.
-      ompConfig: this._ompConfig,
+      niceConfig: this.niceConfig,
       resumeSessionId: this._resumeSessionId,
       claudeResumeCandidates: this._claudeLaunchCandidates(),
       envOverrides: this._launchEnvOverrides(),
-      unsetEnvKeys: this._pendingEnvUnsets.size > 0 ? [...this._pendingEnvUnsets] : undefined,
-      effort: this._effort,
-      advisorModel: this._advisorModel,
+      unsetEnvKeys: this.#environment.pendingRemovals() ?? undefined,
       historyLimit: this._tmuxHistoryLimit,
       remote: this._remote,
       docker: this._docker,
@@ -4198,14 +3892,12 @@ export class Session extends EventEmitter {
       dockerContinuationView:this.#dockerContinuationView,
       owner: this._owner,
     };
-    return this._withCustomModelLaunchModel(options);
   }
 
   /** Ordered owner-bound candidates; the actual launch runtime decides presence. */
   private _claudeLaunchCandidates(): readonly string[] | undefined {
     if (getCli(this.mode)?.launch.resumeSelection !== 'claude-transcript') return undefined;
-    return [...new Set([this._claudeSessionChain.at(-1), this._resumeSessionId, this.id]
-      .filter((id): id is string => !!id))];
+    return this.#conversation.launchCandidates(this.id, this._resumeSessionId);
   }
 
   /** The stock profile never probes website HOME. Explicit legacy custom
@@ -4220,26 +3912,15 @@ export class Session extends EventEmitter {
     if (this._remote || this._docker) return options;
     if (entry?.launch.chain !== 'fallback') return options;
 
-    const resumeIdPattern = entry.launch.params?.resumeId;
-    const configDir = this._claudeConfigDir();
-    const chainTail = this._claudeSessionChain[this._claudeSessionChain.length - 1];
-    const candidates = [chainTail, options.resumeSessionId, this.id].filter((v): v is string => !!v);
-    for (const candidate of candidates) {
-      // A session Reverie DISCOVERED on the socket rather than created carries a
-      // synthetic `restored-<fragment>` id, which fails claude's `uuid` token
-      // pattern. The renderer would silently drop the resume flag and emit the
-      // unpinned command, so say so here rather than letting the caller believe
-      // the pane was pinned.
-      if (resumeIdPattern?.type === 'token' && !matchesPattern(resumeIdPattern.pattern, candidate)) {
-        console.log(`[Session] Not pinning resume id ${candidate} for relaunch: the CLI cannot accept that id shape`);
-        continue;
-      }
-      if (!(await claudeTranscriptExists(candidate, configDir))) continue;
-      options.resumeSessionId = candidate;
-      return options;
-    }
-    // Nothing on disk to collide with, so the bare `--session-id <this.id>` the
-    // unpinned options already carry is the correct command.
+    const resumeId = entry.launch.params?.resumeId;
+    const selection = await nativeOffice().officeSelectLegacyClaudeResume(
+      claudeProjectsDir(this._claudeConfigDir()),
+      this.#conversation.launchCandidates(this.id, options.resumeSessionId),
+      resumeId?.type === 'token' ? resumeId.pattern : undefined,
+    );
+    for (const candidate of selection.rejected)
+      console.log(`[Session] Not pinning resume id ${candidate} for relaunch: the CLI cannot accept that id shape`);
+    if (selection.pinned != null) options.resumeSessionId = selection.pinned;
     return options;
   }
 
@@ -4248,7 +3929,20 @@ export class Session extends EventEmitter {
     // Trimmed like `claudeProjectsDir()` trims the process-wide override: the
     // envOverrides schema validates keys only, and a whitespace-only value would
     // otherwise resolve to a relative path and read "no transcript" for everything.
-    return this._envOverrides?.CLAUDE_CONFIG_DIR?.trim() || undefined;
+    return this.#environment.get('CLAUDE_CONFIG_DIR')?.trim() || undefined;
+  }
+
+  private _prepareProviderLaunch(
+    driver: NativeProviderPreparation | null | undefined,
+    authorize: (turn: NativeProviderPreparationTurn) => boolean,
+  ): Promise<boolean> {
+    return runSessionEffects(driver, authorize, {
+      'full-access-default': async () => { await this.applyFullAccessDefault(); },
+      'claude-profile': () => this._prepareSelectedClaudeProfile(),
+      'codex-workspace-trust': () => this._prepareManagedCodexTrust(),
+      'workspace-summary-hooks': () => this._prepareWorkspaceSummaryHooks(),
+      'codex-hook-trust': () => this._prepareCodexHookTrust(),
+    });
   }
 
   private async _prepareSelectedClaudeProfile(): Promise<void> {
@@ -4313,27 +4007,10 @@ export class Session extends EventEmitter {
     this._codexTrustWorkspace = await managedCodexTrust(options);
   }
 
-  /**
-   * Force the custom-model selection's `launchModel` (pi/omp `custom/<id>`, grok's
-   * `[model.<name>]` block name) onto the CLI's `model` launch param. Where that param
-   * lives is registry DATA — the entry's `legacyConfigField` (`piConfig`, `grokConfig`,
-   * ...) or the top-level `model` for an entry that declares none — so this stays a
-   * generic reader rather than a branch per CLI. Applied on the OPTIONS only: the stored
-   * `<Mode>Config` keeps whatever model the user chose at create, which is exactly what a
-   * later clear must fall back to.
-   */
-  private _withCustomModelLaunchModel(
-    options: import('./mux-interface.js').RespawnPaneOptions
-  ): import('./mux-interface.js').RespawnPaneOptions {
-    const launchModel = this._customModel?.launchModel;
-    if (!launchModel) return options;
-    const entry = getCli(this.mode);
-    if (!entry) return options;
-    const field = entry.launch.legacyConfigField;
-    if (!field) return { ...options, model: launchModel };
-    const bag = options as unknown as Record<string, unknown>;
-    const existing = (bag[field] ?? {}) as Record<string, unknown>;
-    return { ...options, [field]: { ...existing, model: launchModel } };
+  private _providerLaunchOptions(respawning: boolean): ProviderLaunchOptions {
+    const entry = respawning ? getCli(this.mode) : undefined;
+    const wire = this.#runtime.providerLaunchOptions(!!entry, entry?.launch.legacyConfigField);
+    return JSON.parse(wire) as ProviderLaunchOptions;
   }
 
   /**
@@ -4350,35 +4027,17 @@ export class Session extends EventEmitter {
     // reader rather than for the CLI's name.
     if (getCli(this.mode)?.capabilities.transcript !== 'omp-jsonl') return;
     if (this._ompConfig?.resumeSessionId) return;
-    // Callers MUST call this only immediately before an ACTUAL respawn (a
-    // confirmed-dead pane, or a genuine remote reattach) — never while merely
-    // building options that might not lead to a respawn. A fresh "Run OMP"
-    // click has no _muxSession yet and must never inherit whatever omp
-    // conversation happens to be newest on disk for this working directory
-    // (reported live 2026-08-27, fixed in 13a19f79); this guard keeps that
-    // fix intact now that resolution has moved out of the eager options build.
-    if (!this._muxSession) return;
-    // `resolveAndClaimOmpSessionId` scans THIS HOST's `~/.omp/agent/sessions/`, which is
-    // meaningless for a remote session — the conversation and its session file live on the
-    // remote host, under the REMOTE user's home. Worse than a no-op: `this.workingDir` for a
-    // remote session is the remote path (e.g. `/home/user/dotfiles`), so if the local machine
-    // happens to have its own omp history under a directory that mangles to the same name,
-    // this would silently claim and pin a COMPLETELY UNRELATED local session's id onto a
-    // remote respawn. Skip straight to the CLI's own `--continue` fallback, which the remote
-    // pane command already renders (see buildRemoteLaunchCommand's omp branch) — safe there
-    // because each remote respawn talks to exactly one remote pane's own omp history.
-    if (this._remote) {
-      this._ompConfig = { ...this._ompConfig, continueSession: true };
-      return;
-    }
+    // Only a local, previously launched pane has a conversation to pin here.
+    // A fresh session could otherwise inherit an unrelated conversation in the same working directory.
+    if (!this._muxSession || this._remote) return;
     const resolvedId = resolveAndClaimOmpSessionId(this.workingDir);
     if (resolvedId) {
-      this._ompConfig = { ...this._ompConfig, resumeSessionId: resolvedId };
+      this.#runtime.setProviderOptions('ompConfig', JSON.stringify({ ...this._ompConfig, resumeSessionId: resolvedId }));
       // Alias omp's own session uuid to this Reverie id — see the
       // constructor's claudeSessionId comment for why this field is the
       // (generically-named) mechanism that folds a Past-Sessions row back
       // into its live/persisted session instead of duplicating it.
-      this._claudeSessionId = resolvedId;
+      this.#conversation.useLaunchAlias(resolvedId);
       return;
     }
     // Nothing unclaimed on disk (the dying process never got far enough to
@@ -4387,118 +4046,21 @@ export class Session extends EventEmitter {
     console.warn(
       `[Session] OMP: no session file found under ${this.workingDir} to pin --resume on respawn; falling back to ambiguous --continue`
     );
-    this._ompConfig = { ...this._ompConfig, continueSession: true };
+    this.#runtime.setProviderOptions('ompConfig', JSON.stringify({ ...this._ompConfig, continueSession: true }));
   }
 
-  /**
-   * Remember whether the CLI currently wants to be told about mouse clicks.
-   *
-   * The strip in {@link _handleTerminalOutput} is the ONLY place these sequences
-   * exist. After it, neither the browser nor xterm can ever learn that the CLI
-   * asked for mouse tracking, so `terminal.modes.mouseTrackingMode` is
-   * permanently 'none' for a stripped mode. The browser hand-encodes SGR reports
-   * to compensate (`_sendSyntheticSgrTap` in terminal-ui.js), and with no state
-   * to consult it had to do that on EVERY click, delivering mouse reports to a
-   * CLI that never asked for them. Publishing this through `toState()` is what
-   * lets the browser report a click only when the CLI is listening.
-   *
-   * Only the TRACKING modes count. 1005/1006 select an encoding and 1007 is
-   * alt-scroll; a CLI that picks SGR encoding without turning a tracking mode on
-   * is not asking about clicks, and counting those would put the stray reports
-   * straight back.
-   *
-   * This must stay in lockstep with the strip regex that calls it: a sequence
-   * removed from the stream but not recorded here is one the browser can neither
-   * see nor be told about.
-   */
-  private _recordStrippedMouseMode(seq: string): void {
-    // eslint-disable-next-line no-control-regex
-    const match = /\x1b\[\?(\d+)([hl])$/.exec(seq);
-    if (!match) return;
-    const mode = Number(match[1]);
-    if (mode !== 1000 && mode !== 1001 && mode !== 1002 && mode !== 1003) return;
-    if (match[2] === 'h') this._cliMouseModes.add(mode);
-    else this._cliMouseModes.delete(mode);
-    this._syncCliMouseTracking();
-  }
-
-  /** Emit only on a real transition: a TUI re-emitting its enable on every repaint costs nothing. */
-  private _syncCliMouseTracking(): void {
-    const active = this._cliMouseModes.size > 0;
-    if (active === this._cliMouseTracking) return;
-    this._cliMouseTracking = active;
-    this.emit('mouseTrackingChanged', active);
-  }
-
-  private _handleTerminalOutput(data: string): void {
-    if (data.length) this._lastOutputAt = Date.now();
-    // Codex AND Claude Code emit sequences that wipe xterm.js scrollback, plus
-    // mouse-tracking enables that hijack the scroll wheel so the user can't reach
-    // scrollback. Claude Code does this intermittently (e.g. full-screen pickers /
-    // dialogs), which is why terminal scroll-up "randomly" breaks for Claude
-    // sessions on mobile and desktop until the dialog closes:
-    //   - \x1b[?1049h / \x1b[?47h / \x1b[?1047h: switch to the alt buffer (no
-    //     scrollback) — \x1b[?...l switches back.
-    //   - \x1b[3J: erase saved lines (scrollback). (\x1b[2J / \x1b[J — erase
-    //     the visible viewport — are left intact; the TUI repaints those rows.)
-    //   - \x1b[?1000h / 1002h / 1003h / 1005h / 1006h / 1007h: mouse-tracking
-    //     modes (X10, button-event, any-event, UTF-8, SGR, alt-scroll). Once on,
-    //     xterm.js forwards wheel events to the CLI instead of scrolling the
-    //     viewport, so the conversation is in scrollback but unreachable.
-    //     (Focus events at ?1004 are left alone — reverie uses them for
-    //     active-tab detection.)
-    // Strip them at the source so neither the persisted buffer nor the live
-    // SSE/WS stream carries them, keeping everything in the main buffer with
-    // scrollback intact. These are controlled TUIs whose cursor-positioned
-    // redraws overwrite only the cells they target, so non-erased rows keep
-    // their content. Gated to Codex/Claude/Gemini (isAltScreenStripMode).
-    //
-    // Every OTHER mode (shell/antigravity/pi/grok/deepseek/omp) gets the NARROW strip
-    // when it is tmux-backed: alt-screen toggles only, because the sequence that breaks
-    // scrollback there is tmux's own client-side smcup at attach, not anything the
-    // program in the pane emitted (issue #205, see isMuxAltScreenOnlyStripMode).
-    // 3J and the mouse DECSETs stay, so `clear` and mouse-aware TUIs keep working.
-    //
-    // The MIDDLE case (isMuxMouseStripMode) is a mouse-capable full-screen TUI:
-    // it needs smcup AND the mouse DECSETs gone — otherwise the pane's tracking
-    // reaches xterm and every drag becomes a mouse report instead of a text
-    // selection, which is what killed mark-and-copy in opencode — while 3J stays,
-    // because a TUI is not a `clear` consumer.
-    const fullStrip = isAltScreenStripMode(this.mode);
-    const mouseStrip = isMuxMouseStripMode(this.mode, this._useMux);
-    const altOnlyStrip = !fullStrip && !mouseStrip && isMuxAltScreenOnlyStripMode(this.mode, this._useMux);
-    if (fullStrip || mouseStrip || altOnlyStrip) {
-      // Reassemble sequences split across PTY chunk boundaries first: a chunk
-      // ending mid-sequence ('\x1b[?104' now, '9h' next) would slip past the
-      // strip below and leave xterm stuck in the scrollback-less alt buffer
-      // until the next buffer replay. Hold back an incomplete digit-only CSI
-      // tail (≤7 chars — the longest strippable intro is '\x1b[?1049') and
-      // prepend it to the next chunk; complete sequences are never held.
-      data = this._altScreenSeqCarry + data;
-      this._altScreenSeqCarry = '';
-      // eslint-disable-next-line no-control-regex
-      const splitTail = data.match(/\x1b(?:\[\??[0-9]{0,4})?$/);
-      if (splitTail) {
-        this._altScreenSeqCarry = splitTail[0];
-        data = data.slice(0, -splitTail[0].length);
-        if (!data) return;
-      }
-      // eslint-disable-next-line no-control-regex
-      data = data.replace(/\x1b\[\?(?:47|1047|1049)[hl]/g, '');
-      if (fullStrip) {
-        // eslint-disable-next-line no-control-regex
-        data = data.replace(/\x1b\[3J/g, '');
-      }
-      if (fullStrip || mouseStrip) {
-        data = data.replace(
-          // eslint-disable-next-line no-control-regex
-          /\x1b\[\?(?:1000|1001|1002|1003|1005|1006|1007)[hl]/g,
-          (seq) => {
-            this._recordStrippedMouseMode(seq);
-            return '';
-          }
-        );
-      }
+  private _handleTerminalOutput(data: string, display?: AttachmentDisplay): void {
+    if (data.length) this.#clock.recordOutput(Date.now());
+    const capabilities = getCli(this.mode)?.capabilities;
+    if (display) {
+      if (display.text === null) return;
+      data = display.text;
+      for (const active of display.mouseTrackingChanges) this.emit('mouseTrackingChanged', active);
+    } else {
+      const output = this.terminalState.filterOutput(data, capabilities?.altScreen, this._useMux);
+      if (output.deferred) return;
+      data = output.text ?? data;
+      for (const active of output.mouseTrackingChanges) this.emit('mouseTrackingChanged', active);
     }
 
     // Scan terminal output for attachment requests. `reverie://attach?...` is an
@@ -4509,16 +4071,10 @@ export class Session extends EventEmitter {
     // Codex is the only CLI that announces generated artifacts in its pane output, and it
     // is also the only one whose transcript is a rollout file — one implies the other.
     const attachmentRequests = parseTerminalAttachmentRequests(data, {
-      codexArtifacts: getCli(this.mode)?.capabilities.transcript === 'codex-rollout',
+      codexArtifacts: capabilities?.transcript === 'codex-rollout',
     });
     for (const request of attachmentRequests) {
-      const seenKey = `${request.source}:${request.path}`;
-      if (this._attachmentMagicSeen.has(seenKey)) continue;
-      this._attachmentMagicSeen.add(seenKey);
-      if (this._attachmentMagicSeen.size > 200) {
-        const oldest = this._attachmentMagicSeen.values().next().value;
-        if (oldest) this._attachmentMagicSeen.delete(oldest);
-      }
+      if (!this.terminalState.claimAttachmentRequest(`${request.source}:${request.path}`)) continue;
       this.emit('attachmentRequested', {
         sessionId: this.id,
         path: request.path,
@@ -4527,326 +4083,157 @@ export class Session extends EventEmitter {
       });
     }
 
-    // BufferAccumulator handles auto-trimming when max size exceeded
-    this._terminalBuffer.append(data);
+    const recordedByFront = display !== undefined
+      && this.ptyProcess instanceof FrontAttachment && this.ptyProcess.recordsDisplay;
+    if (!recordedByFront) {
+      if (this._terminalBuffer instanceof FrontTerminalRecording) this._terminalBuffer.appendOutput(data);
+      else this._terminalBuffer.append(data);
+    }
     this._markActivity();
-    this.emit('terminal', data);
+    if (recordedByFront || this._terminalBuffer instanceof FrontTerminalRecording) this.emit('terminal', data, true);
+    else this.emit('terminal', data);
     this.emit('output', data);
   }
 
   async startInteractive(admitted?: () => boolean): Promise<void> {
-    return this._withWorkspaceHookStart(() => this._startInteractive(admitted));
+    if (this._remote) throw new Error(REMOTE_SSH_SESSIONS_RETIRED);
+    return this._withWorkspaceHookStart(true, () => this._runWorkspaceLaunch('interactive', admitted,
+      (mux, assertAdmission) => this._launchInteractive(mux, assertAdmission, admitted)));
   }
 
-  private async _startInteractive(admitted?: () => boolean): Promise<void> {
-    if (this._docker?.continuation && (!this._useMux || !this._mux))
-      throw new Error('Boxed Docker provider requires its original multiplexer');
-    const assertAdmission = () => { if (!this._hookStartCurrent() || (admitted && !admitted())) throw new Error('Session launch authorization changed'); };
-    assertAdmission();
-    if (this._workerResourceLaunch && (!this._useMux || !this._mux || this._remote || this._docker))
-      throw new Error('Resource replacement requires the normal local native worker multiplexer');
-    if (this._closing) {
-      throw new Error('Session is being closed');
-    }
-    // Before any fallback (a direct PTY included) can start a process: only attaching to a live pane is allowed while an
-    // unsettled owner stop could still signal it (see _doSetupOrAttachMuxSession).
-    if (ownerStopPending(this.id) && (!this._mux || !this._muxSession || !this._mux.muxSessionExists(this._muxSession.muxName)
-      || this._mux.isPaneDead(this._muxSession.muxName)))
-      throw new Error(OWNER_STOP_HELD);
-    if (this._respawnBlocked) {
-      throw new Error(
+  private _workspaceLaunchRoute(kind: NativeSessionStartKind, admitted: boolean): NativeSessionStartRoute {
+    const decision = this.terminalState.sessionStartDecision(kind, {
+      admitted,
+      mux: this._useMux && !!this._mux,
+      muxRequested: this._useMux,
+      pane: !!this._muxSession,
+      client: !!this.ptyProcess,
+      ownerStop: kind === 'interactive' && ownerStopPending(this.id),
+      boxedContinuation: !!this._docker?.continuation,
+      resourceReplacement: !!this._workerResourceLaunch,
+    });
+    switch (decision) {
+      case 'mux':
+      case 'direct':
+      case 'retained-pane':
+        return decision;
+      case 'boxed-mux-required': throw new Error('Boxed Docker provider requires its original multiplexer');
+      case 'local-mux-required': throw new Error('Resource replacement requires the normal local native worker multiplexer');
+      case 'closing': throw new Error('Session is being closed');
+      case 'owner-stop-held': throw new Error(OWNER_STOP_HELD);
+      case 'respawn-blocked': throw new Error(
         'Respawn blocked: interactive PTY exited non-zero too many times in a short window (circuit breaker tripped). Restart the session to clear it.'
       );
+      case 'running': throw new Error('Session already has a running process');
+      case 'changed': throw new Error('Session launch authorization changed');
     }
-    if (this.ptyProcess) {
-      // remain-on-exit keeps the attach PTY alive after the local CLI exits.
-      // Recover in the same pane, retaining its PTY, listeners and identity.
-      // Unknown, remote and docker panes are not evidence of a dead local CLI.
-      if (
-        !this.paneExitApplies ||
-        !this._mux ||
-        !this._muxSession ||
-        this.paneLifecycleInFlight ||
-        !this._mux.isPaneDead(this._muxSession.muxName)
-      ) {
-        throw new Error('Session already has a running process');
-      }
-      await this._withPaneLifecycle(async () => {
-        // onlyIfDead makes the final tmux respawn refuse a pane that came alive
-        // after the observation above. No process is killed by pid or pattern.
-        if (!(await this._doRestartCli(true, admitted))) {
-          throw new Error('The exited pane could not be restarted; its process may already be running');
-        }
-      });
-      return;
-    }
-    this._ensurePaneDialogScan();
-    await this.applyFullAccessDefault();
-    assertAdmission();
-    await this._prepareSelectedClaudeProfile();
-    assertAdmission();
-    await this._prepareManagedCodexTrust();
-    assertAdmission();
-    await this._prepareWorkspaceSummaryHooks();
-    assertAdmission();
-    await this._prepareCodexHookTrust();
-    assertAdmission();
+  }
 
+  private async _runWorkspaceLaunch(
+    kind: NativeSessionStartKind,
+    admitted: (() => boolean) | undefined,
+    launch: (mux: boolean, assertAdmission: () => void) => Promise<void>,
+  ): Promise<void | 'retained-pane-restarted'> {
+    const current = () => this._hookStartCurrent() && (!admitted || admitted());
+    const route = this._workspaceLaunchRoute(kind, current());
+    const attempt = this.#hookStartAttempt;
+    if (!attempt) throw new Error('Session launch authorization changed');
+    const { lease } = attempt;
+    const originalMux = this._mux;
+    const originalPane = this._muxSession;
+    const observe = () => this._mux === originalMux && this._muxSession === originalPane
+      ? this._workspaceLaunchRoute(kind, current())
+      : undefined;
+    const assertAdmission = () => {
+      if (!current() || this._mux !== originalMux) throw new Error('Session launch authorization changed');
+    };
+    const completed = await runSessionEffects(
+      this.#hooks.reserveWorkspaceLaunch(lease, this.mode, route),
+      turn => this.#hooks.authorizeWorkspaceLaunch(lease, this.mode, turn,
+        turn.effect === 'complete' ? undefined : observe()),
+      {
+        prepare: async () => {
+          this._ensurePaneDialogScan();
+          if (!(await this._prepareProviderLaunch(
+            this.#hooks.reserveWorkspacePreparation(lease, this.mode),
+            turn => this.#hooks.authorizeWorkspacePreparation(lease, this.mode, turn, current()),
+          ))) throw new Error('Session launch authorization changed');
+        },
+        mux: () => launch(true, assertAdmission),
+        direct: () => launch(false, assertAdmission),
+        'retained-pane': () => this._withPaneLifecycle(async permit => {
+          assertAdmission();
+          // The final respawn must still find the original pane dead.
+          if (!(await this._doRestartCli(permit, 'automatic-dead', admitted))) {
+            throw new Error('The exited pane could not be restarted; its process may already be running');
+          }
+        }),
+      },
+    );
+    if (!completed) throw new Error('Session launch authorization changed');
+    if (route === 'retained-pane') return 'retained-pane-restarted';
+  }
+
+  private async _launchInteractive(useMux: boolean, assertAdmission: () => void, admitted?: () => boolean): Promise<void> {
+    assertAdmission();
     // Bounds the first-run screen scan (see _answerFirstRunScreen). Armed here
     // rather than at PTY spawn so a slow mux attach still counts as startup.
     this._armFirstRunScan();
 
     this._resetBuffers();
+    assertAdmission();
 
     const modeLabel = getModeLabel(this.mode);
     console.log(
-      `[Session] Starting interactive ${modeLabel} session` + (this._useMux ? ` (with ${this._mux!.backend})` : '')
+      `[Session] Starting interactive ${modeLabel} session` + (useMux ? ` (with ${this._mux!.backend})` : '')
     );
 
     // Seed the CLI version deterministically for LOCAL Claude sessions. The
-    // banner scrape in parseClaudeCodeInfo() is unreliable — newer Claude Code
+    // startup banner is unreliable — newer Claude Code
     // builds don't print "Claude Code vX.Y.Z" at startup and resumed sessions
     // never show it — which left cliVersion undefined and silently disabled
     // wheel-forwarding to Claude's own transcript (the only route to history in
     // repaint/alt-screen mode; issue #154). Remote sessions run claude on
     // another host, so a local probe wouldn't reflect their version; they get
     // their own over-ssh probe below. Cached process-wide, best-effort.
-    if (cliNeedsVersionProbe(this.mode) && !this._remote && !this._docker && !this._cliVersion) {
-      const probedVersion = resolveSessionCliVersion(this.mode);
-      if (probedVersion) {
-        this._cliVersion = probedVersion;
-        this.emit('cliInfoUpdated', {
-          version: this._cliVersion,
-          model: this._cliModel,
-          accountType: this._cliAccountType,
-          latestVersion: this._cliLatestVersion,
-        });
-      }
-    }
+    this.#observeStartedCliVersion();
 
-    // Docker sessions run claude INSIDE the container, so the local probe above
-    // reports the HOST claude (wrong version, and leaving cliVersion undefined
-    // silently disables wheel-forwarding, #154). Probe the IN-CONTAINER version
-    // instead — deferred so the container is up after the mux attach below.
-    if (cliNeedsVersionProbe(this.mode) && this._docker && !this._cliVersion) {
-      const dockerMeta = this._docker;
-      setTimeout(() => {
-        if (this._isStopped || this._cliVersion) return;
-        void probeDockerCliVersion(dockerMeta, this.mode)
-          .then((version) => {
-            if (!version || this._isStopped || this._cliVersion) return;
-            this._cliVersion = version;
-            this.emit('cliInfoUpdated', {
-              version: this._cliVersion,
-              model: this._cliModel,
-              accountType: this._cliAccountType,
-              latestVersion: this._cliLatestVersion,
-            });
-          })
-          .catch(() => {
-            /* best-effort */
-          });
-      }, DOCKER_CLI_VERSION_PROBE_DELAY_MS);
-    }
-
-    // Remote sessions run claude on ANOTHER HOST, so neither the local nor the
-    // docker probe applies, and the banner-scrape fallback they were left with
-    // is the unreliable path #154 was filed for, so remote Claude cases silently
-    // never got wheel-forwarding (noted in the #205 analysis). Probe over ssh,
-    // deferred so session start never waits on the ssh round-trip.
-    if (cliNeedsVersionProbe(this.mode) && this._remote && !this._cliVersion) {
-      const remoteMeta = this._remote;
-      setTimeout(() => {
-        if (this._isStopped || this._cliVersion) return;
-        void probeRemoteCliVersion(remoteMeta, this.mode)
-          .then((version) => {
-            if (!version || this._isStopped || this._cliVersion) return;
-            this._cliVersion = version;
-            this.emit('cliInfoUpdated', {
-              version: this._cliVersion,
-              model: this._cliModel,
-              accountType: this._cliAccountType,
-              latestVersion: this._cliLatestVersion,
-            });
-          })
-          .catch(() => {
-            /* best-effort */
-          });
-      }, REMOTE_CLI_VERSION_PROBE_DELAY_MS);
-    }
-
-    // ⚠️ Hoisted, because the "third reset point" below runs unconditionally
-    // AFTER the mux branch and would otherwise stomp the restored conversation
-    // straight back to the launch id.
-    let restoredConversation: string | undefined;
-    let runtimeSelectedLaunch = false;
-    let preserveRemoteConversation = false;
+    let startup: MuxStartupResult | undefined;
 
     // If mux wrapping is enabled, create or attach to a mux session
-    if (this._useMux && this._mux) {
-      try {
-        const { isRestored, respawnedResumeId, respawnedDeadPane } = await this._setupOrAttachMuxSession({
-          admitted,
-          // Single source of truth shared with reattachRemote() (COD-108).
-          respawnPaneOptions: this._buildRespawnPaneOptions(),
-          createSessionOptions: {
-            codexTrustWorkspace: this._codexTrustWorkspace,
-            codexHookTrust: this._codexHookTrust,
-            workerAttachOnly: this._workerAttachOnly,
-            workerResourceLaunch: this._workerResourceLaunch,
-            sessionId: this.id,
-            workingDir: this.workingDir,
-            mode: this.mode,
-            name: this._name,
-            cliName: this.cliPinnedName,
-            niceConfig: this._niceConfig,
-            model: this._model,
-            claudeMode: this._claudeMode,
-            allowedTools: this._allowedTools,
-            openCodeConfig: this._openCodeConfig,
-            codexConfig: this._codexConfig,
-            geminiConfig: this._geminiConfig,
-            antigravityConfig: this._antigravityConfig,
-            piConfig: this._piConfig,
-            grokConfig: this._grokConfig,
-            deepSeekConfig: this._deepSeekConfig,
-            ompConfig: this._ompConfig,
-            resumeSessionId: this._resumeSessionId,
-            claudeResumeCandidates: this._claudeLaunchCandidates(),
-            envOverrides: this._launchEnvOverrides(),
-            effort: this._effort,
-            advisorModel: this._advisorModel,
-            historyLimit: this._tmuxHistoryLimit,
-            remote: this._remote,
-            docker: this._docker,
-            dockerContinuationLaunch:this._dockerContinuationLaunch,
-            dockerContinuationView:this.#dockerContinuationView,
-            owner: this._owner,
-          },
-          spawnErrLabel: 'mux attachment',
-        });
-        // A pane that was already running was only attached to: the scan armed above saw no launch of it.
-        if (isRestored && !respawnedDeadPane) this._firstRunScan.attached();
-
-        // Set claudeSessionId — when resuming, the Claude conversation ID is the
-        // resumed one. `_pinOmpRespawnId()` (called just above, inside
-        // `_setupOrAttachMuxSession()`'s dead-pane branch) may have JUST aliased
-        // this to omp's own session uuid — that already-resolved id must win
-        // over the generic `this.id` fallback, or this line clobbers it back
-        // to the Reverie id
-        // on every single respawn. codex needs the same fallback for the same
-        // reason: its thread id lives in `_codexConfig`, so without it every
-        // respawn drops a resumed codex session's alias and its Past-Sessions
-        // row springs back as a duplicate that still resumes.
-        // ⚠️ A RESTORED mux session is the one case where the launch id is a
-        // lie: the CLI never stopped, so a `/clear` before the Reverie restart
-        // already moved it to a conversation `this.id` knows nothing about. The
-        // persisted chain's tail is that conversation, reported first-hand by
-        // the CLI's own hook, so it outranks every fallback here. A NEW pane has
-        // an empty chain and falls through to the resume/alias fallbacks.
-        //
-        // A dead-pane respawn is NOT that case for a CLI whose relaunch the resume
-        // pin walk governs (`launch.chain === 'fallback'`): the CLI did stop, and
-        // the walk may have passed over a chain tail with no transcript behind it,
-        // so the conversation is whatever the respawn actually resumed. Undefined
-        // there means the pane launched unpinned, which the fallbacks below name.
-        const launch = getCli(this.mode)?.launch;
-        runtimeSelectedLaunch = !this._remote && launch?.resumeSelection === 'claude-transcript' &&
-          (respawnedDeadPane || !isRestored);
-        preserveRemoteConversation = !!this._remote && launch?.resumeSelection === 'claude-transcript' &&
-          this._claudeSessionIdIsFirstHand;
-        const pinGovernsRespawn = respawnedDeadPane && launch?.chain === 'fallback' && !launch.resumeSelection;
-        restoredConversation = pinGovernsRespawn
-          ? respawnedResumeId
-          : isRestored
-            ? this._claudeSessionChain[this._claudeSessionChain.length - 1]
-            : undefined;
-        // A hook may have arrived during create/respawn: never replace its ID
-        // with an archived candidate, nor turn a pending selection into a guess.
-        if (!runtimeSelectedLaunch && !preserveRemoteConversation && !this._claudeSessionIdPending) {
-          this._claudeSessionId =
-            restoredConversation ||
-            this._resumeSessionId ||
-            this._ompConfig?.resumeSessionId ||
-            this._codexConfig?.resumeSessionId ||
-            this._resumeAliasFromConfigs() ||
-            this.id;
-        }
-
-        // For NEW mux sessions: wait for readiness then clean buffer
-        // For RESTORED mux sessions: leave the buffer alone - client will fetch it on tab switch
-        if (!isRestored) {
-          if (isExternalCliMode(this.mode)) {
-            // External CLIs use custom TUIs — no ❯ prompt to detect.
-            // Wait for TUI to stabilize (output stops changing), then mark ready.
-            // Don't clear the buffer — the TUI's initial render IS the useful content.
-            // Emit needsRefresh so the client fetches the full buffer once the TUI has rendered.
-            this._armPaneSettle(false);
-          } else {
-            // Claude mode: wait for ❯ prompt
-            this._promptCheckInterval = setInterval(() => {
-              // Wait for the prompt character (❯) which means Claude is fully initialized
-              const bufferValue = this._terminalBuffer.value;
-              if (bufferValue.includes('❯') || bufferValue.includes('\u276f')) {
-                if (this._promptCheckInterval) {
-                  clearInterval(this._promptCheckInterval);
-                  this._promptCheckInterval = null;
-                }
-                if (this._promptCheckTimeout) {
-                  clearTimeout(this._promptCheckTimeout);
-                  this._promptCheckTimeout = null;
-                }
-                // Clean the buffer - remove mux init junk before actual content
-                // Strip: cursor movement (\x1b[nA/B/C/D), positioning (\x1b[n;nH),
-                // clear screen (\x1b[2J), scroll region (\x1b[n;nr), and whitespace
-                this._terminalBuffer.set(bufferValue.replace(LEADING_ANSI_WHITESPACE_PATTERN, ''));
-                // Signal client to refresh
-                this.emit('clearTerminal');
-              }
-            }, 50);
-            // Timeout after 5 seconds if prompt not found
-            this._promptCheckTimeout = setTimeout(() => {
-              if (this._promptCheckInterval) {
-                clearInterval(this._promptCheckInterval);
-                this._promptCheckInterval = null;
-              }
-              this._promptCheckTimeout = null;
-            }, 5000);
-          }
-        } else {
-          this._armPaneSettle(true);
-        }
-      } catch (err) {
-        assertAdmission();
-        if (!this.#dockerContinuationView) this._assertProviderEffectAdmission();
-        if (err instanceof MuxMutationRefusedError) throw err;
-        if (this._workerAttachOnly || this._docker?.continuation) throw err;
-        if (this._workerResourceLaunch) throw err;
-        if (this.#hookStartAttempt?.operation?.attempted()) throw err;
-        if (this._muxSession && this._mux?.muxSessionExists(this._muxSession.muxName)
-          && !this._mux.isPaneDead(this._muxSession.muxName)) throw err;
-        // Held by an unsettled owner stop: keep the pane as it is (no fallback process, no forgotten mux session).
-        if (ownerStopPending(this.id)) throw err;
-        console.error('[Session] Failed to create mux session, falling back to direct PTY:', err);
-        this._useMux = false;
-        this._muxSession = null;
-      }
+    if (useMux) {
+      startup = await this._setupOrAttachMuxSession({
+        admitted,
+        createSessionOptions: {
+          ...this._providerLaunchOptions(false),
+          codexTrustWorkspace: this._codexTrustWorkspace,
+          codexHookTrust: this._codexHookTrust,
+          workerAttachOnly: this._workerAttachOnly,
+          workerResourceLaunch: this._workerResourceLaunch,
+          sessionId: this.id,
+          workingDir: this.workingDir,
+          mode: this.mode,
+          name: this.name,
+          cliName: this.cliPinnedName,
+          niceConfig: this.niceConfig,
+          resumeSessionId: this._resumeSessionId,
+          claudeResumeCandidates: this._claudeLaunchCandidates(),
+          envOverrides: this._launchEnvOverrides(),
+          historyLimit: this._tmuxHistoryLimit,
+          remote: this._remote,
+          docker: this._docker,
+          dockerContinuationLaunch:this._dockerContinuationLaunch,
+          dockerContinuationView:this.#dockerContinuationView,
+          owner: this._owner,
+        },
+        spawnErrLabel: 'mux attachment',
+      });
     }
 
     // Fallback to direct PTY if mux is not used
     if (!this.ptyProcess) {
       this._assertProviderLaunchAdmission();
-      // Every external CLI requires tmux and has NO direct-PTY fallback, because its
-      // secrets are injected with socket-scoped `tmux setenv` and so must never touch a
-      // spawn command line. DeepSeek additionally needs it for the HERDR_* status-bridge
-      // triple, without which the mode silently loses its definitive idle/blocked signals.
-      //
-      // Refusing is the only safe answer: falling back to a direct PTY would start the CLI
-      // unauthenticated (or, worse, tempt a future change into passing the key as an
-      // argument, where every process on the box can read it).
-      if (getCli(this.mode)?.capabilities.requiresMux) {
-        throw new Error(`${getModeLabel(this.mode)} sessions require tmux. Direct PTY fallback is not supported.`);
-      }
+      this._requireDirectPtyMode();
       try {
         // Pass --session-id to use the SAME ID as the Reverie session
         // This ensures subagents can be directly matched to the correct tab.
@@ -4855,39 +4242,19 @@ export class Session extends EventEmitter {
         // is wired into the tmux spawn builders only, so a direct-PTY session
         // has no Claude telemetry in the header chip. Documented in
         // architecture-invariants (Plan-usage chip); tmux is the supported path.
-        const args = buildInteractiveArgs(
-          this.id,
-          this._claudeMode,
-          this._model,
-          this._allowedTools,
-          this._effort,
-          this.cliPinnedName,
-          getClaudeCliVersion(),
-          this._advisorModel
-        );
-        this._refuseNewProviderWhileRecoveryHeld();
-        assertAdmission();
-        const dispatch = this._stageStartHookDispatch();
-        const launch = workerPtyCommand(getClaudeBinaryPath(), args, this.workingDir, this.id, dispatch.publication);
-        const launchArgs = Object.freeze([...launch.args]);
-        const environment = Object.freeze({ ...buildClaudeEnv(this.id), ...dispatch.envOverrides, ...launch.env });
-        const execution = Object.freeze({kind:'pty' as const,sessionId:this.id,owner:this.owner ?? null,mode:this.mode,command:JSON.stringify([launch.binary,launchArgs]),cwd:this.workingDir,environment});
-        await dispatch.publication!.prepare(this, execution);
-        this.ptyProcess = spawnPtyWithHelperRepair(() => {
-          assertAdmission();
-          this._assertProviderLaunchAdmission();
-          dispatch.onDispatch();
-          dispatch.publication!.assertClaimed(this, execution);
-          return pty.spawn(launch.binary, [...launchArgs], {
-            name: 'xterm-256color',
-            cols: 120,
-            rows: 40,
-            cwd: this.workingDir,
-            // Merge envOverrides after buildClaudeEnv so user settings shadow defaults.
-            env: { ...environment },
-          });
-        });
-        this._notePtySpawnGeometry(120, 40);
+        const args = nativeOffice().officeDirectClaudeArguments(JSON.stringify({
+          kind: 'interactive',
+          sessionId: this.id,
+          claudeMode: this._claudeMode,
+          model: this._model,
+          allowedTools: this._allowedTools,
+          effort: this._effort,
+          sessionName: this.cliPinnedName,
+          cliVersion: getClaudeCliVersion(),
+          advisorModel: this._advisorModel,
+        }));
+        const start = await this.#prepareDirectPtyStart(getClaudeBinaryPath(), args, directPtyEnvironmentWire('claude', this.id), assertAdmission);
+        this.ptyProcess = this.#spawnProviderPty(start.dispatch, start.execution, assertAdmission, true);
       } catch (spawnErr) {
         console.error('[Session] Failed to spawn Claude PTY:', spawnErr);
         this._status = 'stopped';
@@ -4896,24 +4263,33 @@ export class Session extends EventEmitter {
       }
     }
 
-    // Set claudeSessionId — when resuming, the Claude conversation ID is the resumed one.
-    // Mirrors the mux branch above and must not clobber it: this line runs
-    // unconditionally after both the mux and direct-PTY paths, so it also needs
-    // the ompConfig and codexConfig fallbacks or it stomps the mux branch's
-    // correctly-resolved OMP/codex alias back to this.id on every mux/plain-
-    // reattach boot recovery (the "third reset point" — see DECISIONS.md).
-    // For the same reason it needs `restoredConversation`: on a RESTORED mux
-    // attach the CLI never stopped and may have `/clear`ed before the restart,
-    // so the launch id is a lie and the chain's tail is the live conversation.
-    // It is empty on every other path, so those paths keep the alias chain.
-    if (!runtimeSelectedLaunch && !preserveRemoteConversation && !this._claudeSessionIdPending) {
-      this._claudeSessionId =
-        restoredConversation ||
-        this._resumeSessionId ||
-        this._ompConfig?.resumeSessionId ||
-        this._codexConfig?.resumeSessionId ||
-        this._resumeAliasFromConfigs() ||
-        this.id;
+    const profile = getCli(this.mode)?.launch;
+    this.#conversation.completeInteractiveLaunch({
+      aliases: {
+        sessionId: this.id,
+        explicitResume: this._resumeSessionId,
+        ompResume: this._ompConfig?.resumeSessionId,
+        codexResume: this._codexConfig?.resumeSessionId,
+        configuredResume: this._resumeAliasFromConfigs(),
+      },
+      mux: startup && {
+        restored: startup.isRestored,
+        respawned: startup.respawnedDeadPane,
+        actualResume: startup.respawnedResumeId,
+      },
+      resumeSource: profile?.resumeSelection === 'claude-transcript' ? 'runtime-selected'
+        : profile?.chain === 'fallback' ? 'legacy-chain' : 'configured',
+      remote: !!this._remote,
+    });
+
+    if (startup?.isRestored) {
+      if (!startup.respawnedDeadPane) this.terminalState.firstRunViewerAttached();
+      this._armPaneSettle(true);
+    } else if (startup && isExternalCliMode(this.mode)) {
+      // Preserve the initial TUI render while the native settle watches for quiet.
+      this._armPaneSettle(false);
+    } else if (startup) {
+      this._watchClaudeStartup();
     }
 
     this._bindInteractivePty();
@@ -4922,17 +4298,15 @@ export class Session extends EventEmitter {
   /** Normal interactive client listeners, also used for non-destructive viewer repair. */
   private _bindInteractivePty(checkFullAccess = true): void {
     const client = this.ptyProcess!;
+    const detach = this.#captureMuxDetach();
+    this._sessionOutput.discardInteractive();
     this._pid = client.pid;
     console.log('[Session] Interactive PTY spawned with PID:', this._pid);
     if (checkFullAccess) this.fullAccessCheck = this._scheduleFullAccessCheck(this._muxSession?.pid);
 
-    client.onData((rawData: string) => {
-      if (this.ptyProcess !== client) return;
-      // Filter out focus escape sequences and Ctrl+L (form feed)
-      const data = rawData.replace(FOCUS_ESCAPE_FILTER, '').replace(CTRL_L_PATTERN, ''); // Remove Ctrl+L
-      if (!data) return; // Skip if only filtered sequences
-
-      this._handleTerminalOutput(data);
+    this.#subscribePty(client, 'interactive', (data, display) => {
+      this._handleTerminalOutput(data, display);
+      if (!data) return;
 
       // === Answer the provider's first-run screens (theme, notes, trust, bypass) ===
       this._answerFirstRunScreen();
@@ -4940,91 +4314,38 @@ export class Session extends EventEmitter {
       // === Idle/working detection runs on every chunk (latency-sensitive) ===
       this._detectInteractiveActivity(data);
 
-      // === Expensive processing (ANSI strip, Ralph, bash parser) is throttled ===
-      // Instead of running regex-heavy parsers on every PTY chunk, we accumulate
-      // raw data and process at most every EXPENSIVE_PROCESS_INTERVAL_MS.
-      // This dramatically reduces CPU load with multiple busy sessions.
-      const now = Date.now();
-      const elapsed = now - this._lastExpensiveProcessTime;
-      if (elapsed >= Session.EXPENSIVE_PROCESS_INTERVAL_MS) {
-        // Process immediately — include any previously accumulated data
-        this._lastExpensiveProcessTime = now;
-        const accumulated = this._pendingCleanData ? this._pendingCleanData + data : data;
-        this._pendingCleanData = '';
-        if (this._expensiveProcessTimer) {
-          clearTimeout(this._expensiveProcessTimer);
-          this._expensiveProcessTimer = null;
-        }
-        this._processExpensiveParsers(accumulated);
-      } else {
-        // Accumulate for deferred processing
-        this._pendingCleanData += data;
-        // Cap accumulated size to prevent unbounded growth
-        if (this._pendingCleanData.length > 64 * 1024) {
-          this._pendingCleanData = this._pendingCleanData.slice(-32 * 1024);
-        }
-        // Schedule deferred processing if not already scheduled
-        if (!this._expensiveProcessTimer) {
-          this._expensiveProcessTimer = setTimeout(() => {
-            this._expensiveProcessTimer = null;
-            this._lastExpensiveProcessTime = Date.now();
-            const pending = this._pendingCleanData;
-            this._pendingCleanData = '';
-            if (pending) {
-              this._processExpensiveParsers(pending);
-            }
-          }, Session.EXPENSIVE_PROCESS_INTERVAL_MS - elapsed);
-        }
-      }
-    });
-
-    client.onExit(({ exitCode }) => {
-      if (this.ptyProcess !== client) return;
-      if ((this._workerBacked || this._docker?.continuation) && this._muxSession && !this._isStopped) this._viewerClientLost = true;
+      this._dispatchInteractiveParserData(data, client);
+    }, (exitCode, blockedCount) => {
       console.log('[Session] Interactive PTY exited with code:', exitCode);
-      // COD-118: record the exit in the circuit breaker BEFORE status bookkeeping.
-      // A clean (0) exit resets the counter; rapid non-zero repeats trip it.
-      const breakerResult = this._ptyExitBreaker.recordExit(exitCode, Date.now());
       this.ptyProcess = null;
-      this._pid = null;
-      this._status = 'idle';
-      this._awaitingIdleConfirmation = false;
-      this._activityStreak = null;
-      // Clear all timers to prevent memory leaks
-      if (this.activityTimeout) {
-        clearTimeout(this.activityTimeout);
-        this.activityTimeout = null;
-      }
-      if (this._promptCheckInterval) {
-        clearInterval(this._promptCheckInterval);
-        this._promptCheckInterval = null;
-      }
-      if (this._promptCheckTimeout) {
-        clearTimeout(this._promptCheckTimeout);
-        this._promptCheckTimeout = null;
-      }
-      // Clear expensive processing timer and flush any pending data
-      if (this._expensiveProcessTimer) {
-        clearTimeout(this._expensiveProcessTimer);
-        this._expensiveProcessTimer = null;
-      }
-      this._pendingCleanData = '';
+      this._activityStreak.clear();
+      this._discardPaneObservations();
+      this._endClaudeStartup();
+      this._sessionOutput.discardInteractive();
       // If using mux, mark the session as detached but don't kill it
-      if (this._muxSession && this._mux) {
-        this._mux.setAttached(this.id, false);
-      }
+      detach?.();
       // COD-118: if the breaker tripped, surface an error state and block the NEXT
       // respawn so recovery/reconnect callers stop looping. Still emit 'exit' below
       // for normal cleanup. Cleared by an explicit user restart (resetRespawnBreaker()).
-      if (breakerResult.tripped && !this._respawnBlocked) {
-        this._respawnBlocked = true;
-        this._status = 'error';
+      if (blockedCount != null) {
         console.error(
-          `[Session] PTY exit circuit breaker tripped for ${this.id} (${breakerResult.count} non-zero exits within window); blocking respawn.`
+          `[Session] PTY exit circuit breaker tripped for ${this.id} (${blockedCount} non-zero exits within window); blocking respawn.`
         );
-        this.emit('respawnBreakerTripped', { count: breakerResult.count });
+        this.emit('respawnBreakerTripped', { count: blockedCount });
       }
       this.emit('exit', exitCode);
+    });
+  }
+
+  private _dispatchInteractiveParserData(data: string, client: SessionClient): void {
+    if (this._isStopped || this.ptyProcess !== client) return;
+    const batch = this._sessionOutput.pushInteractive(data, performance.now());
+    if (batch?.text) this._processExpensiveParsers(batch.text);
+    const deadline = batch?.deadline;
+    if (deadline) deadline.listen(() => {
+      if (this._isStopped || this.ptyProcess !== client) return;
+      const pending = this._sessionOutput.flushInteractive(deadline.id, performance.now());
+      if (pending) this._processExpensiveParsers(pending);
     });
   }
 
@@ -5036,13 +4357,12 @@ export class Session extends EventEmitter {
    * must NOT call this — that's the whole point of the breaker.
    */
   resetRespawnBreaker(): void {
-    this._ptyExitBreaker.reset();
-    this._respawnBlocked = false;
+    this.terminalState.resetRespawnBreaker();
   }
 
   /** Whether the interactive-PTY exit circuit breaker is currently tripped (COD-118). */
   get respawnBlocked(): boolean {
-    return this._respawnBlocked;
+    return this.terminalState.respawnBlocked;
   }
 
   /**
@@ -5076,65 +4396,67 @@ export class Session extends EventEmitter {
    * left sitting on the right option never got its Enter (measured on a live
    * 2.1.252 spawn: cursor moved at 6 s, then nothing). The same is true of a
    * screen that paints in one burst inside the read throttle. So while the scan
-   * is armed a one-shot timer re-enters this method; every exit route goes
-   * through _clearAllTimers().
+   * is armed Rust requests another read, and disarming the scan cancels it.
    *
-   * What keeps a key off a live conversation is FirstRunScan: armed only by a
+   * The native session scan keeps keys off a live conversation. It is armed only by a
    * launch, a startup window that only an answered first-run screen extends, an
    * attempt budget per screen, and a permanent end at the first sight of the
    * composer.
    */
-  private _answerFirstRunScreen(): void {
-    const scan = this._firstRunScan;
-    if (!scan.active || this._isStopped) return;
-    if (!this._firstRunTimer) this._scheduleFirstRunRead();
-    if (this._viewerInputHeld) return;
-    if (!scan.due(Date.now())) return;
-    // The next read is measured from this one, so it lands outside the throttle.
-    this._scheduleFirstRunRead();
+  private _answerFirstRunScreen(retry?: number): void {
+    const terminal = this.terminalState;
+    if (this._isStopped) return;
+    const claim = terminal.claimFirstRunRead(Date.now(), retry);
+    this._watchFirstRunRetry();
+    if (claim == null) return;
+    const admitted = this.captureRuntimePublicationCurrent();
 
-    if (!this._mux || !this._muxSession) {
-      this._applyFirstRunFrame(this._terminalBuffer.value.slice(-FIRST_RUN_SCAN_BYTES));
-      return;
-    }
     // This runs from a timer: a pane that cannot be read is simply read again on the next one.
-    let frame: string | null | Promise<string | null | undefined>;
+    let frame: ReturnType<Session['_readPaneStatus']>;
     try {
-      frame = this._readPaneStatus();
+      frame = this._mux && this._muxSession
+        ? this._readPaneStatus(false, 'fresh')
+        : this._terminalBuffer.tail(terminal.firstRunCaptureUnits);
     } catch {
+      terminal.discardFirstRunRead(claim);
       return;
     }
     if (frame instanceof Promise) {
       void frame.then(
-        (text) => {
-          if (typeof text === 'string') this._applyFirstRunFrame(text);
-        },
-        () => {}
+        (text) => this._applyFirstRunFrame(claim, text, admitted),
+        () => terminal.discardFirstRunRead(claim),
       );
-    } else if (typeof frame === 'string') this._applyFirstRunFrame(frame);
+    } else this._applyFirstRunFrame(claim, frame, admitted);
   }
 
   /** Act on one frame the scan claimed: at most one key, charged to the screen it answers. */
-  private _applyFirstRunFrame(text: string): void {
-    if (this._isStopped || this._viewerInputHeld) return;
-    const scan = this._firstRunScan;
-    const step = scan.read(Date.now(), text, { composerMark: getCli(this.mode)?.capabilities.composerReadyMark });
+  private _applyFirstRunFrame(claim: number, text: string | null | undefined, admitted: () => boolean): void {
+    const terminal = this.terminalState;
+    if (typeof text !== 'string' || !admitted() || this._isStopped || this.viewerInputHeld) {
+      terminal.discardFirstRunRead(claim);
+      return;
+    }
+    const step = terminal.observeFirstRunRead(claim, Date.now(), text, nativeScreenOptions({
+      composerMark: getCli(this.mode)?.capabilities.composerReadyMark,
+      crossAccount: crossAccountResumeFor(this.id, this.owner),
+    }));
     if (step.action === 'ended') {
       if (step.reason === 'attempts')
         console.warn(`[Session] ${step.screen?.label ?? 'A first-run screen'} did not clear after retries: ${this.id}`);
       return;
     }
-    if (step.action !== 'press') return;
+    if (step.action !== 'press' || !terminal.claimFirstRunKey(claim)) return;
     const { screen, key, attempt } = step;
     const move = key === SCREEN_KEY_CONFIRM ? 'confirming' : 'moving the selection';
     console.log(`[Session] Answering ${screen.label} for: ${this.id} (attempt ${attempt}, ${move})`);
-    this.writeViaMux(key).then(
+    this.writeViaMux(key, { admitted, effectAdmitted: () => terminal.firstRunKeyCurrent(claim) }).then(
       (sent) => {
         // Refused before it reached the pane (input held, pane replaced): not an attempt at the screen.
-        if (!sent) scan.refund(screen.id);
+        terminal.settleFirstRunKey(claim, !sent);
       },
       (error: unknown) => {
         // An unconfirmed write now holds this session's input; the key is never sent again from here.
+        terminal.settleFirstRunKey(claim, false);
         console.warn(`[Session] Could not answer ${screen.label} for: ${this.id}:`, getErrorMessage(error));
       }
     );
@@ -5142,24 +4464,17 @@ export class Session extends EventEmitter {
 
   /** A pane was launched or respawned: its CLI may show its first-run screens (again). */
   private _armFirstRunScan(): void {
-    this._firstRunScan.arm(Date.now());
-    this._scheduleFirstRunRead();
+    this.terminalState.armFirstRunScan(Date.now());
+    this._watchFirstRunRetry();
   }
 
-  /**
-   * One-shot re-entry of the scan. The +100ms puts it OUTSIDE the scan's read
-   * throttle; firing at exactly the boundary would let the read be refused and
-   * leave a screen sitting until some unrelated output arrived.
-   */
-  private _scheduleFirstRunRead(): void {
-    if (this._firstRunTimer) clearTimeout(this._firstRunTimer);
-    this._firstRunTimer = null;
-    if (!this._firstRunScan.active || this._isStopped) return;
-    this._firstRunTimer = setTimeout(() => {
-      this._firstRunTimer = null;
-      this._answerFirstRunScreen();
-    }, FIRST_RUN_RETRY_MS + 100);
-    this._firstRunTimer.unref?.();
+  /** Receive an individual retry when the pane paints no more output. */
+  private _watchFirstRunRetry(): void {
+    if (this._isStopped) return;
+    const retry = this.terminalState.nextFirstRunRetry();
+    if (!retry) return;
+    const { id } = retry;
+    retry.listen(() => this._answerFirstRunScreen(id));
   }
 
   /**
@@ -5174,29 +4489,28 @@ export class Session extends EventEmitter {
 
   /** `readScreen` without blocking the server: the same styled capture, for a check that may wait for it. */
   async readScreenStyledAsync(): Promise<string | null> {
+    return (await this._readPaneStatus(true)) ?? null;
+  }
+
+  async observeSignedOut(): Promise<boolean | null> {
     const mux = this._mux;
     const pane = this._muxSession;
     if (!mux || !pane) return null;
-    const text = mux.capturePaneTextAsync
-      ? await mux.capturePaneTextAsync(pane.muxName, undefined, { escapes: true }).catch(() => null)
-      : mux.capturePaneText?.(pane.muxName, undefined, { escapes: true });
-    return typeof text === 'string' ? text : null;
+    return mux.observeSignedOut
+      ? mux.observeSignedOut(pane)
+      : nativeOffice().officePaneSignedOut((await this.readScreenStyledAsync()) ?? '');
   }
 
   /** The visible screen as plain text without blocking the server (for periodic reads), or null. */
   async readScreenAsync(): Promise<string | null> {
-    const mux = this._mux;
-    const pane = this._muxSession;
-    if (!mux || !pane) return null;
-    const text = mux.capturePaneTextAsync
-      ? await mux.capturePaneTextAsync(pane.muxName).catch(() => null)
-      : mux.capturePaneText?.(pane.muxName);
-    return typeof text === 'string' ? text : null;
+    return (await this._readPaneStatus()) ?? null;
   }
 
   /** Re-read the pane for an open dialog now, e.g. right after the office dismissed one. */
   refreshPaneDialog(): void {
-    this._refreshPaneDialog(false);
+    if (this._isStopped) return;
+    const capture = this._paneDialogWatch.beginCapture();
+    if (capture != null) this._refreshPaneDialog(capture);
   }
 
   /**
@@ -5206,36 +4520,97 @@ export class Session extends EventEmitter {
    * For a caller that found the session short of its composer and has to say why.
    */
   startupScreen(): StartupScreenStatus | null {
-    const text = this._mux && this._muxSession ? this._mux.capturePaneText?.(this._muxSession.muxName) : null;
-    return this._startupScreenOf(text);
+    const boxed = Boolean(this._docker?.continuation);
+    const scope = boxed ? undefined : this._decisionObservationScope();
+    const started = performance.now();
+    try {
+      const text = this._mux && this._muxSession ? this._mux.capturePaneText?.(this._muxSession.muxName) : null;
+      const status = this._startupScreenOf(text);
+      return boxed ? status : this._observedStartupScreen(status, text, scope, started);
+    } catch (error) {
+      if (!boxed) this._observedStartupScreen(null, null, undefined, started);
+      throw error;
+    }
   }
 
   /** `startupScreen`, read without holding the event loop while the pane answers: the same capture and answer. */
   async startupScreenAsync(): Promise<StartupScreenStatus | null> {
-    return this._startupScreenOf(await this.readScreenAsync());
+    const scope = this._decisionObservationScope();
+    const started = performance.now();
+    try {
+      const text = await this.readScreenAsync();
+      const status = this._startupScreenOf(text);
+      const boxedReport = this._docker?.continuation
+        ? await this._readBoxedDecisionForScreen(status, scope)
+        : undefined;
+      return this._observedStartupScreen(status, text, scope, started, boxedReport);
+    } catch (error) {
+      this._observedStartupScreen(null, null, undefined, started);
+      throw error;
+    }
+  }
+
+  private async _readBoxedDecisionForScreen(status: StartupScreenStatus | null, scope?: string): Promise<string> {
+    const view = this.#dockerContinuationView;
+    if (!view || !scope || status?.kind !== 'decision' || status.shown !== 'widget' ||
+        scope !== this._decisionObservationScope()) return '';
+    const report = await DockerEmployeeProviderView.prototype.readCrossAccountDecision.call(view).catch(() => undefined);
+    return this.#dockerContinuationView === view ? report ?? '' : '';
+  }
+
+  private _decisionObservationScope(): string | undefined {
+    if (shippedCli(this.mode)?.capabilities.startupAccountProfile !== 'anthropic-local-account-v1' ||
+        !this.rawInputHasNativeOutcome || this._remote || this.pid === null || this.isWorking ||
+        this.viewerInputHeld || this.terminalInputHeld || this.providerInputHeld ||
+        this.composerHeldByMove || this.paneLifecycleInFlight || this._isStopped ||
+        crossAccountResumeFor(this.id, this.owner) !== 'ask') return;
+    const identity = this.inputIdentity();
+    if (!identity.registered || !identity.pane?.registration) return;
+    const provider = this.#dockerContinuationView?.descriptor;
+    if (this._docker?.continuation && (!provider?.nativeProbe || !this.dockerContinuationViewCurrent)) return;
+    return JSON.stringify({ identity, started: this.paneStartedAt, submitted: this.lastSubmitAt, provider });
+  }
+
+  private _observedStartupScreen(
+    status: StartupScreenStatus | null,
+    text: string | null | undefined,
+    scope: string | undefined,
+    started: number,
+    boxedReport?: string,
+  ): StartupScreenStatus | null {
+    const sameDecision = status?.kind === 'decision' && status.shown === 'widget' &&
+      scope !== undefined && scope === this._decisionObservationScope();
+    const cli = getCli(this.mode)?.capabilities;
+    const age = this.terminalState.observeFirstRunDecision(
+      started, sameDecision ? scope : undefined, sameDecision ? text ?? undefined : undefined,
+      nativeScreenOptions({ composerMark: cli?.composerReadyMark, composerGlyph: cli?.workDetect?.promptGlyph, crossAccount: sameDecision ? 'ask' : 'copy' }),
+      boxedReport,
+    );
+    return status && age ? { ...status, decisionAge: age } : status;
   }
 
   /**
    * The office process before this one proved this pane parked on a start-up screen, short of its composer, and this
-   * process only attached to it after the office restarted. Carry that launch evidence over (`FirstRunScan.carried`),
+   * process only attached to it after the office restarted. Carry that launch evidence over,
    * so that a screen no row of the table names is not lost to the restart. True when it was carried, false when there
    * is nothing to carry, undefined while the pane is not attached yet. Never types anything.
    */
   carryParkedLaunch(): boolean | undefined {
     if (this.paneLifecycleInFlight || !this._mux || !this._muxSession) return undefined;
-    return this._firstRunScan.carried();
+    return this.terminalState.carryFirstRunLaunch();
   }
 
   private _startupScreenOf(text: string | null | undefined): StartupScreenStatus | null {
     if (typeof text !== 'string') return null;
-    const scan = this._firstRunScan;
+    const terminal = this.terminalState;
     const cli = getCli(this.mode)?.capabilities;
-    const composerMark = cli?.composerReadyMark;
-    // A composer seen here counts for the launch like one the scan saw: the pane reached it, for good.
-    if (showsComposer(text, composerMark)) scan.composerSeen();
-    const status = readStartupScreen(text, scan, Date.now(), { composerMark, composerGlyph: cli?.workDetect?.promptGlyph });
+    const status = terminal.firstRunStatus(Date.now(), text, nativeScreenOptions({
+      composerMark: cli?.composerReadyMark,
+      composerGlyph: cli?.workDetect?.promptGlyph,
+      crossAccount: crossAccountResumeFor(this.id, this.owner),
+    })) ?? null;
     // A screen the office does not answer is logged once per launch by its shape, so a table row can be written for it.
-    if (status && status.kind === 'first-run' && !status.answering && status.shown !== 'words' && !this._isWorking && scan.claimShape(status.id))
+    if (status && status.kind === 'first-run' && !status.answering && status.shown !== 'words' && !this.isWorking && terminal.claimFirstRunShape(status.id))
       console.warn(`[Session] ${this.id} is parked at ${status.label}, which the office does not answer. Screen shape: ${screenShape(text)}`);
     return status;
   }
@@ -5254,15 +4629,8 @@ export class Session extends EventEmitter {
     // session used to flip to idle two seconds in. _confirmIdle() waits for the pane to
     // actually go quiet before believing it. A CLI that declares no glyph keeps Claude's,
     // which is the glyph every such session has been armed by until now.
-    if (data.includes(workDetect?.promptGlyph ?? '❯')) {
-      // Only start a new timeout if we're not already awaiting idle confirmation.
-      // This prevents status bar redraws (which include the prompt) from resetting it.
-      if (!this._awaitingIdleConfirmation) {
-        if (this.activityTimeout) clearTimeout(this.activityTimeout);
-        this._awaitingIdleConfirmation = true;
-        this.activityTimeout = setTimeout(() => this._confirmIdle(), IDLE_DETECTION_DELAY_MS);
-      }
-    }
+    if (data.includes(workDetect?.promptGlyph ?? '❯'))
+      this._watchIdleDeadline(this._paneActivity.composerSeen());
 
     // Detect when Claude starts working (thinking, writing, etc).
     // Fast path: spinner characters on raw data (Unicode, never inside ANSI sequences).
@@ -5272,21 +4640,20 @@ export class Session extends EventEmitter {
     // braille spinner, so the fast path above misses entire turns, and matching the
     // new status line does not rescue it either (tmux repaints partially, so the
     // complete line reaches the PTY only every few tens of seconds). An unbroken run
-    // of repaints is the signal that survives. See session-activity.ts for the
-    // measurement. This needs a pane Reverie can read: without a glyph to arm the idle
-    // confirmation, a session latches busy forever. A CLI that declares work detection
+    // of repaints is the signal that survives. This needs a pane Reverie can read:
+    // without a glyph to arm the idle confirmation, a session latches busy forever.
+    // A CLI that declares work detection
     // supplies its own glyph, and the non-external modes keep the run they always had.
     if (workDetect || !isExternalCliMode(this.mode)) {
-      this._activityStreak = trackActivityStreak(this._activityStreak, Date.now());
+      const sustained = this._activityStreak.record(Date.now());
       // A streak is the TRIGGER to look, not the verdict: typing into the composer
       // also produces a steady stream of repaints. The screen settles it, and only
       // an explicit "no working line" vetoes; a probe that cannot read the pane
       // (null) leaves the streak in charge.
-      if (!this._isWorking && !this._paneWorkProbe && isSustainedActivity(this._activityStreak)) {
+      if (!this.isWorking && !this._paneActivity.probeInFlight && sustained) {
         const status = this._probePaneWorking();
         const mark = (working: boolean | null | undefined) => {
-          if (working !== undefined && working !== false &&
-              isSustainedActivity(this._activityStreak) && !isPaneQuiet(this._lastActivityAt, Date.now()))
+          if (working !== undefined && this._activityStreak.canMarkWorking(this.#clock.observedAt, Date.now(), working ?? undefined))
             this._markWorking();
         };
         if (status instanceof Promise) void status.then(mark);
@@ -5296,30 +4663,49 @@ export class Session extends EventEmitter {
   }
 
   /** A status read may run across an input event, respawn, or viewer replacement. */
-  private _readPaneStatus(): string | null | Promise<string | null | undefined> {
+  private _readPaneStatus(escapes = false, read: 'shared' | 'fresh' = escapes ? 'fresh' : 'shared'): PaneScreenFrame | Promise<PaneScreenFrame> {
     const mux = this._mux;
     const pane = this._muxSession;
     if (!mux || !pane) return null;
-    if (!mux.capturePaneTextAsync) return mux.capturePaneText?.(pane.muxName) ?? null;
-    if (this._paneStatusRead) return this._paneStatusRead;
-    const pid = pane.pid;
-    const pty = this.ptyProcess;
-    const mode = this.mode;
-    const owner = this.owner;
-    const pending: Promise<string | null | undefined> = mux.capturePaneTextAsync(pane.muxName)
-      .catch(() => null)
-      .then((text) =>
-        this._paneStatusRead === pending && this._mux === mux && this._muxSession === pane &&
-        pane.pid === pid && this.ptyProcess === pty && this.mode === mode && this.owner === owner &&
-        !this._isStopped && !this._closing
-          ? text
-          : undefined
-      )
-      .finally(() => {
-        if (this._paneStatusRead === pending) this._paneStatusRead = undefined;
-      });
-    this._paneStatusRead = pending;
-    return pending;
+    const terminal = this.terminalState;
+    const asynchronous = !!(mux.captureActivityScreen || mux.capturePaneTextAsync);
+    const share = asynchronous && read === 'shared';
+    const previous = share ? terminal.sharedPaneScreen(escapes) : undefined;
+    const start = terminal.beginPaneScreenRead(share, escapes, previous?.current() ? previous.id : undefined);
+    if (!start) return undefined;
+    const { capture } = start;
+    if (!capture) return start.result ?? undefined;
+
+    const lifetime = this.captureRuntimePublicationCurrent();
+    const { pid, muxName } = pane;
+    const current = () => lifetime() && pane.pid === pid && pane.muxName === muxName;
+    if (!asynchronous) {
+      try {
+        const frame = mux.capturePaneText?.(muxName, undefined, { escapes }) ?? null;
+        return terminal.finishPaneScreenRead(capture, current()) ? frame : undefined;
+      } catch (cause) {
+        terminal.finishPaneScreenRead(capture, false);
+        throw cause;
+      }
+    }
+
+    try {
+      const result = terminal.awaitPaneScreenRead(capture, share ? weakPaneScreenGuard(current) : undefined);
+      if (!result) {
+        terminal.finishPaneScreenRead(capture, false);
+        return undefined;
+      }
+      const frame = mux.captureActivityScreen
+        ? mux.captureActivityScreen(pane, escapes).catch(() => undefined)
+        : mux.capturePaneTextAsync!(muxName, undefined, { escapes }).catch(() => null);
+      void frame.then((text) => {
+        terminal.publishPaneScreenRead(capture, current() && text !== undefined, text ?? undefined);
+      }).catch((error: unknown) => terminal.rejectPaneScreenRead(capture, error));
+      return result;
+    } catch (cause) {
+      terminal.finishPaneScreenRead(capture, false);
+      throw cause;
+    }
   }
 
   /**
@@ -5332,77 +4718,62 @@ export class Session extends EventEmitter {
    * Silence therefore proves nothing, and the rendered frame is the only cheap
    * source that is right in both directions.
    *
-   * Costs one `capture-pane`, floored at PANE_PROBE_MIN_INTERVAL_MS per session
-   * and only ever called at a transition, never on the output hot path.
+   * Rust limits how often a transition can issue a fresh `capture-pane`.
    *
    * @returns true/false when the screen could be read, undefined when the pane
    * changed during the read, or null when it could not be read
    *   (no mux, capture failed, tests). Callers must treat null as "no evidence"
    *   and fall back to their stream heuristics.
    */
-  private _probePaneWorking(): boolean | null | Promise<boolean | null | undefined> {
+  private _probePaneWorking(): boolean | null | undefined | Promise<boolean | null | undefined> {
     if (!this._mux || !this._muxSession) return null;
-    if (this._paneWorkProbe) return this._paneWorkProbe;
-    const now = Date.now();
-    if (now - this._lastPaneProbeAt < PANE_PROBE_MIN_INTERVAL_MS) return this._lastPaneProbeWorking;
-    this._lastPaneProbeAt = now;
-    const frame = this._readPaneStatus();
-    if (!(frame instanceof Promise)) return this._applyPaneWorkProbe(frame);
-    const pending: Promise<boolean | null | undefined> = frame
-      .then((text) => text === undefined || this._paneWorkProbe !== pending ? undefined : this._applyPaneWorkProbe(text))
-      .finally(() => {
-        if (this._paneWorkProbe === pending) this._paneWorkProbe = undefined;
-      });
-    this._paneWorkProbe = pending;
-    return pending;
-  }
-
-  private _applyPaneWorkProbe(text: string | null): boolean | null {
-    // A turn that ended by handing off to workers the CLI waits for is work too: the
-    // composer is up and the pane is quiet, but the next turn starts without the user.
-    this._lastPaneProbeWorking =
-      text === null ? null : this._workingLinePattern().test(text) || this._paneAwaitsWorkers(text);
-    this._readWatching(text);
-    this._readPaneDialog(text, this._lastPaneProbeWorking === true);
-    this._readScreenModel(text);
-    return this._lastPaneProbeWorking;
-  }
-
-  /**
-   * Read the model the CLI's own footer names off the same capture, for a CLI whose
-   * registry entry declares `capabilities.modelDetect`.
-   *
-   * Unlike `_readWatching`, a capture that could not be read, or a footer the pattern
-   * does not find (a popup covering it, a footer turned off), KEEPS the last model. The
-   * two are not symmetric: background work ends and its badge must go, while a model does
-   * not stop running because something was drawn over the row that names it.
-   */
-  private _readScreenModel(paneText: string | null): void {
-    if (paneText === null) return;
-    const pattern = this._modelLinePattern();
-    if (!pattern) return;
-    const model = readScreenModel(paneText, pattern, this._modelLineRows, {
-      rejectWords: this._modelRejectWords,
-      // A footer field equal to the folder this session runs in is the folder, never the
-      // model: the generic half of the rule, for every CLI.
-      cwdBasename: basename(this.workingDir),
-    });
-    if (model) this.noteReportedModel('screen', model);
-  }
-
-  /**
-   * The regex reading this CLI's model off its footer, or null for a CLI that declares
-   * none. Compiled once per session through `compileVersionRegex()` (null, never a throw,
-   * for a pattern it refuses), like the working- and watching-line patterns.
-   */
-  private _modelLinePattern(): RegExp | null {
-    if (this._modelLineRe === undefined) {
-      const detect = getCli(this.mode)?.capabilities.modelDetect;
-      this._modelLineRe = detect?.screenLine ? compileVersionRegex(detect.screenLine) : null;
-      this._modelLineRows = detect?.screenLines ?? 1;
-      this._modelRejectWords = detect?.rejectWords ?? [];
+    const pending = this._paneActivity.joinProbe();
+    if (pending) return pending;
+    const probe = this._paneActivity.beginProbe(Date.now());
+    if (probe == null) return this._paneActivity.probeWorking ?? null;
+    let dialogCapture: number | null | undefined;
+    let frame: ReturnType<Session['_readPaneStatus']>;
+    try {
+      dialogCapture = this._paneDialogWatch.beginCapture();
+      frame = this._readPaneStatus();
+      if (frame === undefined) {
+        this._paneActivity.cancelProbe(probe);
+        return undefined;
+      }
+      if (!(frame instanceof Promise)) return this._applyPaneWorkProbe(probe, frame, dialogCapture);
+      const reply = this._paneActivity.shareProbe(probe);
+      if (!reply) {
+        this._paneActivity.cancelProbe(probe);
+        return undefined;
+      }
+      void frame.then((text) => {
+        const working = text === undefined ? undefined : this._applyPaneWorkProbe(probe, text, dialogCapture);
+        this._paneActivity.resolveProbe(probe, working !== undefined, working ?? undefined);
+      }).catch((error: unknown) => this._paneActivity.rejectProbe(probe, error));
+      return reply;
+    } catch (error) {
+      this._paneActivity.cancelProbe(probe);
+      throw error;
     }
-    return this._modelLineRe;
+  }
+
+  private _paneRulesForMode() {
+    const cli = getCli(this.mode);
+    if (!this._paneRules || this._paneRules.cli !== cli) {
+      const rules = new (nativeOffice().OfficePaneRules)(cli && JSON.stringify(cli));
+      this._paneRules = { cli, rules };
+    }
+    return this._paneRules.rules;
+  }
+
+  private _applyPaneWorkProbe(probe: number, text: string | null, dialogCapture: number | null | undefined): boolean | null | undefined {
+    const status = this._paneRulesForMode().read(text ?? undefined, basename(this.workingDir));
+    const watchingChanged = this._paneActivity.completeProbe(probe, status.working, status.watching);
+    if (watchingChanged == null) return undefined;
+    if (watchingChanged) this.emit('watchingChanged');
+    if (dialogCapture != null) this._completePaneDialogCapture(dialogCapture, text, status.working === true);
+    if (status.model) this.noteReportedModel('screen', status.model);
+    return status.working ?? null;
   }
 
   /**
@@ -5413,27 +4784,21 @@ export class Session extends EventEmitter {
    * @returns true when the reported model changed (and `displayModelChanged` was emitted)
    */
   noteReportedModel(source: ReportedModelSource, raw: unknown): boolean {
-    const model = sanitizeModelName(raw);
-    if (!model) return false;
-    if (this._reportedModel?.model === model && this._reportedModel.source === source) return false;
-    this._reportedModel = { model, source };
+    if (typeof raw !== 'string' || !this.#runtime.noteModelReport(source, raw)) return false;
     // The status does not change with it, so it needs a broadcast (and a persist) of its own.
     this.emit('displayModelChanged');
     return true;
   }
 
   /**
-   * The model this session runs as far as the server knows, and where that came from:
-   * the custom endpoint's model, else the newest report from the CLI, else the launch
-   * model (src/session-display-model.ts). Undefined when none is known.
+   * The model this session runs as far as the server knows, with its source.
+   * The native session resolves endpoint, reported, configured and launch models in order.
    */
   get displayModel(): DisplayModel | undefined {
-    return resolveDisplayModel({
-      customModelId: this._customModel?.modelId,
-      reported: this._reportedModel,
-      configModel: this._configModel,
-      launchModel: launchModelFor(this.mode, this._launchOptionBag()),
-    });
+    return this.#runtime.displayModel(
+      this._customModel?.modelId,
+      launchModelFor(this.mode, this._launchOptionBag()),
+    ) ?? undefined;
   }
 
   /**
@@ -5466,8 +4831,8 @@ export class Session extends EventEmitter {
   private _refreshConfigModel(): void {
     const name = getCli(this.mode)?.capabilities.modelDetect?.configResolver;
     if (!name || this._remote || this._docker) return;
-    const gen = ++this._configModelGen;
-    const overrides = this._envOverrides;
+    const read = this.#runtime.beginDisplayConfig();
+    const overrides = this._environmentOverrides();
     resolveConfigModel(name, {
       config: legacyConfigForMode(this.mode, this._launchOptionBag()),
       // The session's own env first (already clamped for a non-granted owner), then the
@@ -5475,12 +4840,8 @@ export class Session extends EventEmitter {
       env: (key) => overrides?.[key] ?? process.env[key],
     }).then(
       (model) => {
-        if (gen !== this._configModelGen || this._isStopped) return;
-        // Sanitized where it is published (resolveDisplayModel), like every source.
-        const next = model || null;
-        if (next === this._configModel) return;
-        this._configModel = next;
-        this.emit('displayModelChanged');
+        if (!this._isStopped && this.#runtime.observeDisplayConfig(read, model ?? undefined))
+          this.emit('displayModelChanged');
       },
       () => {
         /* A reader answers null on doubt and never throws; a throw changes nothing. */
@@ -5504,128 +4865,50 @@ export class Session extends EventEmitter {
    * label only costs a card and an alert that the next readable capture takes back.
    * Degrading toward the alert is the rule the whole signal is built on.
    */
-  /**
-   * Note a dialog or full-screen panel (trust dialog, auto-mode setup, a login prompt)
-   * that holds the session while no turn runs: the pane is quiet and looks idle, yet
-   * nothing happens until the user answers it. A capture that could not be read keeps
-   * the last answer; a running turn clears it.
-   */
-  private _readPaneDialog(paneText: string | null, working: boolean): void {
-    if (paneText === null && !working) return;
-    const next = working ? null : paneDialogFooter(paneText);
-    if (next === this._paneDialog) return;
-    this._paneDialog = next;
-    this.emit('paneDialogChanged');
+  private _completePaneDialogCapture(id: number, text: string | null | undefined, working: boolean): void {
+    if (this._paneDialogWatch.completeCapture(id, text ?? undefined, working)) this.emit('paneDialogChanged');
   }
 
-  /**
-   * Re-read the screen of an idle pane every PANE_DIALOG_SCAN_MS. The working probe
-   * runs only at transitions, so a dialog that opens while the session already sits
-   * idle (or one left open across a Reverie restart) would otherwise never be seen.
-   * One capture per idle session per interval; a working or pane-less session costs
-   * nothing.
-   */
   /**
    * Input reached a pane that shows a dialog: re-read it shortly, so answering it from
    * the dashboard (Esc, a picker choice) clears the chip at once rather than at the
    * next 30 s scan. One pending re-read at a time; nothing happens without a dialog.
    */
   private _recheckPaneDialogSoon(): void {
-    if (this._paneDialog === null || this._paneDialogRecheck || this._isStopped) return;
-    this._paneDialogRecheck = setTimeout(() => {
-      this._paneDialogRecheck = null;
-      this._refreshPaneDialog(false);
-    }, PANE_DIALOG_RECHECK_MS);
-    this._paneDialogRecheck.unref?.();
+    if (!this._isStopped) this._watchPaneDialogDeadline(this._paneDialogWatch.scheduleAfterInput());
   }
 
+  /** Scan for dialogs that opened while the pane was already idle. */
   private _ensurePaneDialogScan(): void {
-    if (this._paneDialogScanTimer || this._isStopped) return;
-    this._paneDialogScanTimer = setInterval(guardedCallback('pane dialog scan', () => this._refreshPaneDialog(true)), PANE_DIALOG_SCAN_MS);
-    this._paneDialogScanTimer.unref?.();
+    if (!this._isStopped) this._watchPaneDialogDeadline(this._paneDialogWatch.scheduleScan());
   }
 
-  private _refreshPaneDialog(onlyIdle: boolean): void {
-    if (onlyIdle && this._isWorking) return;
-    const frame = this._readPaneStatus();
+  private _watchPaneDialogDeadline(deadline: NativePaneDeadline | null | undefined): void {
+    if (!deadline) return;
+    const { id } = deadline;
+    deadline.listen(() => {
+      if (this._isStopped) return;
+      const step = this._paneDialogWatch.poll(id, this.isWorking);
+      this._watchPaneDialogDeadline(step?.next);
+      if (step?.capture != null) this._refreshPaneDialog(step.capture);
+    });
+  }
+
+  private _refreshPaneDialog(capture: number): void {
     const apply = (text: string | null | undefined) => {
-      if (typeof text === 'string' && (!onlyIdle || !this._isWorking))
-        this._readPaneDialog(text, this._isWorking || this._workingLinePattern().test(text));
+      if (this._isStopped) return;
+      const working = typeof text === 'string' && (this.isWorking || this._paneRulesForMode().workingLine(text));
+      this._completePaneDialogCapture(capture, text, working);
     };
-    if (frame instanceof Promise) void frame.then(apply);
+    let frame: ReturnType<Session['_readPaneStatus']>;
+    try {
+      frame = this._readPaneStatus(false, 'fresh');
+    } catch {
+      apply(undefined);
+      return;
+    }
+    if (frame instanceof Promise) void frame.then(apply, () => apply(undefined));
     else apply(frame);
-  }
-
-  private _readWatching(paneText: string | null): void {
-    const pattern = this._watchingLinePattern();
-    if (!pattern) return;
-    // `null` is "the screen could not be read". That is no evidence either way, so the
-    // label falls to null (and the change is announced below like any other).
-    const label = paneText === null ? null : watchingLabel(paneText, pattern, this._watchingWindow);
-    if (label === this._watching) return;
-    this._watching = label;
-    // ⚠️ This CHANGES while the session's status does not, so it needs an event of its
-    // own. The label is usually set on the idle transition, which broadcasts anyway, but
-    // it CLEARS when the work ends — and for a CLI whose background work ends without
-    // taking a turn (measured on codex: a background terminal finishing repaints the row
-    // away and nothing else happens) the session is idle before and after. Without this,
-    // the server knew the badge was gone and every open page went on drawing it until
-    // some unrelated event arrived.
-    this.emit('watchingChanged');
-  }
-
-  /**
-   * The regex matching this CLI's background-work chip, or null for a CLI whose registry
-   * entry declares none. Compiled once per session, like the working-line pattern, and
-   * null rather than a fallback: no other CLI has been measured drawing such a chip, and
-   * guessing one would badge sessions on the strength of an unread screen.
-   */
-  private _watchingLinePattern(): RegExp | null {
-    if (this._watchingLineRe === undefined) {
-      // The pattern and the window it runs over are one decision, so they are resolved
-      // together: how far up the screen a CLI's row can sit is as much a property of its
-      // layout as the row itself. Claude writes on the last row and keeps the default,
-      // Codex pins one above its composer and declares more.
-      const detect = getCli(this.mode)?.capabilities.workDetect;
-      this._watchingLineRe = detect?.watchingLine ? compileVersionRegex(detect.watchingLine) : null;
-      this._watchingWindow = detect?.watchingLines ?? WATCHING_TAIL_LINES;
-    }
-    return this._watchingLineRe;
-  }
-
-  /**
-   * Whether the newest turn on this screen ended waiting for workers the CLI started
-   * (Claude's `✻ Waiting for 1 dynamic workflow to finish`). False for a CLI whose
-   * registry entry declares no `awaitingLine`. See `isAwaitingWorkers()`.
-   */
-  private _paneAwaitsWorkers(paneText: string): boolean {
-    if (this._awaitingLineRe === undefined) {
-      const src = getCli(this.mode)?.capabilities.workDetect?.awaitingLine;
-      this._awaitingLineRe = src ? compileVersionRegex(src) : null;
-    }
-    if (!this._awaitingLineRe) return false;
-    const glyph = getCli(this.mode)?.capabilities.workDetect?.promptGlyph ?? '❯';
-    return isAwaitingWorkers(paneText, this._awaitingLineRe, glyph);
-  }
-
-  /**
-   * The regex matching this CLI's "a turn is running" status line.
-   *
-   * Compiled once per session and cached: `_probePaneWorking` runs it against a whole
-   * pane capture on a timer, and the throttled text detector runs it against every
-   * accumulated chunk. A CLI that declares no pattern falls back to Claude's, which is
-   * the pattern every session used before the registry carried one.
-   */
-  private _workingLinePattern(): RegExp {
-    if (this._workingLineRe === undefined) {
-      const src = getCli(this.mode)?.capabilities.workDetect?.workingLine;
-      // Same guard the schema applies, not a second opinion: `compileVersionRegex()` is
-      // what keeps a nested quantifier out of this pattern, and this one runs on the PTY
-      // hot path. It returns null rather than throwing, and Claude's pattern is the
-      // fallback every session used before the registry carried one.
-      this._workingLineRe = (src ? compileVersionRegex(src) : null) ?? CLAUDE_WORKING_LINE_PATTERN;
-    }
-    return this._workingLineRe;
   }
 
   /**
@@ -5638,64 +4921,54 @@ export class Session extends EventEmitter {
    * finished during a lull with nothing armed to ever call it idle.
    */
   private _markWorking(): void {
-    if (this._isWorking) return;
-    this._isWorking = true;
+    if (!this._paneActivity.noteWorking()) return;
     this._status = 'busy';
+    this.terminalState.observeFirstRunDecision(performance.now(), undefined, undefined, nativeScreenOptions({}));
     // A turn running means no dialog is holding the session any more.
-    if (this._paneDialog !== null) {
-      this._paneDialog = null;
-      this.emit('paneDialogChanged');
-    }
+    if (this._paneDialogWatch.noteWorking()) this.emit('paneDialogChanged');
     this.emit('working');
-    this._autoOps.notifyWorking();
+    if (this.terminalState.cancelResume(true)) this.emit('limitResumeCancelled', { reason: 'working' });
   }
 
-  /**
-   * Decide whether the armed idle confirmation is real.
-   *
-   * A ❯ sighting alone means nothing (Claude redraws the composer through the
-   * whole turn), so the pane must ALSO have gone quiet. While output is still
-   * flowing the check re-arms instead of concluding. That loop is a timestamp
-   * compare every IDLE_RECHECK_MS and ends the moment the pane falls silent.
-   */
-  private _confirmIdle(): void {
+  private _watchIdleDeadline(deadline: NativePaneDeadline | null | undefined): void {
+    if (!deadline) return;
+    const { id } = deadline;
+    deadline.listen(() => this._confirmIdle(id));
+  }
+
+  private _discardPaneObservations(): void {
+    this._paneActivity.discardReads();
+    this._paneDialogWatch.discardCapture();
+    this.terminalState.discardPaneScreenReads();
+  }
+
+  /** Read the pane when Rust requests fresh evidence after a quiet interval. */
+  private _confirmIdle(id: number): void {
     if (this._isStopped) {
-      this._awaitingIdleConfirmation = false;
+      this._discardPaneObservations();
       return;
     }
-    if (!isPaneQuiet(this._lastActivityAt, Date.now())) {
-      this.activityTimeout = setTimeout(() => this._confirmIdle(), IDLE_RECHECK_MS);
-      return; // stays _awaitingIdleConfirmation, so ❯ redraws do not pile up timers
-    }
-    // Quiet is necessary but NOT sufficient: a turn can go silent mid-tool-call.
-    // Ask the screen before concluding, and keep asking on a slow cadence.
-    const timer = this.activityTimeout;
-    const probe = this._probePaneWorking();
-    const confirm = (working: boolean | null | undefined) => {
-      if (this._isStopped || this.activityTimeout !== timer) return;
-      if (working === undefined || !isPaneQuiet(this._lastActivityAt, Date.now())) {
-        this.activityTimeout = setTimeout(() => this._confirmIdle(), IDLE_RECHECK_MS);
-        return;
-      }
-      this._finishIdleConfirmation(working);
-    };
-    if (probe instanceof Promise) void probe.then(confirm);
-    else confirm(probe);
-  }
+    const step = this._paneActivity.elapsed(id, this.#clock.observedAt, Date.now());
+    this._watchIdleDeadline(step?.next);
+    if (step?.action !== 'read') return;
 
-  private _finishIdleConfirmation(working: boolean | null): void {
-    if (working === true) {
-      this._markWorking();
-      this.activityTimeout = setTimeout(() => this._confirmIdle(), PANE_PROBE_RECHECK_MS);
+    const confirm = (working: boolean | null | undefined) => {
+      if (this._isStopped) return;
+      const step = this._paneActivity.observed(id, working !== undefined, working ?? undefined,
+        this.#clock.observedAt, Date.now(), this._status === 'busy');
+      this._watchIdleDeadline(step?.next);
+      if (step?.action === 'working') this._markWorking();
+      else if (step?.action === 'announce-idle') this._concludeIdle(this.isWorking);
+    };
+    let probe: ReturnType<Session['_probePaneWorking']>;
+    try {
+      probe = this._probePaneWorking();
+    } catch {
+      confirm(undefined);
       return;
     }
-    this._awaitingIdleConfirmation = false;
-    this.activityTimeout = null;
-    // Emit idle if either:
-    // 1. Claude was working and is now at prompt (normal case)
-    // 2. Session just started and is ready (status is 'busy' but _isWorking is false)
-    const wasWorking = this._isWorking;
-    if (wasWorking || this._status === 'busy') this._concludeIdle(wasWorking);
+    if (probe instanceof Promise) void probe.then(confirm, () => confirm(undefined));
+    else confirm(probe);
   }
 
   /**
@@ -5709,78 +4982,82 @@ export class Session extends EventEmitter {
    */
   private _concludeIdle(turnEnded: boolean): void {
     this._ensurePaneDialogScan();
-    this._isWorking = false;
-    this._status = 'idle';
-    this._lastPromptTime = Date.now();
+    this._paneActivity.noteIdle();
+    this.terminalState.concludeIdle(Date.now());
     // Only a finished turn proves omp has written its session file; a pane that is
     // merely ready has nothing to resolve yet and could claim a neighbour's file.
     if (turnEnded) this._maybeCaptureOmpSessionId();
     this.emit('idle');
-    this._capacityRetry?.check();
+    this._checkCapacityRetry();
   }
 
-  /**
-   * Arm the launch settle (`_settlePaneStartup`) for a pane `startInteractive()` just
-   * started or re-attached, when one applies:
-   * - a NEW pane of an external CLI, whose TUI has no ❯ for the Claude wait to find;
-   * - a RESTORED pane (Reverie restart, auto-reattach, tile Attach) of a CLI that
-   *   declares no `capabilities.workDetect`. It is `busy` from `_resetBuffers()` like a
-   *   new pane, and with no composer glyph to arm `_confirmIdle()` nothing else would
-   *   ever settle it. A restored claude or codex pane is left to its glyph, which
-   *   reads the screen first, so a restart in mid-turn is never called idle.
-   */
+  private _watchClaudeStartup(): void {
+    this._endClaudeStartup();
+    const ticket = this.terminalState.armStartupClear();
+    if (!ticket) return;
+    const finish = (ready: boolean) => {
+      const clear = this.terminalState.finishStartupClear(ticket, ready);
+      if (clear == null) return;
+      this._cancelClaudeStartup = undefined;
+      if (clear) this.emit('clearTerminal');
+    };
+
+    const buffer = this._terminalBuffer;
+    const wait = this._mux?.awaitClaudeStartup;
+    try {
+      const startup = buffer instanceof FrontTerminalRecording
+        ? wait && buffer.watchClaudeStartup(wait)
+        : buffer.watchClaudeStartup();
+      if (!startup) {
+        finish(false);
+        return;
+      }
+      this._cancelClaudeStartup = () => startup.cancel();
+      void startup.wait().then(finish).catch((error) => {
+        finish(false);
+        console.error('[terminal] Could not watch Claude startup:', error);
+      });
+    } catch (error) {
+      this._endClaudeStartup();
+      if (!(error instanceof TerminalLaneFault)) throw error;
+    }
+  }
+
+  private _endClaudeStartup(): void {
+    this.terminalState.cancelStartupClear();
+    const cancel = this._cancelClaudeStartup;
+    this._cancelClaudeStartup = undefined;
+    cancel?.();
+  }
+
+  /** Apply the startup decision through the ordinary idle and refresh events. */
   private _armPaneSettle(isRestored: boolean): void {
-    const applies = isRestored ? !getCli(this.mode)?.capabilities.workDetect : isExternalCliMode(this.mode);
-    if (!applies) return;
-    const armedAt = Date.now();
-    this._promptCheckTimeout = setTimeout(() => this._settlePaneStartup(!isRestored, armedAt), 3000);
-  }
-
-  /**
-   * The launch settle: 3 s after a NEW external-CLI pane spawned, or after ANY pane of a
-   * CLI without work detection was re-attached, its TUI is taken to have rendered. A pane
-   * still in its spawn-time `busy` is concluded idle (announced, see `_concludeIdle`),
-   * then, for a new pane, the browser is told to refetch the rendered screen.
-   *
-   * ⚠️ This used to set `_status = 'idle'` without an event. When the launch paint
-   * never tripped `_markWorking()`, the later `_confirmIdle()` found the status
-   * already idle and emitted nothing, so no browser ever learned the pane was ready.
-   *
-   * A pane is left to `_confirmIdle()` only when its CLI declares
-   * `capabilities.workDetect` (its composer glyph arms that confirmation, which reads
-   * the screen first) AND it is already working, or a prompt was submitted since the
-   * timer was armed: a turn started 2.9 s in is not marked working before the deferred
-   * parsers run, and an idle edge here would end a send-and-wait registered for it.
-   * For every other CLI this timer is the only thing that ever settles a fresh pane,
-   * so it settles it even if a stray spinner glyph in the launch paint latched
-   * `_isWorking`.
-   *
-   * @param refreshScreen emit `needsRefresh` (a new pane; an attach refetches by itself)
-   * @param armedAt when the timer was armed (a submit at or after it means a prompt)
-   */
-  private _settlePaneStartup(refreshScreen: boolean, armedAt: number): void {
-    this._promptCheckTimeout = null;
-    if (this._isStopped) return;
-    const busyWithTurn = this._isWorking || this.lastSubmitAt >= armedAt;
-    const leaveToConfirm = busyWithTurn && !!getCli(this.mode)?.capabilities.workDetect;
-    if (this._status === 'busy' && !leaveToConfirm) this._concludeIdle(false);
-    if (refreshScreen) this.emit('needsRefresh');
+    const attempt = this.terminalState.armLaunchSettle(isRestored, isExternalCliMode(this.mode),
+      !!getCli(this.mode)?.capabilities.workDetect, Date.now(), performance.now());
+    if (!attempt) return;
+    void attempt.wait().then((elapsed) => {
+      if (!elapsed) return;
+      const outcome = this.terminalState.finishLaunchSettle(attempt, this._status === 'busy',
+        this.isWorking, !!getCli(this.mode)?.capabilities.workDetect, performance.now());
+      if (outcome?.announceIdle) this._concludeIdle(false);
+      if (outcome?.refresh) this.emit('needsRefresh');
+    }).catch((error) => console.error('[terminal] Could not settle pane startup:', error));
   }
 
   /**
    * A brand-new omp session (never yet respawned, so
    * {@link _pinOmpRespawnId} has never run) has no captured
-   * omp-native session id: `_claudeSessionId` still defaults to this
+   * omp-native session id: `claudeSessionId` still defaults to this
    * session's OWN Reverie id from the constructor. Until something aliases
    * it, the omp history scan's row for this exact conversation (keyed by
    * omp's own uuid) merges with nothing and shows up a second time. The
    * first turn going idle is the first moment omp has definitely written
    * its session file, so resolve and alias it here — best-effort, and only
-   * once (skips once `_claudeSessionId` differs from `this.id`, whether from
+   * once (skips once `claudeSessionId` differs from `this.id`, whether from
    * this capture or a resume/respawn that already resolved one).
    */
   private _maybeCaptureOmpSessionId(): void {
-    if (getCli(this.mode)?.capabilities.transcript !== 'omp-jsonl' || this._claudeSessionId !== this.id) return;
+    if (getCli(this.mode)?.capabilities.transcript !== 'omp-jsonl' || this.claudeSessionId !== this.id) return;
     // Same host-local-filesystem trap as `_pinOmpRespawnId`: the omp session file for a
     // remote session lives on the remote host, not here, so scanning locally risks aliasing
     // this session onto an unrelated local omp conversation that happens to mangle to the
@@ -5789,8 +5066,8 @@ export class Session extends EventEmitter {
     try {
       const resolvedId = resolveAndClaimOmpSessionId(this.workingDir);
       if (resolvedId) {
-        this._claudeSessionId = resolvedId;
-        this._ompConfig = { ...this._ompConfig, resumeSessionId: resolvedId };
+        this.#conversation.useLaunchAlias(resolvedId);
+        this.#runtime.setProviderOptions('ompConfig', JSON.stringify({ ...this._ompConfig, resumeSessionId: resolvedId }));
       }
     } catch {
       // Best-effort: a failed capture just means the next respawn tries again.
@@ -5798,9 +5075,8 @@ export class Session extends EventEmitter {
   }
 
   /**
-   * Process expensive parsers (ANSI strip, Ralph, bash tool, token, CLI info, task descriptions).
-   * Called on a throttled schedule (every EXPENSIVE_PROCESS_INTERVAL_MS) instead of on every
-   * PTY data chunk. Receives accumulated raw data to process in one batch.
+   * Process expensive parsers (ANSI strip, bash tool, token, CLI info).
+   * Receives the chunks admitted by the native parser throttle.
    */
   private _processExpensiveParsers(rawData: string): void {
     // Lazy ANSI strip: only compute cleanData when a consumer actually needs it.
@@ -5817,31 +5093,34 @@ export class Session extends EventEmitter {
     // Claude-specific — and it sat under that gate, which is why an external CLI reported
     // itself idle through an entire turn. Guarded on the descriptor so a CLI without one
     // still skips the ANSI strip the gate used to save it.
-    if (!this._isWorking && getCli(this.mode)?.capabilities.workDetect) {
-      if (this._workingLinePattern().test(getCleanData())) this._markWorking();
+    if (!this.isWorking && getCli(this.mode)?.capabilities.workDetect) {
+      if (this._paneRulesForMode().workingLine(getCleanData())) this._markWorking();
     }
 
     // A turn that died at model capacity before it ever looked busy never reaches _concludeIdle; its error text does arrive here.
-    this._capacityRetry?.noteOutput(rawData);
-
-    // Skip Claude-specific parsers for external CLI sessions (Ralph tracker,
-    // BashToolParser, token + CLI-info parsing all depend on Claude's output format).
-    if (isExternalCliMode(this.mode)) return;
-
-    // Forward to Ralph tracker to detect Ralph loops and todos
-    // (opencode sessions already returned early at line 1209)
-    if (this._ralphTracker.enabled || !this._ralphTracker.autoEnableDisabled) {
-      this._ralphTracker.processCleanData(getCleanData());
+    const check = this.#capacityRetry?.noteOutput(rawData);
+    if (check) {
+      const { id } = check;
+      const admitted = this._captureCapacityPane();
+      check.listen(() => this._checkCapacityRetry(id, admitted));
     }
 
-    // Forward to Bash tool parser to detect file-viewing commands
-    if (this._bashToolParser.enabled) {
-      this._bashToolParser.processCleanData(getCleanData());
+    // Skip Claude-specific parsers for external CLI sessions (Bash tools,
+    // token + CLI-info parsing all depend on Claude's output format).
+    if (isExternalCliMode(this.mode)) return;
+
+    if (this.#bashTools.enabled) {
+      const tools = this.#bashTools.feed(getCleanData(), true, Date.now(), performance.now());
+      for (const tool of tools) {
+        this.emit(tool.status === 'completed' ? 'bashToolEnd' : 'bashToolStart', tool);
+      }
+      if (tools.length > 0) this._watchBashTools();
     }
 
     // Usage-limit pause detection (auto-resume on usage limit)
-    if (this._autoOps.autoResumeEnabled) {
-      this._autoOps.processCleanData(getCleanData());
+    if (this.autoResumeEnabled) {
+      const schedule = this.terminalState.observeResume(getCleanData(), 'output', Date.now());
+      if (schedule) this._scheduleLimitResume(schedule);
     }
 
     // Parse token count from status line (e.g., "123.4k tokens" or "5234 tokens")
@@ -5850,20 +5129,15 @@ export class Session extends EventEmitter {
     }
 
     // Parse Claude Code CLI info (version, model, account type) from startup
-    if (!this._cliInfoParsed) {
-      this.parseClaudeCodeInfo(getCleanData());
-    }
-
-    // Parse task descriptions from terminal output (e.g., "Explore(Check files)")
-    if (rawData.includes('(') && rawData.includes(')')) {
-      this.parseTaskDescriptionsFromTerminalData(getCleanData());
+    if (this.#runtime.needsCliBanner && this.#runtime.observeCliBanner(getCleanData())) {
+      this.#emitCliInfo();
     }
 
     // Legacy gerunds, Claude-only. The status-line pattern above already ran for every
     // CLI that declares one, so this adds only the older wording. Current Claude
     // randomizes the word ("Actualizing…", "Finagling…"), so these catch a fraction of
     // turns; the pattern above and the activity streak carry the rest.
-    if (!this._isWorking) {
+    if (!this.isWorking) {
       const cleanData = getCleanData();
       if (
         cleanData.includes('Thinking') ||
@@ -5874,6 +5148,17 @@ export class Session extends EventEmitter {
         this._markWorking();
       }
     }
+  }
+
+  private _watchBashTools(): void {
+    const deadline = this.#bashTools.nextDeadline(performance.now());
+    if (!deadline) return;
+    const { id } = deadline;
+    deadline.listen(() => {
+      const tools = this.#bashTools.finishDeadline(id, performance.now());
+      if (tools) this.emit('bashToolsUpdate', tools);
+      this._watchBashTools();
+    });
   }
 
   /**
@@ -5891,112 +5176,56 @@ export class Session extends EventEmitter {
    * session.write('ls -la\r');
    * ```
    */
-  async startShell(): Promise<void> {
-    return this._withWorkspaceHookStart(() => this._startShell());
+  async startShell(admitted?: () => boolean): Promise<void> {
+    if (this._remote) throw new Error(REMOTE_SSH_SESSIONS_RETIRED);
+    return this._withWorkspaceHookStart(false, () => this._runWorkspaceLaunch('shell', admitted,
+      (mux, assertAdmission) => this._launchShell(mux, assertAdmission, admitted)));
   }
 
-  private async _startShell(): Promise<void> {
-    if (this._docker?.continuation && (!this._useMux || !this._mux))
-      throw new Error('Boxed Docker provider requires its original multiplexer');
-    if (this._workerResourceLaunch && (!this._useMux || !this._mux || this._remote || this._docker))
-      throw new Error('Resource replacement requires the normal local native worker multiplexer');
-    if (this.ptyProcess) {
-      throw new Error('Session already has a running process');
-    }
-    if (this._closing) {
-      throw new Error('Session is being closed');
-    }
-
+  private async _launchShell(useMux: boolean, assertAdmission: () => void, admitted?: () => boolean): Promise<void> {
+    assertAdmission();
     this._resetBuffers();
+    assertAdmission();
 
     // Use user's default shell, falling back to a shell that actually exists.
     // Shared with the tmux pane command so both paths launch the same binary.
     const shell = resolveLocalShell();
     console.log(
       '[Session] Starting shell session with:',
-      shell + (this._useMux ? ` (with ${this._mux!.backend})` : '')
+      shell + (useMux ? ` (with ${this._mux!.backend})` : '')
     );
 
+    let clearNewPane = false;
     // If mux wrapping is enabled, create or attach to a mux session
-    if (this._useMux && this._mux) {
-      try {
-        const { isRestored } = await this._setupOrAttachMuxSession({
-          respawnPaneOptions: {
-            ...(this._workerAttachOnly ? {workerAttachOnly:true,onlyIfDead:true} : {}),
-            sessionId: this.id,
-            workingDir: this.workingDir,
-            mode: 'shell',
-            niceConfig: this._niceConfig,
-            envOverrides: this._launchEnvOverrides(),
-            historyLimit: this._tmuxHistoryLimit,
-            remote: this._remote,
-            docker: this._docker,
-            owner: this._owner,
-          },
-          createSessionOptions: {
-            workerAttachOnly: this._workerAttachOnly,
-            sessionId: this.id,
-            workingDir: this.workingDir,
-            mode: 'shell',
-            name: this._name,
-            niceConfig: this._niceConfig,
-            envOverrides: this._launchEnvOverrides(),
-            historyLimit: this._tmuxHistoryLimit,
-            remote: this._remote,
-            docker: this._docker,
-            owner: this._owner,
-          },
-          spawnErrLabel: 'shell mux attachment',
-        });
+    if (useMux) {
+      const startup = await this._setupOrAttachMuxSession({
+        admitted,
+        createSessionOptions: {
+          workerAttachOnly: this._workerAttachOnly,
+          sessionId: this.id,
+          workingDir: this.workingDir,
+          mode: 'shell',
+          name: this.name,
+          niceConfig: this.niceConfig,
+          envOverrides: this._launchEnvOverrides(),
+          historyLimit: this._tmuxHistoryLimit,
+          remote: this._remote,
+          docker: this._docker,
+          owner: this._owner,
+        },
+        spawnErrLabel: 'shell mux attachment',
+      });
 
-        // For NEW sessions: clear by sending 'clear' command to the shell
-        // For RESTORED sessions: don't clear - we want to see the existing output
-        if (!isRestored && !this._workerAttachOnly) {
-          setTimeout(() => {
-            if (this.ptyProcess && !this._inputHeldForRecovery() && !this._viewerInputHeld) {
-              this._terminalBuffer.clear();
-              this.ptyProcess.write('clear\n');
-            }
-          }, 100);
-        }
-      } catch (err) {
-        this._assertProviderEffectAdmission();
-        if (err instanceof MuxMutationRefusedError) throw err;
-        if (this._workerAttachOnly || this._docker?.continuation) throw err;
-        if (ownerStopPending(this.id)) throw err;  // held by an unsettled owner stop: no fallback process
-        if (this.#hookStartAttempt?.operation?.attempted()) throw err;
-        if (this._muxSession && this._mux?.muxSessionExists(this._muxSession.muxName)
-          && !this._mux.isPaneDead(this._muxSession.muxName)) throw err;
-        console.error('[Session] Failed to create mux session, falling back to direct PTY:', err);
-        this._useMux = false;
-        this._muxSession = null;
-      }
+      assertAdmission();
+      clearNewPane = !!startup && !startup.isRestored && !this._workerAttachOnly;
     }
 
     // Fallback to direct PTY if mux is not used
     if (!this.ptyProcess) {
       this._assertProviderLaunchAdmission();
       try {
-        this._refuseNewProviderWhileRecoveryHeld();
-        const dispatch = this._stageStartHookDispatch();
-        const launch = workerPtyCommand(shell, [], this.workingDir, this.id, dispatch.publication);
-        const launchArgs = Object.freeze([...launch.args]);
-        const environment = Object.freeze({...buildShellEnv(this.id), ...dispatch.envOverrides, ...launch.env});
-        const execution = Object.freeze({kind:'pty' as const,sessionId:this.id,owner:this.owner ?? null,mode:this.mode,command:JSON.stringify([launch.binary,launchArgs]),cwd:this.workingDir,environment});
-        await dispatch.publication!.prepare(this, execution);
-        this.ptyProcess = spawnPtyWithHelperRepair(() => {
-          this._assertProviderLaunchAdmission();
-          dispatch.onDispatch();
-          dispatch.publication!.assertClaimed(this, execution);
-          return pty.spawn(launch.binary, [...launchArgs], {
-            name: 'xterm-256color',
-            cols: 120,
-            rows: 40,
-            cwd: this.workingDir,
-            env: { ...environment },
-          });
-        });
-        this._notePtySpawnGeometry(120, 40);
+        const start = await this.#prepareDirectPtyStart(shell, [], directPtyEnvironmentWire('shell', this.id), assertAdmission);
+        this.ptyProcess = this.#spawnProviderPty(start.dispatch, start.execution, assertAdmission);
       } catch (spawnErr) {
         console.error('[Session] Failed to spawn shell PTY:', spawnErr);
         this._status = 'stopped';
@@ -6008,42 +5237,69 @@ export class Session extends EventEmitter {
     this._pid = this.ptyProcess.pid;
     console.log('[Session] Shell PTY spawned with PID:', this._pid);
 
-    this.ptyProcess.onData((rawData: string) => {
-      // Filter out focus escape sequences
-      const data = rawData.replace(FOCUS_ESCAPE_FILTER, '');
-      if (!data) return; // Skip if only focus sequences
-
-      this._handleTerminalOutput(data);
-    });
-
-    this.ptyProcess.onExit(({ exitCode }) => {
+    const client = this.ptyProcess;
+    const detach = this.#captureMuxDetach();
+    this.#subscribePty(client, 'shell', (data, display) => {
+      this._handleTerminalOutput(data, display);
+    }, (exitCode) => {
       console.log('[Session] Shell PTY exited with code:', exitCode);
       this.ptyProcess = null;
-      this._pid = null;
-      this._status = 'idle';
-      // Clear timers to prevent memory leaks
-      if (this._shellIdleTimer) {
-        clearTimeout(this._shellIdleTimer);
-        this._shellIdleTimer = null;
-      }
-      if (this.activityTimeout) {
-        clearTimeout(this.activityTimeout);
-        this.activityTimeout = null;
-      }
+      this._discardPaneObservations();
       // If using mux, mark the session as detached but don't kill it
-      if (this._muxSession && this._mux) {
-        this._mux.setAttached(this.id, false);
-      }
+      detach?.();
       this.emit('exit', exitCode);
     });
 
-    // Mark as idle after a short delay (shell is ready)
-    this._shellIdleTimer = setTimeout(() => {
-      this._shellIdleTimer = null;
-      this._status = 'idle';
-      this._isWorking = false;
-      this.emit('idle');
-    }, 500);
+    const settle = this.terminalState.armShellSettle(performance.now(), clearNewPane);
+    if (settle) {
+      if (clearNewPane) this._clearNewShell(settle);
+      void settle.wait().then((elapsed) => {
+        if (!elapsed || this.ptyProcess !== client) return;
+        const outcome = this.terminalState.finishLaunchSettle(settle, false, false, false, performance.now());
+        if (!outcome?.announceIdle) return;
+        this._status = 'idle';
+        this._paneActivity.noteIdle();
+        this.emit('idle');
+      }).catch((error) => console.error('[terminal] Could not settle shell startup:', error));
+    }
+  }
+
+  private _clearNewShell(settle: NativeLaunchSettle): void {
+    const client = this.ptyProcess;
+    const pane = this._muxSession;
+    const panePid = pane?.pid;
+    if (!client || !pane) return;
+    void settle.waitForShellClear().then((elapsed) => {
+      if (!elapsed) return;
+      const original = this.ptyProcess === client && this._muxSession === pane && pane.pid === panePid &&
+        !this._inputHeldForRecovery() && !this.viewerInputHeld;
+      const command = this.terminalState.takeShellClear(settle, original, performance.now());
+      if (!command) return;
+      this._terminalBuffer.clear();
+      client.write(command);
+    }).catch((error) => console.error('[terminal] Could not initialize the new shell display:', error));
+  }
+
+  #captureMuxDetach(): (() => void) | undefined {
+    const pane = this._muxSession, mux = this._mux;
+    if (!pane || !mux) return;
+    let current: (() => boolean) | undefined;
+    try {
+      current = mux.capturePaneRegistration?.(this.id, pane);
+    } catch (error) {
+      if (!(error instanceof TerminalLaneFault) || error.statusCode !== 503) throw error;
+      return;
+    }
+    if (mux.capturePaneRegistration && !current) return;
+    return () => {
+      if (this._muxSession !== pane || this._mux !== mux) return;
+      try {
+        if (current ? current() : mux.getSession(this.id) === pane) mux.setAttached(this.id, false);
+      } catch (error) {
+        // The owner can exit before its PTY's exit callback has run.
+        if (!(error instanceof TerminalLaneFault) || error.statusCode !== 503) throw error;
+      }
+    };
   }
 
   /**
@@ -6057,6 +5313,7 @@ export class Session extends EventEmitter {
    * @param options - Optional configuration
    * @param options.model - Model to use ('opus', 'sonnet', or full model name). Defaults to default model.
    * @param options.onProgress - Callback for progress updates (token count, status)
+   * @param options.admitted - Checks the caller's original session registration through dispatch.
    * @returns Promise resolving to the result text and total cost in USD
    * @throws {Error} If a process is already running in this session
    *
@@ -6070,572 +5327,336 @@ export class Session extends EventEmitter {
    */
   async runPrompt(
     prompt: string,
-    options?: { model?: string; onProgress?: (info: { tokens?: number; status?: string }) => void }
+    options?: { model?: string; onProgress?: (info: { tokens?: number; status?: string }) => void; admitted?: () => boolean }
   ): Promise<{ result: string; cost: number }> {
+    if (this._isStopped) throw new Error('Session is stopped');
+    const admitted = options?.admitted ?? (() => true);
+    if (!admitted()) throw new Error('The original session registration changed');
     this._assertProviderLaunchAdmission();
+    if (this._remote) throw new Error(REMOTE_SSH_SESSIONS_RETIRED);
     if (this._workerResourceLaunch) throw new Error('Protected resource launch requires its original normal multiplexer path');
-    if (this._inputHeldForRecovery()) throw this.#providerDispatchUncertainty ?? this.#terminalInputUncertainty ?? new Error('Session input is held for recovery');
-    if (this._viewerInputHeld || this.paneLifecycleInFlight) throw new Error('The terminal viewer is reconnecting');
+    if (this._inputHeldForRecovery()) throw this.#providerDispatchUncertainty ?? this.#unconfirmedInputError() ?? new Error('Session input is held for recovery');
+    if (this.viewerInputHeld || this.paneLifecycleInFlight) throw new Error('The terminal viewer is reconnecting');
     if (this.ptyProcess) throw new Error('Session already has a running process');
-    this.#workspaceHookPreparation = undefined;
+    this.#hooks.retainWorkspacePreparation();
     this._invalidateWorkspaceHooks();
-    const dispatch = this._stageProviderHookDispatch('opted-out', () => !this._closing && !this._isStopped, () => !this.ptyProcess);
-    const args = buildPromptArgs(prompt, options?.model, this._claudeMode, this._allowedTools);
-    const launch = workerPtyCommand(getClaudeBinaryPath(), args, this.workingDir, this.id, dispatch.publication);
-    const launchArgs = Object.freeze([...launch.args]);
-    const environment = Object.freeze({ ...buildClaudeEnv(this.id), ...dispatch.envOverrides, ...launch.env });
-    const execution = Object.freeze({kind:'pty' as const,sessionId:this.id,owner:this.owner ?? null,mode:this.mode,command:JSON.stringify([launch.binary,launchArgs]),cwd:this.workingDir,environment});
+    const dispatch = this._stageProviderHookDispatch('opted-out', admitted, () => !this.ptyProcess, 'prompt');
+    const args = nativeOffice().officeDirectClaudeArguments(JSON.stringify({
+      kind: 'prompt', prompt, model: options?.model, claudeMode: this._claudeMode, allowedTools: this._allowedTools,
+    }));
+    const execution = dispatch.publication!.directPtyExecution(
+      getClaudeBinaryPath(), args, directPtyEnvironmentWire('claude', this.id), dispatch.envOverrides,
+    );
     try {
       await dispatch.publication!.prepare(this, execution);
     } catch (cause) {
       dispatch.settle(false);
-      throw this._holdUnconfirmedProvider(cause);
+      throw dispatch.publication!.fenced ? this._holdUnconfirmedProvider(cause) : cause;
     }
-    return new Promise((resolve, reject) => {
-      if (this._viewerInputHeld || this.paneLifecycleInFlight) {
-        reject(new Error('The terminal viewer is reconnecting'));
-        return;
-      }
-      if (this.ptyProcess) {
-        reject(new Error('Session already has a running process'));
-        return;
-      }
+    if (this.viewerInputHeld || this.paneLifecycleInFlight) {
+      dispatch.settle(false);
+      throw new Error('The terminal viewer is reconnecting');
+    }
+    if (this.ptyProcess) {
+      dispatch.settle(false);
+      throw new Error('Session already has a running process');
+    }
 
+    let pending;
+    try {
       this._resetBuffers();
-      this._promptResolved = false; // Reset race condition guard
+      pending = this._sessionOutput.beginPromptRun();
+      if (!pending) throw new Error('An earlier prompt is still settling');
+    } catch (error) {
+      dispatch.settle(false);
+      throw error;
+    }
+    const { run, result } = pending;
 
-      this.resolvePromise = resolve;
-      this.rejectPromise = reject;
-
+    try {
+      // Spawn the provider using the original prepared terminal recipe.
+      const model = options?.model;
+      console.log(
+        '[Session] Spawning PTY for claude with prompt:',
+        prompt.substring(0, 50),
+        model ? `(model: ${model})` : ''
+      );
       try {
-        // Spawn claude in a real PTY
-        const model = options?.model;
-        console.log(
-          '[Session] Spawning PTY for claude with prompt:',
-          prompt.substring(0, 50),
-          model ? `(model: ${model})` : ''
+        this.ptyProcess = this.#spawnProviderPty(dispatch, execution);
+      } catch (spawnErr) {
+        dispatch.settle(false);
+        this._holdUnconfirmedProvider(spawnErr);
+        console.error('[Session] Failed to spawn Claude PTY for runPrompt:', spawnErr);
+        this.emit(
+          'error',
+          `Failed to spawn Claude: ${spawnErr instanceof Error ? spawnErr.message : String(spawnErr)}`
         );
-
-        try {
-          this._refuseNewProviderWhileRecoveryHeld();
-          this.ptyProcess = spawnPtyWithHelperRepair(() =>
-            {this._assertProviderLaunchAdmission(); dispatch.onDispatch(); dispatch.publication!.assertClaimed(this, execution); return pty.spawn(launch.binary, [...launchArgs], {
-              name: 'xterm-256color',
-              cols: 120,
-              rows: 40,
-              cwd: this.workingDir,
-              // Merge envOverrides after buildClaudeEnv so user settings shadow defaults.
-              env: { ...environment },
-            });}
-          );
-          this._notePtySpawnGeometry(120, 40);
-          dispatch.settle(true);
-        } catch (spawnErr) {
-          dispatch.settle(false);
-          this._holdUnconfirmedProvider(spawnErr);
-          console.error('[Session] Failed to spawn Claude PTY for runPrompt:', spawnErr);
-          this.emit(
-            'error',
-            `Failed to spawn Claude: ${spawnErr instanceof Error ? spawnErr.message : String(spawnErr)}`
-          );
-          throw spawnErr;
-        }
-
-        this._pid = this.ptyProcess.pid;
-        console.log('[Session] PTY spawned with PID:', this._pid);
-
-        // Handle terminal data
-        this.ptyProcess.onData((rawData: string) => {
-          // Filter out focus escape sequences
-          const data = rawData.replace(FOCUS_ESCAPE_FILTER, '');
-          if (!data) return; // Skip if only focus sequences
-
-          this._handleTerminalOutput(data);
-
-          // Also try to parse JSON lines for structured data
-          this.processOutput(data);
-        });
-
-        // Handle exit
-        this.ptyProcess.onExit(({ exitCode }) => {
-          console.log('[Session] PTY exited with code:', exitCode);
-          this.ptyProcess = null;
-          this._pid = null;
-
-          // Guard against race conditions: only process once per runPrompt call
-          if (this._promptResolved) {
-            this.emit('exit', exitCode);
-            return;
-          }
-          this._promptResolved = true;
-
-          // Capture callbacks atomically before processing
-          const resolve = this.resolvePromise;
-          const reject = this.rejectPromise;
-          this.resolvePromise = null;
-          this.rejectPromise = null;
-
-          // Find result from parsed messages or use text output
-          const resultMsg = this._messages.find((m) => m.type === 'result');
-
-          if (resultMsg && !resultMsg.is_error) {
-            this._status = 'idle';
-            const cost = resultMsg.total_cost_usd || 0;
-            this._totalCost += cost;
-            // Claude CLI stream-json may return empty result field — fall back to accumulated text output
-            const result = resultMsg.result || this._textOutput.value || '';
-            this.emit('completion', result, cost);
-            if (resolve) {
-              resolve({ result, cost });
-            }
-          } else if (exitCode !== 0 || (resultMsg && resultMsg.is_error)) {
-            this._status = 'error';
-            if (reject) {
-              reject(new Error(this._errorBuffer || this._textOutput.value || 'Process exited with error'));
-            }
-          } else {
-            this._status = 'idle';
-            if (resolve) {
-              resolve({
-                result: this._textOutput.value || this._terminalBuffer.value,
-                cost: this._totalCost,
-              });
-            }
-          }
-
-          this.emit('exit', exitCode);
-        });
-      } catch (err) {
-        this._status = 'error';
-        reject(err);
-        // Null callbacks to prevent memory leak (onExit won't run if spawn failed)
-        this.resolvePromise = null;
-        this.rejectPromise = null;
+        throw spawnErr;
       }
-    });
+
+      const client = this.ptyProcess;
+      this._pid = client.pid;
+      console.log('[Session] PTY spawned with PID:', this._pid);
+
+      this.#subscribePty(client, 'prompt', (data) => {
+        this._handleTerminalOutput(data);
+        this.processOutput(data, client, run);
+      }, (exitCode) => {
+        console.log('[Session] PTY exited with code:', exitCode);
+        const tail = this._sessionOutput.finishPrompt();
+        if (tail) this._textOutput.append(tail);
+        this.ptyProcess = null;
+        this._settlePrompt(run, exitCode);
+        this.emit('exit', exitCode);
+      });
+      try {
+        if (!dispatch.settle(true)) throw new Error('Original provider launch could not be settled');
+      } catch (cause) {
+        dispatch.settle(false);
+        throw this._holdUnconfirmedProvider(cause, dispatch.publication);
+      }
+    } catch (err) {
+      this._status = 'error';
+      // The exit observer still cleans up a child whose launch was uncertain.
+      this._sessionOutput.rejectPromptRun(run, err);
+    }
+    return result;
+  }
+
+  private _settlePrompt(run: number, exitCode: number): void {
+    const settlement = this._sessionOutput.settlePromptRun(run, exitCode);
+    if (!settlement) return;
+
+    try {
+      if (settlement.kind === 'complete') {
+        const result = settlement.resultWire == null ? this._textOutput.value : JSON.parse(settlement.resultWire) as string;
+        const cost = this.#usage.finishPrompt(settlement.cost ?? undefined);
+        this._status = 'idle';
+        this.emit('completion', result, cost);
+        this._sessionOutput.completePromptRun(run, result, cost);
+      } else if (settlement.kind === 'failed') {
+        this._status = 'error';
+        this._sessionOutput.rejectPromptRun(run, new Error(this._textOutput.value || 'Process exited with error'));
+      } else {
+        this._status = 'idle';
+        this._sessionOutput.completePromptRun(run, this._textOutput.value || this._terminalBuffer.value, this.totalCost);
+      }
+    } catch (error) {
+      // The front can close its recording before the PTY exit arrives.
+      this._status = 'error';
+      this._sessionOutput.rejectPromptRun(run, error instanceof Error ? error : new Error(String(error)));
+    }
   }
 
   private _resetBuffers(): void {
+    this.#runtime.cancelLaunchInspection();
+    this.#runtime.cancelDisplayConfig();
+    this._endClaudeStartup();
+    this.terminalState.cancelLaunchSettle();
+    this._discardPaneObservations();
     this._status = 'busy';
     this._terminalBuffer.clear();
     this._textOutput.clear();
-    this._errorBuffer = '';
-    this._messages = [];
-    this._lineBuffer = '';
-    this._altScreenSeqCarry = '';
-    // A restarted pane starts with no mouse mode: the new program has not asked
-    // for one yet, and carrying the old CLI's state over would report clicks
-    // into a program that never enabled tracking.
-    this._cliMouseModes.clear();
-    this._syncCliMouseTracking();
+    this._sessionOutput.clearPromptMessages();
+    this._sessionOutput.discard();
+    const clearedTracking = this.ptyProcess instanceof FrontAttachment
+      ? this.ptyProcess.resetDisplay() : this.terminalState.resetOutputFilter();
+    if (clearedTracking) this.emit('mouseTrackingChanged', false);
+
     this._markActivity(true);
   }
 
   private _clearAllTimers(): void {
-    this._paneStatusRead = undefined;
-    this._paneWorkProbe = undefined;
-    this._lastPaneProbeAt = 0;
-    this._lastPaneProbeWorking = null;
-    if (this._paneDialogScanTimer) {
-      clearInterval(this._paneDialogScanTimer);
-      this._paneDialogScanTimer = null;
-    }
-    if (this._paneDialogRecheck) {
-      clearTimeout(this._paneDialogRecheck);
-      this._paneDialogRecheck = null;
-    }
-    // Stop re-sending Enter for a prompt this session will never take now
-    this._submitVerifier?.cancel();
-    this._submitVerifier = null;
+    this._discardPaneObservations();
+    this.#runtime.cancelVersionProbe();
+    this.#runtime.cancelLaunchInspection();
+    this.#runtime.cancelDisplayConfig();
+    this._paneDialogWatch.stop();
+    // Stop re-sending Enter for a prompt this session will never take now, and looking for unsent office lines
+    this.terminalState.cancelOfficeComposerSweep();
+    this._cancelSubmitVerification();
     // Stop the first-run screen scan and its follow-up read
-    this._firstRunScan.disarm();
-    if (this._firstRunTimer) {
-      clearTimeout(this._firstRunTimer);
-      this._firstRunTimer = null;
-    }
+    this.terminalState.disarmFirstRunScan();
 
     // A compaction cannot be in progress once the session is torn down
-    if (this._compactingTimer) {
-      clearTimeout(this._compactingTimer);
-      this._compactingTimer = null;
-    }
-    this._compactingSince = null;
+    this.noteCompaction('interrupted');
 
-    // Clear activity timeout to prevent memory leak
-    if (this.activityTimeout) {
-      clearTimeout(this.activityTimeout);
-      this.activityTimeout = null;
-    }
-
-    // Clear line buffer flush timer
-    if (this._lineBufferFlushTimer) {
-      clearTimeout(this._lineBufferFlushTimer);
-      this._lineBufferFlushTimer = null;
-    }
+    this._sessionOutput.discard();
 
     // Destroy auto-compact/auto-clear automation (clears its timers)
-    this._autoOps.destroy();
-    this._capacityRetry?.destroy();
+    this.terminalState.stopAutomation();
+    this.#capacityRetry?.destroy();
 
     // Clear prompt check timers
-    if (this._promptCheckInterval) {
-      clearInterval(this._promptCheckInterval);
-      this._promptCheckInterval = null;
-    }
-    if (this._promptCheckTimeout) {
-      clearTimeout(this._promptCheckTimeout);
-      this._promptCheckTimeout = null;
-    }
+    this._endClaudeStartup();
+    this.terminalState.cancelLaunchSettle();
 
-    // Clear shell idle timer
-    if (this._shellIdleTimer) {
-      clearTimeout(this._shellIdleTimer);
-      this._shellIdleTimer = null;
-    }
-
-    // Clear expensive processing timer
-    if (this._expensiveProcessTimer) {
-      clearTimeout(this._expensiveProcessTimer);
-      this._expensiveProcessTimer = null;
-    }
-    this._pendingCleanData = '';
   }
 
-  private _handleJsonMessage(cleanLine: string, rawLine: string): void {
+  private _publishPromptMessage(run: number, observed: NativePromptLine, rawLine: string): void {
     try {
-      const msg = JSON.parse(cleanLine) as ClaudeMessage;
-      this._messages.push(msg);
+      const msg = JSON.parse(observed.clean) as ClaudeMessage;
       this.emit('message', msg);
-
-      // Trim messages array for long-running sessions
-      if (this._messages.length > MAX_MESSAGES) {
-        this._messages = this._messages.slice(-Math.floor(MAX_MESSAGES * 0.8));
+      if (observed.alias != null) this.#conversation.useLaunchAlias(observed.alias);
+      if (observed.taskTicket != null && !this._publishPromptTasks(run, observed.taskTicket)) {
+        this._textOutput.append(rawLine + '\n');
+        return;
       }
-
-      // Extract Claude session ID from messages (can be in any message type).
-      // Support both sessionId (camelCase) and session_id (snake_case).
-      // The constructor seeds _claudeSessionId with this.id as a placeholder;
-      // once Claude CLI emits its real session ID, adopt it so JSONL lookups
-      // (e.g. /api/sessions/:id/last-response) can find the transcript file.
-      const msgSessionId =
-        ((msg as unknown as Record<string, unknown>).sessionId as string | undefined) ?? msg.session_id;
-      if (msgSessionId && !this._claudeSessionIdPending && msgSessionId !== this._claudeSessionId) {
-        this._claudeSessionId = msgSessionId;
+      for (const text of observed.text) this._textOutput.append(text);
+      if (observed.rawFallback) this._textOutput.append(rawLine + '\n');
+      if (observed.usage) {
+        this.#usage.observeTranscript(observed.usage.input ?? undefined, observed.usage.output ?? undefined);
+        this._checkTokenMaintenance();
       }
-
-      // Process message for task tracking
-      this._taskTracker.processMessage(msg);
-
-      if (msg.type === 'assistant' && msg.message?.content) {
-        for (const block of msg.message.content) {
-          if (block.type === 'text' && block.text) {
-            this._textOutput.append(block.text);
-          }
-        }
-        // Track tokens from usage (with validation)
-        if (msg.message.usage) {
-          const inputDelta = msg.message.usage.input_tokens || 0;
-          const outputDelta = msg.message.usage.output_tokens || 0;
-
-          // Sanity check: max 100k tokens per message (generous limit)
-          const MAX_TOKENS_PER_MESSAGE = 100_000;
-          if (inputDelta > 0 && inputDelta <= MAX_TOKENS_PER_MESSAGE) {
-            this._totalInputTokens += inputDelta;
-          }
-          if (outputDelta > 0 && outputDelta <= MAX_TOKENS_PER_MESSAGE) {
-            this._totalOutputTokens += outputDelta;
-          }
-
-          // Check if we should auto-compact or auto-clear
-          this._autoOps.checkAutoCompact();
-          this._autoOps.checkAutoClear();
-        }
-      }
-
-      if (msg.type === 'result' && msg.total_cost_usd) {
-        this._totalCost = msg.total_cost_usd;
-      }
+      if (observed.resultCost != null) this.#usage.observeResultCost(observed.resultCost);
     } catch (parseErr) {
-      // Not JSON, just regular output - this is expected for non-JSON lines
       console.debug(
-        '[Session] Line not JSON (expected for text output):',
+        '[Session] Could not publish prompt message:',
         parseErr instanceof Error ? parseErr.message : parseErr
       );
       this._textOutput.append(rawLine + '\n');
     }
   }
 
-  private processOutput(data: string): void {
-    // Early return if session is stopped to prevent any processing or timer creation
-    if (this._isStopped) return;
-    if (data.length) this._lastOutputAt = Date.now();
-
-    // Try to extract JSON from output (Claude may output JSON in stream mode)
-    this._lineBuffer += data;
-
-    // Prevent unbounded line buffer growth for very long lines
-    if (this._lineBuffer.length > MAX_LINE_BUFFER_SIZE) {
-      // Force flush the oversized buffer as text output
-      this._textOutput.append(this._lineBuffer + '\n');
-      this._lineBuffer = '';
+  private _publishPromptTasks(run: number, ticket: number): boolean {
+    const report = this._sessionOutput.observePromptTasks(run, ticket, Date.now());
+    if (!report) return false;
+    for (const task of report.tasks) {
+      switch (task.status) {
+        case 'running':
+          this.emit('taskCreated', task);
+          break;
+        case 'completed':
+          this.emit('taskCompleted', task);
+          break;
+        case 'failed':
+          this.emit('taskFailed', task, task.output || 'Unknown error');
+          break;
+      }
     }
+    return !report.malformed;
+  }
 
-    // Start flush timer if not running (handles partial lines after 100ms)
-    if (!this._lineBufferFlushTimer && this._lineBuffer.length > 0 && !this._isStopped) {
-      this._lineBufferFlushTimer = setTimeout(() => {
-        this._lineBufferFlushTimer = null;
-        if (this._lineBuffer.length > 0 && !this._isStopped) {
-          // Flush partial line as text output
-          this._textOutput.append(this._lineBuffer);
-          this._lineBuffer = '';
-        }
-      }, LINE_BUFFER_FLUSH_INTERVAL);
-    }
+  private processOutput(data: string, client: SessionClient, run: number): void {
+    if (this._isStopped || this.ptyProcess !== client) return;
+    if (data.length) this.#clock.recordOutput(Date.now());
 
-    const lines = this._lineBuffer.split('\n');
-    this._lineBuffer = lines.pop() || '';
-
-    // Clear flush timer if buffer is now empty
-    if (this._lineBuffer.length === 0 && this._lineBufferFlushTimer) {
-      clearTimeout(this._lineBufferFlushTimer);
-      this._lineBufferFlushTimer = null;
-    }
-
+    const { lines, overflow, deadline } = this._sessionOutput.pushPrompt(data);
+    if (overflow) this._textOutput.append(overflow);
+    if (deadline) deadline.listen(() => {
+      if (this._isStopped || this.ptyProcess !== client) return;
+      const tail = this._sessionOutput.flushPrompt(deadline.id);
+      if (tail) this._textOutput.append(tail);
+    });
     for (const line of lines) {
-      const trimmed = line.trim();
-      // Remove ANSI escape codes for JSON parsing (use pre-compiled pattern)
-      const cleanLine = trimmed.replace(ANSI_ESCAPE_PATTERN_FULL, '');
+      const observed = this._sessionOutput.observePromptLine(run, line);
+      if (!observed) return;
 
-      if (cleanLine.startsWith('{') && cleanLine.endsWith('}')) {
-        this._handleJsonMessage(cleanLine, line);
-      } else if (trimmed) {
+      if (observed.message) {
+        this._publishPromptMessage(run, observed, line);
+      } else if (observed.visible) {
         this._textOutput.append(line + '\n');
       }
-
-      // Parse task descriptions from terminal output (e.g., "Explore(Description)")
-      // This captures the short description from Claude Code's Task tool output
-      // Use direct method since cleanLine is already ANSI-stripped (line 1460)
-      this.parseTaskDescriptionsDirect(cleanLine);
-    }
-    // Note: BufferAccumulator auto-trims when max size exceeded
-  }
-
-  /**
-   * Parse task descriptions from terminal data (may contain multiple lines).
-   * Called from interactive mode's onData handler with ANSI-stripped data.
-   * @param cleanData - Terminal data with ANSI codes already stripped
-   */
-  private parseTaskDescriptionsFromTerminalData(cleanData: string): void {
-    // Quick pre-check: skip if no parentheses present
-    if (!cleanData.includes('(') || !cleanData.includes(')')) return;
-
-    // Split by newlines and process each line (data already ANSI-stripped)
-    const lines = cleanData.split(NEWLINE_SPLIT_PATTERN);
-    for (const line of lines) {
-      this.parseTaskDescriptionsDirect(line);
     }
   }
 
-  /**
-   * Parse task descriptions from a pre-cleaned line (no ANSI codes).
-   * Used by both processOutput() and parseTaskDescriptionsFromTerminalData().
-   */
-  private parseTaskDescriptionsDirect(cleanLine: string): void {
-    // Quick pre-check: skip expensive regex if no common tool patterns present
-    if (!cleanLine.includes('(') || !cleanLine.includes(')')) return;
+  private parseTokensFromStatusLine(cleanData: string): void {
+    if (!cleanData.includes('token')) return;
+    const { updated, warning } = this.#usage.observeStatus(cleanData);
+    if (warning) console.warn(`[Session ${this.id}] Rejected terminal usage: ${warning}`);
+    if (updated) this._checkTokenMaintenance();
+  }
 
-    execPattern(TASK_TOOL_PATTERN, cleanLine, (match) => {
-      const description = match[2].trim();
-      if (description && description.length > 0) {
-        this._taskCache.add(Date.now(), description);
-      }
+  #observeStartedCliVersion(): void {
+    const mode = this.mode;
+    if (!cliNeedsVersionProbe(mode)) return;
+    const docker = this._docker;
+    const probe = this.#runtime.versionProbe(Boolean(docker));
+    if (!probe) return;
+    if (!docker) {
+      this.#publishProbedCliVersion(probe, resolveSessionCliVersion(mode));
+      return;
+    }
+    probe.listen(() => {
+      if (this._isStopped || !this.#runtime.versionProbeCurrent(probe)) return;
+      void probeDockerCliVersion(docker, mode)
+        .then(version => this.#publishProbedCliVersion(probe, version))
+        .catch(() => { /* best-effort */ });
     });
   }
 
-  /**
-   * Get recent task descriptions parsed from terminal output.
-   * Returns descriptions sorted by timestamp (most recent first).
-   */
-  getRecentTaskDescriptions(): Array<{ timestamp: number; description: string }> {
-    return this._taskCache.getAll();
+  #publishProbedCliVersion(probe: NativeVersionProbe, version: string | null | undefined): void {
+    if (version && !this._isStopped && this.#runtime.observeVersion(version, probe)) this.#emitCliInfo();
   }
 
-  /**
-   * Find a task description that was parsed close to a given timestamp.
-   * Used to correlate with SubagentWatcher discoveries.
-   *
-   * @param subagentStartTime - The timestamp when the subagent was discovered
-   * @param maxAgeMs - Maximum age difference to consider (default 10 seconds)
-   * @returns The matching description or undefined
-   */
-  findTaskDescriptionNear(subagentStartTime: number, maxAgeMs: number = 10000): string | undefined {
-    return this._taskCache.findNear(subagentStartTime, maxAgeMs);
+  #emitCliInfo(): void {
+    this.emit('cliInfoUpdated', { version: this._cliVersion, ...this.#runtime.cliBanner });
   }
-
-  // Parse token count from Claude's status line in interactive mode
-  // Matches patterns like "123.4k tokens", "5234 tokens", "1.2M tokens"
-  //
-  // SAFETY LIMITS:
-  // - Max tokens per session: 500k (Claude's context is ~200k)
-  // - Max delta per update: 100k (prevents sudden jumps from parsing errors)
-  // - Rejects "M" suffix values > 0.5 (500k) to prevent false matches
-  private parseTokensFromStatusLine(cleanData: string): void {
-    // Quick pre-check: skip expensive regex if "token" not present (performance optimization)
-    if (!cleanData.includes('token')) return;
-
-    // Match patterns: "123.4k tokens", "5234 tokens", "1.2M tokens"
-    // The status line typically shows total tokens like "1.2k tokens" near the prompt
-    // Note: ANSI codes are already stripped by caller for performance
-    const tokenMatch = cleanData.match(TOKEN_PATTERN);
-
-    if (tokenMatch) {
-      let tokenCount = parseFloat(tokenMatch[1]);
-      const suffix = tokenMatch[2]?.toLowerCase();
-
-      // Convert k/M suffix to actual number
-      if (suffix === 'k') {
-        tokenCount *= 1000;
-      } else if (suffix === 'm') {
-        // Safety: Reject M values that would result in > 500k tokens
-        // Claude's context window is ~200k, so anything claiming millions is likely a false match
-        if (tokenCount > 0.5) {
-          console.warn(
-            `[Session ${this.id}] Rejected suspicious M token value: ${tokenMatch[0]} (would be ${tokenCount * 1000000} tokens)`
-          );
-          return;
-        }
-        tokenCount *= 1000000;
-      }
-
-      // Safety: Absolute maximum tokens per session
-      if (tokenCount > MAX_SESSION_TOKENS) {
-        console.warn(`[Session ${this.id}] Rejected token count exceeding max: ${tokenCount} > ${MAX_SESSION_TOKENS}`);
-        return;
-      }
-
-      // Only update if the new count is higher (tokens only increase within a session)
-      // We use total tokens as an estimate - Claude shows combined input+output
-      const currentTotal = this._totalInputTokens + this._totalOutputTokens;
-      if (tokenCount > currentTotal) {
-        const delta = tokenCount - currentTotal;
-
-        // Safety: Reject suspiciously large jumps (max 100k per update)
-        const MAX_DELTA_PER_UPDATE = 100_000;
-        if (delta > MAX_DELTA_PER_UPDATE) {
-          console.warn(
-            `[Session ${this.id}] Rejected suspicious token jump: ${currentTotal} -> ${tokenCount} (delta: ${delta})`
-          );
-          return;
-        }
-
-        // Estimate: split roughly 60% input, 40% output (common ratio)
-        // This is an approximation since interactive mode doesn't give us the breakdown
-        this._totalInputTokens += Math.round(delta * 0.6);
-        this._totalOutputTokens += Math.round(delta * 0.4);
-
-        // Check if we should auto-compact or auto-clear
-        this._autoOps.checkAutoCompact();
-        this._autoOps.checkAutoClear();
-      }
-    }
-  }
-
-  // Parse Claude Code CLI info from terminal startup output
-  // Extracts version, model, and account type for display in Reverie UI
-  // Note: Expects cleanData with ANSI codes already stripped by caller
-  private parseClaudeCodeInfo(cleanData: string): void {
-    // Only parse once per session (during startup)
-    if (this._cliInfoParsed) return;
-
-    // Quick pre-checks
-    if (
-      !cleanData.includes('Claude') &&
-      !cleanData.includes('current:') &&
-      !cleanData.includes('Opus') &&
-      !cleanData.includes('Sonnet')
-    ) {
-      return;
-    }
-    let changed = false;
-
-    // Match "Claude Code v2.1.27" or "Claude Code vX.Y.Z"
-    if (!this._cliVersion) {
-      const versionMatch = cleanData.match(/Claude Code v(\d+\.\d+\.\d+)/);
-      if (versionMatch) {
-        this._cliVersion = versionMatch[1];
-        changed = true;
-      }
-    }
-
-    // Match model and account: "Opus 4.5 · Claude Max" or "Sonnet 4 · API"
-    // The · character separates model from account type
-    if (!this._cliModel || !this._cliAccountType) {
-      // Try various model patterns
-      const modelPatterns = [
-        /(Opus \d+(?:\.\d+)?)\s*[·•]\s*(.+?)(?:\s*$|\s+[~/])/,
-        /(Sonnet \d+(?:\.\d+)?)\s*[·•]\s*(.+?)(?:\s*$|\s+[~/])/,
-        /(Haiku \d+(?:\.\d+)?)\s*[·•]\s*(.+?)(?:\s*$|\s+[~/])/,
-      ];
-
-      for (const pattern of modelPatterns) {
-        const match = cleanData.match(pattern);
-        if (match) {
-          if (!this._cliModel) {
-            this._cliModel = match[1].trim();
-            changed = true;
-          }
-          if (!this._cliAccountType) {
-            this._cliAccountType = match[2].trim();
-            changed = true;
-          }
-          break;
-        }
-      }
-    }
-
-    // Match version check: "current: 2.1.27" and "latest: 2.1.27"
-    if (!this._cliLatestVersion) {
-      const latestMatch = cleanData.match(/latest:\s*(\d+\.\d+\.\d+)/);
-      if (latestMatch) {
-        this._cliLatestVersion = latestMatch[1];
-        changed = true;
-      }
-    }
-
-    // Mark as parsed once we have the essential info
-    if (this._cliVersion && this._cliModel) {
-      this._cliInfoParsed = true;
-    }
-
-    // Emit update if anything changed
-    if (changed) {
-      this.emit('cliInfoUpdated', {
-        version: this._cliVersion,
-        model: this._cliModel,
-        accountType: this._cliAccountType,
-        latestVersion: this._cliLatestVersion,
-      });
-    }
-  }
-
-  // Note: checkAutoCompact/checkAutoClear moved to SessionAutoOps (this._autoOps)
 
   /** Trusted in-process input lease; never serialized or accepted from HTTP. */
   captureInputAdmission(caller?: () => boolean): () => boolean {
-    const epoch = this.#workspaceHookEpoch, mode = this.mode, owner = this.owner;
-    const inputProtocol = captureCliInputProtocol(mode);
-    const mux = this._mux, subject = this._muxSession, pty = this.ptyProcess;
-    const registered = mux?.getSession?.(this.id);
-    const name = subject?.muxName, sessionId = subject?.sessionId, pid = subject?.pid, subjectOwner = subject?.owner;
-    const identity = () => this.#workspaceHookEpoch === epoch && this.mode === mode && this.owner === owner && inputProtocol.current()
-      && this._mux === mux && this._muxSession === subject
-      && (!mux || (typeof mux.getSession === 'function' && (registered ?? null) === subject
-        && (mux.getSession(this.id) ?? null) === subject && (!subject || (subjectOwner === owner && subject.owner === subjectOwner))))
-      && (!subject || (subject.muxName === name && subject.sessionId === sessionId && subject.pid === pid))
-      && (!!mux && !!subject || this.ptyProcess === pty);
-    if (!this.#inputSubject?.identity()) this.#inputSubject = {identity, token: Object.freeze({})};
-    return issueInputAdmission(this.#inputSubject.token, () => (!caller || caller()) && identity()
-      && !this._viewerInputHeld && !this._inputHeldForRecovery() && !this._closing && !this._isStopped);
+    const subject = this.terminalState.captureInput(this.inputIdentity());
+    return issueInputAdmission(subject, () => (!caller || caller())
+      && this.terminalState.admitsInput(subject, this.inputIdentity())
+      && !this._inputHeldForRecovery() && !this._isStopped);
+  }
+
+  /** Capture the provider launch whose decision is eligible for a scoped Copy. */
+  captureCrossAccountCopyDecision(): CrossAccountCopyDecision | undefined {
+    const cli = shippedCli(this.mode)?.capabilities;
+    if (cli?.startupAccountProfile !== 'anthropic-local-account-v1' || !this.rawInputHasNativeOutcome) return;
+    const original = this.captureInputAdmission();
+    const read = () => {
+      if (!original() || this.pid === null || this.isWorking || this.viewerInputHeld || this.composerHeldByMove ||
+          crossAccountResumeFor(this.id, this.owner) !== 'ask') return;
+      let frame: string | null;
+      try { frame = this.readScreen(); } catch { return undefined; }
+      if (frame === null || this._startupScreenOf(frame)?.kind !== 'decision') return;
+      return nativeOffice().officeCrossAccountCopyStep(frame, {
+        composerMark: cli.composerReadyMark, composerGlyph: cli.workDetect?.promptGlyph, askCrossAccount: true,
+      });
+    };
+    if (!read()) return;
+    return {
+      read,
+      press: async (step, granted) => {
+        const admitted = () => granted() && sameCopyStep(step, read());
+        if (!admitted()) return 'refused';
+        const ticket = await this.beginPairedMuxInput(step.key);
+        if (typeof ticket === 'string') return ticket === 'held' ? 'unconfirmed' : 'refused';
+        const effect = admitted() ? await ticket.copyDecision(step.screen, step.selection) : 'refused';
+        const outcome = await ticket.finish(effect === 'applied' ? 'written' : effect);
+        return outcome === 'typedUnsent' ? 'unconfirmed' : outcome;
+      },
+    };
+  }
+
+  private inputIdentity(): NativeInputIdentity {
+    const mux = this._mux, pane = this._muxSession, pty = this.ptyProcess;
+    const registered = !mux || (typeof mux.getSession === 'function' && (mux.getSession(this.id) ?? null) === pane);
+    const registration = registered && pane ? mux?.inputRegistration?.(this.id, pane) : undefined;
+    return {
+      workspaceEpoch: this.#hooks.epoch,
+      mode: this.mode,
+      owner: this.owner,
+      protocol: cliInputProtocol(this.mode),
+      mux: mux ? inputObjectIdentity(mux) : undefined,
+      pane: pane ? {
+        row: inputObjectIdentity(pane), registration, sessionId: pane.sessionId,
+        muxName: pane.muxName, pid: pane.pid, owner: pane.owner,
+      } : undefined,
+      pty: pty ? inputObjectIdentity(pty) : undefined,
+      registered: registered && (!pane || !mux?.inputRegistration || registration !== undefined),
+    };
+  }
+
+  refusesAgentDecisionInput(data: string): boolean {
+    const stock = shippedCli(this.mode)?.capabilities;
+    if (stock?.startupAccountProfile !== 'anthropic-local-account-v1') return false;
+    const frame = this.readScreen();
+    if (frame === null) return data.includes('\x1b') && this.terminalState.firstRunShortOfComposer;
+    const ask = crossAccountResumeFor(this.id, this.owner) === 'ask';
+    return nativeOffice().officeDecisionInputRefused(frame, ask ? '' : data, stock.workDetect?.promptGlyph ?? '❯');
   }
 
   /**
@@ -6657,50 +5678,105 @@ export class Session extends EventEmitter {
    * input could disappear while the caller believed it had been delivered.
    */
   write(data: string, options: SessionWriteOptions = {}): boolean {
-    const admitted = this.captureInputAdmission(options.admitted);
-    if (!admitted()) return false;
-    if (this._viewerInputHeld || this._inputHeldForRecovery()) return false;
-    // An agent's raw write (a mux failure's fallback, an explicit raw send) is checked here, with no await before the write.
-    if (options.agentInput && this._moveHolds > 0) {
-      options.onMoveHeld?.();
-      return false;
-    }
-    if (!this.ptyProcess) return false;
+    const write = this.prepareRawInput(data, options);
+    if (!write) return false;
     const submittedPrompt = this._trackSubmit(data, options);
     this._recheckPaneDialogSoon();
-    try {this.ptyProcess.write(data);} catch (cause) {throw this.holdUnconfirmedInput(cause);}
-    if (!admitted()) throw this.holdUnconfirmedInput();
+    try {write.client.write(data);} catch (cause) {throw this.holdUnconfirmedInput(cause);}
+    if (!write.admitted()) throw this.holdUnconfirmedInput();
     this._emitSubmittedPrompt(submittedPrompt);
     return true;
   }
 
-  // ── Conversation tracking ─────────────────────────────────────────────
-  // When this pane last submitted a message (Enter). The response-viewer
-  // correlates this against the CLI's own history.jsonl entry timestamps to
-  // find the conversation the pane is ACTUALLY on — the only signal that
-  // survives /clear, /resume, /new and /fork typed inside the TUI itself,
-  // none of which announce themselves on the PTY's stdout.
-  private _lastSubmitAt = 0;
-  /** The same Enter on the monotonic clock, for the moment after it (`_submitSettling`); a wall-clock step moves it not. */
-  private _lastSubmitMono = Number.NEGATIVE_INFINITY;
+  get rawInputHasNativeOutcome(): boolean {
+    return this.ptyProcess instanceof FrontAttachment;
+  }
 
-  /** Wall-clock ms of this pane's last Enter; 0 if it has never submitted. */
+  async attachedInputHeld(tag?: RawInputReceiptTag, recover = false): Promise<boolean> {
+    const original = this.ptyProcess;
+    if (!(original instanceof FrontAttachment)) return false;
+    try {
+      return await original.inputFence(tag, recover) || original !== this.ptyProcess;
+    } catch {
+      return true;
+    }
+  }
+
+  beginPairedMuxInput(input: string, tag?: RawInputReceiptTag): Promise<MuxInputClaim> {
+    const attachment = this.ptyProcess;
+    if (!(attachment instanceof FrontAttachment) || !this._mux || !this._muxSession) return Promise.resolve('refused');
+    const identity = tag ?? nativeOffice().officeTerminalInputFingerprint(input, undefined, true, false, false);
+    return attachment.beginMuxInput(identity, input.includes('\r'));
+  }
+
+  async writePairedNewline(chord: NewlineSequence, admitted: () => boolean): Promise<Effected | 'held'> {
+    const attachment = this.ptyProcess;
+    if (!(attachment instanceof FrontAttachment)) return 'refused';
+    const current = () => this.ptyProcess === attachment && admitted();
+    if (!current()) return 'refused';
+
+    const identity = nativeOffice().officeTerminalInputFingerprint(chord, undefined, true, false, false);
+    const ticket = await attachment.beginMuxInput(identity, false);
+    if (typeof ticket === 'string') return ticket;
+
+    const effect = current() ? await ticket.newline(chord) : 'refused';
+    const requested = effect === 'refused' ? 'refused' : effect === 'applied' && current() ? 'written' : 'unconfirmed';
+    const settled = await ticket.finish(requested);
+    if (settled === 'refused') return 'refused';
+    return settled === 'written' && current() ? 'applied' : 'unconfirmed';
+  }
+
+  /** Public input receipts for attached terminals settle after the native PTY write. */
+  writeWithOutcome(data: string, options: SessionWriteOptions, tag?: RawInputReceiptTag): boolean | Promise<RawInputOutcome> {
+    if (!(this.ptyProcess instanceof FrontAttachment)) return this.write(data, options);
+    const write = this.prepareRawInput(data, options);
+    if (!write || !(write.client instanceof FrontAttachment)) return false;
+    return write.client.writeConfirmed(data, tag).then((written) => {
+      if (written !== true) return written;
+      if (!write.admitted()) return 'unconfirmed';
+      this._recheckPaneDialogSoon();
+      this._emitSubmittedPrompt(this._trackSubmit(data, options));
+      return true;
+    });
+  }
+
+  private prepareRawInput(data: string, options: SessionWriteOptions):
+    { client: SessionClient; admitted: () => boolean } | undefined {
+    const admitted = this.captureInputAdmission(options.admitted);
+    if (!admitted() || options.effectAdmitted?.() === false || this.viewerInputHeld || this._inputHeldForRecovery()) return undefined;
+    // An agent's raw write (a mux failure's fallback, an explicit raw send) is checked here, with no await before the write.
+    if (options.agentInput && this.composerHeldByMove) {
+      options.onMoveHeld?.();
+      return undefined;
+    }
+    if (options.agentInput && this.refusesAgentDecisionInput(data)) {
+      options.onDecisionHeld?.();
+      return undefined;
+    }
+    return this.ptyProcess ? { client: this.ptyProcess, admitted } : undefined;
+  }
+
+  // ── Conversation tracking ─────────────────────────────────────────────
+  /** Whether a person typed into this pane through the office within the last `ms` milliseconds. */
+  userTypedWithin(ms: number): boolean {
+    return this.terminalState.personTypedWithin(performance.now(), ms);
+  }
+
+  /** Wall-clock ms of the latest submission, used to match CLI history to this pane. */
   get lastSubmitAt(): number {
-    return this._lastSubmitAt;
+    return this.terminalState.lastSubmitAt;
   }
 
   /**
    * Stamps the pane's last Enter for EVERY write, and feeds the auto-name
-   * tracker only for user-originated input on a prompt-taking CLI. Ralph
-   * kick-starts, respawn `/clear`s, cron launches, approval answers and the
+   * tracker only for user-originated input on a prompt-taking CLI. Cron
+   * launches, automatic `/clear`s, approval answers and the
    * trust-dialog keys all arrive without `fromUser` and so can never name a tab.
    */
   private _trackSubmit(data: string, options: SessionWriteOptions): string[] {
-    const submitted = options.fromUser && this._acceptsPrompts ? this._submittedPromptTracker.feed(data) : [];
-    if (data.includes('\r') || data.includes('\n')) {
-      this._lastSubmitAt = Date.now();
-      this._lastSubmitMono = performance.now();
-    }
+    if (options.fromUser) this.terminalState.recordPersonInput(performance.now());
+    const submitted = options.fromUser && this.#runtime.acceptsPrompts ? this._submittedPromptTracker.feed(data) : [];
+    if (data.includes('\r') || data.includes('\n')) this.markPromptSubmitted();
     return submitted;
   }
 
@@ -6711,7 +5787,8 @@ export class Session extends EventEmitter {
    * separator. Reports submissions like a write would (a line feed never is one).
    */
   trackUserInput(data: string): void {
-    if (!this._acceptsPrompts) return;
+    this.terminalState.recordPersonInput(performance.now());
+    if (!this.#runtime.acceptsPrompts) return;
     this._emitSubmittedPrompt(this._submittedPromptTracker.feed(data));
   }
 
@@ -6721,40 +5798,11 @@ export class Session extends EventEmitter {
     }
   }
 
-  /**
-   * A prompt was submitted, reported by the CLI's own UserPromptSubmit hook.
-   * `_trackSubmit` only sees input that flows through Reverie's write path, so
-   * a pane the user drives by attaching to tmux directly never stamped this and
-   * `lastSubmitAt` stayed 0 for its whole life.
-   */
+  /** Record a submission from an Office write. */
   markPromptSubmitted(): void {
-    this._lastSubmitAt = Date.now();
-    this._lastSubmitMono = performance.now();
+    this.terminalState.recordSubmission(Date.now(), performance.now());
   }
 
-  /**
-   * Per-client highest-applied input sequence, for exactly-once input delivery.
-   * Keyed by the web client's stable `clientId`. Bounded so many devices over a
-   * long-lived session can't grow it without limit (insertion order = MRU, so
-   * eviction drops the least-recently-active client).
-   */
-  private _appliedInputSeq = new Map<string, number>();
-  private static readonly MAX_INPUT_DEDUP_CLIENTS = 256;
-
-  /**
-   * Decide whether an input frame should be applied to the PTY or skipped as a
-   * duplicate redelivery. Returns true exactly once per (clientId, seq): the
-   * first time a seq strictly greater than the client's last-applied is seen.
-   * A redelivery of an already-applied seq (the client never got our ACK and
-   * resent) returns false. Callers should ACK regardless — a duplicate is, from
-   * the client's view, "delivered" — and only `write()` the PTY when this is
-   * true. Relies on the client delivering one client's frames in seq order over
-   * a single ordered stream, so `seq <= last` ⇒ already applied.
-   *
-   * Without this, the client's at-least-once redelivery (needed because a
-   * half-open socket silently drops frames with no error) would type a prompt
-   * twice whenever an ACK is lost after the write landed.
-   */
   /**
    * The highest input seq recorded for `clientId`, or 0 when this session has
    * never seen it.
@@ -6767,26 +5815,16 @@ export class Session extends EventEmitter {
    * delivered, and a reload restores the same stale counter from localStorage.
    */
   lastInputSeq(clientId: string): number {
-    return this._appliedInputSeq.get(clientId) ?? 0;
+    return this.terminalState.lastInputSeq(clientId);
   }
 
   /** Negative-only watermark observation; unlike lastInputSeq, unseen and spent zero differ. */
   inputSeqSpent(clientId: string, seq: number): boolean {
-    const last = this._appliedInputSeq.get(clientId);
-    return last !== undefined && seq <= last;
+    return this.terminalState.inputSeqSpent(clientId, seq);
   }
 
   shouldApplyInput(clientId: string, seq: number): boolean {
-    const last = this._appliedInputSeq.get(clientId);
-    if (this.inputSeqSpent(clientId, seq)) return false;
-    // Re-insert to move this client to the MRU end for fair eviction.
-    if (last !== undefined) this._appliedInputSeq.delete(clientId);
-    this._appliedInputSeq.set(clientId, seq);
-    if (this._appliedInputSeq.size > Session.MAX_INPUT_DEDUP_CLIENTS) {
-      const oldest = this._appliedInputSeq.keys().next().value;
-      if (oldest !== undefined) this._appliedInputSeq.delete(oldest);
-    }
-    return true;
+    return this.terminalState.claimInputSeq(clientId, seq);
   }
 
   /**
@@ -6801,9 +5839,7 @@ export class Session extends EventEmitter {
    * already superseded it and must not be re-opened.
    */
   forgetInputSeq(clientId: string, seq: number): void {
-    if (this._appliedInputSeq.get(clientId) === seq) {
-      this._appliedInputSeq.set(clientId, seq - 1);
-    }
+    this.terminalState.forgetInputSeq(clientId, seq);
   }
 
   /**
@@ -6822,33 +5858,103 @@ export class Session extends EventEmitter {
    * session.writeViaMux('/init\r');   // Send /init command
    * ```
    */
-  /** Plan-move holds on this composer (pauseCapacityRetry), counted even when the capacity auto-resume is off. */
-  private _moveHolds = 0;
-
   /** Whether a plan move owns this composer now: no agent may type into it (the move's own handoff is not an agent write). */
   get composerHeldByMove(): boolean {
-    return this._moveHolds > 0;
+    return this.terminalState.composerHeldByMove;
   }
 
   /** Hold the model-capacity auto-resume, and every agent's input, while something else (a plan move) owns this composer. */
   pauseCapacityRetry(): () => void {
-    this._moveHolds++;
-    const resume = this._capacityRetry?.pause() ?? (() => {});
-    let released = false;
+    return this._holdCapacityRetry(this.terminalState.holdComposerForMove());
+  }
+
+  private _holdCapacityRetry(hold: NativeComposerHold): () => void {
+    const retry = this.#capacityRetry;
+    const pause = retry?.pause();
     return () => {
-      if (released) return;
-      released = true;
-      this._moveHolds--;
-      resume();
+      if (this.terminalState.releaseComposerHold(hold) && pause != null && retry?.release(pause)) {
+        this._checkCapacityRetry();
+      }
     };
   }
 
-  /** An owner recovery is stopping this agent: no input from anyone (a person's included) reaches the pane until released. */
-  private _recoveryHold = false;
+  private _capacityObservation(retry: NativeCapacityRetry, admitted: () => boolean,
+    firing: boolean, timer?: number): CapacityObservation {
+    const blocked = () => this._isStopped || this.viewerInputHeld || this.terminalInputHeld || !admitted();
+    const stopped = blocked();
+    const working = this.isWorking;
+    if (!retry.canObserve(stopped, working, firing, timer)) return { stopped, working, glyph: '' };
+    const screen = this.readScreen();
+    const glyph = getCli(this.mode)?.capabilities.workDetect?.promptGlyph ?? '';
+    return { stopped: blocked(), working, screen: screen ?? undefined, glyph };
+  }
 
-  /** Also while a durably recorded owner stop of this session is unsettled, whichever Session object (or process) took it. */
+  private _captureCapacityPane(): () => boolean {
+    const pane = this._muxSession;
+    if (!pane) return () => false;
+    const { pid, muxName } = pane;
+    const current = this.captureRuntimePublicationCurrent();
+    return () => pane.pid === pid && pane.muxName === muxName && current();
+  }
+
+  private _checkCapacityRetry(timer?: number, current?: () => boolean): void {
+    const retry = this.#capacityRetry;
+    if (!retry) return;
+    const admitted = current ?? this._captureCapacityPane();
+    const schedule = retry.check(this._capacityObservation(retry, admitted, false, timer), timer);
+    if (!schedule) return;
+    const { deadline, attempt, line } = schedule;
+    if (!deadline) {
+      console.log(`[Session ${this.id.slice(0, 8)}] model still at capacity after ${attempt} retries; leaving the session for a person`);
+      this.emit('capacityRetry', { kind: 'gave-up', attempts: attempt, line });
+      return;
+    }
+    const { id, delayMs } = deadline;
+    deadline.listen(() => void this._fireCapacityRetry(id, admitted));
+    console.log(`[Session ${this.id.slice(0, 8)}] last turn ended at model capacity ("${line.slice(0, 80)}"); retry ${attempt}/${retry.limit()} in ${Math.round(delayMs / 1000)}s`);
+    this.emit('capacityRetry', { kind: 'scheduled', attempt, delayMs, line });
+  }
+
+  private async _fireCapacityRetry(timer: number, admitted: () => boolean): Promise<void> {
+    const retry = this.#capacityRetry;
+    if (!retry) return;
+    const next = retry.fire(this._capacityObservation(retry, admitted, true, timer), timer);
+    if (!next) return;
+    const { id, attempt, prompt } = next;
+    const sent = await this._sendCapacityRetry(prompt, admitted, () => retry.attemptCurrent(id)).catch(() => false);
+    const result = retry.finishAttempt(id, sent);
+    if (!result || !admitted()) return;
+    console.log(`[Session ${this.id.slice(0, 8)}] capacity retry ${attempt}/${retry.limit()}: ${sent ? 'sent' : 'not sent'} "${prompt}"`);
+    if (result.retried) this.emit('capacityRetry', { kind: 'retried', attempt });
+    if (result.recheck) this._checkCapacityRetry(undefined, admitted);
+  }
+
+  private async _sendCapacityRetry(prompt: string, admitted: () => boolean, writeGate: () => boolean): Promise<boolean> {
+    if (!admitted() || !writeGate()) return false;
+    const write = this.terminalState.beginCapacityComposerWrite();
+    if (!write) return false;
+    let sent = false;
+    let unsent = false;
+    try {
+      sent = await this.writeViaMux(`${prompt}\r`, {
+        admitted, requireEmptyComposer: true, capacityRetry: true, writeGate,
+        onTypedUnsent: () => { unsent = true; },
+      });
+      return sent;
+    } finally {
+      this.terminalState.finishCapacityComposerWrite(write, sent, unsent);
+      if (unsent) console.log(`[Session ${this.id.slice(0, 8)}] capacity retry: "${prompt}" typed, Enter withheld; left unsent for review`);
+    }
+  }
+
+  private _boxedRecoveryHeld(): boolean {
+    return Boolean(this._docker?.continuation && nativeOffice().officeBoxedRecoveryPending(resolve(getDataDir()), this.id));
+  }
+
+  /** Durable holds follow the session across a new viewer or an Office restart. */
   private _inputHeldForRecovery(): boolean {
-    return this.#employeeRecoveryHold !== undefined || this._recoveryHold || !this._existingProviderObservationAdmitted() || this.terminalInputHeld || ownerStopPending(this.id);
+    return this.terminalState.employeeRecoveryHeld || this.terminalState.composerHeldForRecovery || !this._existingProviderObservationAdmitted() ||
+      this.terminalInputHeld || ownerStopPending(this.id) || this._boxedRecoveryHeld();
   }
 
   /**
@@ -6868,61 +5974,39 @@ export class Session extends EventEmitter {
    */
   holdInputForRecovery(): (() => void) | undefined {
     // A start, restart or attach in progress may be about to create a process: a stop must not race it.
-    if (this._recoveryHold || ownerStopPending(this.id) || this._muxWritesInFlight > 0 || this._paneLifecycleOps > 0) return undefined;
-    this._recoveryHold = true;
-    const resume = this._capacityRetry?.pause() ?? (() => {});
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      this._recoveryHold = false;
-      resume();
-    };
+    if (ownerStopPending(this.id) || this._boxedRecoveryHeld()) return undefined;
+    const hold = this.terminalState.holdComposerForRecovery();
+    if (!hold) return undefined;
+    return this._holdCapacityRetry(hold);
   }
 
-  private _capacityWrites = 0;
-  private _capacityRetryWriting(): boolean {
-    return this._capacityWrites > 0;
-  }
-
-  private _beginMuxWrite(): number {
-    const id = ++this._nextMuxWriteId;
-    this._muxWriteIds.add(id);
-    this._muxWritesInFlight++;
-    return id;
-  }
-
-  private _endMuxWrite(id: number): void {
-    if (this._muxWriteIds.delete(id)) this._muxWritesInFlight--;
-  }
-
-  /** Whether a mux write other than `ownId` is in flight (null: any write at all). */
-  private _otherMuxWrite(ownId: number | null): boolean {
-    for (const id of this._muxWriteIds) if (id !== ownId) return true;
-    return false;
+  /** The caller may exclude its original write and its retry Enter from the idle check. */
+  private _idleForWake(write: NativeMuxWrite | undefined, composer: boolean, screen?: string | null,
+    retry?: NativeMuxWrite): boolean {
+    return this._wakeRefusal(write, composer, screen, retry) === undefined;
   }
 
   /**
-   * Whether an idle-only write (agent wake) may type now. `ownId` is the caller's own in-flight mux write (null before it
-   * claims the pane); any OTHER write in flight means not idle. `composer` also requires the composer to read empty, which
-   * is only provable for harnesses whose composer the screen reader is verified on (Codex `›`, Claude Code `❯`); any other
-   * harness fails closed rather than risk typing into a draft it cannot see.
+   * Why an idle-only write may not go in now, or undefined when it may. `busy`: a turn runs, or input is held, stopped or
+   * being written. `composer_text`: the pane is between turns but its composer holds text, or a line the office typed has not
+   * shown there yet. The turn is read off the screen too, not only from the output stream, which marks a turn the goal loop
+   * started only seconds after it began (2026-12-19: office lines typed into Claude mid-turn stayed unsent).
    */
-  private _idleForWake(ownId: number | null, composer: boolean, screen?: string | null): boolean {
-    if (this._viewerInputHeld || this.paneLifecycleInFlight || this._isStopped || this._isWorking || this._moveHolds > 0) return false;
-    if ((this._workerBacked && this._paneExit) || this._otherMuxWrite(ownId)) return false;
-    if (!composer) return true;
+  private _wakeRefusal(write: NativeMuxWrite | undefined, composer: boolean, screen?: string | null,
+    retry?: NativeMuxWrite): 'busy' | 'composer_text' | undefined {
+    if (this.terminalState.composerWakeBlocked(this.isWorking, !!(this._workerBacked && this.paneExit), write, retry)) return 'busy';
     const glyph = getCli(this.mode)?.capabilities.workDetect?.promptGlyph ?? '';
-    if (!composerGlyphVerified(glyph) || !this._mux || !this._muxSession) return false;
-    return composerIsEmpty(screen !== undefined ? screen : this._mux.capturePaneText?.(this._muxSession.muxName, undefined, { escapes: true }), glyph);
+    if (!composerGlyphVerified(glyph) || !this._mux || !this._muxSession) return composer ? 'busy' : undefined;
+    const pane = screen !== undefined ? screen : this._mux.capturePaneText?.(this._muxSession.muxName, undefined, { escapes: true });
+    return this.terminalState.officeComposerWakeRefusal(glyph, composer, Date.now(), pane ?? undefined) ?? undefined;
   }
 
   /**
-   * A line was submitted a moment ago (SUBMIT_SETTLE_MS), or a submit check is still deciding about one: the turn it
+   * A line was submitted a moment ago, or a submit check is still deciding about one: the turn it
    * starts may not show yet, so the pane is not idle for another write though it looks it.
    */
   private _submitSettling(): boolean {
-    return !!this._submitVerifier?.armed || performance.now() - this._lastSubmitMono < SUBMIT_SETTLE_MS;
+    return this.terminalState.submitVerificationArmed || this.terminalState.submissionSettling(performance.now());
   }
 
   /** Idle and showing an empty composer on a harness whose composer glyph is verified; held input reads as not idle. */
@@ -6931,53 +6015,112 @@ export class Session extends EventEmitter {
    * (never a guessed or restored one), on this host, and only when exactly one file carries it.
    */
   async claudeTranscript(): Promise<string | undefined> {
-    if (getCli(this.mode)?.capabilities.transcript !== 'claude-jsonl' || this._remote || !this._claudeSessionIdIsFirstHand || !this._claudeSessionId) return undefined;
-    return locateClaudeTranscript(this._claudeSessionId, this._claudeConfigDir());
+    const id = this.claudeSessionId;
+    if (getCli(this.mode)?.capabilities.transcript !== 'claude-jsonl' || this._remote || !this.claudeSessionIdIsFirstHand || !id) return undefined;
+    return locateClaudeTranscript(id, this._claudeConfigDir());
   }
 
   /** `screen`: a styled capture of the pane read just before (`readScreenStyledAsync`); otherwise the pane is read now. */
   composerProvablyIdle(screen?: string | null): boolean {
-    return !this._inputHeldForRecovery() && !this._viewerInputHeld && !this._submitSettling() && this._idleForWake(null, true, screen);
+    return !this._inputHeldForRecovery() && !this.viewerInputHeld && !this._submitSettling() && this._idleForWake(undefined, true, screen);
   }
 
   /** `screen`: as for `composerProvablyIdle`. */
   canAcceptChatInput(screen?: string | null): boolean {
-    if (this._inputHeldForRecovery() || this._viewerInputHeld || this.paneLifecycleInFlight || (this._workerBacked && this._paneExit)) return false;
+    if (this._inputHeldForRecovery() || this.viewerInputHeld || this.paneLifecycleInFlight || (this._workerBacked && this.paneExit)) return false;
     if (!cliInputProtocol(this.mode).requiresEmptyComposer) return true;
     const glyph = getCli(this.mode)?.capabilities.workDetect?.promptGlyph ?? '';
     return !!this._muxSession && composerIsEmpty(screen !== undefined ? screen : this._mux?.capturePaneText?.(this._muxSession.muxName, undefined, { escapes: true }), glyph);
   }
 
   async writeViaMux(data: string, options: SessionWriteOptions = {}): Promise<boolean> {
+    if (!this.rawInputHasNativeOutcome) return this._writeViaMux(data, options);
     const admitted = this.captureInputAdmission(options.admitted);
-    if (!admitted()) return false;
+    if (!admitted() || options.effectAdmitted?.() === false) return false;
+    const receipt = await this.beginPairedMuxInput(data);
+    if (typeof receipt === 'string') return false;
+    const result = await this.writeViaMuxWithReceipt(data, { ...options, admitted }, receipt, admitted);
+    if (result.outcome === 'unconfirmed') throw new TerminalInputUnconfirmedError();
+    if (result.paneRefused) throw new TerminalPaneRefusedError();
+    if (result.outcome === 'typedUnsent') {
+      try { options.onTypedUnsent?.(); } catch { /* the receipt is already settled */ }
+    }
+    return result.outcome === 'written';
+  }
+
+  async writeViaMuxWithReceipt(
+    data: string,
+    options: SessionWriteOptions,
+    receipt: MuxInputTicket,
+    current: () => boolean,
+  ): Promise<{ outcome: MuxInputEnd; paneRefused: boolean }> {
+    let requested: MuxInputEnd = 'refused';
+    let typedUnsent = false;
+    let paneRefused = false;
+    let confirmSubmission: (() => void) | undefined;
+    try {
+      const delivered = current() && await this._writeViaMux(data, {
+        ...options,
+        onTypedUnsent: () => { typedUnsent = true; },
+      }, { receipt, onWritten: (notify) => { confirmSubmission = notify; } });
+      requested = typedUnsent ? 'typedUnsent' : delivered ? 'written' : 'refused';
+    } catch (cause) {
+      paneRefused = cause instanceof TerminalPaneRefusedError;
+      if (!paneRefused) requested = 'unconfirmed';
+    }
+    const settled = await receipt.finish(requested === 'refused' || current() ? requested : 'unconfirmed');
+    const outcome = settled === 'refused' || current() ? settled : 'unconfirmed';
+    if (outcome === 'written') {
+      try { confirmSubmission?.(); } catch { /* bookkeeping cannot change the original effect */ }
+    }
+    return { outcome, paneRefused: outcome === 'refused' && paneRefused };
+  }
+
+  private async _writeViaMux(
+    data: string,
+    options: SessionWriteOptions,
+    paired?: { receipt: MuxInputTicket; onWritten: (notify: () => void) => void },
+  ): Promise<boolean> {
+    const receipt = paired?.receipt;
+    const admitted = this.captureInputAdmission(options.admitted);
+    const beforeEffect = options.effectAdmitted;
+    const effectAdmitted = beforeEffect ? () => admitted() && beforeEffect() && admitted() : admitted;
+    if (!effectAdmitted()) return false;
     // An agent's input is refused here, at the write, not only by the route's earlier look: a plan move can take the composer
     // during any await before it. From here to the first key there is no await.
-    if (options.agentInput && this._moveHolds > 0) {
+    if (options.agentInput && this.composerHeldByMove) {
       options.onMoveHeld?.();
       return false;
     }
+    const decisionFree = () => {
+      if (!options.agentInput || !this.refusesAgentDecisionInput(data)) return true;
+      options.onDecisionHeld?.();
+      return false;
+    };
+    if (!decisionFree()) return false;
     const protocol = cliInputProtocol(this.mode);
     const fromEmptyComposer = protocol.requiresEmptyComposer && this.canAcceptChatInput();
     if (options.requireEmptyComposer && protocol.requiresEmptyComposer && !fromEmptyComposer) {
-      if (options.requireIdle) options.onIdleRefused?.();
+      if (options.requireIdle) options.onIdleRefused?.(this._wakeRefusal(undefined, true) ?? 'busy');
       return false;
     }
     // Idle-only is decided here, at the write, not by the route's earlier look: a turn can start during any await before it.
-    // The check and the claim below (_beginMuxWrite) run with no await between them, so two wakes cannot both pass.
+    // The idle check and the native write claim are synchronous, so two wakes cannot both pass.
     // Not right after an Enter either, whoever pressed it: the turn it started may not show yet.
-    if (options.requireIdle && (!this._mux || !this._muxSession || this._submitSettling() || !this._idleForWake(null, true))) {
-      options.onIdleRefused?.();
-      return false;
+    if (options.requireIdle) {
+      const refusal = !this._mux || !this._muxSession || this._submitSettling() ? 'busy' : this._wakeRefusal(undefined, true);
+      if (refusal) {
+        options.onIdleRefused?.(refusal);
+        return false;
+      }
     }
     // A capacity retry's text in flight or left unsent owns the composer until it reads empty again.
-    if (this._capacityTextPending && !options.capacityRetry) {
+    if (this.terminalState.capacityComposerHeld && !options.capacityRetry) {
       const glyph = getCli(this.mode)?.capabilities.workDetect?.promptGlyph ?? '';
-      const empty = !!glyph && !!this._muxSession && !this._capacityRetryWriting() &&
-        composerIsEmpty(this._mux?.capturePaneText?.(this._muxSession.muxName, undefined, { escapes: true }), glyph);
-      if (empty) this._capacityTextPending = false;
-      else if (options.requireEmptyComposer || options.requireIdle) {
-        if (options.requireIdle) options.onIdleRefused?.();
+      const screen = glyph && this._muxSession && this.terminalState.capacityComposerNeedsScreen
+        ? this._mux?.capturePaneText?.(this._muxSession.muxName, undefined, { escapes: true }) : undefined;
+      if (!this.terminalState.reconcileCapacityComposer(glyph, screen ?? undefined) && (options.requireEmptyComposer || options.requireIdle)) {
+        if (options.requireIdle) options.onIdleRefused?.('composer_text');
         return false;
       }
     }
@@ -6987,26 +6130,31 @@ export class Session extends EventEmitter {
     if (opencode) data = guardShellKey(data, { keepLeading: guard === 'person' });
     this._recheckPaneDialogSoon();
     if (this._mux && this._muxSession) {
-      const muxOptions = {admitted, ...(opencode ? { opencode: guard === 'person' ? 'person' as const : true } : {}),
+      let guardWithheldEnter = false;
+      const muxOptions = { admitted: effectAdmitted, ...(beforeEffect ? { settled: admitted } : {}), ...(receipt ? {
+        muxReceipt: receipt,
+        onTypedUnsent: () => { guardWithheldEnter = true; },
+      } : {}),
+        ...(opencode ? { opencode: guard === 'person' ? 'person' as const : true } : {}),
         ...(options.requireEmptyComposer || options.requireIdle ? { requireEmptyComposer: true } : {}),
         };
-      const writeId = this._beginMuxWrite();
-      // A gated write (idle-only wake, capacity retry) owns the composer only while no OTHER write is in flight, and only for
-      // its own id: once this write's finally drops the id, the same gate (held by its delayed verifier) admits no write.
+      const write = this.terminalState.beginMuxWrite();
+      // An exclusive gate allows only its original write and an Enter issued by its own verifier.
       const exclusive = !!options.requireIdle || !!options.writeGate;
       // An agent's ordinary send is gated on the move hold alone (other writes in flight do not refuse it), and its keys only in
       // the one shape the gate follows key by key: text + Enter, OpenCode included (tmux refuses any other shape under a gate).
       // Any other shape is a single write checked at the top; its later Enter, if any, still answers to the hold below.
       let heldByMove = false;
       const moveFree = () => {
-        if (this._moveHolds === 0) return true;
+        if (!this.composerHeldByMove) return true;
         heldByMove = true;
         return false;
       };
       const agentKeys = !!options.agentInput && !!data.replace(/[\r\n]/g, '').trimEnd() && data.includes('\r');
       const gate = exclusive || agentKeys
-        ? () => (!exclusive || !this._otherMuxWrite(writeId)) && (options.requireIdle ? this._idleForWake(writeId, false) : true) &&
-          (options.writeGate ? options.writeGate() : true) && (options.agentInput ? moveFree() : true)
+        ? (retry?: NativeMuxWrite) => (options.requireIdle ? this._idleForWake(write, false, undefined, retry) :
+          !exclusive || !this.terminalState.hasOtherMuxWrites(write, retry)) &&
+          (options.writeGate ? options.writeGate() : true) && (options.agentInput ? moveFree() && decisionFree() : true)
         : undefined;
       if (options.requireIdle) (muxOptions as { stillIdle?: () => boolean }).stillIdle = gate;
       try {
@@ -7014,32 +6162,40 @@ export class Session extends EventEmitter {
         let sent: boolean;
         let unsent = false;
         if (gate) {
-          if (options.capacityRetry) this._capacityWrites++;
-          try {
-            const outcome = await withWriteGate(gate, send);
-            // Typed but Enter withheld (before the first Enter, or at the retry): not sent, so no verifier is armed for it.
-            unsent = outcome.typedUnsent;
-            sent = outcome.result && !unsent;
-            if (unsent) options.onTypedUnsent?.();
-          } finally { if (options.capacityRetry) this._capacityWrites--; }
-        } else sent = await send();
+          const outcome = await withWriteGate(gate, send);
+          // Typed but Enter withheld (before the first Enter, or at the retry): not sent, so no verifier is armed for it.
+          unsent = outcome.typedUnsent || guardWithheldEnter;
+          sent = outcome.result && !unsent;
+          if (unsent && options.requireIdle) this._noteOfficeText(data, outcome.typedSeen === true);
+          if (unsent) options.onTypedUnsent?.();
+        } else {
+          sent = await send();
+          unsent = guardWithheldEnter;
+          if (unsent) options.onTypedUnsent?.();
+        }
         if (sent && !admitted()) {try {options.onOutcome?.('unverified');} catch { /* bookkeeping only */ } throw new TerminalInputUnconfirmedError();}
         if (sent) {
-          this._emitSubmittedPrompt(this._trackSubmit(data, options));
-          this._verifySubmitted(data, options.onOutcome, fromEmptyComposer, gate ?? (options.agentInput ? moveFree : undefined), admitted);
+          const confirm = () => {
+            this._emitSubmittedPrompt(this._trackSubmit(data, options));
+            const onOutcome = options.requireIdle ? this._officeOutcome(data, options.onOutcome) : options.onOutcome;
+            this._verifySubmitted(data, onOutcome, fromEmptyComposer, gate ?? (options.agentInput ? moveFree : undefined),
+              admitted, receipt);
+          };
+          if (paired) paired.onWritten(confirm);
+          else confirm();
         } else if (heldByMove && !unsent) {
           // The gate closed before the text: nothing was typed.
           options.onMoveHeld?.();
         }
         return sent;
       } catch (cause) {
-        if (cause instanceof TerminalInputUnconfirmedError) throw this.holdUnconfirmedInput(cause);
+        if (cause instanceof TerminalInputUnconfirmedError && !receipt) throw this.holdUnconfirmedInput(cause);
         throw cause;
-      } finally { this._endMuxWrite(writeId); }
+      } finally { this.terminalState.finishMuxWrite(write); }
     }
     // Fallback to PTY write
-    if (this.ptyProcess) {
-      if (!admitted()) return false;
+    if (this.ptyProcess && !receipt) {
+      if (!effectAdmitted()) return false;
       try {this.ptyProcess.write(data);} catch (cause) {throw this.holdUnconfirmedInput(cause);}
       if (!admitted()) throw this.holdUnconfirmedInput();
       this._emitSubmittedPrompt(this._trackSubmit(data, options));
@@ -7068,13 +6224,50 @@ export class Session extends EventEmitter {
     const mux = this._mux, subject = this._muxSession;
     const glyph = getCli(this.mode)?.capabilities.workDetect?.promptGlyph ?? '';
     if (!admitted() || !text.trim() || !mux?.capturePaneText || !subject || !composerGlyphVerified(glyph)) return false;
-    if (this._inputHeldForRecovery() || this._capacityTextPending || this._submitVerifier?.armed) return false;
-    const idle = (): boolean => !this._inputHeldForRecovery() && this._idleForWake(null, false);
+    if (this._inputHeldForRecovery() || this.terminalState.officeComposerResubmitBlocked) return false;
+    const idle = (retry?: NativeMuxWrite): boolean => !this._inputHeldForRecovery() && this._idleForWake(retry, false);
     if (!idle()) return false;
     const screen = mux.capturePaneText(subject.muxName, undefined, { escapes: true });
-    if (screen == null || promptStillInComposer(screen, text, glyph) !== true) return false;
-    this._verifySubmitted(`${text}\r`, onOutcome, false, idle, admitted);
+    if (screen == null || !admitted()) return false;
+    const own = this.terminalState.officeComposerStrandedTarget(text, screen, glyph);
+    if (own == null) return false;
+    this._verifySubmitted(`${own}\r`, this._officeOutcome(own, onOutcome), false, idle, admitted);
     return true;
+  }
+
+  /** Record a line the office typed and could not see sent, and look for it again later. */
+  private _noteOfficeText(text: string, seen: boolean): void {
+    this._watchOfficeSweep(this.terminalState.noteOfficeComposerText(text, seen, Date.now()));
+  }
+
+  private _watchOfficeSweep(deadline: NativePaneDeadline | null | undefined): void {
+    if (!deadline) return;
+    const { id } = deadline;
+    deadline.listen(() => this._sweepOfficeText(id));
+  }
+
+  /** Check for a stranded Office line using the ordinary input and idle gates. */
+  private _sweepOfficeText(id: number): void {
+    const visit = this.terminalState.beginOfficeComposerSweep(id, Date.now());
+    if (!visit) return;
+    let attempted = false;
+    try {
+      if (visit.candidate != null) {
+        attempted = this.resubmitStranded(visit.candidate);
+      }
+    } catch (error) {
+      console.debug('[terminal] Could not check pending Office text:', error);
+    } finally {
+      this._watchOfficeSweep(this.terminalState.finishOfficeComposerSweep(id, attempted, Date.now()));
+    }
+  }
+
+  /** How an idle-only write of the office's ended: a line not seen sent stays recorded as office text in the composer. */
+  private _officeOutcome(data: string, onOutcome?: SessionWriteOptions['onOutcome']): SessionWriteOptions['onOutcome'] {
+    return (outcome) => {
+      this._watchOfficeSweep(this.terminalState.noteOfficeComposerOutcome(data, outcome === 'submitted', Date.now()));
+      onOutcome?.(outcome);
+    };
   }
 
   /**
@@ -7087,6 +6280,13 @@ export class Session extends EventEmitter {
     this._verifySubmitted(`${text}\r`, onOutcome, false, undefined, admitted);
   }
 
+  private _cancelSubmitVerification(): void {
+    const original = this._submitVerifier;
+    this._submitVerifier = null;
+    this.terminalState.discardSubmitVerification();
+    original?.cancel();
+  }
+
   /**
    * Arm the composer check for a write that carried Enter (session-submit-verifier.ts):
    * Claude Code 2.1.277+ ignores Enter for the first 30-50 s after the composer paints,
@@ -7094,7 +6294,7 @@ export class Session extends EventEmitter {
    * can read its pane, only text can be stranded, and the glyph is the CLI's own.
    */
   private _verifySubmitted(data: string, onOutcome?: SessionWriteOptions['onOutcome'], fromEmptyComposer = false,
-    gate?: () => boolean, admitted?: () => boolean): void {
+    gate?: (retry?: NativeMuxWrite) => boolean, admitted?: () => boolean, receipt?: MuxInputTicket): void {
     const original = this.captureInputAdmission(admitted);
     const unverified = (): void => {try {onOutcome?.('unverified');} catch { /* bookkeeping cannot stop verification */ }};
     const mux = this._mux, subject = this._muxSession, mode = this.mode;
@@ -7103,25 +6303,46 @@ export class Session extends EventEmitter {
     const text = data.replace(/[\r\n]/g, '').trimEnd();
     if (!text) return unverified();
     const name = subject.muxName;
-    const current = (): boolean => original() && this._submitVerifier === verifier;
+    const terminal = this.terminalState;
+    const verification = terminal.reserveSubmitVerification();
+    if (!verification) return unverified();
+    const current = (): boolean => {
+      try {
+        return terminal.submitVerificationCurrent(verification) && original() && terminal.submitVerificationCurrent(verification);
+      } catch {
+        return false;
+      }
+    };
+    const settle = (outcome: SubmitOutcome): void => {
+      const confirmed = current();
+      const finished = terminal.finishSubmitVerification(verification);
+      if (finished) this._submitVerifier = null;
+      try {onOutcome?.(confirmed && finished ? outcome : 'unverified');} catch { /* bookkeeping only */ }
+    };
     const verifier = new SubmitVerifier({
-      capture: () => current() ? mux.capturePaneText?.(name, undefined, {escapes: true}) : null,
+      admitted: current,
+      capture: () => mux.capturePaneText?.(name, undefined, {escapes: true}),
       sendEnter: async () => {
         if (!current() || (gate && !gate())) {verifier.cancel(); return false;}
-        const enterId = this._beginMuxWrite();
-        // The original exclusive gate must ignore this Enter's own write ID,
-        // while retaining every other writer, idle, move and caller restriction.
-        const effect = () => {
-          this._muxWriteIds.delete(enterId);
-          try {return current() && (!gate || gate()) && current();}
-          finally {this._muxWriteIds.add(enterId);}
-        };
+        const enter = this.terminalState.beginMuxWrite();
+        const effect = () => current() && (!gate || gate(enter)) && current();
         try {
           const shellKeyGuard = protocol.shellKeyGuard;
           // The gate (idle, exclusive, move-free) and this check being the current one decide whether the Enter may be
           // pressed. They are not what the key is held to once it is out: the turn a taken Enter starts ends "idle",
           // and a newer write arms its own check. Read after the key, either called a delivered Enter an input of
           // unknown outcome, and that hold is never lifted. Once the key is out, only the subject it went to counts.
+          if (receipt || this.rawInputHasNativeOutcome) {
+            const retry = receipt ? await receipt.retry() : await this.beginPairedMuxInput('\r');
+            if (retry === 'refused') {verifier.cancel(); return false;}
+            if (retry === 'held') return false;
+            if (receipt) receipt = retry;
+            return await this._sendVerifiedEnter(mux, retry, original, effect, () => {
+              const screen = mux.capturePaneText?.(name, undefined, { escapes: true });
+              const glyph = getCli(mode)?.capabilities.workDetect?.promptGlyph ?? '';
+              return screen != null && promptStillInComposer(screen, text, glyph, fromEmptyComposer) === true;
+            }, shellKeyGuard, !!gate, () => verifier.cancel());
+          }
           const send = () => mux.sendInput(this.id, '\r', {admitted: effect, settled: original, ...(shellKeyGuard ? {opencode: true} : {})});
           const sent = gate && shellKeyGuard ? (await withWriteGate(effect, send)).result : await send();
           // A closed gate alone leaves the schedule running: the next look finds the composer empty (sent), or finds the
@@ -7131,11 +6352,11 @@ export class Session extends EventEmitter {
         } catch (cause) {
           if (cause instanceof TerminalInputUnconfirmedError) {this.holdUnconfirmedInput(cause); verifier.cancel();}
           throw cause;
-        } finally {this._endMuxWrite(enterId);}
+        } finally {this.terminalState.finishMuxWrite(enter);}
       },
       // Only the original provider's declared composer can confirm this write.
       // Unknown/no-glyph sessions remain unverified and never receive a blind Enter.
-      glyph: () => current() ? getCli(mode)?.capabilities.workDetect?.promptGlyph ?? '' : '',
+      glyph: () => getCli(mode)?.capabilities.workDetect?.promptGlyph ?? '',
       log: message => console.log(`[Session ${this.id.slice(0, 8)}] ${message}`),
     });
     const previous = this._submitVerifier;
@@ -7143,10 +6364,39 @@ export class Session extends EventEmitter {
     previous?.cancel();
     // A cancellation callback can synchronously arm a newer prompt. Never steal
     // its verifier or bind predecessor data to that later arm.
-    if (!current()) {verifier.cancel(); return unverified();}
-    verifier.arm(text, outcome => {
-      try {onOutcome?.(current() ? outcome : 'unverified');} catch { /* bookkeeping only */ }
-    }, fromEmptyComposer);
+    if (!current() || !terminal.armSubmitVerification(verification)) return settle('unverified');
+    verifier.arm(text, settle, fromEmptyComposer);
+  }
+
+  private async _sendVerifiedEnter(
+    mux: TerminalMultiplexer,
+    retry: MuxInputTicket,
+    original: () => boolean,
+    admitted: () => boolean,
+    sameComposer: () => boolean,
+    shellKeyGuard: boolean,
+    gated: boolean,
+    cancel: () => void,
+  ): Promise<boolean> {
+    let outcome: MuxInputEnd = 'refused';
+    try {
+      const stillAdmitted = () => admitted() && sameComposer() && admitted();
+      if (stillAdmitted()) {
+        const send = () => mux.sendInput(this.id, '\r', {
+          admitted: stillAdmitted,
+          settled: original,
+          muxReceipt: retry,
+          ...(shellKeyGuard ? { opencode: true } : {}),
+        });
+        const sent = gated && shellKeyGuard ? (await withWriteGate(stillAdmitted, send)).result : await send();
+        outcome = sent && original() ? 'written' : 'refused';
+      }
+    } catch (error) {
+      if (!(error instanceof TerminalPaneRefusedError)) outcome = 'unconfirmed';
+    }
+    const result = await retry.finish(outcome);
+    if (result === 'unconfirmed') cancel();
+    return result === 'written';
   }
 
   /** The conversation any CLI's own config resumes (resume-guard.ts), so start() keeps the same thread alias the constructor set. */
@@ -7161,146 +6411,58 @@ export class Session extends EventEmitter {
     } as Parameters<typeof resumeAlias>[0]);
   }
 
-  /** Current PTY dimensions — used to skip no-op resizes that trigger Ink redraws */
-  private _ptyCols = 120;
-  private _ptyRows = 40;
-
-  /**
-   * Record the geometry a PTY was just spawned at. A reattached pane keeps the
-   * tmux window's size, not the constructor's 120x40, and without this
-   * `ptyGeometry` reported the old numbers for a live pane and the dedupe in
-   * `resize()` skipped a real resize that happened to match them.
-   */
-  private _notePtySpawnGeometry(cols: number, rows: number): void {
-    this._ptyCols = cols;
-    this._ptyRows = rows;
-  }
-
-  /**
-   * The geometry the CLI is actually drawing for, or null when nothing is
-   * drawing.
-   *
-   * Exposed because `resize()` can decline a request outright (arbitration
-   * below) and the asking client has no other way to find out: a browser
-   * terminal that keeps a shape the PTY refused renders garbled output rather
-   * than wrong-sized output, because Claude Code's repaints are computed from
-   * the width it was told (issue #464). Both transports report this back.
-   *
-   * ⚠️ NULL WITHOUT A PANE, never the field values. The fields are seeded at
-   * spawn (`_notePtySpawnGeometry`) and moved by `resize()`, but a session with
-   * a dead pane (or one created through the API and never started) still
-   * holds the constructor defaults of 120x40, or the size of a pane that is
-   * gone. Reporting those made a client adopt a size no process had ever
-   * been told, and on anything narrower than 120 columns it claimed another
-   * device owned the pane when none existed. `reconcilePtyGeometry` treats a
-   * report with no finite numbers as no evidence, which is the truth here.
-   */
+  /** Report the geometry confirmed at attach or resize while the PTY is live. */
   get ptyGeometry(): { cols: number; rows: number } | null {
-    return this.ptyProcess ? { cols: this._ptyCols, rows: this._ptyRows } : null;
+    if (this.ptyProcess instanceof FrontAttachment) return this.ptyProcess.geometry;
+    return this.ptyProcess ? this.terminalState.ptySize : null;
   }
 
-  /**
-   * Live WebSocket connections that have announced a desktop viewport for this
-   * session. While at least one is registered, small-viewport (mobile/tablet)
-   * resizes are ignored so a phone glancing at the session can't reflow the
-   * PTY under an active desktop view. Claims are connection-scoped: ws-routes
-   * registers them on a desktop-typed resize and releases them on socket
-   * close, so a mobile-only session (no desktop connected) keeps full control
-   * of its own size — including narrowing below the spawn default.
-   *
-   * Deliberate tradeoff: claims are WS-only because only a socket has a
-   * liveness signal. A desktop degraded to the stateless HTTP resize fallback
-   * still applies its typed resizes but holds no claim, so a concurrent phone
-   * can reflow it. This is cooperative UX arbitration, not a security
-   * boundary — untyped (legacy/API) resizes bypass claims by design.
-   */
-  private _desktopSizeClaims = new Set<symbol>();
-
-  /**
-   * A desktop sizing claim only blocks small-viewport resizes while the
-   * desktop is RECENTLY ACTIVE (claim registration or typed input within this
-   * window). An abandoned-but-connected desktop tab (left open at home, screen
-   * locked) must not hold a phone's view hostage: without this, the phone
-   * renders a desktop-width stream in a narrow xterm — mid-word wraps, tmux
-   * dot-fill, and Ink overdraw soup (the 0.9.8–0.9.12 mobile regression).
-   */
-  private static readonly DESKTOP_CLAIM_IDLE_MS = 90_000;
-
-  /** Last evidence of a live desktop user (claim registered / typed input). */
-  private _lastDesktopActivityAt = 0;
-
-  /** Last desktop-typed dimensions, for re-asserting after a mobile override. */
-  private _lastDesktopDims: { cols: number; rows: number } | null = null;
-
-  /** True while a small viewport reflowed the pane past an idle desktop claim. */
-  private _mobileSizeOverride = false;
-
-  /** Register a live desktop sizing claim (see _desktopSizeClaims). */
-  claimDesktopSizing(token: symbol): void {
-    this._desktopSizeClaims.add(token);
-    this._lastDesktopActivityAt = Date.now();
+  claimDesktopSizing(connection: string): void {
+    if (this.ptyProcess instanceof FrontAttachment) {
+      this.ptyProcess.desktopConnection(connection, true);
+      return;
+    }
+    this.terminalState.desktopSizingConnected(connection, Date.now());
   }
 
-  /** Release a desktop sizing claim when its connection goes away. */
-  releaseDesktopSizing(token: symbol): void {
-    this._desktopSizeClaims.delete(token);
+  releaseDesktopSizing(connection: string): void {
+    if (this.ptyProcess instanceof FrontAttachment) {
+      try { this.ptyProcess.desktopConnection(connection, false); }
+      catch { /* The front also releases sizing when it unregisters the socket. */ }
+      return;
+    }
+    this.terminalState.desktopSizingDisconnected(connection);
   }
 
-  /**
-   * Record desktop user activity (typed input over a claim-holding socket).
-   * If a phone reflowed the pane while the desktop was idle, the desktop
-   * layout is restored — "whoever is actively using the session wins".
-   */
   noteDesktopActivity(): void {
-    this._lastDesktopActivityAt = Date.now();
-    if (this._mobileSizeOverride && this._lastDesktopDims) {
-      this._mobileSizeOverride = false;
-      this.resize(this._lastDesktopDims.cols, this._lastDesktopDims.rows, { viewportType: 'desktop' });
+    if (this.ptyProcess instanceof FrontAttachment) {
+      this.ptyProcess.desktopActivity();
+      return;
     }
+    const size = this.terminalState.desktopSizingActivity(Date.now());
+    if (size) this.resize(size.cols, size.rows, { viewportType: 'desktop' });
   }
 
-  /**
-   * Resizes the PTY terminal dimensions.
-   * Skips the resize if dimensions haven't changed to avoid triggering
-   * unnecessary Ink full-screen redraws (visible flicker on tab switch).
-   *
-   * Arbitration: while a desktop connection holds a sizing claim AND has been
-   * active within DESKTOP_CLAIM_IDLE_MS, resizes from small viewports
-   * (mobile/tablet) are ignored — shrink AND grow would both reflow the
-   * desktop view. Once the desktop goes idle, a phone may take the pane (the
-   * desktop re-asserts its size on its next typed input via
-   * noteDesktopActivity). Without a desktop connected, small viewports
-   * control the PTY size freely.
-   *
-   * @param cols - Number of columns (width in characters)
-   * @param rows - Number of rows (height in lines)
-   */
   resize(cols: number, rows: number, options: { viewportType?: ResizeViewportType; force?: boolean } = {}): void {
-    const isSmallViewport = options.viewportType === 'mobile' || options.viewportType === 'tablet';
-    if (options.viewportType === 'desktop') {
-      this._lastDesktopDims = { cols, rows };
-      this._lastDesktopActivityAt = Date.now();
-      this._mobileSizeOverride = false;
+    const pty = this.ptyProcess;
+    if (pty instanceof FrontAttachment) {
+      pty.resize(cols, rows, options.viewportType, options.force);
+      return;
     }
-    if (isSmallViewport && this._desktopSizeClaims.size > 0) {
-      if (Date.now() - this._lastDesktopActivityAt < Session.DESKTOP_CLAIM_IDLE_MS) {
-        // Declined. The caller is told nothing here on purpose — the decision
-        // belongs to the session, not the socket — but the caller MUST report
-        // `ptyGeometry` back afterwards so the asking client can adopt
-        // the shape it did not get. Both transports do; see issue #464.
-        return;
-      }
-      this._mobileSizeOverride = true;
+    if (!this.terminalState.shouldResize({
+      requested: { cols, rows },
+      attached: pty !== null,
+      viewport: options.viewportType,
+      force: options.force ?? false,
+      now: Date.now(),
+    }) || !pty) return;
+    const master: unknown = Reflect.get(pty, 'fd');
+    if (process.platform === 'linux' && typeof master === 'number') {
+      this.terminalState.resizeConsolePty(master, pty.pid, cols, rows);
+      return;
     }
-    const dimsChanged = cols !== this._ptyCols || rows !== this._ptyRows;
-    if (this.ptyProcess && (dimsChanged || options.force)) {
-      this._ptyCols = cols;
-      this._ptyRows = rows;
-      if (!IS_TEST_MODE && this._mux && this._muxSession) {
-        this._mux.resizeWindow?.(this._muxSession.muxName, cols, rows);
-      }
-      this.ptyProcess.resize(cols, rows);
-    }
+    pty.resize(cols, rows);
+    this.terminalState.recordPtySize(cols, rows);
   }
 
   /** Submit a queued task and report any later failure through the session events. */
@@ -7310,80 +6472,112 @@ export class Session extends EventEmitter {
     this.runPrompt(input).catch((err) => {
       const errorMsg = getErrorMessage(err);
       // Clean up task state so the task queue doesn't get stuck
-      if (this._currentTaskId) {
-        const taskId = this._currentTaskId;
-        this._currentTaskId = null;
-        this._status = 'idle';
+      const taskId = this.terminalState.finishTask();
+      if (taskId) {
         this._markActivity(true);
         this.emit('taskError', taskId, errorMsg);
-      } else {
-        this._status = 'idle';
       }
       this.emit('error', errorMsg);
     });
   }
 
-  /**
-   * Remove event listeners from TaskTracker and RalphTracker.
-   * Prevents memory leaks by ensuring handlers don't persist after session stop.
-   */
+  /** Stop native task and Bash tool publication. */
   private cleanupTrackerListeners(): void {
-    // Remove TaskTracker handlers
-    if (this._taskTrackerHandlers) {
-      this._taskTracker.off('taskCreated', this._taskTrackerHandlers.taskCreated);
-      this._taskTracker.off('taskUpdated', this._taskTrackerHandlers.taskUpdated);
-      this._taskTracker.off('taskCompleted', this._taskTrackerHandlers.taskCompleted);
-      this._taskTracker.off('taskFailed', this._taskTrackerHandlers.taskFailed);
-      this._taskTrackerHandlers = null;
-    }
-
-    // Remove RalphTracker handlers
-    if (this._ralphHandlers) {
-      this._ralphTracker.off('loopUpdate', this._ralphHandlers.loopUpdate);
-      this._ralphTracker.off('todoUpdate', this._ralphHandlers.todoUpdate);
-      this._ralphTracker.off('completionDetected', this._ralphHandlers.completionDetected);
-      this._ralphTracker.off('statusBlockDetected', this._ralphHandlers.statusBlockDetected);
-      this._ralphTracker.off('circuitBreakerUpdate', this._ralphHandlers.circuitBreakerUpdate);
-      this._ralphTracker.off('exitGateMet', this._ralphHandlers.exitGateMet);
-      this._ralphHandlers = null;
-    }
-
-    // Remove BashToolParser handlers
-    if (this._bashToolHandlers) {
-      this._bashToolParser.off('toolStart', this._bashToolHandlers.toolStart);
-      this._bashToolParser.off('toolEnd', this._bashToolHandlers.toolEnd);
-      this._bashToolParser.off('toolsUpdate', this._bashToolHandlers.toolsUpdate);
-      this._bashToolHandlers = null;
-    }
-
-    // Destroy all trackers to release memory and stop timers
-    this._bashToolParser.destroy();
-    this._taskTracker.destroy();
-    this._ralphTracker.destroy();
+    this.#bashTools.stop();
+    this._sessionOutput.stopBackgroundTasks();
   }
 
-  /**
-   * Stops the session and cleans up resources.
-   *
-   * This kills the PTY process and optionally the associated tmux session.
-   * All buffers are cleared and the session is marked as stopped.
-   *
-   * @param killMux - Whether to also kill the mux session (default: true)
-   *
-   * @example
-   * ```typescript
-   * // Stop and kill everything
-   * await session.stop();
-   *
-   * // Stop but keep mux session running for later reattachment
-   * await session.stop(false);
-   * ```
-   */
+  #spawnConsolePty(spawn: () => pty.IPty): pty.IPty {
+    const client = spawnPtyWithHelperRepair(spawn);
+    const child = nativeOffice().officeCaptureConsolePty(client.pid);
+    if (child) this.#consolePtys.set(client, child);
+    return client;
+  }
+
+  async #prepareDirectPtyStart(binary: string, args: string[], environment: string,
+    requireCurrent?: () => void): Promise<{ dispatch: HookProviderDispatch; execution: DirectPtyExecution }> {
+    this._refuseNewProviderWhileRecoveryHeld();
+    requireCurrent?.();
+    const dispatch = this._stageStartHookDispatch();
+    const execution = dispatch.publication!.directPtyExecution(binary, args, environment, dispatch.envOverrides);
+    await dispatch.publication!.prepare(this, execution);
+    return { dispatch, execution };
+  }
+
+  #spawnProviderPty(dispatch: HookProviderDispatch, execution: DirectPtyExecution,
+    requireCurrent?: () => void, stripFormFeed = false): pty.IPty | DirectConsolePty {
+    const publication = dispatch.publication!;
+    const reserve = () => {
+      if (this.ptyProcess) throw new Error('Session already has a running process');
+      requireCurrent?.();
+      this._refuseNewProviderWhileRecoveryHeld();
+      const permit = publication.reserveDirectPty(this, execution);
+      dispatch.onDispatch();
+      return permit;
+    };
+    const client = process.platform === 'linux'
+      ? spawnDirectPty(publication, execution, reserve(), stripFormFeed)
+      : this.#spawnConsolePty(() => {
+        publication.consumeConsoleDirectPty(execution, reserve());
+        const { command, cwd, environment } = JSON.parse(execution) as ProviderLaunchExecution;
+        const [binary, args] = JSON.parse(command) as [string, string[]];
+        return pty.spawn(binary, args, {
+          name: 'xterm-256color', cols: 120, rows: 40, cwd, env: environment,
+        });
+      });
+    this.terminalState.recordPtySize(120, 40);
+    return client;
+  }
+
+  #subscribePty(
+    client: SessionClient,
+    kind: NativeTerminalClientKind,
+    onData: (data: string, display?: AttachmentDisplay) => void,
+    onExit: (code: number, breakerCount?: number | null) => void
+  ): void {
+    if (this.ptyProcess !== client) return;
+    const claim = this.terminalState.bindClient(kind);
+    const focus = client instanceof DirectConsolePty || client instanceof FrontAttachment
+      ? undefined : new (nativeOffice().OfficePtyFocus)(kind === 'interactive');
+    const output = (raw: string, display?: AttachmentDisplay) => {
+      if (!this.terminalState.clientOutputCurrent(claim)) return;
+      const data = display ? raw : focus?.feed(raw) ?? raw;
+      if (data || display) onData(data, display);
+    };
+    const exit = ({ exitCode }: { exitCode: number }) => {
+      if (!this.terminalState.beginClientExit(claim)) return;
+      try {
+        const tail = focus?.finish();
+        if (tail) onData(tail);
+      } finally {
+        const exit = this.terminalState.finishClientExit(claim,
+          !!this._docker?.continuation, !!this._muxSession, exitCode, performance.now());
+        if (exit) onExit(exitCode, exit.breakerCount);
+      }
+    };
+    if (client instanceof DirectConsolePty) {
+      client.observe(output, exit);
+    } else {
+      client.onData(output);
+      const child = client instanceof FrontAttachment ? undefined : this.#consolePtys.get(client);
+      client.onExit(child ? (event) => {
+        exit(event);
+        child.observeExit();
+      } : exit);
+    }
+  }
+
+  #stopAuthority(client: SessionClient | null): NativeConsolePty | undefined {
+    if (client instanceof DirectConsolePty) return client.stopAuthority;
+    if (client && !(client instanceof FrontAttachment)) return this.#consolePtys.get(client);
+    return undefined;
+  }
+
   /** Capture original local transport before an asynchronous candidate cleanup starts. */
   captureCleanupStop(stillCurrent: () => boolean): {require: () => void; stop: () => Promise<void>} {
     const mux = this._mux, record = mux?.getSession(this.id), pty = this.ptyProcess;
-    const owner = this.owner, mode = this.mode, epoch = this.#workspaceHookEpoch;
-    const ptyStat = pty && readProcStat(pty.pid);
+    const owner = this.owner, mode = this.mode, epoch = this.#hooks.epoch;
+    const directPty = this.#stopAuthority(pty);
     const fields = record && {sessionId: record.sessionId, muxName: record.muxName, pid: record.pid,
       createdAt: record.createdAt, owner: record.owner, remote: record.remote, docker: record.docker};
     const original = () => stillCurrent() && this.owner === owner && this.mode === mode && this._mux === mux
@@ -7398,55 +6592,91 @@ export class Session extends EventEmitter {
       || this._workerBacked || this._remote || this._docker
       || (record && !mux?.killSessionIfCurrent))
       throw new Error('Candidate cleanup required: original provider stop authority is unavailable');
-    if (pty && (!ptyStat || ptyStat.ppid !== process.pid))
+    if (pty && !(pty instanceof FrontAttachment) && !directPty?.current())
       throw new Error('Candidate cleanup required: original PTY identity was not verified');
     if (!original()) throw new Error('Candidate cleanup required: original session changed');
     const require = () => {
-      if (this.#workspaceHookEpoch !== epoch || this.ptyProcess !== pty || !original()
-        || (pty && readProcStat(pty.pid)?.startTime !== ptyStat?.startTime))
+      if (this.#hooks.epoch !== epoch || this.ptyProcess !== pty || !original()
+        || (directPty && !directPty.current()))
         throw new Error('Candidate cleanup required: original provider generation or transport changed');
     };
-    return {require, stop: () => { require(); return this.stop(true, {admitted: stillCurrent, transportCurrent: original,
-      pty, ptyStartTime: ptyStat?.startTime, record}); }};
+    return {require, stop: () => { require(); return this.stop(true, {
+      admitted: stillCurrent, expected: {transportCurrent: original, pty, record},
+    }); }};
   }
 
-  async stop(
-    killMux: boolean = true,
-    expected?: {
-      admitted: () => boolean;
-      transportCurrent: () => boolean;
-      pty: pty.IPty | null;
-      ptyStartTime: number | undefined;
-      record: MuxSession | undefined;
-    }
-  ): Promise<void> {
+  /** Bind cleanup to the current transports before the caller awaits other work. */
+  captureStop(killMux: boolean, admitted: () => boolean): () => Promise<void> {
+    const mux = this._mux;
+    const pty = this.ptyProcess;
+    const endMux = killMux && mux ? this.captureMuxStop(mux) : undefined;
+    return () => this.stop(killMux, {admitted, transport: {mux, pty, endMux}});
+  }
+
+  /** Stop the local session. During Office shutdown, preserve the tmux session for reattachment. */
+  async stop(killMux = true, {admitted, expected, transport}: SessionStopOptions = {}): Promise<void> {
     const originalPty = this.ptyProcess;
-    let originalExitObserved = false;
-    const assertCurrent = () => {
-      if (expected && !expected.admitted()) throw new Error('Candidate cleanup required: original session changed');
+    const mux = this._mux;
+    const failure = expected ? 'Candidate cleanup required' : 'Session stop required';
+    if (admitted && !admitted()) throw new Error(`${failure}: original session changed`);
+    if (expected && (!expected.transportCurrent() || originalPty !== expected.pty))
+      throw new Error(`${failure}: original transport changed`);
+    if (transport && (transport.mux !== mux || (originalPty !== null && originalPty !== transport.pty)))
+      throw new Error(`${failure}: original transport changed`);
+    const endMux = transport ? transport.endMux : killMux && mux && !expected ? this.captureMuxStop(mux) : undefined;
+    if (endMux && !endMux.current()) throw new Error(`${failure}: original mux record changed`);
+    const client = originalPty instanceof FrontAttachment ? 'viewer' : originalPty ? 'console' : 'absent';
+    const muxTarget = !mux ? 'absent' : expected
+      ? (expected.record ? 'candidate' : 'candidate-empty') : endMux ? 'captured' : 'uncaptured';
+    const claim = this.terminalState.beginStop(killMux, client, muxTarget);
+    if (!claim) throw new Error(`${failure}: a stop is already in progress`);
+    const current = () => this.terminalState.stopCurrent(claim) && this._mux === mux
+      && (this.ptyProcess === originalPty || this.ptyProcess === null) && (!admitted || admitted());
+    try {
+      await this.stopClaimed(claim, originalPty, current, endMux, expected);
+    } finally {
+      this.terminalState.finishStop(claim);
+    }
+  }
+
+  private captureMuxStop(mux: TerminalMultiplexer): CapturedMuxEnd {
+    const original = mux.getSession(this.id);
+    if (original && this._muxSession && this._muxSession !== original)
+      throw new Error('Session stop required: original mux record changed');
+    if (original && mux.captureSessionEnd) return mux.captureSessionEnd(this.id, original);
+    const current = () => {
+      const record = mux.getSession(this.id);
+      return !record || record === original;
     };
+    return {
+      current,
+      end: async (admitted) => {
+        if (!admitted() || !current()) throw new Error('Session stop required: original mux record changed');
+        return original && mux.getSession(this.id) === original ? mux.killSession(this.id) : false;
+      },
+    };
+  }
+
+  private async stopClaimed(
+    claim: NativePaneStop, originalPty: SessionClient | null, current: () => boolean,
+    endMux: CapturedMuxEnd | undefined, expected: CandidateStop | undefined
+  ): Promise<void> {
+    const directPty = this.#stopAuthority(originalPty);
+    const failure = expected ? 'Candidate cleanup required' : 'Session stop required';
     const assertTransport = () => {
-      assertCurrent();
-      // Only the captured PTY's actual exit callback plus its verified process
-      // disappearance can consume that original transport. A cleared slot alone
-      // proves nothing, and a replacement PTY is always a different subject.
-      const originalExited =
-        expected &&
-        originalPty &&
-        originalExitObserved &&
-        this.ptyProcess === null &&
-        readProcStat(originalPty.pid)?.startTime !== expected.ptyStartTime;
+      if (!current()) throw new Error(`${failure}: original session changed`);
+      // The slot can clear only on confirmation from the captured transport.
+      const originalExited = expected && this.ptyProcess === null &&
+        (originalPty instanceof FrontAttachment ? originalPty.exitConfirmed : directPty?.exitConfirmed());
       if (expected && (!expected.transportCurrent() || (this.ptyProcess !== expected.pty && !originalExited)))
         throw new Error('Candidate cleanup required: original transport changed');
     };
     assertTransport();
-    this.#workspaceHookPreparation = undefined;
+    this.#hooks.retainWorkspacePreparation();
     this._invalidateWorkspaceHooks();
-    // Set stopped flag first to prevent new timers from being created
-    this._isStopped = true;
     // A pane that is gone is watching nothing. Nothing probes a stopped session, so
     // without this the last chip it drew would ride along on its row forever.
-    this._watching = null;
+    this._paneActivity.clearWatching();
 
     this._clearAllTimers();
 
@@ -7454,149 +6684,117 @@ export class Session extends EventEmitter {
     // own claim on close, but a hung client's close event can lag the session
     // teardown by up to a ping cycle — don't let a stale claim suppress
     // mobile resizes if this Session object sees any further use.
-    this._desktopSizeClaims.clear();
-
-    // Immediately cleanup Promise callbacks to prevent orphaned references
-    // during the rest of stop() processing (e.g., if mux kill times out)
-    if (this.rejectPromise && !this._promptResolved) {
-      this._promptResolved = true;
-      this.rejectPromise(new Error('Session stopped'));
+    if (originalPty instanceof FrontAttachment) {
+      try { originalPty.clearDesktop(); }
+      catch { /* Closing each socket also releases its native claim. */ }
+    } else {
+      this.terminalState.clearDesktopSizingClaims();
     }
-    this.resolvePromise = null;
-    this.rejectPromise = null;
+
+    // End the original prompt wait even if terminal shutdown later times out.
+    this._sessionOutput.cancelPromptRun();
 
     // Remove event listeners from trackers to prevent memory leaks
     this.cleanupTrackerListeners();
 
-    if (originalPty) {
-      let observeExit!: () => void;
-      const exited = new Promise<void>((resolve) => {
-        observeExit = resolve;
-      });
-      const exitSubscription = expected
-        ? originalPty.onExit(() => {
-            originalExitObserved = true;
-            observeExit();
-          })
-        : undefined;
-      try {
-        if (killMux) {
-          // Full kill: SIGTERM → wait → SIGKILL the PTY and its children. Every signal,
-          // the first included, goes only to a PTY child verified at that moment (see
-          // stopPtyChild): node-pty's kill() is a bare process.kill(pid), so a zero,
-          // reused or foreign pid must never reach it. Unverified: no signal here; the
-          // mux teardown below still runs.
-          const stopped = await stopPtyChild(
-            originalPty,
-            {
-              stat: readProcStat,
-              kill: (p, sig) => {
-                assertTransport();
-                return process.kill(p, sig);
-              },
-              selfPid: process.pid,
-              selfPgid: readProcStat(process.pid)?.pgid ?? null,
-              wait: async (pids) => {
-                await waitForProcessesExit(pids, { timeoutMs: GRACEFUL_SHUTDOWN_DELAY_MS });
-                assertTransport();
-              },
-              warn: (msg) => console.warn(`[Session] ${msg}`),
-            },
-            assertTransport,
-            expected?.ptyStartTime
-          );
-          if (expected) {
-            if (stopped !== 'stopped')
-              throw new Error('Candidate cleanup required: original PTY stop was not verified');
-            await waitForProcessesExit([originalPty.pid], { timeoutMs: GRACEFUL_SHUTDOWN_DELAY_MS });
-            assertTransport();
-            // Join the real callback before replacing observers or admitting a
-            // same-ID successor. A Linux zombie ends the liveness wait before
-            // node-pty reaps it, so verify disappearance after that callback.
-            let timer: ReturnType<typeof setTimeout> | undefined;
-            try {
-              await Promise.race([
-                exited,
-                new Promise<never>((_resolve, reject) => {
-                  timer = setTimeout(
-                    () => reject(new Error('Candidate cleanup required: original PTY callback is pending')),
-                    GRACEFUL_SHUTDOWN_DELAY_MS
-                  );
-                }),
-              ]);
-            } finally {
-              if (timer) clearTimeout(timer);
-            }
-            assertTransport();
-            if (readProcStat(originalPty.pid)?.startTime === expected.ptyStartTime)
-              throw new Error('Candidate cleanup required: original PTY exit was not confirmed');
-          }
-        } else {
-          // Server shutdown: just detach — the process lives on inside tmux
-          console.log('[Session] Detaching from PTY (server shutdown) — mux session preserved');
-        }
-
+    const clientEffect = this.terminalState.takeStopClient(claim);
+    if (!clientEffect) throw new Error(`${failure}: original stop changed`);
+    if (originalPty && clientEffect !== 'none') {
+      if (clientEffect === 'end-viewer' && originalPty instanceof FrontAttachment) {
         assertTransport();
-        this.ptyProcess = null;
-      } finally {
-        exitSubscription?.dispose();
+        await originalPty.end();
+      } else if (clientEffect === 'stop-console') {
+        await this.#stopConsolePty(originalPty, directPty, assertTransport, !!expected);
+      } else if (clientEffect === 'detach-console') {
+        // Server shutdown: the process lives on inside tmux.
+        console.log('[Session] Detaching from PTY (server shutdown) — mux session preserved');
+      } else {
+        throw new Error(`${failure}: original transport changed`);
       }
-    }
-    this._pid = null;
-    this._status = killMux ? 'stopped' : 'idle';
-    this._currentTaskId = null;
 
-    // Clear task description cache and agent tree to prevent memory leak
-    this._taskCache.clear();
+      assertTransport();
+      this.ptyProcess = null;
+    }
+    const muxEffect = this.terminalState.settleStopClient(claim);
+    if (!muxEffect) throw new Error(`${failure}: original stop changed`);
+
     this._childAgentIds = [];
 
-    // Kill the associated mux session if requested
-    if (killMux && this._mux) {
-      // Try to kill mux session even if _muxSession is not set (e.g., restored sessions)
-      try {
-        assertCurrent();
-        const killed = expected
-          ? expected.record
-            ? await this._mux.killSessionIfCurrent!(
-                this.id,
-                expected.record,
-                () => expected.admitted() && expected.transportCurrent()
-              )
-            : false
-          : await this._mux.killSession(this.id);
-        assertCurrent();
-        if (expected && expected.record && !killed)
-          throw new Error('Candidate cleanup required: original mux stop was not confirmed');
-        if (expected && this._mux.getSession(this.id))
-          throw new Error('Candidate cleanup required: a mux record remains after the original stop');
-        if (killed) {
-          console.log('[Session] Killed mux session for:', this.id);
-        }
-      } catch (err) {
-        if (expected) throw err;
-        console.error('[Session] Failed to kill mux session:', err);
-      }
+    await this.applyMuxStop(claim, muxEffect, current, endMux, expected);
+  }
+
+  private async applyMuxStop(
+    claim: NativePaneStop, effect: NativeStopMuxEffect, current: () => boolean,
+    endMux: CapturedMuxEnd | undefined, expected: CandidateStop | undefined
+  ): Promise<void> {
+    const mux = this._mux;
+    const failure = expected ? 'Candidate cleanup required' : 'Session stop required';
+    const assertCurrent = () => {
+      if (!current()) throw new Error(`${failure}: original session changed`);
+    };
+    assertCurrent();
+    let killed = false;
+    let registered = false;
+    if (effect === 'end-candidate') {
+      if (!expected?.record || !mux?.killSessionIfCurrent)
+        throw new Error(`${failure}: original mux record changed`);
+      killed = await mux.killSessionIfCurrent(this.id, expected.record, () => current() && expected.transportCurrent());
       assertCurrent();
-      this._muxSession = null;
-    } else if (this._muxSession && !killMux) {
-      console.log('[Session] Keeping mux session alive:', this._muxSession.muxName);
-      this._muxSession = null; // Detach but don't kill
+      registered = killed && mux.getSession(this.id) !== undefined;
+    } else if (effect === 'end') {
+      if (!endMux || !mux) throw new Error(`${failure}: original mux record changed`);
+      killed = await endMux.end(current);
+      assertCurrent();
+      registered = !killed && mux.getSession(this.id) !== undefined;
+    } else if (effect === 'verify-empty') {
+      registered = Boolean(mux?.getSession(this.id));
     }
+
+    switch (this.terminalState.settleStopMux(claim, killed, registered)) {
+      case 'candidate-unconfirmed':
+      case 'unconfirmed':
+        throw new Error(`${failure}: original mux stop was not confirmed`);
+      case 'candidate-remains':
+        throw new Error('Candidate cleanup required: a mux record remains after the original stop');
+      case 'confirmed':
+        break;
+      default:
+        throw new Error(`${failure}: original stop changed`);
+    }
+    if (killed) console.log('[Session] Killed mux session for:', this.id);
+    if (effect === 'detach' && this._muxSession) {
+      console.log('[Session] Keeping mux session alive:', this._muxSession.muxName);
+    }
+    if (effect !== 'none') this._muxSession = null;
+  }
+
+  async #stopConsolePty(
+    client: SessionClient,
+    child: NativeConsolePty | undefined,
+    assertTransport: () => void,
+    requireExit: boolean
+  ): Promise<void> {
+    assertTransport();
+    const admit = () => {
+      assertTransport();
+      return true;
+    };
+    const stopped = await child?.stop(admit, requireExit);
+    if (stopped) return;
+    if (requireExit) throw new Error('Candidate cleanup required: original PTY stop was not verified');
+    console.warn(`[Session] PTY pid ${client.pid} is not a verified child of this console; not signalling it`);
   }
 
   assignTask(taskId: string): void {
-    this._currentTaskId = taskId;
-    this._status = 'busy';
+    this.terminalState.assignTask(taskId);
     this._terminalBuffer.clear();
     this._textOutput.clear();
-    this._errorBuffer = '';
-    this._messages = [];
+    this._sessionOutput.clearPromptMessages();
     this._markActivity(true);
   }
 
   clearTask(): void {
-    this._currentTaskId = null;
-    this._status = 'idle';
+    this.terminalState.finishTask();
     this._markActivity(true);
   }
 
@@ -7605,7 +6803,7 @@ export class Session extends EventEmitter {
   }
 
   getError(): string {
-    return this._errorBuffer;
+    return this.errorBuffer;
   }
 
   getTerminalBuffer(): string {
@@ -7615,10 +6813,7 @@ export class Session extends EventEmitter {
   clearBuffers(): void {
     this._terminalBuffer.clear();
     this._textOutput.clear();
-    this._errorBuffer = '';
-    this._messages = [];
-    this._taskTracker.clear();
-    this._ralphTracker.clear();
-    this._taskCache.clear();
+    this._sessionOutput.clearPromptMessages();
+    this._sessionOutput.clearBackgroundTasks();
   }
 }

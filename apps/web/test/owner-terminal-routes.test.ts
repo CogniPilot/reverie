@@ -9,6 +9,7 @@ import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OfficeAuthService } from '../src/owner-auth/office.js';
 import { bootstrap } from '../src/owner-auth/admin.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { ownerVerifier } from '../src/owner-auth/marks.js';
 import { registerOwnerTerminalRoutes } from '../src/web/routes/owner-terminal-routes.js';
 import type { OwnerLedgerBridge } from '../src/owner-ledger-bridge.js';
@@ -26,7 +27,8 @@ beforeEach(async () => {
   oneTimePassword = initial.oneTimePassword;
   auth = new OfficeAuthService({store, auditFile: join(directory, 'audit.jsonl')});
   app = Fastify(); await app.register(cookie); await app.register(websocket);
-  registerOwnerRoutes(app, auth, false);
+  registerOwnerRoutes(app, auth);
+    registerConsoleSignIn(app, auth, false);
 });
 afterEach(async () => { await app.close(); await rm(directory, {recursive: true, force: true}); });
 async function register(runtime = false) {

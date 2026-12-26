@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { registerOwnerPolicy, OWNER_COOKIE } from '../src/owner-auth/policy.js';
 import { registerAuthMiddleware } from '../src/web/middleware/auth.js';
 import * as admin from '../src/owner-auth/admin.js';
@@ -70,7 +71,8 @@ describe('fresh volume: enforce by default', () => {
       },
       now: () => clock,
     });
-    registerOwnerRoutes(app, service, false);
+    registerOwnerRoutes(app, service);
+    registerConsoleSignIn(app, service, false);
     for (const [method, url] of OWNER_ROUTES) {
       if (url !== '/api/not-a-route') app.route({ method, url, handler: async () => ({ success: true }) });
     }

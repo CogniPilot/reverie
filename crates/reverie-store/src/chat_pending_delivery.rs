@@ -1,10 +1,13 @@
 //! Durable queued and uncertain terminal submissions. The delivery worker owns
 //! when to change a receipt; this store owns atomic writes and recovery.
 
+mod claim;
+mod native;
 mod open;
 
+pub use claim::WakeClaim;
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior, params, params_from_iter};
-use std::{fmt, io};
+use std::{fmt, io, path::PathBuf};
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS pending (
     id TEXT PRIMARY KEY, sessionId TEXT NOT NULL, roomId TEXT NOT NULL, messageId TEXT NOT NULL,
@@ -49,7 +52,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub enum State {
     Queued,
     Uncertain,
@@ -82,6 +85,8 @@ pub struct Receipt {
     pub state: State,
 }
 
+pub(crate) const NATIVE_POST: &str = "native-post-v1:";
+
 impl Receipt {
     fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
         let state: String = row.get(6)?;
@@ -97,21 +102,27 @@ impl Receipt {
     }
 }
 
-pub struct Store(Connection);
+pub struct Store {
+    db: Connection,
+    path: PathBuf,
+    identity: (u64, u64),
+}
 
 impl Store {
     pub fn list(&self) -> Result<Vec<Receipt>, Error> {
-        let mut rows = self.0.prepare_cached(
+        let mut rows = self.db.prepare_cached(
             "SELECT id, sessionId, roomId, messageId, passive, at, state FROM pending ORDER BY rowid",
         )?;
-        Ok(rows
+        let mut receipts = rows
             .query_map([], Receipt::read)?
-            .collect::<Result<_, _>>()?)
+            .collect::<Result<Vec<_>, _>>()?;
+        self.filter_native(&mut receipts)?;
+        Ok(receipts)
     }
 
     pub fn add(&self, entry: &Receipt) -> Result<(), Error> {
         // Check the limit and insert in one write, including when two handles are open.
-        let inserted = self.0.prepare_cached(INSERT)?.execute(params![
+        let inserted = self.db.prepare_cached(INSERT)?.execute(params![
             entry.id,
             entry.session_id,
             entry.room_id,
@@ -129,11 +140,13 @@ impl Store {
         Ok(())
     }
 
-    pub fn state(&mut self, ids: &[String], state: State) -> Result<(), Error> {
+    /// Requeue only when the terminal adapter proved it did not issue the wake.
+    pub fn requeue_unissued(&mut self, session: &str, ids: &[String]) -> Result<(), Error> {
         self.batch(
             ids,
-            "UPDATE pending SET state = ?1 WHERE id = ?2",
-            |statement, id| statement.execute(params![state.as_str(), id]),
+            "UPDATE pending SET state = 'queued'
+             WHERE sessionId = ?1 AND id = ?2 AND state = 'uncertain'",
+            |statement, id| statement.execute(params![session, id]),
         )
     }
 
@@ -169,7 +182,7 @@ impl Store {
             return Err(Error::Refused("A delivery identity is required"));
         }
         let sql = format!("DELETE FROM pending WHERE {}", columns.join(" AND "));
-        self.0
+        self.db
             .prepare_cached(&sql)?
             .execute(params_from_iter(values))?;
         Ok(())
@@ -192,7 +205,7 @@ impl Store {
 
     fn write(&mut self) -> Result<Transaction<'_>, Error> {
         Ok(self
-            .0
+            .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?)
     }
 
@@ -205,13 +218,17 @@ impl Store {
         if ids.is_empty() {
             return Ok(());
         }
-        let txn = self.write()?;
+        let txn = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        open::check_open_file(&self.path, self.identity, &txn)?;
         {
             let mut statement = txn.prepare_cached(sql)?;
             for id in ids {
                 execute(&mut statement, id)?;
             }
         }
+        open::check_open_file(&self.path, self.identity, &txn)?;
         Ok(txn.commit()?)
     }
 }

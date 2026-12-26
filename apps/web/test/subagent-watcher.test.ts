@@ -40,21 +40,6 @@ vi.mock('readline', () => ({
   createInterface: vi.fn(),
 }));
 
-vi.mock('child_process', () => ({
-  execSync: vi.fn(),
-  execFile: vi.fn((_cmd: string, _args: string[], _opts: unknown, cb: (err: Error | null, stdout: string) => void) => {
-    cb(new Error('No processes'), '');
-  }),
-}));
-
-// Also mock the node: prefixed version (source imports from 'node:child_process')
-vi.mock('node:child_process', () => ({
-  execSync: vi.fn(),
-  execFile: vi.fn((_cmd: string, _args: string[], _opts: unknown, cb: (err: Error | null, stdout: string) => void) => {
-    cb(new Error('No processes'), '');
-  }),
-}));
-
 // Import after mocking
 import {
   SubagentWatcher,
@@ -66,9 +51,10 @@ import {
 } from '../src/subagent-watcher.js';
 import * as fs from 'fs';
 import * as fsPromises from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'readline';
-import { execSync } from 'child_process';
-import { execFile as nodeExecFile } from 'node:child_process';
+import { nativeOffice, type NativeSubagentFileView, type NativeSubagentProcess } from '../src/owner-auth/native-module.js';
 
 /**
  * Flush the microtask queue to allow async scanForSubagents() to complete.
@@ -101,13 +87,13 @@ function createAssistantTextEntry(text: string, timestamp?: string): string {
   });
 }
 
-function createToolUseEntry(toolName: string, input: Record<string, unknown>, timestamp?: string): string {
+function createToolUseEntry(toolName: string, input: Record<string, unknown>, timestamp?: string, toolUseId?: string): string {
   return JSON.stringify({
     type: 'assistant',
     timestamp: timestamp || new Date().toISOString(),
     message: {
       role: 'assistant',
-      content: [{ type: 'tool_use', name: toolName, input }],
+      content: [{ type: 'tool_use', name: toolName, input, id: toolUseId }],
     },
   });
 }
@@ -120,13 +106,13 @@ function createProgressEntry(progressType: string, data: Record<string, unknown>
   });
 }
 
-function createToolResultEntry(content: string, timestamp?: string): string {
+function createToolResultEntry(content: string, timestamp?: string, toolUseId?: string): string {
   return JSON.stringify({
     type: 'assistant',
     timestamp: timestamp || new Date().toISOString(),
     message: {
       role: 'assistant',
-      content: [{ type: 'tool_result', content }],
+      content: [{ type: 'tool_result', content, tool_use_id: toolUseId }],
     },
   });
 }
@@ -147,10 +133,57 @@ describe('SubagentWatcher', () => {
   let mockWatch: Mock;
   let mockCreateReadStream: Mock;
   let mockCreateInterface: Mock;
-  let mockExecSync: Mock;
+  const scanProcesses = vi.fn<(sessions: string[]) => Promise<NativeSubagentProcess[]>>();
   let mockReaddir: Mock;
   let mockStatAsync: Mock;
   let mockReadFile: Mock;
+  let transcriptFixtureDir: string | undefined;
+  let historyPath: string | undefined;
+  let parentPath: string | undefined;
+
+  async function transcriptFixture(name: string, contents: string): Promise<string> {
+    const realFs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    transcriptFixtureDir ??= await realFs.mkdtemp(join(tmpdir(), 'reverie-subagent-views-'));
+    const pathname = join(transcriptFixtureDir, name);
+    await realFs.writeFile(pathname, contents);
+    return pathname;
+  }
+
+  function fixtureOpeningText(path: string): Promise<string | undefined> {
+    return new Promise((resolve) => {
+      const stream = fs.createReadStream(path);
+      const reader = createInterface({ input: stream });
+      reader.on('line', (line) => {
+        try {
+          const entry = JSON.parse(line);
+          if (entry.type !== 'user') return;
+          const content = entry.message?.content;
+          const text = typeof content === 'string' ? content
+            : content?.[0]?.type === 'text' ? content[0].text : undefined;
+          if (text?.trim()) {
+            resolve(text.trim());
+            reader.close();
+            stream.destroy();
+          }
+        } catch {
+          // Malformed fixture record.
+        }
+      });
+      reader.once('close', () => resolve(undefined));
+      reader.once('error', () => resolve(undefined));
+    });
+  }
+
+  async function fixtureFile(path: string, view: NativeSubagentFileView) {
+    const stat = await mockStatAsync(path);
+    let text: string | undefined;
+    if (view === 'opening') text = await fixtureOpeningText(path);
+    if (view === 'sidecar') {
+      const sidecar = JSON.parse(await mockReadFile(path));
+      text = sidecar.description || sidecar.agentType;
+    }
+    return { size: stat.size, modifiedAt: stat.mtime.getTime(), bornAt: stat.birthtime.getTime(), text };
+  }
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -163,7 +196,7 @@ describe('SubagentWatcher', () => {
     mockWatch = fs.watch as Mock;
     mockCreateReadStream = (fs as unknown as { createReadStream: Mock }).createReadStream;
     mockCreateInterface = createInterface as Mock;
-    mockExecSync = execSync as Mock;
+    scanProcesses.mockResolvedValue([]);
     mockReaddir = fsPromises.readdir as Mock;
     mockStatAsync = fsPromises.stat as Mock;
     mockReadFile = fsPromises.readFile as Mock;
@@ -179,22 +212,68 @@ describe('SubagentWatcher', () => {
     mockReaddirSync.mockReturnValue([]);
     mockReadFileSync.mockReturnValue('');
     mockWatch.mockReturnValue({ close: vi.fn(), on: vi.fn(), off: vi.fn() });
-    mockExecSync.mockImplementation(() => {
-      throw new Error('No processes');
-    });
 
     // Async fs/promises mocks - delegate to sync mocks for consistent behavior
     mockReaddir.mockImplementation(async (path: string) => mockReaddirSync(path));
     mockStatAsync.mockImplementation(async (path: string) => mockStatSync(path));
     mockReadFile.mockImplementation(async (path: string) => mockReadFileSync(path));
 
-    // Create new watcher for each test
-    watcher = new SubagentWatcher();
+    // Watcher fixtures have one session per project, with an optional workflow.
+    watcher = new SubagentWatcher(async (root) => {
+      const projects = await mockReaddir(root) as string[];
+      return projects.flatMap((project) => {
+        const session = 'session1';
+        const path = join(root, project, session, 'subagents');
+        const workflows = join(path, 'workflows');
+        const nested = (mockReaddirSync(workflows) as string[]).filter((name) => name.startsWith('wf_'));
+        return [{ path, project, session }, ...nested.map((name) => ({ path: join(workflows, name), project, session }))];
+      });
+    }, (path, position, record) => new Promise((resolve) => {
+      const reader = createInterface({ input: fs.createReadStream(path, { start: position }) });
+      const onLine = (line: string) => {
+        position += Buffer.byteLength(line) + 1;
+        record(line);
+      };
+      reader.on('line', onLine);
+      reader.once('close', () => {
+        reader.off('line', onLine);
+        resolve({ position, more: false });
+      });
+    }), {
+      history: (_path, limit) => historyPath
+        ? nativeOffice().officeReadSubagentHistory(historyPath, limit)
+        : Promise.resolve('[]'),
+      parentDescriptions: () => parentPath
+        ? nativeOffice().officeReadSubagentParentDescriptions(parentPath)
+        : Promise.resolve([]),
+      files: (path) => mockReaddir(path),
+      file: fixtureFile,
+      exists: async (path) => mockExistsSync(path),
+    }, scanProcesses, (directory, listener) => {
+      const handle = fs.watch(directory, (_event, name) => {
+        if (name) listener({ files: [String(name)], rescan: false });
+      });
+      const onError = (error: Error) => listener({ files: [], rescan: false, error: error.message });
+      handle.on('error', onError);
+      return {
+        close: () => {
+          handle.off('error', onError);
+          handle.close();
+        },
+      };
+    });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     watcher.stop();
     vi.useRealTimers();
+    historyPath = undefined;
+    parentPath = undefined;
+    if (transcriptFixtureDir) {
+      const realFs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+      await realFs.rm(transcriptFixtureDir, { recursive: true, force: true });
+      transcriptFixtureDir = undefined;
+    }
   });
 
   describe('Initialization', () => {
@@ -477,6 +556,61 @@ describe('SubagentWatcher', () => {
   });
 
   describe('Workflow-nested subagents (subagents/workflows/{wf}/)', () => {
+    it('discovers only flat and workflow directories in the native scan', async () => {
+      const real = await vi.importActual<typeof fs>('fs');
+      const root = real.mkdtempSync(join(tmpdir(), 'reverie-agent-sources-'));
+      const source = join(root, 'project1', 'session1', 'subagents');
+      const workflow = join(source, 'workflows', 'wf_test');
+      try {
+        real.mkdirSync(workflow, { recursive: true });
+        real.mkdirSync(join(source, 'workflows', 'layout.json'));
+        real.writeFileSync(join(source, 'workflows', 'journal.jsonl'), '');
+        real.mkdirSync(join(root, 'project1', 'without-subagents'));
+        expect(await nativeOffice().officeDiscoverSubagentDirectories(root)).toEqual([
+          { path: source, project: 'project1', session: 'session1' },
+          { path: workflow, project: 'project1', session: 'session1' },
+        ]);
+      } finally {
+        real.rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('serializes native transcript reads and leaves a partial record at its exact byte offset', async () => {
+      const real = await vi.importActual<typeof fs>('fs');
+      const root = real.mkdtempSync(join(tmpdir(), 'reverie-agent-read-'));
+      const path = join(root, 'agent-fixture.jsonl');
+      const prefix = '"first 🌱"\r\n';
+      const native = nativeOffice();
+      const sources = new native.OfficeSubagentSources();
+      try {
+        real.writeFileSync(path, prefix + '{"message":');
+        const { row: { generation } } = sources.registerAgent({
+          agentId: 'fixture',
+          sessionId: 'session1',
+          projectHash: 'project1',
+          filePath: path,
+          startedAt: new Date().toISOString(),
+          lastActivityAt: Date.now(),
+          fileSize: Buffer.byteLength(prefix + '{"message":'),
+          metadata: false,
+        })!;
+        const first = sources.beginRead(path, generation)!;
+        expect(sources.beginRead(path, generation)).toBeFalsy();
+        const batch = await native.officeReadSubagentTranscript(path, first.position);
+        expect(batch).toEqual({ lines: ['"first 🌱"\r'], position: Buffer.byteLength(prefix), more: false });
+        expect(sources.finishRead(path, generation, first.ticket, batch.position)).toBe(true);
+
+        real.appendFileSync(path, '"finished"}\n');
+        const second = sources.beginRead(path, generation)!;
+        expect(sources.finishRead(path, generation, first.ticket, 0)).toBeFalsy();
+        const completed = await native.officeReadSubagentTranscript(path, second.position);
+        expect(completed.lines).toEqual(['{"message":"finished"}']);
+        expect(sources.finishRead(path, generation, second.ticket, completed.position)).toBe(false);
+      } finally {
+        real.rmSync(root, { recursive: true, force: true });
+      }
+    });
+
     // The Workflow tool nests its agents one level deeper than TUI Task subagents:
     // subagents/workflows/{workflowId}/agent-{id}.jsonl — plus a sibling journal.jsonl.
     // The flat subagents/ scan misses them; watchWorkflowDirs() descends one level.
@@ -665,7 +799,7 @@ describe('SubagentWatcher', () => {
       }
     });
 
-    it('should transition to completed when file becomes stale', async () => {
+    it('requires a successful process census before marking a stale transcript completed', async () => {
       const mockRl = createMockRl();
       mockCreateInterface.mockReturnValue(mockRl);
       mockCreateReadStream.mockReturnValue({ destroy: vi.fn() });
@@ -706,8 +840,14 @@ describe('SubagentWatcher', () => {
         size: 100,
       });
 
-      // Advance to trigger liveness check (10s interval)
+      scanProcesses.mockRejectedValueOnce(new Error('Process census unavailable'));
       await vi.advanceTimersByTimeAsync(11000);
+
+      expect(scanProcesses).toHaveBeenCalledWith(['session1']);
+      expect(completedHandler).not.toHaveBeenCalled();
+      expect(watcher.getSubagents()[0].status).toBe('active');
+
+      await vi.advanceTimersByTimeAsync(10000);
 
       expect(completedHandler).toHaveBeenCalled();
       expect(watcher.getSubagents()[0].status).toBe('completed');
@@ -715,8 +855,9 @@ describe('SubagentWatcher', () => {
   });
 
   describe('Transcript Extraction', () => {
-    it('should extract tool_use entries', async () => {
-      const toolEntry = createToolUseEntry('WebSearch', { query: 'test query' });
+    it('associates a tool result with its original call once', async () => {
+      const toolEntry = createToolUseEntry('WebSearch', { query: 'test query' }, undefined, 'call-1');
+      const resultEntry = createToolResultEntry('search result', undefined, 'call-1');
 
       const descRl = createMockRl();
       const tailRl = createMockRl();
@@ -739,7 +880,9 @@ describe('SubagentWatcher', () => {
       mockReadFileSync.mockReturnValue(toolEntry);
 
       const toolCallHandler = vi.fn();
+      const toolResultHandler = vi.fn();
       watcher.on('subagent:tool_call', toolCallHandler);
+      watcher.on('subagent:tool_result', toolResultHandler);
 
       watcher.start();
       await flushAsyncScan();
@@ -750,6 +893,10 @@ describe('SubagentWatcher', () => {
 
       // Now tailFile is set up — emit entries on tailRl
       tailRl.emit('line', toolEntry);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(watcher.getStats().pendingToolCallsCount).toBe(1);
+      tailRl.emit('line', resultEntry);
+      tailRl.emit('line', resultEntry);
       tailRl.emit('close');
       await vi.advanceTimersByTimeAsync(100);
 
@@ -757,6 +904,8 @@ describe('SubagentWatcher', () => {
       const call = toolCallHandler.mock.calls[0][0] as SubagentToolCall;
       expect(call.tool).toBe('WebSearch');
       expect(call.input).toEqual({ query: 'test query' });
+      expect(toolResultHandler.mock.calls.map(([result]) => result.tool)).toEqual(['WebSearch', undefined]);
+      expect(watcher.getStats().pendingToolCallsCount).toBe(0);
     });
 
     it('should extract text messages', async () => {
@@ -948,7 +1097,7 @@ describe('SubagentWatcher', () => {
   });
 
   describe('Memory Management', () => {
-    it('should track agents in agentInfo map', async () => {
+    it('reports the native roster through the public watcher methods', async () => {
       const mockRl = createMockRl();
       mockCreateInterface.mockReturnValue(mockRl);
       mockCreateReadStream.mockReturnValue({ destroy: vi.fn() });
@@ -1132,7 +1281,7 @@ describe('SubagentWatcher', () => {
         mtime: new Date(),
         size: 100,
       });
-      mockReadFileSync.mockReturnValue(entries.join('\n'));
+      historyPath = await transcriptFixture('history.jsonl', entries.join('\r\n'));
 
       watcher.start();
       await flushAsyncScan();
@@ -1141,7 +1290,7 @@ describe('SubagentWatcher', () => {
       await vi.advanceTimersByTimeAsync(100);
 
       const transcript = await watcher.getTranscript('transcript');
-      expect(transcript.length).toBe(3);
+      expect(transcript).toEqual(entries.map((entry) => JSON.parse(entry)));
     });
 
     it('should limit transcript entries when limit is specified', async () => {
@@ -1164,7 +1313,7 @@ describe('SubagentWatcher', () => {
         mtime: new Date(),
         size: 100,
       });
-      mockReadFileSync.mockReturnValue(entries.join('\n'));
+      historyPath = await transcriptFixture('history.jsonl', [...entries, '{"unfinished":'].join('\n'));
 
       watcher.start();
       await flushAsyncScan();
@@ -1173,7 +1322,7 @@ describe('SubagentWatcher', () => {
       await vi.advanceTimersByTimeAsync(100);
 
       const transcript = await watcher.getTranscript('limited', 3);
-      expect(transcript.length).toBe(3);
+      expect(transcript).toEqual(entries.slice(-3).map((entry) => JSON.parse(entry)));
     });
 
     it('should return empty array for unknown agent', async () => {
@@ -1370,7 +1519,7 @@ describe('SubagentWatcher', () => {
       const initialInfo = discoveredHandler.mock.calls[0][0] as SubagentInfo;
       expect(initialInfo.description).toBeUndefined();
 
-      // Simulate file change - now emit user entry line (processEntry path)
+      // The description scan has closed and the first transcript read is open.
       const userEntry = createUserEntry('Create unit tests for subagent watcher');
       mockRl.emit('line', userEntry);
       mockRl.emit('close');
@@ -1400,24 +1549,8 @@ describe('SubagentWatcher', () => {
 
       const mockRl = createMockRl();
       mockCreateInterface.mockReturnValue(mockRl);
-
-      // createReadStream now used for parent transcript reading (stream tail)
-      // Return a stream-like EventEmitter that emits the transcript content
-      mockCreateReadStream.mockImplementation((filepath: string) => {
-        const stream = new EventEmitter() as EventEmitter & { destroy: () => void };
-        stream.destroy = vi.fn();
-        if (typeof filepath === 'string' && filepath.includes('session1.jsonl')) {
-          // Emit parent transcript content on next tick
-          process.nextTick(() => {
-            stream.emit('data', parentTranscript + '\n');
-            stream.emit('end');
-          });
-        } else {
-          // For agent files, emit end immediately (empty content)
-          process.nextTick(() => stream.emit('end'));
-        }
-        return stream;
-      });
+      mockCreateReadStream.mockReturnValue({ destroy: vi.fn() });
+      parentPath = await transcriptFixture('parent.jsonl', `${'x'.repeat(20000)}\n${parentTranscript}\n`);
 
       mockExistsSync.mockReturnValue(true);
       mockReaddirSync.mockImplementation((path: string) => {
@@ -1433,19 +1566,13 @@ describe('SubagentWatcher', () => {
         size: 100,
       });
 
-      const discoveredHandler = vi.fn();
-      watcher.on('subagent:discovered', discoveredHandler);
+      const discovered = new Promise<SubagentInfo>((resolve) => watcher.once('subagent:discovered', resolve));
 
       watcher.start();
-      await flushAsyncScan();
-      mockRl.emit('close');
 
-      await vi.advanceTimersByTimeAsync(100);
-
-      expect(discoveredHandler).toHaveBeenCalled();
-      const info = discoveredHandler.mock.calls[0][0] as SubagentInfo;
-      // Should have extracted description from parent transcript
+      const info = await discovered;
       expect(info.description).toBe('Research codebase cleanups');
+      mockRl.emit('close');
     });
   });
 
@@ -1611,11 +1738,6 @@ describe('SubagentWatcher', () => {
       });
       mockReadFileSync.mockReturnValue(createUserEntry('Test subagent task'));
 
-      // Mock process finding - return no process found
-      mockExecSync.mockImplementation(() => {
-        throw new Error('No processes');
-      });
-
       const completedHandler = vi.fn();
       watcher.on('subagent:completed', completedHandler);
 
@@ -1631,8 +1753,6 @@ describe('SubagentWatcher', () => {
     });
 
     it("killSubagentsForSession scans the process table ONCE for all of a session's agents", async () => {
-      // Closing a session ran a full `pgrep -f claude` + /proc read per recently
-      // active subagent (~85ms each on a busy box); one scan now serves them all.
       // One readline per transcript: discovery reads each agent's file in turn.
       const rls: ReturnType<typeof createMockRl>[] = [];
       mockCreateInterface.mockImplementation(() => {
@@ -1660,34 +1780,19 @@ describe('SubagentWatcher', () => {
       const agents = watcher.getSubagentsForSession('/home/user/project');
       expect(agents.map((a) => a.agentId).sort()).toEqual(['k1', 'k2', 'k3']);
 
-      const execFileMock = vi.mocked(nodeExecFile) as unknown as Mock;
-      const originalExecFile = execFileMock.getMockImplementation();
-      let pgrepCalls = 0;
-      execFileMock.mockImplementation(
-        (cmd: string, _args: string[], _opts: unknown, cb: (err: Error | null, stdout: string) => void) => {
-          if (cmd === 'pgrep') pgrepCalls++;
-          cb(null, '4242\n4343\n');
-        }
-      );
-      mockReadFile.mockImplementation(async (path: string) => {
-        if (path === '/proc/4242/environ') return 'HOME=/x\0PARENT=session1\0';
-        if (path.startsWith('/proc/')) return 'HOME=/x\0';
-        return mockReadFileSync(path);
-      });
-      const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
-      let killCalls: unknown[][] = [];
-      try {
-        await watcher.killSubagentsForSession('/home/user/project', 'session1');
-        killCalls = [...killSpy.mock.calls];
-      } finally {
-        killSpy.mockRestore();
-        execFileMock.mockImplementation(originalExecFile as never);
-      }
+      const matching = { pid: 4242, matches: (session: string) => session === 'session1',
+        terminate: vi.fn(() => true), close: vi.fn() };
+      const other = { pid: 4343, matches: () => false, terminate: vi.fn(() => true), close: vi.fn() };
+      scanProcesses.mockResolvedValueOnce([matching, other]);
+      await watcher.killSubagentsForSession('/home/user/project', 'session1');
 
-      expect(pgrepCalls).toBe(1);
-      expect(agents.every((a) => a.status === 'completed')).toBe(true);
-      // Only the matching process, and only once.
-      expect(killCalls).toEqual([[4242, 'SIGTERM']]);
+      expect(scanProcesses).toHaveBeenCalledExactlyOnceWith(['session1']);
+      expect(watcher.getSubagentsForSession('/home/user/project').map((a) => [a.agentId, a.status]).sort())
+        .toEqual([['k1', 'completed'], ['k2', 'completed'], ['k3', 'completed']]);
+      expect(matching.terminate).toHaveBeenCalledExactlyOnceWith('session1');
+      expect(other.terminate).not.toHaveBeenCalled();
+      expect(matching.close).toHaveBeenCalledTimes(1);
+      expect(other.close).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -1742,6 +1847,37 @@ describe('SubagentWatcher', () => {
   });
 
   describe('File Watcher Management', () => {
+    it('lists and inspects the same subagent files through the native views', async () => {
+      vi.useRealTimers();
+      const transcript = await transcriptFixture('agent-inspect.jsonl', createUserEntry('  Original prompt  '));
+      const metadata = await transcriptFixture('agent-sidecar.meta.json', '{"agentType":"General"}');
+      await transcriptFixture('journal.jsonl', '{}');
+      const native = nativeOffice();
+      await expect(native.officeListSubagentFiles(dirname(transcript))).resolves.toEqual([
+        'agent-inspect.jsonl', 'agent-sidecar.meta.json',
+      ]);
+      await expect(native.officeInspectSubagentFile(transcript, 'opening')).resolves.toMatchObject({
+        text: 'Original prompt', modifiedAt: expect.any(Number),
+      });
+      await expect(native.officeInspectSubagentFile(metadata, 'sidecar')).resolves.toMatchObject({ text: 'General' });
+    });
+
+    it('receives a new transcript through the real native directory watcher', async () => {
+      vi.useRealTimers();
+      const directory = dirname(await transcriptFixture('unrelated.txt', 'ignored'));
+      let observed!: (files: string[]) => void;
+      const receipt = new Promise<string[]>((resolve) => { observed = resolve; });
+      const handle = nativeOffice().officeWatchSubagentDirectory(directory, (change) => {
+        if (change.files.includes('agent-native.jsonl')) observed(change.files);
+      });
+      try {
+        await transcriptFixture('agent-native.jsonl', createUserEntry('Native notification'));
+        await expect(receipt).resolves.toContain('agent-native.jsonl');
+      } finally {
+        handle.close();
+      }
+    });
+
     it('should close directory watchers on stop', async () => {
       const mockDirWatcher = { close: vi.fn(), on: vi.fn(), off: vi.fn() };
 

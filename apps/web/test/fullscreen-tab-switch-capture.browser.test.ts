@@ -23,12 +23,13 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 let server: WebServer;
 let browser: Browser;
 
 beforeAll(async () => {
   server = new WebServer(0, false, true); // testMode
-  await server.start();
+  await startBehindFront(server);
   browser = await chromium.launch({ headless: true });
 }, 60_000);
 

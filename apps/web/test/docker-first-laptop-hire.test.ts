@@ -3,7 +3,7 @@
  * starts the ordinary laptop set-up, which launches the agent in the laptop. Fakes stand at the Engine and provider
  * boundaries only. */
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { access, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Fastify, { type FastifyInstance } from 'fastify';
@@ -12,7 +12,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { CompanyService } from '../src/company-service.js';
 import { CompanyStore } from '../src/company-store.js';
-import { DeferredLaunches } from '../src/deferred-launch.js';
+import { withDeferredQuickStart } from '../src/owner-auth/session-create-admission.js';
+import { CASES_DIR } from '../src/web/route-helpers.js';
 import {
   DockerEmployeeContinuation,
   dockerContinuationDigest,
@@ -164,57 +165,66 @@ describe('a quick start the office saves without launching', () => {
     const app = Fastify({ logger: false });
     await app.register(fastifyCookie);
     const ctx = createMockRouteContext();
-    ctx.addSession.mockImplementation(async (session: { id: string }) => {
-      ctx.sessions.set(session.id, session as never);
-      return undefined as never;
-    });
-    const deferred = new DeferredLaunches();
-    registerSessionRoutes(app, ctx, { verifiedOwner: trustedFixtureOwner, deferredLaunches: deferred });
+    registerSessionRoutes(app, ctx, { verifiedOwner: trustedFixtureOwner });
     installRouteErrorHandler(app);
     await app.ready();
     cleanups.push(() => app.close());
-    const quick = (patch: Record<string, unknown>) =>
-      app.inject({
-        method: 'POST',
-        url: '/api/quick-start',
-        payload: {
-          caseName: 'deferred-' + Math.random().toString(16).slice(2, 8),
-          mode: 'claude',
-          pinned: true,
-          newCaseOnly: true,
-          ...patch,
-        },
-      });
-    return { quick, start, deferred, ctx };
+    const body = (patch: Record<string, unknown> = {}) => ({
+      caseName: 'deferred-' + Math.random().toString(16).slice(2, 8),
+      mode: 'claude',
+      pinned: true,
+      newCaseOnly: true,
+      ...patch,
+    });
+    const quick = (payload: ReturnType<typeof body>) => app.inject({ method: 'POST', url: '/api/quick-start', payload });
+    return { quick, start, body, ctx };
   }
 
-  it('saves the session and starts no agent with a token the office issued, once', async () => {
+  it('saves the session once with its exact internal request and starts no agent', async () => {
     const r = await routes();
-    const token = r.deferred.issue();
-    const response = await r.quick({ launchDeferral: token });
-    expect(response.statusCode, response.body).toBe(200);
+    const payload = r.body();
+    await withDeferredQuickStart({ owner: undefined, payload, authorized: () => true }, async () => {
+      const response = await r.quick(payload);
+      expect(response.statusCode, response.body).toBe(200);
+      expect((await r.quick(payload)).statusCode).toBe(403);
+    });
     expect(r.start).not.toHaveBeenCalled();
-    expect(r.ctx.persistSessionState).toHaveBeenCalled();
-    const again = await r.quick({ launchDeferral: token });
-    expect(again.statusCode).toBe(403);
+    expect(r.ctx.persistSessionState).toHaveBeenCalledTimes(1);
   });
 
-  it('refuses a token it did not issue, and one for anything but a pinned new employee', async () => {
+  it('refuses a wire deferral and a deferred scope for an unpinned session', async () => {
     const r = await routes();
-    expect((await r.quick({ launchDeferral: '12345678-1234-4234-8234-123456789012' })).statusCode).toBe(403);
-    expect((await r.quick({ launchDeferral: r.deferred.issue(), pinned: false })).statusCode).toBe(403);
+    expect((await r.quick(r.body({ launchDeferral: '12345678-1234-4234-8234-123456789012' }))).statusCode).toBe(403);
+    const payload = r.body({ pinned: false });
+    const response = await withDeferredQuickStart({ owner: undefined, payload, authorized: () => true }, () => r.quick(payload));
+    expect(response.statusCode).toBe(403);
     expect(r.ctx.addSession).not.toHaveBeenCalled();
     expect(r.start).not.toHaveBeenCalled();
   });
 
-  it('issues a token for one use only', () => {
-    const deferred = new DeferredLaunches();
-    const token = deferred.issue();
-    expect(deferred.consume(token)).toBe(true);
-    expect(deferred.consume(token)).toBe(false);
-    const released = deferred.issue();
-    deferred.release(released);
-    expect(deferred.consume(released)).toBe(false);
+  it('does not fall back to a live launch when the internal request differs from its scope', async () => {
+    const r = await routes();
+    const payload = r.body();
+    const response = await withDeferredQuickStart({ owner: undefined, payload, authorized: () => true },
+      () => r.quick({ ...payload, caseName: 'substituted-case' }));
+    expect(response.statusCode).toBe(403);
+    expect(r.ctx.addSession).not.toHaveBeenCalled();
+    expect(r.start).not.toHaveBeenCalled();
+  });
+
+  it('does not make a case after the internal request loses authorization during template lookup', async () => {
+    const r = await routes();
+    const payload = r.body();
+    let authorized = true;
+    r.ctx.getDefaultClaudeMdPath.mockImplementationOnce(async () => {
+      authorized = false;
+      return undefined;
+    });
+    const response = await withDeferredQuickStart({ owner: undefined, payload, authorized: () => authorized }, () => r.quick(payload));
+    expect(response.statusCode).toBe(403);
+    await expect(access(join(CASES_DIR, payload.caseName))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(r.ctx.addSession).not.toHaveBeenCalled();
+    expect(r.start).not.toHaveBeenCalled();
   });
 });
 

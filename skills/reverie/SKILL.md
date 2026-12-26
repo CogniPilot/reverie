@@ -600,7 +600,7 @@ One row per job. Acting on this table alone is correct; the §5 links are the de
 | know if it is alive | `GET .../wait?until=exit&timeout=1000`: an immediate `signal:"exit"` means dead. `status` and `pid` both lie | [§5.6](reference/verbs.md#56-alive-and-stuck) |
 | know if it is stuck | `GET .../active-tools` and `GET .../run-summary` are structured and free; two `terminal?tail=` samples are the crude fallback | [§5.6](reference/verbs.md#56-alive-and-stuck) |
 | make a runaway worker stop | `POST .../input {"input":"\u001b"}` (ESC, **no** `\r`). Deleting the session would destroy the conversation instead | [§5.7](reference/verbs.md#57-interrupt-without-destroying) |
-| resume a worker halted on a usage limit | `POST .../auto-resume {"enabled":true}`. Respawn and Ralph are **not** the remedy: respawn runs `/clear` | [§5.8](reference/verbs.md#58-usage-limits) |
+| resume a worker halted on a usage limit | `POST .../auto-resume {"enabled":true}` | [§5.8](reference/verbs.md#58-usage-limits) |
 | give a worker big input | write a file into its workspace with your own tools and send one short line pointing at it. The composer takes 65536 characters, single-line, newlines stripped | [§5.9](reference/verbs.md#59-big-input-via-the-workspace) |
 | watch N workers at once | one in-flight wait per worker (per-session waiter cap 16); fan-out shapes differ for claude and shell | [§5.10](reference/verbs.md#510-fan-out) |
 | find yourself, list what exists | `GET /api/v1/sessions`, match your `$SELF` by **prefix** | [§5.11](reference/verbs.md#511-list-and-find-yourself) |
@@ -650,8 +650,8 @@ You are yourself a session on this server, and the API has **no undo**.
   function undefined (a missing or truncated preamble file, see §0) bash returns 127,
   the `||` branch fires, and the delete runs with no self-check at all. Wrapping the
   request inside the guard is what makes a lost preamble delete nothing instead of
-  deleting you. Apply the same prefix-both-directions reasoning before any kill,
-  respawn, or input call you write by hand.
+  deleting you. Apply the same prefix-both-directions reasoning before any kill
+  or input call you write by hand.
 - **Mutating calls you may make unprompted** (this is an allowlist):
   `POST /api/v1/quick-start`; `POST /api/v1/sessions` + `POST /api/v1/sessions/:id/interactive`
   (or `/shell`) for a directory the user's own task named; `POST /api/v1/sessions/:id/input`;
@@ -666,8 +666,7 @@ You are yourself a session on this server, and the API has **no undo**.
     `DELETE /api/subagents` (no id) does *not* kill anything, it clears the watcher's
     map and timers, which blinds every subagent surface in the UI until they are
     rediscovered. Neither is yours to call.
-  - respawn / ralph / orchestrator / cron mutations: respawn runs `/clear` (wipes a
-    conversation), orchestrator state is a single global slot, cron jobs outlive you.
+  - cron mutations: cron jobs outlive you.
   - `PUT /api/settings`, `POST /api/system/update`: global UI settings; server restart.
   - `POST /api/approvals/:id/answer`. It types a digit, an Esc or free text into
     whichever session raised the prompt. Approving another session's permission

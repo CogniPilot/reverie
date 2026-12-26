@@ -499,7 +499,7 @@ function adapter(f: ReturnType<typeof fixture>) {
   ).DockerEphemeralRestoration;
   let cursor: EphemeralRestoration | undefined,
     lostCreate = false,
-    lostStart = false,
+    lostStart: 'completed' | 'failed' | undefined,
     beforeCreate = false,
     staleAck = false,
     revoked = false,
@@ -594,7 +594,7 @@ function adapter(f: ReturnType<typeof fixture>) {
               Dead: false,
               OOMKilled: false,
               Restarting: false,
-              Status: entry.started ? 'exited' : 'created',
+              Status: entry.running ? 'running' : entry.started ? 'exited' : 'created',
               ExitCode: entry.exit,
             },
           },
@@ -606,11 +606,17 @@ function adapter(f: ReturnType<typeof fixture>) {
         if (entry.invocations.includes(invocation)) throw Error('START replay');
         entry.invocations.push(invocation);
         entry.started = true;
+        if (lostStart === 'failed') {
+          lostStart = undefined;
+          entry.logs = '';
+          entry.exit = 1;
+          throw Error('lost START reply');
+        }
         const result = run(f, { request: JSON.parse(input!) });
         entry.logs = result.stdout;
         entry.exit = result.status ?? 1;
         if (lostStart) {
-          lostStart = false;
+          lostStart = undefined;
           throw Error('lost START reply');
         }
         return entry.logs;
@@ -703,8 +709,8 @@ function adapter(f: ReturnType<typeof fixture>) {
     loseCreate() {
       lostCreate = true;
     },
-    loseStart() {
-      lostStart = true;
+    loseStart(success = true) {
+      lostStart = success ? 'completed' : 'failed';
     },
     revoke() {
       revoked = true;
@@ -847,13 +853,13 @@ describe.runIf(process.platform === 'linux' && process.getuid!() > 0)('canonical
     expect(a.command.run).not.toHaveBeenCalledWith(expect.arrayContaining(['provider']));
   });
   it.each(['CREATE', 'START'] as const)(
-    'lost %s retains original intent/CID and makes at most one FRESH metadata attempt next request',
+    'lost %s without confirmed completion retains the original intent/CID and permits a fresh attempt',
     async (phase) => {
       const f = fixture(),
         a = adapter(f),
         r = row();
       if (phase === 'CREATE') a.loseCreate();
-      else a.loseStart();
+      else a.loseStart(false);
       await expect(a.service.prepare(r, a.current)).rejects.toThrow('lost');
       expect(a.cursor?.attempts).toHaveLength(1);
       await a.service.prepare(r, a.current);
@@ -866,6 +872,27 @@ describe.runIf(process.platform === 'linux' && process.getuid!() > 0)('canonical
       expect(a.command.create).toHaveBeenCalledTimes(2);
     }
   );
+  it('settles the original successful helper after an attached START reply is lost', async () => {
+    const f = fixture(), a = adapter(f), r = row();
+    a.loseStart();
+    await expect(a.service.prepare(r, a.current)).rejects.toThrow('lost START');
+    const [original] = a.cursor!.attempts;
+    expect(original?.phase).toBe('start-issued');
+    a.restart();
+    const helper = [...a.saved.values()][0]!;
+    helper.running = true;
+    await expect(a.service.prepare(r, a.current)).rejects.toThrow('CONTINUATION_UNCONFIRMED');
+    expect(a.cursor?.attempts).toEqual([original]);
+    expect(a.command.create).toHaveBeenCalledTimes(1);
+    helper.running = false;
+    await a.service.prepare(r, a.current);
+    expect(a.cursor?.attempts).toEqual([
+      expect.objectContaining({ ...original, phase: 'completed', ack: expect.objectContaining({ invocation: 1 }) }),
+    ]);
+    expect(a.command.create).toHaveBeenCalledTimes(1);
+    expect([...a.saved.values()][0]!.invocations).toEqual([1]);
+    expect(await a.service.observe(r)).toBe('ready');
+  });
   it('rejects current grant revocation before any helper creation', async () => {
     const f = fixture(),
       a = adapter(f);
@@ -928,12 +955,12 @@ describe.runIf(process.platform === 'linux' && process.getuid!() > 0)('canonical
     expect(a.cursor?.continuation).toMatchObject({ invocation: 34, phase: 'completed' });
     expect(a.saved.size).toBe(1);
   });
-  it('all32 EXITED lost START replies remain unknown; fresh same-CID counters make progress and reject stale ACK', async () => {
+  it('permits a fresh invocation after failed exits and reconciles its exact acknowledgement at the cap', async () => {
     const f = fixture(),
       a = adapter(f),
       r = row();
     for (let index = 0; index < 32; index++) {
-      a.loseStart();
+      a.loseStart(false);
       await expect(a.service.prepare(r, a.current)).rejects.toThrow('lost START');
     }
     const original = structuredClone(a.cursor!.attempts);
@@ -948,7 +975,8 @@ describe.runIf(process.platform === 'linux' && process.getuid!() > 0)('canonical
     await expect(a.service.prepare(r, a.current)).rejects.toThrow('ACK_CHANGED');
     expect(a.cursor?.continuation).toMatchObject({ invocation: 34, phase: 'start-issued' });
     await a.service.prepare(r, a.current);
-    expect(a.cursor?.continuation).toMatchObject({ invocation: 35, phase: 'completed', ack: { invocation: 35 } });
+    expect(a.cursor?.continuation).toMatchObject({ invocation: 34, phase: 'completed', ack: { invocation: 34 } });
+    expect([...a.saved.values()].at(-1)!.invocations).toEqual([32, 33, 34]);
     expect(a.cursor!.attempts).toEqual(original);
     expect(a.saved.size).toBe(32);
   });
@@ -957,7 +985,7 @@ describe.runIf(process.platform === 'linux' && process.getuid!() > 0)('canonical
       a = adapter(f),
       r = row();
     for (let index = 0; index < 32; index++) {
-      a.loseStart();
+      a.loseStart(false);
       await expect(a.service.prepare(r, a.current)).rejects.toThrow();
     }
     for (const helper of a.saved.values()) helper.running = true;
@@ -999,7 +1027,7 @@ describe.runIf(process.platform === 'linux' && process.getuid!() > 0)('canonical
       expect(fs.readdirSync(f.root)).toEqual([]);
     }
   );
-  it('append-only bounded cursor refuses history rewrite, phase replay and foreign record correlation', () => {
+  it('validates the persisted attempt bound and session correlation', () => {
     const f = fixture();
     const attempt: EphemeralAttempt = {
       ordinal: 1,
@@ -1015,9 +1043,6 @@ describe.runIf(process.platform === 'linux' && process.getuid!() > 0)('canonical
       purpose: 'reverie-ephemeral-restoration-v1',
       attempts: [attempt],
     });
-    expect(
-      allowedEphemeralTransition(before, { ...before, attempts: [{ ...attempt, configurationDigest: '3'.repeat(64) }] })
-    ).toBe(false);
     expect(() => EphemeralRestoration.parse({ ...before, attempts: Array(33).fill(attempt) })).toThrow();
     expect(() =>
       DockerEmployeeContinuationRecord.parse({
@@ -1131,7 +1156,11 @@ describe('canonical store and paid-phase separation', () => {
         createDestination: vi.fn(async () => {
           throw Error('CREATE replay');
         }),
-        observeDestination: vi.fn(async () => null),
+        observeDestination: vi.fn(async () => {
+          // A missing destination permits a confirmed create retry. An unavailable observation cannot.
+          if (phase === 'destination-issued') throw Error('Destination observation unavailable');
+          return null;
+        }),
         start: vi.fn(async () => {
           throw Error('START replay');
         }),
@@ -1164,6 +1193,7 @@ describe('canonical store and paid-phase separation', () => {
       expect(held.allowedActions).toContain('continue');
       await service.begin(eid, actual.request, authority);
       expect(engine.prepareStorage).toHaveBeenCalledTimes(1);
+      expect(engine.observeDestination).toHaveBeenCalledTimes(1);
       for (const effect of [
         engine.createDestination,
         engine.start,

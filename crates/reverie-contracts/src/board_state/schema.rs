@@ -22,7 +22,7 @@ pub(super) const BOARD: &[Field] = &[
     required("blockers", Rule::List(&Rule::Object(BLOCKER), 500)),
     required("decisions", Rule::List(&Rule::Custom(decision), 500)),
     required("agents", Rule::Record(&Rule::Object(AGENT_NOTE))),
-    required("marks", Rule::List(&Rule::Object(MARK), 100)),
+    required("marks", MARKS),
     required("plans", Rule::Record(&Rule::Object(PLAN_NOTE))),
     defaulted(
         "pollNotes",
@@ -90,12 +90,15 @@ const BLOCKER: &[Field] = &[
     optional("clearedAt", TIME),
     optional("clearedBy", original(0, 100)),
 ];
+pub(super) const FOCUS: Rule = trimmed(0, 500);
+pub(super) const RECEIPTS: Rule = Rule::List(&label(300), 20);
 const AGENT_NOTE: &[Field] = &[
-    defaulted("focus", trimmed(0, 500), empty_string),
-    defaulted("receipts", Rule::List(&label(300), 20), empty_list),
+    defaulted("focus", FOCUS, empty_string),
+    defaulted("receipts", RECEIPTS, empty_list),
     required("updatedAt", TIME),
     required("updatedBy", original(0, 100)),
 ];
+pub(super) const MARKS: Rule = Rule::List(&Rule::Object(MARK), 100);
 const MARK: &[Field] = &[required("t", TIME), required("label", label(100))];
 const PLAN_NOTE: &[Field] = &[
     defaulted("name", original(0, 100), empty_string),
@@ -127,7 +130,7 @@ fn other() -> Value {
     text_value("other")
 }
 
-fn date(value: &Value) -> Checked<Value> {
+pub(super) fn date(value: &Value) -> Checked<Value> {
     let text = units(value)?;
     if text.len() != 10
         || !text.iter().enumerate().all(|(index, unit)| {

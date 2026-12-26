@@ -277,7 +277,7 @@ describe('WebServer.renderIndexHtml', () => {
       kind: 'agent',
       external: true,
     });
-    // claude is `kind: 'agent'` too; `external` is what keeps its Respawn/Ralph options visible.
+    // claude is `kind: 'agent'` too; `external` is what keeps its Claude-only session options visible.
     expect(catalog.find((entry) => entry.id === 'claude')).toMatchObject({ kind: 'agent', external: false });
     expect(catalog.find((entry) => entry.id === 'shell')).toMatchObject({ enabled: true, available: true });
     for (const entry of STOCK_CLIS) {

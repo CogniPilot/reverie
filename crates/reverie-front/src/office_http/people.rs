@@ -267,6 +267,9 @@ pub(super) async fn room_view(
     let rooms = reader
         .read_from(move |root| {
             let rooms = match roster::room_access(root, &scope).map_err(|_| ())? {
+                Some(roster::RoomAccess::All) if scope == "owner" => {
+                    office_rooms::list_for_primary_owner(root)
+                }
                 Some(roster::RoomAccess::All) => office_rooms::list(root),
                 Some(roster::RoomAccess::Granted(ids)) => office_rooms::selected(root, &ids),
                 None => return Ok(None),

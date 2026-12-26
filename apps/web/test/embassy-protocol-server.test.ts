@@ -7,10 +7,11 @@ import { BuiltinEmbassy } from '../src/embassy-builtin.js';
 import type { EmbassyHost } from '../src/embassy-host.js';
 import { parsePairInvite } from '../src/embassy-pair-key.js';
 import { dataPath } from '../src/config/instance.js';
+import { startBehindFront } from './helpers/front.js';
 let server: WebServer, app: FastifyInstance;
 beforeAll(async () => {
   server = new WebServer(0, false, true, '127.0.0.1', undefined, false, '/reverie');
-  await server.start();
+  await startBehindFront(server);
   app = (server as unknown as { app: FastifyInstance }).app;
 });
 afterAll(async () => {

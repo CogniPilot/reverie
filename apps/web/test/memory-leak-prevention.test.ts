@@ -662,7 +662,6 @@ describe('Memory Leak Prevention Patterns', () => {
       // Simulates Session.stop() cleanup order
       manager.add('pty'); // PTY process
       manager.add('taskTracker'); // Task tracker listeners
-      manager.add('ralphTracker'); // Ralph tracker listeners
       manager.add('screen'); // Screen session
 
       manager.cleanup();

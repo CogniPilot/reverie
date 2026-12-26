@@ -191,7 +191,7 @@ impl Files {
         }
         Ok(())
     }
-    pub(crate) fn init_stat(&mut self) -> Result<String> {
+    pub(crate) fn init_birth(&mut self) -> Result<u64> {
         let root = self.open("/proc", OFlag::O_RDONLY)?;
         let checked = self.directory(root, statfs::PROC_SUPER_MAGIC, None);
         self.located(root, None, checked)?;
@@ -201,7 +201,7 @@ impl Files {
             .into_iter()
             .flatten()
             .collect();
-        finalized(result, close)
+        crate::data::process_stat(&finalized(result, close)?, 1)
     }
     pub(crate) fn read(&mut self, parent: usize, name: &str, maximum: usize) -> Result<String> {
         self.deadline()?;

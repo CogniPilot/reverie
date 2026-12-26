@@ -9,6 +9,7 @@ import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OfficeAuthService } from '../src/owner-auth/office.js';
 import { bootstrap } from '../src/owner-auth/admin.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { registerOwnerPolicy, OWNER_COOKIE } from '../src/owner-auth/policy.js';
 import { registerOfficeRoutes } from '../src/web/routes/office-routes.js';
 import { ChatroomStore, type ChatSender } from '../src/chatroom-store.js';
@@ -73,7 +74,8 @@ beforeEach(async () => {
     },
     goalRequest: goalBoundary,
   });
-  registerOwnerRoutes(app, auth, false);
+  registerOwnerRoutes(app, auth);
+    registerConsoleSignIn(app, auth, false);
   registerOfficeRoutes(app, auth, chat);
   app.get('/api/goals', goalHandler);
   primary = await signIn('fixture-owner', first.oneTimePassword);

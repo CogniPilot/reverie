@@ -1,0 +1,305 @@
+use super::{OfficePaneOperation, OfficeSessionTerminal};
+use napi::{Result, Status, bindgen_prelude::Promise, threadsafe_function::ThreadsafeFunction};
+use napi_derive::napi;
+use reverie_core::session_terminal::mux_startup::{
+    MuxFallbackAction, MuxFallbackEvidence, MuxRespawnResult, MuxStartup, MuxStartupAction,
+    MuxStartupAdmission, MuxStartupPane, MuxStartupRefusal,
+};
+use std::{
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+
+type InstalledEffects = ThreadsafeFunction<String, Promise<bool>, String, Status, false>;
+
+struct StartupExecution {
+    plan: MuxStartup,
+    issued: Option<MuxStartupAction>,
+}
+
+#[napi]
+pub struct OfficeMuxStartup {
+    pending: AtomicBool,
+    execution: Mutex<StartupExecution>,
+}
+
+impl OfficeMuxStartup {
+    fn new(plan: MuxStartup) -> Self {
+        Self {
+            pending: AtomicBool::new(true),
+            execution: Mutex::new(StartupExecution { plan, issued: None }),
+        }
+    }
+
+    fn execution(&self) -> MutexGuard<'_, StartupExecution> {
+        self.execution
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn during<T>(
+        &self,
+        commands: &[MuxStartupAction],
+        apply: impl FnOnce(&mut MuxStartup) -> T,
+    ) -> Option<T> {
+        let mut execution = self.execution();
+        execution
+            .issued
+            .filter(|current| commands.contains(current))
+            .map(|_| apply(&mut execution.plan))
+    }
+}
+
+#[napi]
+impl OfficeMuxStartup {
+    #[napi]
+    pub async fn run(&self, effect: InstalledEffects) -> Result<bool> {
+        if !self.pending.swap(false, Ordering::AcqRel) {
+            return Ok(false);
+        }
+        self.drive(&effect).await
+    }
+}
+
+impl OfficeMuxStartup {
+    async fn drive(&self, effect: &InstalledEffects) -> Result<bool> {
+        use MuxStartupAction::{
+            Attach, Complete, ConfirmHeldViewer, Create, Recreate, Refused, Respawn, Unsettled,
+        };
+        let mut previous = None;
+        loop {
+            let (action, deadline) = {
+                let execution = self.execution();
+                (
+                    execution.plan.action(),
+                    execution.plan.attachment_ready_at(),
+                )
+            };
+            if previous == Some(action) {
+                return Ok(false);
+            }
+            let name = match action {
+                Attach => "attach",
+                ConfirmHeldViewer => "confirm-held-viewer",
+                Respawn => "respawn",
+                Create => "create",
+                Recreate => "recreate",
+                Refused(reason) => refusal_name(reason),
+                Complete => return Ok(true),
+                Unsettled => return Ok(false),
+            };
+            if let Some(ready_at) = deadline {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(ready_at)).await;
+            }
+            if !self.apply_effect(effect, action, name).await? {
+                return Ok(false);
+            }
+            previous = Some(action);
+        }
+    }
+
+    async fn apply_effect(
+        &self,
+        effect: &InstalledEffects,
+        action: MuxStartupAction,
+        name: &str,
+    ) -> Result<bool> {
+        self.execution().issued = Some(action);
+        let result = match effect.call_async_catch(name.into()).await {
+            Ok(completion) => completion.await,
+            Err(error) => Err(error),
+        };
+        self.execution().issued = None;
+        result
+    }
+}
+
+const CREATION: &[MuxStartupAction] = &[MuxStartupAction::Create, MuxStartupAction::Recreate];
+
+fn refusal_name(reason: MuxStartupRefusal) -> &'static str {
+    match reason {
+        MuxStartupRefusal::UnconfirmedPane => "unconfirmed-pane",
+        MuxStartupRefusal::ProviderHeld => "provider-held",
+        MuxStartupRefusal::OwnerStopHeld => "owner-stop-held",
+        MuxStartupRefusal::ViewerEndpoint => "viewer-endpoint",
+        MuxStartupRefusal::UnconfirmedRespawn => "unconfirmed-respawn",
+        MuxStartupRefusal::Changed => "changed",
+    }
+}
+
+#[napi(object, object_to_js = false)]
+pub struct OfficeMuxStartupAdmission {
+    pub pane: Option<String>,
+    pub provider: bool,
+    pub boxed_viewer: bool,
+    pub owner_stop: bool,
+    pub attach_only: bool,
+}
+
+#[napi(object, object_to_js = false)]
+pub struct OfficeMuxFallbackEvidence {
+    pub target: String,
+    pub original: Option<String>,
+    pub provider: bool,
+    pub owner_stop: bool,
+    pub original_transport_required: bool,
+    pub dispatch_attempted: bool,
+}
+
+#[napi(object, object_from_js = false)]
+pub struct OfficeMuxStartupAttachment {
+    pub restored: bool,
+    pub respawned: bool,
+}
+
+pub(super) fn observation(pane: &str) -> MuxStartupPane {
+    match pane {
+        "live" => MuxStartupPane::Live,
+        "dead" => MuxStartupPane::Dead,
+        "missing" => MuxStartupPane::Missing,
+        _ => MuxStartupPane::Unknown,
+    }
+}
+
+pub(super) fn respawn_result(pid: Option<f64>, attempted: bool) -> MuxRespawnResult {
+    match pid {
+        Some(pid) if (1. ..=f64::from(i32::MAX)).contains(&pid) && pid.fract() == 0. => {
+            MuxRespawnResult::Confirmed
+        }
+        None if !attempted => MuxRespawnResult::Refused,
+        _ => MuxRespawnResult::Unconfirmed,
+    }
+}
+
+#[napi]
+impl OfficeSessionTerminal {
+    #[napi]
+    pub fn plan_mux_startup(
+        &mut self,
+        operation: &OfficePaneOperation,
+        admission: OfficeMuxStartupAdmission,
+    ) -> Option<OfficeMuxStartup> {
+        let pane = admission.pane.as_deref().map(observation);
+        let context = MuxStartupAdmission {
+            provider: admission.provider,
+            boxed_viewer: admission.boxed_viewer,
+            owner_stop: admission.owner_stop,
+            attach_only: admission.attach_only,
+        };
+        self.terminal
+            .plan_mux_startup(&operation.operation, pane, context)
+            .map(OfficeMuxStartup::new)
+    }
+
+    #[napi]
+    pub fn confirm_mux_startup_view(&self, plan: &OfficeMuxStartup, pane: String) -> bool {
+        plan.during(&[MuxStartupAction::ConfirmHeldViewer], |plan| {
+            self.terminal
+                .confirm_mux_startup_view(plan, observation(&pane))
+        }) == Some(true)
+    }
+
+    #[napi]
+    pub fn take_mux_startup_respawn(&self, plan: &OfficeMuxStartup, owner_stop: bool) -> bool {
+        plan.during(&[MuxStartupAction::Respawn], |plan| {
+            self.terminal.take_mux_startup_respawn(plan, owner_stop)
+        }) == Some(true)
+    }
+
+    #[napi]
+    pub fn settle_mux_startup_respawn(
+        &self,
+        plan: &OfficeMuxStartup,
+        pid: Option<f64>,
+        attempted: bool,
+    ) -> Option<bool> {
+        let result = respawn_result(pid, attempted);
+        plan.during(&[MuxStartupAction::Respawn], |plan| {
+            self.terminal
+                .settle_mux_startup_respawn(plan, result, Instant::now())
+        })
+        .filter(|settled| *settled)
+        .map(|_| result == MuxRespawnResult::Confirmed)
+    }
+
+    #[napi]
+    pub fn acknowledge_mux_startup_creation(&self, plan: &OfficeMuxStartup) -> bool {
+        plan.during(CREATION, |plan| {
+            self.terminal.acknowledge_mux_startup_creation(plan)
+        }) == Some(true)
+    }
+
+    #[napi]
+    pub fn take_mux_startup_creation(
+        &self,
+        plan: &OfficeMuxStartup,
+        pane: Option<String>,
+        owner_stop: bool,
+    ) -> Option<String> {
+        plan.during(CREATION, |plan| {
+            self.terminal.take_mux_startup_creation(
+                plan,
+                pane.as_deref().map(observation),
+                owner_stop,
+            )
+        })
+        .unwrap_or(Err(MuxStartupRefusal::Changed))
+        .err()
+        .map(refusal_name)
+        .map(Into::into)
+    }
+
+    #[napi]
+    pub fn take_mux_startup_fallback(
+        &self,
+        plan: &OfficeMuxStartup,
+        request: OfficeMuxFallbackEvidence,
+    ) -> String {
+        let evidence = MuxFallbackEvidence {
+            target: observation(&request.target),
+            original: request.original.as_deref().map(observation),
+            provider: request.provider,
+            owner_stop: request.owner_stop,
+            original_transport_required: request.original_transport_required,
+            dispatch_attempted: request.dispatch_attempted,
+        };
+        match plan
+            .during(CREATION, |plan| {
+                self.terminal.take_mux_startup_fallback(plan, evidence)
+            })
+            .unwrap_or(MuxFallbackAction::Refused)
+        {
+            MuxFallbackAction::Direct => "direct",
+            MuxFallbackAction::Refused => "refused",
+            MuxFallbackAction::UnconfirmedPane => "unconfirmed-pane",
+        }
+        .into()
+    }
+
+    #[napi]
+    pub fn take_mux_startup_attachment(
+        &self,
+        plan: &OfficeMuxStartup,
+    ) -> Option<OfficeMuxStartupAttachment> {
+        let attachment = plan
+            .during(&[MuxStartupAction::Attach], |plan| {
+                self.terminal
+                    .take_mux_startup_attachment(plan, Instant::now())
+            })
+            .flatten()?;
+        Some(OfficeMuxStartupAttachment {
+            restored: attachment.restored,
+            respawned: attachment.respawned,
+        })
+    }
+
+    #[napi]
+    pub fn acknowledge_mux_startup_attachment(&self, plan: &OfficeMuxStartup) -> bool {
+        plan.during(&[MuxStartupAction::Attach], |plan| {
+            self.terminal.acknowledge_mux_startup_attachment(plan)
+        }) == Some(true)
+    }
+}

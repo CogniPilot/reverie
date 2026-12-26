@@ -31,13 +31,12 @@ describe('status-telemetry records session cost', () => {
 
   beforeEach(async () => {
     dir = mkdtempSync(join(tmpdir(), 'plan-cost-route-'));
-    tracker = new PlanCostTracker(join(dir, 'costs.json'));
+    tracker = new PlanCostTracker(dir);
     h = await createRouteTestHarness((app, ctx) => registerStatusTelemetryRoutes(app, ctx, tracker), { sessionId: 'worker' });
   });
 
   afterEach(async () => {
     await h.app.close();
-    // The tracker writes in the background; let that write land before its directory goes.
     await tracker.flushed();
     rmSync(dir, { recursive: true, force: true });
   });
@@ -46,8 +45,9 @@ describe('status-telemetry records session cost', () => {
     await h.app.inject({ method: 'POST', url: '/api/status-telemetry', payload: { sessionId: 'worker', data: { cost: { total_cost_usd: 2.5 } } } });
     await h.app.inject({ method: 'POST', url: '/api/status-telemetry', payload: { sessionId: 'nobody', data: { cost: { total_cost_usd: 9 } } } });
     await h.app.inject({ method: 'POST', url: '/api/status-telemetry', payload: { sessionId: 'worker', data: { model: { display_name: 'x' } } } });
-    expect((await tracker.costs('worker')).map((s) => s.cost)).toEqual([2.5]);
-    expect(await tracker.costs('nobody')).toEqual([]);
+    const costs = await tracker.snapshot();
+    expect(costs.worker.map((s) => s.cost)).toEqual([2.5]);
+    expect(costs.nobody).toBeUndefined();
   });
 });
 
@@ -88,7 +88,7 @@ describe('Plans rows carry per-agent burn', () => {
       samples.a.push({ at: t, cost: (2 * (t - NOW + 6 * H)) / H });
       samples.b.push({ at: t, cost: (1 * (t - NOW + 6 * H)) / H });
     }
-    writeFileSync(join(home, 'costs.json'), JSON.stringify(samples));
+    writeFileSync(join(home, 'plan-agent-cost-history.json'), JSON.stringify(samples), { mode: 0o600 });
     for (const [id, label, used] of [['acct-anthropic-secondary', 'secondary', 29], ['acct-anthropic-team-20x', 'team-20x', 10]] as const)
       setLatestAccountPlanUsage({ id, label, provider: 'anthropic', status: 'ready', updatedAt: NOW, usage: { sevenDay: { usedPercentage: used, resetAt: RESET } } });
     const dirOf = join(home, '.claude-accounts', 'secondary');
@@ -100,7 +100,7 @@ describe('Plans rows carry per-agent burn', () => {
       sessions: () => [session('a', 'Worker A'), session('b', 'Worker B')],
       coordinatorIds: () => [],
       historyRoot: home,
-      costs: new PlanCostTracker(join(home, 'costs.json')),
+      costs: new PlanCostTracker(home),
       home,
       now: () => NOW,
       gpu: async () => ({ available: false, utilization: null, memoryUsedMb: null, memoryTotalMb: null, models: [], lastHolder: null }),
@@ -131,7 +131,7 @@ describe('Plans rows carry per-agent burn', () => {
 
   it('serves the move impact to the owner and refuses a bad query', async () => {
     const app = Fastify({ logger: false });
-    registerPlansRoutes(app, twoPlans(), undefined, undefined, trustedFixtureOwner);
+    registerPlansRoutes(app, twoPlans(), undefined, trustedFixtureOwner);
     installRouteErrorHandler(app);
     await app.ready();
     try {
@@ -152,7 +152,7 @@ describe('Plans rows carry per-agent burn', () => {
       canViewAll: (id: string) => id === 'coordinator',
     };
     // No verified owner: only the session header speaks.
-    registerPlansRoutes(app, twoPlans(), undefined, scope as never);
+    registerPlansRoutes(app, twoPlans(), scope as never);
     installRouteErrorHandler(app);
     await app.ready();
     try {
@@ -186,13 +186,13 @@ describe('Plans rows carry per-agent burn', () => {
     const weekly = [];
     for (let t = NOW - 6 * H; t <= NOW; t += 5 * M) weekly.push({ at: t, weekly: Math.round(20 + (1.5 * (t - NOW + 6 * H)) / H), resetAt: RESET });
     writeFileSync(history, JSON.stringify({ 'acct-anthropic-secondary': weekly }));
-    const costs = new PlanCostTracker(join(home, 'costs.json'));
+    const costs = new PlanCostTracker(home);
     const samples: Record<string, { at: number; cost: number }[]> = { a: [], b: [] };
     for (let t = NOW - 6 * H; t <= NOW; t += M) {
       samples.a.push({ at: t, cost: (2 * (t - NOW + 6 * H)) / H });
       samples.b.push({ at: t, cost: (1 * (t - NOW + 6 * H)) / H });
     }
-    writeFileSync(join(home, 'costs.json'), JSON.stringify(samples));
+    writeFileSync(join(home, 'plan-agent-cost-history.json'), JSON.stringify(samples), { mode: 0o600 });
     setLatestAccountPlanUsage({
       id: 'acct-anthropic-secondary',
       label: 'secondary',

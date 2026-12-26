@@ -19,7 +19,7 @@ in pkgs.pkgsStatic.rustPlatform.buildRustPackage {
   '';
   meta = {
     description = "Fixed Docker-contained new-pool and worker resource/storage operations";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
   };
 }

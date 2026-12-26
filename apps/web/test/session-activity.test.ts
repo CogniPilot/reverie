@@ -18,8 +18,11 @@
  * opencode 1.3.0, omp 18.8.6 / 18.0.11 and Gemini CLI 0.63.0 (its turns driven by a local
  * stand-in for the Gemini API, since the CLI's look does not depend on the backend).
  */
-import { describe, expect, it, vi, afterEach } from 'vitest';
+import { once } from 'node:events';
+import { describe, expect, it, vi, afterEach, beforeEach } from 'vitest';
 import { Session } from '../src/session.js';
+import { restorePaneIdleTestClock, usePaneIdleTestClock } from './helpers/pane-idle-clock.js';
+import { sessionTerminal } from './helpers/session-terminal.js';
 import { getCli } from '../src/config/cli-registry/index.js';
 import { CLAUDE_WORKING_LINE_PATTERN } from '../src/utils/regex-patterns.js';
 import { stripAnsi } from '../src/utils/index.js';
@@ -31,11 +34,14 @@ import {
   ACTIVITY_GAP_MS,
   WORKING_STREAK_MS,
   IDLE_SILENCE_MS,
-} from '../src/session-activity.js';
+} from './helpers/session-activity-reference.js';
+
+afterEach(restorePaneIdleTestClock);
 
 type SessionInternals = {
   _handleTerminalOutput(data: string): void;
   _detectInteractiveActivity(data: string): void;
+  _probePaneWorking(): boolean | null | undefined | Promise<boolean | null | undefined>;
 };
 
 /** One PTY chunk: what the pane emitted, exactly as the interactive handler sees it. */
@@ -260,8 +266,46 @@ describe('Session interactive idle detection', () => {
     vi.useRealTimers();
   });
 
+  it.each(['lifecycle', 'provider mode'] as const)('shares current captures and replaces pending ones after a %s change', async change => {
+    const old = Promise.withResolvers<string>();
+    const styled = Promise.withResolvers<string>();
+    const replacement = Promise.withResolvers<string>();
+    const capturePaneTextAsync = vi.fn<() => Promise<string>>()
+      .mockReturnValueOnce(old.promise)
+      .mockReturnValueOnce(styled.promise)
+      .mockReturnValueOnce(replacement.promise);
+    const session = new Session({
+      workingDir: '/tmp',
+      mode: 'claude',
+      mux: { isAvailable: () => true, capturePaneTextAsync },
+      muxSession: { muxName: 'reverie-test', sessionId: 'test', createdAt: Date.now() },
+    } as ConstructorParameters<typeof Session>[0]);
+    const plain = session.readScreenAsync();
+    const shared = session.readScreenAsync();
+    expect(capturePaneTextAsync).toHaveBeenCalledOnce();
+    const fresh = session.readScreenStyledAsync();
+    expect(capturePaneTextAsync).toHaveBeenCalledTimes(2);
+
+    if (change === 'lifecycle') {
+      const terminal = sessionTerminal(session);
+      terminal.finishLifecycle(terminal.beginLifecycle()!, Date.now());
+    } else {
+      session.setMode('codex');
+    }
+    const next = session.readScreenAsync();
+    expect(capturePaneTextAsync).toHaveBeenCalledTimes(3);
+    old.resolve('old plain frame');
+    styled.resolve('old styled frame');
+    await expect(Promise.all([plain, shared, fresh])).resolves.toEqual([null, null, null]);
+
+    const joinedNext = session.readScreenAsync();
+    expect(capturePaneTextAsync).toHaveBeenCalledTimes(3);
+    replacement.resolve('new frame');
+    await expect(Promise.all([next, joinedNext])).resolves.toEqual(['new frame', 'new frame']);
+  });
+
   it('keeps processing output during a slow pane read and confirms idle only after the pane is quiet again', async () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     let completeCapture!: (frame: string) => void;
     const capturePaneTextAsync = vi.fn(() => new Promise<string>((resolve) => { completeCapture = resolve; }));
     const session = new Session({
@@ -272,23 +316,61 @@ describe('Session interactive idle detection', () => {
     } as ConstructorParameters<typeof Session>[0]);
     const idle = vi.fn();
     session.on('idle', idle);
+    const probe = vi.spyOn(session as unknown as SessionInternals, '_probePaneWorking');
     feed(session, COMPOSER_REPAINT);
     await vi.advanceTimersByTimeAsync(IDLE_SILENCE_MS + 1000);
     expect(capturePaneTextAsync).toHaveBeenCalledOnce();
+    const originalProbe = probe.mock.results[0]?.value;
+    expect(originalProbe).toBeInstanceOf(Promise);
 
     feed(session, '\u280b');
     completeCapture('❯ \n');
     await vi.advanceTimersByTimeAsync(100);
+    // The test clock advances the idle deadline. The native probe resolves on the real event loop.
+    await originalProbe;
     expect(session.isWorking).toBe(true);
     expect(idle).not.toHaveBeenCalled();
 
     capturePaneTextAsync.mockResolvedValue('❯ \n');
+    const idleObserved = once(session, 'idle');
     await vi.advanceTimersByTimeAsync(IDLE_SILENCE_MS + 500);
+    await idleObserved;
+    expect(capturePaneTextAsync).toHaveBeenCalledTimes(2);
+    expect(idle).toHaveBeenCalledOnce();
+  });
+
+  it('ignores a capture left pending when the terminal is reset', async () => {
+    usePaneIdleTestClock();
+    let completeCapture!: (frame: string) => void;
+    const original = new Promise<string>((resolve) => { completeCapture = resolve; });
+    const capturePaneTextAsync = vi.fn<() => Promise<string>>().mockReturnValueOnce(original).mockResolvedValue('❯ \n');
+    const session = new Session({
+      workingDir: '/tmp',
+      mode: 'claude',
+      mux: { isAvailable: () => true, capturePaneTextAsync },
+      muxSession: { muxName: 'reverie-test', sessionId: 'test', createdAt: Date.now() },
+    } as ConstructorParameters<typeof Session>[0]);
+    const idle = vi.fn();
+    session.on('idle', idle);
+    feed(session, COMPOSER_REPAINT);
+    await vi.advanceTimersByTimeAsync(IDLE_SILENCE_MS + 500);
+    const oldFrame = session.readScreenAsync();
+    expect(capturePaneTextAsync).toHaveBeenCalledOnce();
+
+    (session as unknown as { _resetBuffers(): void })._resetBuffers();
+    feed(session, COMPOSER_REPAINT);
+    completeCapture('❯ \n');
+    await expect(oldFrame).resolves.toBeNull();
+    expect(idle).not.toHaveBeenCalled();
+    const idleObserved = once(session, 'idle');
+    await vi.advanceTimersByTimeAsync(IDLE_SILENCE_MS + 500);
+    await idleObserved;
+    expect(capturePaneTextAsync).toHaveBeenCalledTimes(2);
     expect(idle).toHaveBeenCalledOnce();
   });
 
   it('stays busy through a long turn of composer repaints', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     const session = new Session({ workingDir: '/tmp', mode: 'claude' });
     const events: string[] = [];
     session.on('idle', () => events.push('idle'));
@@ -306,7 +388,7 @@ describe('Session interactive idle detection', () => {
   });
 
   it('goes idle once the pane falls silent', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     const session = new Session({ workingDir: '/tmp', mode: 'claude' });
     const events: string[] = [];
     session.on('idle', () => events.push('idle'));
@@ -325,7 +407,7 @@ describe('Session interactive idle detection', () => {
   });
 
   it('emits idle once, not once per re-check', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     const session = new Session({ workingDir: '/tmp', mode: 'claude' });
     const events: string[] = [];
     session.on('idle', () => events.push('idle'));
@@ -340,7 +422,7 @@ describe('Session interactive idle detection', () => {
   });
 
   it('refuses to go idle while the screen still shows the working line', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     // A turn can go completely silent inside one tool call (measured at 20+
     // seconds on a live worker) while `✻ Elucidating… (39s · ↓ 2.0k tokens)`
     // sits on screen the whole time. Silence alone must not end the turn.
@@ -359,7 +441,7 @@ describe('Session interactive idle detection', () => {
   });
 
   it('goes idle once the working line leaves the screen', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     const pane = { text: '✻ Elucidating… (39s · ↓ 2.0k tokens)\n❯ \n' };
     const session = withFakePane(() => pane.text);
     const events: string[] = [];
@@ -381,7 +463,7 @@ describe('Session interactive idle detection', () => {
   });
 
   it('does not call typing into the composer "working"', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     // Keystroke echo is a steady stream of repaints too, so the streak alone
     // would call it work. The screen has no working line, which vetoes it.
     const session = withFakePane('❯ some prompt being typed\n');
@@ -398,7 +480,7 @@ describe('Session interactive idle detection', () => {
   });
 
   it('does not mark an uncharacterised CLI working off raw activity', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     // Grok renders its own TUI, and Reverie knows no glyph for it, so nothing would arm
     // the idle confirmation and a session marked working here would never recover. A CLI
     // that names no glyph therefore reports no work at all.
@@ -416,7 +498,7 @@ describe('Session interactive idle detection', () => {
   });
 
   it('marks a Codex pane working, and lets the turn end', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     let screen = CODEX_WORKING;
     const session = withFakePane(() => screen, 'codex');
     const events: string[] = [];
@@ -444,8 +526,8 @@ describe('Session interactive idle detection', () => {
 });
 
 /**
- * The launch settle (`_armPaneSettle` / `_settlePaneStartup`, 3 s after `startInteractive()`
- * started a pane). The bug this pins: it set the status to idle WITHOUT an event, and when
+ * Three seconds after `startInteractive()` starts a pane, startup can announce idle.
+ * When startup previously became idle without a corresponding event and
  * the launch paint never marked the pane working, the later idle confirmation found the
  * status already idle and announced nothing either. The browser kept the `busy` the spawn
  * broadcast, so a fresh codex, pi or opencode tile spun "working" for as long as it sat at
@@ -453,6 +535,12 @@ describe('Session interactive idle detection', () => {
  * A RESTORED pane of a CLI without work detection never got the settle at all.
  */
 describe('external CLI launch settle', () => {
+  beforeEach(() => {
+    usePaneIdleTestClock({
+      toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+    });
+  });
+
   afterEach(() => {
     vi.useRealTimers();
   });
@@ -471,81 +559,94 @@ describe('external CLI launch settle', () => {
     session.on('idle', () => events.push('idle'));
     session.on('working', () => events.push('working'));
     session.on('needsRefresh', () => events.push('needsRefresh'));
+    const terminal = sessionTerminal(session);
+    const arm = terminal.armLaunchSettle.bind(terminal);
+    Object.defineProperty(terminal, 'armLaunchSettle', {
+      value: (...args: Parameters<typeof arm>) => {
+        const attempt = arm(...args);
+        if (attempt) Object.defineProperty(attempt, 'wait', {
+          value: () => new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 3000)),
+        });
+        return attempt;
+      },
+    });
     internals._resetBuffers();
     internals._armPaneSettle(isRestored);
     return events;
   }
 
-  it('announces a codex pane that paints its composer and goes quiet after the timer', () => {
-    vi.useFakeTimers();
+  it('announces a codex pane that paints its composer and goes quiet after the timer', async () => {
     const session = withFakePane(CODEX_READY, 'codex');
     const events = launch(session);
 
     // The composer arms the confirmation, but a second paint keeps the pane
     // from going quiet until after the 3 s timer has fired.
     feed(session, CODEX_COMPOSER_REPAINT);
-    vi.advanceTimersByTime(600);
+    await vi.advanceTimersByTimeAsync(600);
     feed(session, '\x1b[33;3H\x1b[2m? for shortcuts\x1b[0m');
-    vi.advanceTimersByTime(60_000);
+    await vi.advanceTimersByTimeAsync(60_000);
 
     expect(events).toEqual(['idle', 'needsRefresh']);
     expect(session.status).toBe('idle');
     expect(session.isWorking).toBe(false);
   });
 
-  it('announces a codex pane whose launch paint never arms the confirmation', () => {
-    vi.useFakeTimers();
+  it('announces a codex pane whose launch paint never arms the confirmation', async () => {
     const session = withFakePane(CODEX_READY, 'codex');
     const events = launch(session);
+    const idleTimes: number[][] = [];
+    session.on('idle', () => {
+      idleTimes.push([Date.now(), session.lastPromptTime, session.lightReadSnapshot().observation.lastPromptTime]);
+    });
 
+    expect(session.lastPromptTime).toBe(0);
     feed(session, '\x1b[1;3H>_ OpenAI Codex (v0.162.0)');
-    vi.advanceTimersByTime(3000);
+    await vi.advanceTimersByTimeAsync(3000);
 
     expect(events).toEqual(['idle', 'needsRefresh']);
     expect(session.status).toBe('idle');
+    expect(session.lastPromptTime).toBeGreaterThan(0);
+    expect(idleTimes).toEqual([[session.lastPromptTime, session.lastPromptTime, session.lastPromptTime]]);
 
     // A composer repaint later on (a tile resize) must not announce it twice.
     feed(session, CODEX_COMPOSER_REPAINT);
-    vi.advanceTimersByTime(60_000);
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(events).toEqual(['idle', 'needsRefresh']);
   });
 
-  it('does not announce twice when the confirmation already concluded before the timer', () => {
-    vi.useFakeTimers();
+  it('does not announce twice when the confirmation already concluded before the timer', async () => {
     const session = withFakePane(CODEX_READY, 'codex');
     const events = launch(session);
 
     feed(session, CODEX_COMPOSER_REPAINT);
-    vi.advanceTimersByTime(60_000);
+    await vi.advanceTimersByTimeAsync(60_000);
 
     expect(events).toEqual(['idle', 'needsRefresh']);
     expect(session.status).toBe('idle');
   });
 
-  it('leaves a codex pane that is already working to its own confirmation', () => {
-    vi.useFakeTimers();
+  it('leaves a codex pane that is already working to its own confirmation', async () => {
     let screen = CODEX_WORKING;
     const session = withFakePane(() => screen, 'codex');
     const events = launch(session);
 
     for (let i = 0; i < 4; i++) {
       feed(session, CODEX_COMPOSER_REPAINT);
-      vi.advanceTimersByTime(1000);
+      await vi.advanceTimersByTimeAsync(1000);
     }
-    vi.advanceTimersByTime(10_000);
+    await vi.advanceTimersByTimeAsync(10_000);
 
     // The timer fired mid-turn and did not call the turn over.
     expect(events).toEqual(['working', 'needsRefresh']);
     expect(session.status).toBe('busy');
 
     screen = CODEX_FINISHED;
-    vi.advanceTimersByTime(20_000);
+    await vi.advanceTimersByTimeAsync(20_000);
     expect(events).toEqual(['working', 'needsRefresh', 'idle']);
     expect(session.status).toBe('idle');
   });
 
-  it('settles a CLI without work detection even when a launch spinner latched it working', () => {
-    vi.useFakeTimers();
+  it('settles a CLI without work detection even when a launch spinner latched it working', async () => {
     // Nothing arms an idle confirmation for a CLI that names no composer glyph, so
     // the launch timer is the only thing that can ever settle this pane.
     expect(getCli('grok')?.capabilities.workDetect).toBeUndefined();
@@ -554,34 +655,33 @@ describe('external CLI launch settle', () => {
 
     feed(session, '\x1b[5;3H⠋ Loading');
     expect(session.isWorking).toBe(true);
-    vi.advanceTimersByTime(3000);
+    await vi.advanceTimersByTimeAsync(3000);
 
     expect(events).toEqual(['working', 'idle', 'needsRefresh']);
     expect(session.status).toBe('idle');
     expect(session.isWorking).toBe(false);
   });
 
-  it('never announces idle for a codex pane prompted before the timer, so a send-and-wait is not ended early', () => {
-    vi.useFakeTimers();
+  it('never announces idle for a codex pane prompted before the timer, so a send-and-wait is not ended early', async () => {
     let screen = CODEX_READY;
     const session = withFakePane(() => screen, 'codex');
     const events = launch(session);
 
     // A prompt 2 s in: its turn has not been marked working when the timer fires.
-    vi.advanceTimersByTime(2000);
+    await vi.advanceTimersByTimeAsync(2000);
     session.markPromptSubmitted();
     screen = CODEX_WORKING;
-    vi.advanceTimersByTime(1000);
+    await vi.advanceTimersByTimeAsync(1000);
 
     expect(events).toEqual(['needsRefresh']);
     expect(session.status).toBe('busy');
 
     for (let i = 0; i < 4; i++) {
       feed(session, CODEX_COMPOSER_REPAINT);
-      vi.advanceTimersByTime(1000);
+      await vi.advanceTimersByTimeAsync(1000);
     }
     screen = CODEX_FINISHED;
-    vi.advanceTimersByTime(30_000);
+    await vi.advanceTimersByTimeAsync(30_000);
 
     // The turn's own end is the one idle edge.
     expect(events.filter((e) => e === 'idle')).toEqual(['idle']);
@@ -589,20 +689,18 @@ describe('external CLI launch settle', () => {
     expect(session.status).toBe('idle');
   });
 
-  it('still settles a prompted CLI without work detection, which has nothing else to settle it', () => {
-    vi.useFakeTimers();
+  it('still settles a prompted CLI without work detection, which has nothing else to settle it', async () => {
     const session = new Session({ workingDir: '/tmp', mode: 'grok' });
     const events = launch(session);
 
-    vi.advanceTimersByTime(2000);
+    await vi.advanceTimersByTimeAsync(2000);
     session.markPromptSubmitted();
-    vi.advanceTimersByTime(1000);
+    await vi.advanceTimersByTimeAsync(1000);
 
     expect(events).toEqual(['idle', 'needsRefresh']);
   });
 
-  it('settles a RESTORED pane of a CLI without work detection, without a refetch', () => {
-    vi.useFakeTimers();
+  it('settles a RESTORED pane of a CLI without work detection, without a refetch', async () => {
     // A Reverie restart re-attaches every surviving pane through startInteractive(),
     // which leaves it busy; grok and deepseek have no glyph that would ever clear that.
     for (const mode of ['grok', 'deepseek', 'shell'] as const) {
@@ -611,45 +709,57 @@ describe('external CLI launch settle', () => {
       const events = launch(session, true);
       expect(session.status).toBe('busy');
 
-      vi.advanceTimersByTime(3000);
+      await vi.advanceTimersByTimeAsync(3000);
 
       expect(events).toEqual(['idle']);
       expect(session.status).toBe('idle');
     }
   });
 
-  it('leaves a RESTORED claude or codex pane to its own glyph, so a restart mid-turn is not called idle', () => {
-    vi.useFakeTimers();
+  it('leaves a RESTORED claude or codex pane to its own glyph, so a restart mid-turn is not called idle', async () => {
     for (const mode of ['claude', 'codex'] as const) {
       const session = new Session({ workingDir: '/tmp', mode });
       const events = launch(session, true);
 
-      vi.advanceTimersByTime(3000);
+      await vi.advanceTimersByTimeAsync(3000);
 
       expect(events).toEqual([]);
       expect(session.status).toBe('busy');
     }
   });
 
-  it('arms nothing for a NEW claude pane, which waits for its ❯ instead', () => {
-    vi.useFakeTimers();
+  it('arms nothing for a NEW claude pane, which waits for its ❯ instead', async () => {
     const session = new Session({ workingDir: '/tmp', mode: 'claude' });
     const events = launch(session);
 
-    vi.advanceTimersByTime(3000);
+    await vi.advanceTimersByTimeAsync(3000);
 
     expect(events).toEqual([]);
   });
 
-  it('does nothing for a session stopped before the timer', () => {
-    vi.useFakeTimers();
+  it('does nothing for a session stopped before the timer', async () => {
     const session = withFakePane(CODEX_READY, 'codex');
     const events = launch(session);
-    (session as unknown as { _isStopped: boolean })._isStopped = true;
+    sessionTerminal(session).markStopped();
 
-    vi.advanceTimersByTime(3000);
+    await vi.advanceTimersByTimeAsync(3000);
 
     expect(events).toEqual([]);
+  });
+});
+
+it('waits on the native launch timer and wakes a canceled attempt', async () => {
+  const session = new Session({ workingDir: '/tmp', mode: 'grok' });
+  const terminal = sessionTerminal(session);
+  const arm = () => terminal.armLaunchSettle(false, true, false, Date.now(), performance.now())!;
+  const previous = arm();
+  const canceled = previous.wait();
+  const current = arm();
+  expect(await canceled).toBe(false);
+  expect(await current.wait()).toBe(true);
+  expect(terminal.finishLaunchSettle(current, true, false, false, performance.now())).toEqual({
+    announceIdle: true,
+    refresh: true,
   });
 });
 
@@ -711,7 +821,7 @@ describe('pi interactive idle detection', () => {
   });
 
   it('marks a pi turn working, and lets it end', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     let screen = PI_WORKING;
     const session = withFakePane(() => screen, 'pi');
     const events: string[] = [];
@@ -738,7 +848,7 @@ describe('pi interactive idle detection', () => {
   });
 
   it('settles a reattached pi pane that is at rest', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     // A restored pane starts in the `busy` that startInteractive() sets and gets no
     // launch timer; the reattach repaint is what has to bring it to idle.
     const session = withFakePane(PI_AT_REST, 'pi');
@@ -804,7 +914,7 @@ describe('opencode interactive idle detection', () => {
   }
 
   it('lets a turn that ran a tool end, instead of latching busy', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     let screen = OC_WORKING;
     const session = withFakePane(() => screen, 'opencode');
     const events: string[] = [];
@@ -829,7 +939,7 @@ describe('opencode interactive idle detection', () => {
   });
 
   it('marks a text-only turn working off the spinner, with no braille anywhere', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     let screen = OC_WORKING;
     const session = withFakePane(() => screen, 'opencode');
     const events: string[] = [];
@@ -847,7 +957,7 @@ describe('opencode interactive idle detection', () => {
   });
 
   it('reads a pending permission prompt as idle, and ends the resumed turn too', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     let screen = OC_WORKING;
     const session = withFakePane(() => screen, 'opencode');
     const events: string[] = [];
@@ -878,7 +988,7 @@ describe('opencode interactive idle detection', () => {
   });
 
   it('settles a reattached opencode pane that is at rest', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     // A restored pane starts in the `busy` that startInteractive() sets and, now that
     // opencode declares work detection, gets no launch timer: tmux's reattach repaint
     // carries the composer's bar, and that is what has to bring it to idle.
@@ -943,7 +1053,7 @@ describe('gemini interactive idle detection', () => {
   }
 
   it('lets a turn end, instead of latching busy', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     let screen = GEM_WORKING;
     const session = withFakePane(() => screen, 'gemini');
     const events: string[] = [];
@@ -965,7 +1075,7 @@ describe('gemini interactive idle detection', () => {
   });
 
   it('reads a pending tool confirmation as idle, and ends the resumed turn too', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     let screen = GEM_WORKING;
     const session = withFakePane(() => screen, 'gemini');
     const events: string[] = [];
@@ -993,7 +1103,7 @@ describe('gemini interactive idle detection', () => {
   });
 
   it('settles a reattached gemini pane that is at rest', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     const session = withFakePane(GEM_AT_REST, 'gemini');
     (session as unknown as { _status: string })._status = 'busy';
     const events: string[] = [];
@@ -1034,11 +1144,23 @@ describe('wire activity stamp across recovery', () => {
     expect(session.lastActivityAt).toBeGreaterThan(OLD);
   });
 
-  it('output after the window moves the stamp normally', () => {
-    const session = restored();
-    (session as unknown as { _wireActivitySettleUntil: number })._wireActivitySettleUntil = Date.now() - 1;
-    (session as unknown as SessionInternals)._handleTerminalOutput('real output');
-    expect(session.lastActivityAt).toBeGreaterThan(OLD);
+  it('publishes output activity at the end of the recovery repaint window', () => {
+    const bootAt = 1_800_000_000_000;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(bootAt);
+    try {
+      const session = restored();
+      const internals = session as unknown as SessionInternals;
+      clock.mockReturnValue(bootAt + 14_999);
+      internals._handleTerminalOutput('attach repaint');
+      expect(session.lastOutputAt).toBe(bootAt + 14_999);
+      expect(session.lastActivityAt).toBe(OLD);
+      clock.mockReturnValue(bootAt + 15_000);
+      internals._handleTerminalOutput('real output');
+      expect(session.lastActivityAt).toBe(bootAt + 15_000);
+      expect(session.toState().lastActivityAt).toBe(bootAt + 15_000);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('a fresh session has no window: first output stamps immediately', () => {
@@ -1083,7 +1205,7 @@ describe('omp interactive idle detection', () => {
   });
 
   it('marks an omp turn working, and lets it end', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     let screen = OMP_WORKING;
     const session = withFakePane(() => screen, 'omp');
     const events: string[] = [];
@@ -1109,7 +1231,7 @@ describe('omp interactive idle detection', () => {
   });
 
   it('settles a reattached omp pane that is at rest', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     const session = withFakePane(OMP_AT_REST, 'omp');
     (session as unknown as { _status: string })._status = 'busy';
     const events: string[] = [];

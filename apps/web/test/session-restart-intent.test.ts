@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { Session } from '../src/session.js';
+import { ProviderDispatchUnconfirmedError, Session } from '../src/session.js';
 import type { TerminalMultiplexer, RespawnPaneOptions } from '../src/mux-interface.js';
 import { registerSessionRoutes } from '../src/web/routes/session-routes.js';
 import { ApiErrorCode, httpStatusForErrorCode } from '../src/types.js';
@@ -15,6 +15,7 @@ import { CompanyStore } from '../src/company-store.js';
 import { CompanyService } from '../src/company-service.js';
 import { ChatroomStore } from '../src/chatroom-store.js';
 import { createRouteTestHarness } from './routes/_route-test-utils.js';
+import { LiveSessionMap } from '../src/rust-front/live-session-map.js';
 
 let directory: string;
 let store: CompanyStore;
@@ -85,7 +86,7 @@ async function compose(verifiedOwner: (req: unknown) => boolean = trustedFixture
       done(null, body.success === undefined ? { success: true, data: body } : body);
     });
     registerSessionRoutes(app, ctx, { verifiedOwner, company: service } as never);
-  });
+  }, { nativeSessions: new LiveSessionMap() });
   ctx.sessions.set(session.id, session as never);
   const intent = () => store.snapshot().employees.find((e) => e.sessionId === session.id)?.desiredRunning;
   return { app, ctx, session, intent };
@@ -105,7 +106,8 @@ describe('bug 11: explicit owner restarts record running intent; automatic paths
       await during?.(); // something that lands while the pane restarts
       return restarted;
     });
-    ctx.mux = { ...(ctx.mux ?? {}), getSession: () => ({ pid: null }), updateSessionMode: vi.fn() };
+    const pane = { pid: null };
+    ctx.mux = { ...(ctx.mux ?? {}), getSession: () => pane, updateSessionMode: vi.fn() };
     return app.inject({ method: 'POST', url: `/api/sessions/${session.id}/mode`, payload: { mode: 'claude' } });
   }
 
@@ -133,6 +135,25 @@ describe('bug 11: explicit owner restarts record running intent; automatic paths
       await service.setDesiredRunning(session.id, false);
       await modeSwitch(app, session, ctx, false);
       expect(intent()).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('keeps the admitted intent and publishes the original session when dispatch is unconfirmed', async () => {
+    const { app, ctx, session, intent } = await compose(owner);
+    try {
+      await service.setDesiredRunning(session.id, false);
+      const response = await modeSwitch(app, session, ctx, false, async () => {
+        expect(intent()).toBe(true);
+        throw new ProviderDispatchUnconfirmedError();
+      });
+      expect(response.statusCode, response.body).toBe(409);
+      expect(response.json().error).toContain('Provider launch outcome is unconfirmed');
+      expect(intent()).toBe(true);
+      expect(ctx.persistSessionStateNow).toHaveBeenCalledOnce();
+      expect(ctx.persistSessionStateNow).toHaveBeenCalledWith(session);
+      expect(session.restartCli).toHaveBeenCalledOnce();
     } finally {
       await app.close();
     }

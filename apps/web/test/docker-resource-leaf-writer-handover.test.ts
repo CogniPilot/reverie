@@ -6,7 +6,7 @@ import {
   DOCKER_PREVIOUS_LEAF_WRITER_IMAGES,
   DockerContainedResources,
 } from '../src/docker-contained-resource-controller.js';
-import { DockerRuntimeConfiguration } from '../src/docker-employee-runtime.js';
+import { parseRuntimeConfiguration } from '../src/docker-employee-runtime.js';
 import { fixture, helper, policy } from './helpers/docker-resource-physical.js';
 
 const box = 'b'.repeat(64),
@@ -143,12 +143,12 @@ describe('the list of earlier leaf writer pins', () => {
       leafWriterHelperImageId: current,
       apiUrl: 'http://reverie:3000',
     };
-    expect(DockerRuntimeConfiguration.parse({ ...base, previousLeafWriterHelperImageIds: [earlier] })).toMatchObject({
+    const configured = (previousLeafWriterHelperImageIds: string[]) =>
+      parseRuntimeConfiguration(JSON.stringify({ ...base, previousLeafWriterHelperImageIds }));
+    expect(configured([earlier])).toMatchObject({
       previousLeafWriterHelperImageIds: [earlier],
     });
     for (const value of [[earlier, earlier], ['latest'], pins(DOCKER_PREVIOUS_LEAF_WRITER_IMAGES + 1)])
-      expect(DockerRuntimeConfiguration.safeParse({ ...base, previousLeafWriterHelperImageIds: value }).success).toBe(
-        false
-      );
+      expect(() => configured(value)).toThrow();
   });
 });

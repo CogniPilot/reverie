@@ -830,27 +830,17 @@ describe('TerminalTile links and paste follow THIS pane', () => {
     expect(target.getSessionId()).toBe('s-tile');
   });
 
-  it("routes Ctrl+V into the paste trap with this pane's terminal and session", async () => {
+  it('binds native paste to this pane and lets Ctrl+V reach the browser', async () => {
     const app = await makeApp();
-    const paste = vi.fn();
-    app._handleImagePaste = paste;
+    const bind = vi.fn();
+    app._bindTerminalClipboard = bind;
     const { term } = await connectTile(app);
 
-    const handled = term.keyHandler!({ type: 'keydown', key: 'v', ctrlKey: true, code: 'KeyV' });
-
-    expect(handled).toBe(false);
-    expect(paste).toHaveBeenCalledWith({ terminal: term, sessionId: 's-tile' });
-  });
-
-  it('leaves Ctrl+Shift+V (voice input) out of the paste trap', async () => {
-    const app = await makeApp();
-    const paste = vi.fn();
-    app._handleImagePaste = paste;
-    const { term } = await connectTile(app);
-
-    term.keyHandler!({ type: 'keydown', key: 'V', ctrlKey: true, shiftKey: true, code: 'KeyV' });
-
-    expect(paste).not.toHaveBeenCalled();
+    expect(bind).toHaveBeenCalledWith(term, expect.any(Function));
+    expect(bind.mock.calls[0][1]()).toBe('s-tile');
+    const event = { type: 'keydown', key: 'v', ctrlKey: true, code: 'KeyV', preventDefault: vi.fn() };
+    expect(term.keyHandler!(event)).toBe(false);
+    expect(event.preventDefault).not.toHaveBeenCalled();
   });
 });
 

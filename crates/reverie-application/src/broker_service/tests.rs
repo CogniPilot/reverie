@@ -207,6 +207,9 @@ fn startup_runs_in_the_legacy_order_and_close_removes_the_socket() {
     let core = Arc::new(Fake::default());
     let socket = scratch("order");
     let (service, handle) = running(core.clone(), all_owners(), &socket);
+    // A connection can queue as soon as bind listens, before the broker sets the mode.
+    // An actual protocol reply proves the service entered its accept loop.
+    assert_eq!(ask(&socket, b'Z', b"{}").0, b'E');
     assert_eq!(fs::symlink_metadata(&socket).unwrap().mode() & 0o777, 0o600);
     service.request_close();
     assert_eq!(handle.join().unwrap(), Ok(()));

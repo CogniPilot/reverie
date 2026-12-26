@@ -14,11 +14,14 @@
  */
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { Session } from '../src/session.js';
+import { restorePaneIdleTestClock, usePaneIdleTestClock } from './helpers/pane-idle-clock.js';
 import { getCli } from '../src/config/cli-registry/index.js';
 import { compileVersionRegex } from '../src/config/cli-registry/patterns.js';
-import { isAwaitingWorkers, AWAITING_SEARCH_ROWS, IDLE_SILENCE_MS } from '../src/session-activity.js';
+import { isAwaitingWorkers, AWAITING_SEARCH_ROWS, IDLE_SILENCE_MS } from './helpers/session-activity-reference.js';
 
 /** The registry's own pattern, which is what every consumer runs. */
+afterEach(restorePaneIdleTestClock);
+
 const CLAUDE_AWAITING = compileVersionRegex(getCli('claude')!.capabilities.workDetect!.awaitingLine!)!;
 
 const RULE = '────────────────────────────────────────────────────────────────';
@@ -186,7 +189,7 @@ describe('Session status while its workers run', () => {
   });
 
   it('stays working when the turn ends waiting for a workflow', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     const session = withFakePane(() => WAITING_WORKFLOW);
 
     runAndSettle(session);
@@ -196,7 +199,7 @@ describe('Session status while its workers run', () => {
   });
 
   it('goes idle once the follow-up turn closes, although the old row is still on screen', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     const screen = { text: WAITING_WORKFLOW };
     const session = withFakePane(() => screen.text);
     runAndSettle(session);
@@ -212,7 +215,7 @@ describe('Session status while its workers run', () => {
   });
 
   it('reports an ordinary turn end as idle, as before', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     const session = withFakePane(() => DONE);
 
     runAndSettle(session);
@@ -221,7 +224,7 @@ describe('Session status while its workers run', () => {
   });
 
   it('does not apply to a CLI whose registry entry declares no awaitingLine', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     expect(getCli('codex')?.capabilities.workDetect?.awaitingLine).toBeUndefined();
     const codexScreen = ['✻ Waiting for 1 dynamic workflow to finish', '', '› Ask Codex to do anything', ''].join('\n');
     const session = withFakePane(() => codexScreen, 'codex');

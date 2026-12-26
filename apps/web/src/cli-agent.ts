@@ -2,7 +2,7 @@ import {registerDockerEmployeeContinuationCommands} from './docker-employee-cont
 import { legacyThreadBinding } from './legacy-thread-binding.js';
 import { matchesPattern } from './config/cli-registry/patterns.js';
 import { isChatRaster, localImageFiles } from './chat-image-paths.js';
-import { runChatRead } from './cli-agent-chat-read.js';
+import { runChatNotice, runChatPins, runChatRead } from './cli-agent-office-read.js';
 /**
  * @fileoverview `reverie agent …` — session-to-session verbs for the agent running
  * inside a Reverie session, in every CLI mode.
@@ -37,17 +37,12 @@ import { runChatRead } from './cli-agent-chat-read.js';
 import http from 'node:http';
 import { displayTime } from './display-time.js';
 import { TURN_SUMMARY_MAX_CHARS, type TurnSummary } from './chatroom-turn-summary.js';
-import { agentCapabilities } from './cli-agent-capabilities.js';
 import { registerJobCommands } from './cli-job.js';
-import { agentEmployeeOffice } from './cli-agent-office.js';
-import { agentEmployeeModel } from './cli-agent-model.js';
 import { registerEscalationCommands } from './cli-agent-escalation.js';
 import { registerApiCommand } from './cli-agent-api.js';
 import { agentViewerRecovery } from './cli-agent-viewer.js';
 import { agentForcePlanMove, agentMoveJournal } from './cli-agent-force.js';
-import { agentCredentialsInstall, agentCredentialsList, githubRead } from './cli-agent-credentials.js';
-import { agentCredentialStatus } from './cli-agent-credential-status.js';
-import { agentContext, agentContextReceipt } from './cli-agent-context.js';
+import { registerNativeAgentCommands } from './cli-agent-native.js';
 import { readDockerWorkerIdentity } from './docker-worker-identity-client.js';
 import { DOCKER_WORKER_IDENTITY_HEADER, DOCKER_WORKER_IDENTITY_RECONNECTING } from './docker-worker-identity.js';
 import { AGENT_EXIT } from './agent-exit-codes.js';
@@ -1842,23 +1837,7 @@ export async function agentChatRead(deps: AgentDeps, options: { room?: string; l
 
 /** One bounded read-only owner-attention history page; never advances seen or ACKs. */
 export async function agentChatPending(deps: AgentDeps, options: { room?: string; beforeAt?: string; beforeId?: string; stale?: boolean }): Promise<number> {
-  if ((options.beforeAt === undefined) !== (options.beforeId === undefined) ||
-      (options.beforeAt !== undefined && (!/^\d{1,16}$/.test(options.beforeAt) || !Number.isSafeInteger(Number(options.beforeAt)))) ||
-      (options.beforeId !== undefined && (!options.beforeId || options.beforeId.length > 200)))
-    return fail(deps, 'Use paired --before-at epoch-ms and --before-id exact message ID');
-  const target = await resolveChatRoom(deps, options.room);
-  if ('error' in target) return fail(deps, target.error, target.code);
-  const result = await deps.request(deps.ctx, { method: 'GET', path: '/api/v1/chatrooms/notices/history',
-    query: { roomId: target.room.id, ...(options.beforeAt !== undefined ? { beforeAt: options.beforeAt, beforeId: options.beforeId! } : {}),
-      ...(options.stale ? { stale: '1' } : {}) } });
-  const data = result.json?.data as { text?: string; historyCoverage?: unknown; sourceReferences?: Array<{ roomId?: string; messageId?: string }> } | undefined;
-  if (!result.json?.success || typeof data?.text !== 'string' || !data.historyCoverage ||
-      !Array.isArray(data.sourceReferences) || data.sourceReferences.length > 1000 ||
-      data.sourceReferences.some(ref => ref.roomId !== target.room.id || typeof ref.messageId !== 'string'))
-    return fail(deps, 'Owner-attention history not confirmed; no read or handling was acknowledged');
-  if (deps.json) emitJson(deps, data);
-  else deps.io.out(JSON.stringify(data));
-  return EXIT.ok;
+  return showChatDisposition(deps, { ...options, kind: 'history' });
 }
 
 /**
@@ -1899,95 +1878,21 @@ export async function agentChatMentions(
   return EXIT.ok;
 }
 
-/** The server's age floor for setting a notice aside as stale (STALE_MIN_AGE_MS); checked here first for a clear error. */
-const STALE_AGE_MS = 72 * 60 * 60 * 1000;
-
-/** Explicit own attention resolution; exact reads support intent but never ACK delivery here. */
-/**
- * Explicit bulk resolution of your own notices from agents and bots in one room posted before a time (epoch ms, or ISO 8601
- * with Z or an offset). Owner and human messages require explicit --owner --stale. Each is resolved like `handle <id>`: an exact
- * read, then the same checked resolution; delivery and task state are unchanged.
- */
 export async function agentChatHandleBefore(deps: AgentDeps, options: { room?: string; before: string; stale?: boolean; owner?: boolean; dryRun?: boolean }): Promise<number> {
-  const raw = options.before.trim();
-  const before = /^\d{1,16}$/.test(raw) ? Number(raw)
-    : /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(raw) ? Date.parse(raw) : NaN;
-  if (!Number.isSafeInteger(before) || before > (deps.now ?? Date.now)())
-    return fail(deps, 'Use --before with a past time: epoch milliseconds, or ISO 8601 with Z or an offset');
-  if (!options.room) return fail(deps, '--before needs an explicit --room');
-  if (options.owner && !options.stale) return fail(deps, '--owner only sets owner and human notices aside with --stale; they are never bulk-handled');
-  if (options.owner && before > (deps.now ?? Date.now)() - STALE_AGE_MS)
-    return fail(deps, '--owner --stale needs a --before at least 72 hours ago');
-  const target = await resolveChatRoom(deps, options.room);
-  if ('error' in target) return fail(deps, target.error, target.code);
-  const unique = new Map<string, { messageId: string }>();
-  let cursor: { at: number; id: string } | undefined;
-  for (let page = 0; ; page++) {
-    const listing = await deps.request(deps.ctx, { method: 'GET', path: '/api/v1/chatrooms/notices/pending-before',
-      query: { roomId: target.room.id, before: String(before), ...(options.owner ? { humans: '1' } : {}),
-        ...(cursor ? { beforeAt: String(cursor.at), beforeId: cursor.id } : {}) } });
-    const data = listing.json?.data as { sourceReferences?: Array<{ roomId: string; messageId: string }>; next?: { at: number; id: string } } | undefined;
-    const refs = data?.sourceReferences;
-    if (!listing.json?.success || !Array.isArray(refs) || refs.length > 2000 ||
-        refs.some(ref => ref.roomId !== target.room.id || typeof ref.messageId !== 'string'))
-      return fail(deps, 'Pending notice list not confirmed; nothing was handled');
-    for (const ref of refs) unique.set(ref.messageId, ref);
-    const next = data?.next;
-    if (!next) break;
-    if (!options.owner || page >= 99 || !Number.isSafeInteger(next.at) || next.at >= before || typeof next.id !== 'string' ||
-        (cursor && (next.at > cursor.at || (next.at === cursor.at && next.id >= cursor.id))))
-      return fail(deps, 'Incomplete notice history. Nothing was handled.');
-    cursor = next;
-  }
-  const refs = [...unique.values()];
-  if (options.dryRun) {
-    if (deps.json) emitJson(deps, { roomId: target.room.id, before, dryRun: true, messages: [...unique.keys()] });
-    else deps.io.out(`Preview only. ${refs.length} pending notices before ${new Date(before).toISOString()}.`);
-    return EXIT.ok;
-  }
-  const quiet: AgentDeps = { ...deps, json: true, io: { ...deps.io, out: () => {}, err: () => {} } };
-  const handled: string[] = [], failed: string[] = [];
-  for (const ref of refs) {
-    const code = await agentChatHandle(quiet, { room: target.room.id, message: ref.messageId!, stale: options.stale });
-    (code === EXIT.ok ? handled : failed).push(ref.messageId!);
-  }
-  if (deps.json) emitJson(deps, { roomId: target.room.id, before, handled, failed });
-  else if (options.stale)
-    deps.io.out(`Set aside ${handled.length} of ${refs.length} pending ${options.owner ? '' : 'agent/bot '}notices before ${new Date(before).toISOString()} as stale` +
-      (failed.length ? `; ${failed.length} not confirmed: ${failed.join(', ')}` : '') + '. Not handled: list them with chat pending --stale.');
-  else deps.io.out(`Handled ${handled.length} of ${refs.length} pending agent/bot notices before ${new Date(before).toISOString()}` +
-    (failed.length ? `; ${failed.length} not confirmed: ${failed.join(', ')}` : '') + '. Owner messages are never bulk-handled.');
-  return failed.length ? EXIT.error : EXIT.ok;
+  return showChatDisposition(deps, { ...options, kind: 'before', now: (deps.now ?? Date.now)() });
 }
 
 export async function agentChatHandle(deps: AgentDeps, options: { room?: string; message: string; supersededBy?: string; stale?: boolean }): Promise<number> {
-  const target = await resolveChatRoom(deps, options.room);
-  if ('error' in target) return fail(deps, target.error, target.code);
-  if (!options.message || options.message.length > 200 ||
-      (options.supersededBy !== undefined && (!options.supersededBy || options.supersededBy.length > 200 || options.supersededBy === options.message)))
-    return fail(deps, 'Use an exact message identity and a distinct optional replacement');
-  const exact = async (messageId: string) => {
-    const response = await deps.request(deps.ctx, { method: 'GET',
-      path: `/api/v1/chatrooms/${encodeURIComponent(target.room.id)}/messages/${encodeURIComponent(messageId)}` });
-    const data = response.json?.data as { message?: ChatMessageRow; readToken?: string; timeZone?: string } | undefined;
-    return response.json?.success && data?.message?.id === messageId && typeof data.readToken === 'string'
-      ? { roomId: target.room.id, messageId, readToken: data.readToken } : undefined;
-  };
-  const source = await exact(options.message);
-  if (!source) return fail(deps, 'Exact source read failed; attention unchanged');
-  const replacement = options.supersededBy ? await exact(options.supersededBy) : undefined;
-  if (options.supersededBy && !replacement) return fail(deps, 'Exact replacement read failed; attention unchanged');
-  if (options.stale && replacement) return fail(deps, 'Use --stale or --superseded-by, not both');
-  const disposition = replacement ? 'superseded' : options.stale ? 'stale' : 'handled';
-  const result = await deps.request(deps.ctx, { method: 'POST', path: '/api/v1/chatrooms/notices/resolve',
-    body: { ...source, disposition, ...(replacement ? { replacement } : {}) } });
-  const data = result.json?.data as { source?: { roomId?: string; messageId?: string }; attention?: { disposition?: string; replacement?: { messageId?: string } } } | undefined;
-  if (!result.json?.success || data?.source?.roomId !== target.room.id || data.source.messageId !== options.message ||
-      data.attention?.disposition !== disposition || (replacement && data.attention.replacement?.messageId !== replacement.messageId))
-    return fail(deps, 'Attention resolution not confirmed; inspect current summary before retrying');
-  if (deps.json) emitJson(deps, data);
-  else deps.io.out(`Notice ${options.message} ${disposition}. Delivery and task state unchanged.`);
-  return EXIT.ok;
+  return showChatDisposition(deps, { ...options, kind: 'exact' });
+}
+
+async function showChatDisposition(deps: AgentDeps, options: object): Promise<number> {
+  const response = await runChatNotice(deps, options);
+  if (response.kind === 'installed') return response.status;
+  if (!response.output) return fail(deps, response.error ?? 'Office notice operation unconfirmed');
+  if (deps.json) emitJson(deps, response.output.data);
+  else deps.io.out(response.output.text);
+  return response.output.partial ? EXIT.error : EXIT.ok;
 }
 
 /** Fetch one room-scoped attachment through the ordinary authenticated session transport. */
@@ -2096,22 +2001,13 @@ export async function agentChatNotify(deps: AgentDeps, options: { room?: string;
 
 /** `agent chat pins`: the room's pinned messages, newest pin first, with the ids `pin` and `unpin` take. */
 export async function agentChatPins(deps: AgentDeps, options: { room?: string }): Promise<number> {
-  const target = await resolveChatRoom(deps, options.room);
-  if ('error' in target) return fail(deps, target.error, target.code);
-  const res = await deps.request(deps.ctx, {
-    method: 'GET',
-    path: `/api/v1/chatrooms/${encodeURIComponent(target.room.id)}/pins`,
+  const result = await runChatPins<{ pins: ChatMessageRow[] }>(deps, options, async view => {
+    if (view.text === undefined) throw new Error('The native client did not return a pinned-message view');
+    if (deps.json) emitJson(deps, view.data);
+    else deps.io.out(view.text);
   });
-  if (!res.json?.success) return fail(deps, describeFailure(res));
-  const data = (res.json.data ?? {}) as { pins?: ChatMessageRow[] };
-  if (deps.json) {
-    emitJson(deps, data);
-    return EXIT.ok;
-  }
-  const pins = data.pins ?? [];
-  if (pins.length === 0) deps.io.out(palette.muted('(nothing pinned)'));
-  for (const m of pins) deps.io.out(`${m.id.slice(0, 8)}  pinned by ${quoteForPane(m.pinned?.by ?? '?', 40)}: ${quoteForPane(m.text)}`);
-  return EXIT.ok;
+  if (result.kind === 'installed') return result.status;
+  return result.error ? fail(deps, result.error) : EXIT.ok;
 }
 
 /** `agent chat pin|unpin <id>`: the coordinator (or the user) pins or unpins a message; the id may be a prefix from `pins` or `read --json`. */
@@ -2777,27 +2673,9 @@ export function registerAgentCommands(program: Command): Command {
   const run = runAgentVerb;
   registerJobCommands(program, run);
   registerDockerEmployeeContinuationCommands(agent,run);
-  const context = agent.command('context').description('Read current self profile/core context; old startup is unknown without a harness receipt');
-  context.option('--json', 'Machine-readable current context and capture availability')
-    .action((options: { json?: boolean }) => run(Boolean(options.json), agentContext));
-  context.command('receipt').description('Report an exact previously issued context snapshot as harness input').requiredOption('--digest <sha256>', 'Exact prior server-issued snapshot digest')
-    .requiredOption('--stage <stage>', 'startup or model-request; harness-reported inclusion only')
-    .option('--json', 'Machine-readable report metadata')
-    .action((options: { json?: boolean; digest: string; stage: string }) => run(Boolean(options.json), deps => agentContextReceipt(deps, options.digest, options.stage)));
-  agent.command('capabilities').description('Read current authenticated grants, supported commands and credential references; writes nothing')
-    .option('--json', 'Machine-readable current capability report')
-    .action((options: { json?: boolean }) => run(Boolean(options.json), agentCapabilities));
-  agent.command('github <kind> <repo> <number>').description('Read issue, comments (first 100), or job-log from GitHub as JSON')
-    .option('--credential <name>', 'Use a named owner-granted credential for this repository. Default is anonymous.')
-    .action((kind: string, repo: string, number: string, options: { credential?: string }) =>
-      run(true, deps => githubRead(deps, kind, repo, number, options.credential)));
-  const credentials = agent.command('credentials').description('List granted named PATs or explicitly install one private local copy; never prints material');
-  credentials.command('list').description('List current named publication credential grants without secret values').option('--json', 'Machine-readable granted credential metadata')
-    .action((options: { json?: boolean }) => run(Boolean(options.json), agentCredentialsList));
-  credentials.command('status').description('Inspect own registration/grant availability; expiry and repository access stay explicit unknowns').option('--json', 'Machine-readable own credential availability without paths or material')
-    .action((options: { json?: boolean }) => run(Boolean(options.json), agentCredentialStatus));
-  credentials.command('install <name-or-id>').description('Install one granted credential as a private local file; never print its value').option('--json', 'Machine-readable installation metadata; never token material')
-    .action((reference: string, options: { json?: boolean }) => run(Boolean(options.json), (deps) => agentCredentialsInstall(deps, reference)));
+  // context, capabilities, github, credentials, office, restart-employee and model: the native client runs them
+  // (cli-agent-native.ts).
+  registerNativeAgentCommands(agent);
   registerJournalCommands(agent, run);
   registerMemoryCommand(agent);
   registerPublishCommands(agent, run);
@@ -2992,25 +2870,6 @@ export function registerAgentCommands(program: Command): Command {
     .action((employeeId: string, options: { json?: boolean }) =>
       run(Boolean(options.json), deps => agentViewerRecovery(deps, { employeeId, statusOnly: true })));
 
-  agent.command('office <employee-id>').description('Explicitly enter or leave office using your owner-granted manageOffice permission; saved identity and conversations remain')
-    .option('--in', 'Enter office and request normal startup, including a deliberately stopped employee')
-    .option('--out', 'Leave office and stop the employee through the normal attendance route')
-    .option('--json', 'Print the real attendance/startup result; startup acknowledgement is not native readiness')
-    .action((employeeId: string, options: { in?: boolean; out?: boolean; json?: boolean }) => run(Boolean(options.json), deps => {
-      if (Boolean(options.in) === Boolean(options.out)) return Promise.resolve(fail(deps, 'Choose exactly one of --in or --out.', EXIT.refused));
-      return agentEmployeeOffice(deps, { employeeId, action: options.in ? 'in' : 'out' });
-    }));
-  agent.command('restart-employee <employee-id>').description('Request a same-recipe employee restart using manageOffice; never edits runtime, plan or account')
-    .option('--force', 'Explicitly request stalled-agent recovery, confirmed against the current session; existing stop holds remain')
-    .option('--json', 'Print the normal restart acknowledgement, not a claim of native readiness')
-    .action((employeeId: string, options: { force?: boolean; json?: boolean }) => run(Boolean(options.json), deps =>
-      agentEmployeeOffice(deps, { employeeId, action: 'restart', forceRestart: options.force })));
-  agent.command('model <employee-id> [model]')
-    .description('Read an employee’s Claude model, or choose one with your owner-granted manageModels permission; it is applied with /model only at an idle, empty composer')
-    .option('--effort <level>', 'Also set the effort: low, medium, high, xhigh or max')
-    .option('--json', 'Print the server’s model status: applied, pending (with why) or failed')
-    .action((employeeId: string, model: string | undefined, options: { effort?: string; json?: boolean }) =>
-      run(Boolean(options.json), deps => agentEmployeeModel(deps, { employeeId, model, effort: options.effort })));
 
   agent
     .command('wait <id>')

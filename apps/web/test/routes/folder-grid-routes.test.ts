@@ -590,7 +590,8 @@ describe('server wiring', () => {
   it('gives the real server the same route-parameter limit the folder routes are tested with', () => {
     const source = readFileSync(join(__dirname, '../../src/web/server.ts'), 'utf-8');
     const instances = source.match(/Fastify\(\{[^}]*\}[^)]*\)/g) ?? [];
-    expect(instances.length).toBeGreaterThanOrEqual(2);
+    // One instance: the server no longer builds a second one for its own HTTPS, which the front serves.
+    expect(instances).toHaveLength(1);
     for (const instance of instances) {
       expect(instance).toContain('maxParamLength: MAX_ROUTE_PARAM_LENGTH');
     }

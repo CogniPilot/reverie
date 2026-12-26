@@ -2866,7 +2866,7 @@ describe('CPU / memory / GPU readout', () => {
     await settle(120);
     const text = (sel: string) =>
       [...h.document.querySelectorAll(`${sel} .ca-stat`)].map((n) => n.getAttribute('aria-label'));
-    expect(text('.ca-stats')).toEqual(['CPU load 12%', 'Memory 28% (17.3 GB of 62.7 GB)']);
+    expect(text('.ca-stats')).toEqual(['Host CPU load 12%', 'Memory 28% (17.3 GB of 62.7 GB)']);
     // one place is enough: nothing in the channel header
     expect(h.document.querySelector('.ca-head-stats')).toBeNull();
     expect(h.document.querySelectorAll('.ca-stats')).toHaveLength(1);
@@ -2875,21 +2875,21 @@ describe('CPU / memory / GPU readout', () => {
     h.shell.startStats();
     await settle(120);
     expect(text('.ca-stats')).toEqual([
-      'CPU load 93%',
+      'Host CPU load 93%',
       'Memory 50% (0.0 GB of 0.0 GB)',
       'GPU 63%, memory 4.0 GB of 24.0 GB',
     ]);
-    expect(h.document.querySelector('.ca-stats .ca-stat.is-high')?.getAttribute('aria-label')).toBe('CPU load 93%');
+    expect(h.document.querySelector('.ca-stats .ca-stat.is-high')?.getAttribute('aria-label')).toBe('Host CPU load 93%');
     // a host reading that goes stale (the route says so) hides the GPU chip again, and /api/plans is not polled for it
     h.server.gpu = { available: false, utilization: null, memoryUsedMb: null, memoryTotalMb: null };
     h.shell.startStats();
     await settle(120);
-    expect(text('.ca-stats')).toEqual(['CPU load 93%', 'Memory 50% (0.0 GB of 0.0 GB)']);
+    expect(text('.ca-stats')).toEqual(['Host CPU load 93%', 'Memory 50% (0.0 GB of 0.0 GB)']);
     expect(h.server.calls.some((c: { path: string }) => c.path === '/api/plans')).toBe(false);
     h.shell.stopStats();
   });
 
-  it('lets the owner set how much CPU the employees may use from the CPU meter, and marks it on the bar', async () => {
+  it('lets the owner set an employee CPU limit independently of the host load', async () => {
     const h = await createHarness({ sessions, rooms: rs() });
     await settle(120);
     // Without the owner's reading the meter is the plain readout.
@@ -2903,12 +2903,12 @@ describe('CPU / memory / GPU readout', () => {
       refuse?: string;
     } = { pool: 32, enforced: null, approved: null };
     h.server.cpuCeiling = ceiling;
+    h.server.sysStats = { cpu: 93 };
     h.shell.startStats();
     await settle(120);
     const chip = () => h.document.querySelector('.ca-stats [data-stat="cpu"]') as HTMLButtonElement;
     expect(chip().tagName).toBe('BUTTON');
-    expect(chip().getAttribute('aria-label')).toBe('CPU load 12%. Employees may use all 32 CPUs (no limit)');
-    expect(chip().classList.contains('has-limit')).toBe(false);
+    expect(chip().getAttribute('aria-label')).toBe('Host CPU load 93%. Employee CPU limit all 32 CPUs (no limit)');
     chip().click();
     const dialog = h.document.querySelector('.ca-cpu-dialog') as HTMLDialogElement;
     const range = dialog.querySelector('input[type="range"]') as HTMLInputElement;
@@ -2923,9 +2923,10 @@ describe('CPU / memory / GPU readout', () => {
     expect(ceiling.puts![0]).toMatchObject({ expectedRevision: null, scope: 'all-employees', cpuCores: 24 });
     expect(ceiling.puts![0]!.revision).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     expect(dialog.querySelector('.ca-cpu-state')?.textContent).toBe('In force now: 24 of 32 CPUs (75%).');
-    expect(chip().getAttribute('aria-label')).toBe('CPU load 12%. Employees may use 24 of 32 CPUs (75%)');
-    expect(chip().classList.contains('has-limit')).toBe(true);
-    expect((chip().querySelector('.ca-stat-bar') as HTMLElement).style.getPropertyValue('--limit')).toBe('75%');
+    expect(chip().getAttribute('aria-label')).toBe('Host CPU load 93%. Employee CPU limit 24 of 32 CPUs (75%)');
+    const bar = chip().querySelector<HTMLElement>('.ca-stat-bar')!;
+    expect(bar.style.getPropertyValue('--v')).toBe('93%');
+    expect(bar.style.getPropertyValue('--limit')).toBe('');
     // All CPUs is "no limit", sent as null against the decision now on record; a refusal is said, not hidden.
     ceiling.refuse = 'DOCKER_RESOURCE_PROBE_DEADLINE';
     range.value = '32';
@@ -2935,7 +2936,7 @@ describe('CPU / memory / GPU readout', () => {
     expect(ceiling.puts![1]).toMatchObject({ expectedRevision: ceiling.puts![0]!.revision, cpuCores: null });
     expect(dialog.querySelector('.ca-form-error')?.textContent).toContain('DOCKER_RESOURCE_PROBE_DEADLINE');
     expect(dialog.querySelector('.ca-cpu-state')?.textContent).toContain('saved and not in force yet');
-    expect(chip().classList.contains('has-limit')).toBe(true);
+    expect(chip().getAttribute('aria-label')).toBe('Host CPU load 93%. Employee CPU limit 24 of 32 CPUs (75%)');
     // Close leaves what is on record as it is and sends nothing.
     (dialog.querySelector('button[aria-label="Close CPU limit"]') as HTMLButtonElement).click();
     expect(dialog.open).toBe(false);
@@ -4042,6 +4043,26 @@ describe('editing your own messages and pinning', () => {
     expect(el.textContent).toContain('actually, do not deploy X');
     expect(el.querySelector('.ca-edited')?.textContent).toBe('(edited)');
     expect((h.document.querySelector('[data-msg-id="m5"] .ca-edited') as HTMLElement).textContent).toBe('(edited)');
+  });
+
+  it('keeps typing focus and the caret in the edit box when the feed redraws', async () => {
+    const h = await createHarness({ sessions, rooms: rooms() });
+    item(h, 'm1', 'Edit message').click();
+    let box = h.document.querySelector('[data-msg-id="m1"] .ca-edit-input') as HTMLTextAreaElement;
+    box.focus();
+    box.value = 'half a thought';
+    box.dispatchEvent(new h.window.Event('input', { bubbles: true }));
+    box.setSelectionRange(4, 6);
+    h.app._chatApp.renderFeed(); // the room poll, every few seconds
+    box = h.document.querySelector('[data-msg-id="m1"] .ca-edit-input') as HTMLTextAreaElement;
+    expect(h.document.activeElement).toBe(box);
+    expect([box.selectionStart, box.selectionEnd]).toEqual([4, 6]);
+    // An edit box the person had left keeps its draft but does not take focus back.
+    box.blur();
+    h.app._chatApp.renderFeed();
+    box = h.document.querySelector('[data-msg-id="m1"] .ca-edit-input') as HTMLTextAreaElement;
+    expect(h.document.activeElement).not.toBe(box);
+    expect(box.value).toBe('half a thought');
   });
 
   it('Escape cancels, an unchanged text sends nothing, an empty one is refused, and the draft survives a redraw', async () => {

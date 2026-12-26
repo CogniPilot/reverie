@@ -1,5 +1,19 @@
 use super::*;
 
+#[test]
+fn only_a_release_offering_the_employee_trial_receives_the_current_operation() {
+    let operation = "a".repeat(32);
+    let mut plan = json!({"Env":["KEEP=true","REVERIE_WEBSITE_EMPLOYEE_TRIAL=old"]});
+    pin_employee_trial(&mut plan, &operation).unwrap();
+    assert_eq!(plan["Env"], json!(["KEEP=true"]));
+    assert!(!employee_trial(&plan, &operation).unwrap());
+    plan["Labels"][EMPLOYEE_TRIAL_LABEL] = json!("1");
+    assert!(employee_trial(&plan, &operation).is_err());
+    pin_employee_trial(&mut plan, &operation).unwrap();
+    assert!(employee_trial(&plan, &operation).unwrap());
+    assert!(employee_trial(&plan, &"b".repeat(32)).is_err());
+}
+
 fn image(env: Value) -> Value {
     json!({"Id":"sha256:fixture", "Config":{"Env":env,"Entrypoint":["/entry"],"Cmd":["web"],"Volumes":null}})
 }

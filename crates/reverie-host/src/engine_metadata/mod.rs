@@ -2,6 +2,7 @@
 //! Bootstrap, rows and diagnostics are protected data, never wire-selected
 //! commands, owner authorization, engine identity or mutation permission.
 mod bootstrap;
+mod boxed_provider;
 mod control;
 mod gpu_preflight;
 #[cfg(test)]
@@ -11,6 +12,12 @@ pub use gpu_preflight::{GpuPreflightEngine, GpuPreflightQuery};
 #[cfg(test)]
 pub(crate) mod tests;
 pub use bootstrap::EngineBootstrap;
+pub use boxed_provider::{
+    BoxedDecision, BoxedDecisionWatch, BoxedExpiredDecision, BoxedProviderRecovery,
+    BoxedProviderTarget, BoxedRecoveryError, BoxedRecoveryScope, BoxedStopIntent, BoxedWake,
+    CandidateDispatchError, FreshProviderProof, GoalRead, LiveBoxedProvider, PackagedBoxedObserver,
+    StartProgress, StopProgress, WakeResult, WakeScope, WakeStep, release_plan_candidate,
+};
 pub use control::{CancellationToken, ReadonlyEngine};
 pub use owner::MetadataQueryOwner;
 use reverie_core::ids::ContainerId;

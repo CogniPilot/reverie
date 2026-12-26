@@ -30,6 +30,7 @@ import { enabledCliIds, enabledClis } from '../config/cli-registry/registry.js';
 import type { SessionMode } from '../types.js';
 import { isAdvisorModel, SESSION_MODEL_ID_PATTERN } from '../types/session.js';
 import { validateDockerMemory } from '../docker-memory-policy.js';
+import { nativeOffice } from '../owner-auth/native-module.js';
 
 // ========== Path Validation ==========
 
@@ -228,26 +229,24 @@ function allowedEnvKeys(): Set<string> {
   return new Set(enabledClis().flatMap((entry) => entry.env.allowedKeys));
 }
 
-/** Env var keys that are always blocked (security-sensitive) */
-const BLOCKED_ENV_KEYS = new Set([
-  'PATH',
-  'LD_PRELOAD',
-  'LD_LIBRARY_PATH',
-  'NODE_OPTIONS',
-  'REVERIE_MUX_NAME',
-  'REVERIE_TMUX',
-  'OPENCODE_SERVER_PASSWORD', // Security-sensitive: server auth password
-]);
+/** Installed registry observations for the native session launch renderer. */
+export function observedSessionEnvironmentPolicy() {
+  return { envKeys: [...allowedEnvKeys()], envPrefixes: allowedEnvPrefixes() };
+}
+
+/** Immutable floor shared with the native provider launch renderer. */
+let blockedEnvKeys: ReadonlySet<string> | undefined;
 
 /**
  * Validate that an env var key is allowed.
  *
- * ⚠️ `BLOCKED_ENV_KEYS` is checked FIRST and is deliberately NOT registry-driven. It is a
+ * ⚠️ The native blocklist is checked FIRST and is deliberately NOT registry-driven. It is a
  * hard floor: a rogue or fat-fingered `allowedPrefixes` entry (say `''`, which prefixes
  * everything) still cannot unblock PATH or LD_PRELOAD.
  */
 function isAllowedEnvKey(key: string): boolean {
-  if (BLOCKED_ENV_KEYS.has(key)) return false;
+  blockedEnvKeys ??= new Set(nativeOffice().officeBlockedLaunchEnvironmentKeys());
+  if (blockedEnvKeys.has(key)) return false;
   if (allowedEnvKeys().has(key)) return true;
   return allowedEnvPrefixes().some((prefix) => key.startsWith(prefix));
 }
@@ -659,23 +658,6 @@ export const ResizeSchema = z.object({
   viewportType: z.enum(['mobile', 'tablet', 'desktop']).optional(),
   force: z.boolean().optional(),
 });
-
-/**
- * Schema for POST /api/status-telemetry
- * Claude Code statusline payload forwarded by the Reverie-managed statusLine
- * exporter (see hooks-config.generateStatusLineCommand). Validates only the
- * subset Reverie displays; unknown keys (session_id, transcript_path, cwd, …)
- * are stripped by z.object. Auth-exempt like /api/hook-event.
- */
-// NOTE: every modeled field is `.nullish()` (not `.optional()`) on purpose.
-// Claude's statusline blob is officially shipped but undocumented in exact
-// shape, and `z.optional()` REJECTS an explicit `null` (accepts only
-// `undefined`) — a single stray `null` (e.g. `cost:{total_cost_usd:null}`)
-// would 400 the ENTIRE POST before the deliberately-tolerant parser
-// (usage-telemetry.ts, which only acts on `typeof === 'number'/'string'`) ever
-// runs, silently killing the chip's data feed. `.nullish()` keeps the schema
-// gate as forgiving as the parser it guards.
-export {StatusTelemetrySchema,HookEventSchema} from '../worker-callback-data.js';
 
 // ========== Case Routes ==========
 
@@ -1110,8 +1092,7 @@ export const DockerQuickCreateSchema = z.object({
  */
 export const QuickStartSchema = z.object({
   pinned: z.boolean().optional(),
-  /** The office's own one-time permission to save the session without launching its agent (deferred-launch.ts).
-   *  Only the hire in the laptop runtime holds one; any other value is refused. */
+  /** Legacy request field. Supplying it is refused by the route. */
   launchDeferral: z.string().uuid().optional(),
   /** A new employee must never inherit an existing case, linked project or symlink. */
   newCaseOnly: z.boolean().optional(),
@@ -1187,14 +1168,6 @@ export const QuickStartSchema = z.object({
     .optional(),
 });
 
-// ========== Hook Events ==========
-
-/**
- * Schema for POST /api/hook-event
- * Receives Claude Code hook events.
- */
-
-
 /**
  * Body of POST /api/approvals/:id/answer (Approvals Inbox).
  * `option` digits are additionally validated against the item's PARSED options
@@ -1234,39 +1207,6 @@ export const ReadMyMindPredictSchema = z
 // ========== Configuration ==========
 
 /**
- * Schema for respawn configuration (partial updates allowed)
- * Used in PUT /api/config and respawn endpoints.
- */
-export const RespawnConfigSchema = z.object({
-  idleTimeoutMs: z.number().int().min(1000).max(600000).optional(),
-  updatePrompt: z.string().max(10000).optional(),
-  interStepDelayMs: z.number().int().min(100).max(60000).optional(),
-  enabled: z.boolean().optional(),
-  sendClear: z.boolean().optional(),
-  sendInit: z.boolean().optional(),
-  kickstartPrompt: z.string().max(10000).optional(),
-  completionConfirmMs: z.number().int().min(1000).max(60000).optional(),
-  noOutputTimeoutMs: z.number().int().min(5000).max(600000).optional(),
-  autoAcceptPrompts: z.boolean().optional(),
-  autoAcceptDelayMs: z.number().int().min(1000).max(60000).optional(),
-  aiIdleCheckEnabled: z.boolean().optional(),
-  aiIdleCheckModel: z.string().max(100).optional(),
-  aiIdleCheckMaxContext: z.number().int().min(1000).max(500000).optional(),
-  aiIdleCheckTimeoutMs: z.number().int().min(10000).max(300000).optional(),
-  aiIdleCheckCooldownMs: z.number().int().min(1000).max(300000).optional(),
-  aiPlanCheckEnabled: z.boolean().optional(),
-  aiPlanCheckModel: z.string().max(100).optional(),
-  aiPlanCheckMaxContext: z.number().int().min(1000).max(500000).optional(),
-  aiPlanCheckTimeoutMs: z.number().int().min(10000).max(300000).optional(),
-  aiPlanCheckCooldownMs: z.number().int().min(1000).max(300000).optional(),
-  adaptiveTimingEnabled: z.boolean().optional(),
-  adaptiveMinConfirmMs: z.number().int().min(1000).max(60000).optional(),
-  adaptiveMaxConfirmMs: z.number().int().min(1000).max(600000).optional(),
-  skipClearWhenLowContext: z.boolean().optional(),
-  skipClearThresholdPercent: z.number().int().min(0).max(100).optional(),
-});
-
-/**
  * Schema for PUT /api/config
  * Updates application configuration with whitelist of allowed fields.
  */
@@ -1275,7 +1215,6 @@ export const ConfigUpdateSchema = z
     pollIntervalMs: z.number().int().min(100).max(60000).optional(),
     defaultTimeoutMs: z.number().int().min(1000).max(3600000).optional(),
     maxConcurrentSessions: z.number().int().min(1).max(50).optional(),
-    respawn: RespawnConfigSchema.optional(),
   })
   .strict();
 
@@ -1331,7 +1270,6 @@ export const SettingsUpdateSchema = z
     // Feature toggles
     /** Startup-only Board choice-write policy; absent is OFF, owner changes require website restart. */
     structuredDecisionWrites: z.boolean().optional(),
-    ralphTrackerEnabled: z.boolean().optional(),
     subagentTrackingEnabled: z.boolean().optional(),
     subagentActiveTabOnly: z.boolean().optional(),
     /** Ultracode/Workflow run visualization (default OFF). Gates workflowRunWatcher + the master-detail tab. SYNCED. */
@@ -1572,6 +1510,7 @@ export const SettingsUpdateSchema = z
             session_error: NotificationEventSchema,
             respawn_cycle: NotificationEventSchema,
             token_milestone: NotificationEventSchema,
+            // Saved by the retired Ralph tracker. Accepted so stored preferences still save; never read.
             ralph_complete: NotificationEventSchema,
             subagent_spawn: NotificationEventSchema,
             subagent_complete: NotificationEventSchema,
@@ -1593,28 +1532,6 @@ export const SettingsUpdateSchema = z
       .optional(),
     // Run mode preference (cross-device sync)
     runMode: z.string().max(20).optional(),
-    // Custom respawn presets (cross-device sync, replaces localStorage-only storage)
-    respawnPresets: z
-      .array(
-        z.object({
-          id: z.string().max(100),
-          name: z.string().max(100),
-          config: z.object({
-            idleTimeoutMs: z.number().optional(),
-            updatePrompt: z.string().max(5000).optional(),
-            interStepDelayMs: z.number().optional(),
-            sendClear: z.boolean().optional(),
-            sendInit: z.boolean().optional(),
-            kickstartPrompt: z.string().max(5000).optional(),
-            autoAcceptPrompts: z.boolean().optional(),
-          }),
-          durationMinutes: z.number().optional(),
-          builtIn: z.boolean().optional(),
-          createdAt: z.number().optional(),
-        })
-      )
-      .max(20)
-      .optional(),
   })
   .strict()
   .superRefine((settings, ctx) => {
@@ -1716,80 +1633,9 @@ export const SessionWaitOutputQuerySchema = z.object({
 
 // ========== Session Mutation Routes ==========
 
-/** PUT /api/sessions/:id/name */
-export const SessionNameSchema = z.object({
-  name: z.string().min(0).max(128),
-});
-
-/** PUT /api/sessions/:id/color */
-export const SessionColorSchema = z.object({
-  color: z.string().max(30),
-});
-
-/** POST /api/sessions/:id/ralph-config */
-export const RalphConfigSchema = z.object({
-  enabled: z.boolean().optional(),
-  completionPhrase: z.string().max(500).optional(),
-  maxIterations: z.number().int().min(0).max(10000).optional(),
-  maxTodos: z.number().int().positive().max(10000).optional(),
-  todoExpirationMinutes: z.number().int().positive().max(525600).optional(),
-  reset: z.union([z.boolean(), z.literal('full')]).optional(),
-  disableAutoEnable: z.boolean().optional(),
-});
-
-/** POST /api/sessions/:id/fix-plan/import */
-export const FixPlanImportSchema = z.object({
-  content: z.string().max(500000),
-});
-
-/** POST /api/sessions/:id/ralph-prompt/write */
-export const RalphPromptWriteSchema = z.object({
-  content: z.string().max(500000),
-});
-
-/** POST /api/sessions/:id/auto-clear */
-export const AutoClearSchema = z.object({
-  enabled: z.boolean(),
-  threshold: z.number().int().min(0).max(1000000).optional(),
-});
-
-/** POST /api/sessions/:id/auto-compact */
-export const AutoCompactSchema = z.object({
-  enabled: z.boolean(),
-  threshold: z.number().int().min(0).max(1000000).optional(),
-  prompt: z.string().max(10000).optional(),
-});
-
-/** POST /api/sessions/:id/auto-resume */
-export const AutoResumeSchema = z.object({
-  enabled: z.boolean(),
-});
-
-/** POST /api/sessions/:id/pin (COD-139) — explicit pin state for idempotency. */
-export const PinSessionSchema = z.object({
-  pinned: z.boolean(),
-});
-
 /** An OpenCode thread id, as `opencode session list` prints it. */
 export const OpenCodeThreadSchema = z.object({
   thread: z.string().regex(/^ses_[A-Za-z0-9]{8,64}$/, 'Expected an OpenCode thread id (ses_...)'),
-});
-
-/** POST /api/sessions/:id/mode: the registry id of the CLI the session's pane runs next. */
-export const SessionModeSwitchSchema = z
-  .object({
-    mode: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/, 'Expected a CLI registry id'),
-  })
-  .strict();
-
-/** POST /api/sessions/:id/image-watcher */
-export const ImageWatcherSchema = z.object({
-  enabled: z.boolean(),
-});
-
-/** POST /api/sessions/:id/flicker-filter */
-export const FlickerFilterSchema = z.object({
-  enabled: z.boolean(),
 });
 
 /** POST /api/run */
@@ -1966,50 +1812,9 @@ export const CaseOrderSchema = z.object({
   order: z.array(z.string().regex(/^[a-zA-Z0-9_-]+$/, 'Invalid case name format')),
 });
 
-/** PUT /api/session-order — global tab order (ordered sessionIds), COD-131 */
-export const SessionOrderUpdateSchema = z.object({
-  // Bounded defensively: ids are uuid-ish (<=100 chars) and the client pushes only
-  // its open-tab order (max sessions is 50) — 500 leaves ample headroom while
-  // keeping a hostile/buggy client from persisting megabytes into state.json.
-  order: z.array(z.string().max(100)).max(500),
-});
-
 /** POST /api/auth/revoke */
 export const RevokeSessionSchema = z.object({
   sessionToken: z.string().min(1).max(200).optional(),
-});
-
-/** POST /api/generate-plan */
-export const GeneratePlanSchema = z.object({
-  taskDescription: z.string().min(1).max(100000),
-  detailLevel: z.enum(['brief', 'standard', 'detailed']).optional(),
-});
-
-/** POST /api/generate-plan-detailed */
-export const GeneratePlanDetailedSchema = z.object({
-  taskDescription: z.string().min(1).max(100000),
-  caseName: z.string().max(200).optional(),
-});
-
-/** POST /api/cancel-plan-generation */
-export const CancelPlanSchema = z.object({
-  orchestratorId: z.string().max(200).optional(),
-});
-
-/** PATCH /api/sessions/:id/plan/task/:taskId */
-export const PlanTaskUpdateSchema = z.object({
-  status: z.enum(['pending', 'in_progress', 'completed', 'failed', 'blocked']).optional(),
-  error: z.string().max(10000).optional(),
-  incrementAttempts: z.boolean().optional(),
-});
-
-/** POST /api/sessions/:id/plan/task (add task) */
-export const PlanTaskAddSchema = z.object({
-  content: z.string().min(1).max(10000),
-  priority: z.enum(['P0', 'P1', 'P2']).optional(),
-  verificationCriteria: z.string().max(10000).optional(),
-  dependencies: z.array(z.string().max(200)).optional(),
-  insertAfter: z.string().max(200).optional(),
 });
 
 /** POST /api/sessions/:id/cpu-limit */
@@ -2033,28 +1838,6 @@ export const SubagentWindowStatesSchema = z
 /** PUT /api/subagent-parents */
 export const SubagentParentMapSchema = z.record(z.string(), z.string());
 
-/** POST /api/sessions/:id/interactive */
-export const InteractiveStartSchema = z.object({
-  /**
-   * COD-118: explicit user-initiated restart — clears a tripped PTY-exit circuit
-   * breaker before starting. Automatic reconnect/re-attach callers (e.g. the
-   * frontend's selectSession auto-attach) must NOT send this flag.
-   */
-  clearBreaker: z.boolean().optional(),
-});
-
-/** POST /api/sessions/:id/interactive-respawn */
-export const InteractiveRespawnSchema = z.object({
-  respawnConfig: RespawnConfigSchema.optional(),
-  durationMinutes: z.number().int().min(1).max(14400).optional(),
-});
-
-/** POST /api/sessions/:id/respawn/enable */
-export const RespawnEnableSchema = z.object({
-  config: RespawnConfigSchema.optional(),
-  durationMinutes: z.number().int().min(1).max(14400).optional(),
-});
-
 // ========== Web Push ==========
 
 /** POST /api/push/subscribe */
@@ -2075,60 +1858,6 @@ export const PushSubscribeSchema = z.object({
 /** PUT /api/push/subscribe/:id */
 export const PushPreferencesUpdateSchema = z.object({
   pushPreferences: z.record(z.string(), z.boolean()),
-});
-
-// ========== Ralph Loop ==========
-
-/** POST /api/ralph-loop/start */
-export const RalphLoopStartSchema = z.object({
-  caseName: z
-    .string()
-    .regex(/^[a-zA-Z0-9_-]+$/, 'Invalid case name format')
-    .optional()
-    .default('testcase'),
-  taskDescription: z.string().min(1).max(100000),
-  completionPhrase: z.string().max(100).default('COMPLETE'),
-  maxIterations: z.number().int().min(0).max(1000).nullable().default(10),
-  enableRespawn: z.boolean().default(false),
-  envOverrides: safeEnvOverridesSchema,
-  /** Claude CLI effort level (soft default via --settings, switchable in-session via /effort) */
-  effort: effortLevelSchema,
-  /** Claude advisor model (soft default via --settings, switchable in-session via /advisor) */
-  advisorModel: advisorModelSchema,
-  planItems: z
-    .array(
-      z.object({
-        content: z.string(),
-        priority: z.string().optional(),
-        enabled: z.boolean().default(true),
-      })
-    )
-    .optional(),
-});
-
-// ========== Orchestrator Loop ==========
-
-/** POST /api/orchestrator/start */
-export const OrchestratorStartSchema = z.object({
-  goal: z.string().min(1).max(100000),
-  config: z
-    .object({
-      plannerModel: z.string().max(100).optional(),
-      researchEnabled: z.boolean().optional(),
-      autoApprove: z.boolean().optional(),
-      maxPhaseRetries: z.number().int().min(1).max(10).optional(),
-      phaseTimeoutMs: z.number().int().min(60000).max(7200000).optional(),
-      enableTeamAgents: z.boolean().optional(),
-      maxParallelSessions: z.number().int().min(1).max(10).optional(),
-      verificationMode: z.enum(['strict', 'moderate', 'lenient']).optional(),
-      compactBetweenPhases: z.boolean().optional(),
-    })
-    .optional(),
-});
-
-/** POST /api/orchestrator/reject */
-export const OrchestratorRejectSchema = z.object({
-  feedback: z.string().min(1).max(10000),
 });
 
 // ========== Cross-Session Search (COD-9) ==========

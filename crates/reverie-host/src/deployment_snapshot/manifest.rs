@@ -2,12 +2,15 @@ use super::{Result, SnapshotError, deadline, directory::Directory, process::Tool
 use crate::native;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
+    io,
     os::{
         fd::AsRawFd,
-        unix::{ffi::OsStrExt, fs::MetadataExt},
+        unix::{
+            ffi::OsStrExt,
+            fs::{FileExt, MetadataExt},
+        },
     },
     path::{Path, PathBuf},
     sync::Arc,
@@ -77,12 +80,12 @@ struct Scan<'a> {
     end: Instant,
     known: Option<&'a Known>,
     /// The console still runs: an entry that changes or goes away meanwhile is
-    /// left out instead of refusing the walk. Holds the newest settled time.
-    live: Option<i64>,
+    /// left out instead of refusing the walk.
+    live: bool,
 }
 impl Scan<'_> {
     fn tolerates(&self, error: &SnapshotError) -> bool {
-        self.live.is_some()
+        self.live
             && match error.code() {
                 "SNAPSHOT_SOURCE_CHANGED"
                 | "SNAPSHOT_DIRECTORY_CHANGED"
@@ -127,7 +130,7 @@ impl Manifest {
                 tools,
                 end,
                 known,
-                live: None,
+                live: false,
             },
         )?;
         manifest.hardlinks()?;
@@ -142,7 +145,7 @@ impl Manifest {
         tools: &Tools,
         settled_seconds: i64,
         end: Instant,
-    ) -> Result<Self> {
+    ) -> Result<(Self, i64)> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| SnapshotError::refused("SNAPSHOT_CLOCK"))?
@@ -151,16 +154,17 @@ impl Manifest {
             .ok()
             .and_then(|now| now.checked_sub(settled_seconds))
             .ok_or_else(|| SnapshotError::refused("SNAPSHOT_CLOCK"))?;
-        Self::scan(
+        let manifest = Self::scan(
             root,
             &Scan {
                 output,
                 tools,
                 end,
                 known: None,
-                live: Some(settled),
+                live: true,
             },
-        )
+        )?;
+        Ok((manifest, settled))
     }
     fn scan(root: &Arc<Directory>, scan: &Scan<'_>) -> Result<Self> {
         root.check()?;
@@ -175,7 +179,7 @@ impl Manifest {
         Ok(manifest)
     }
     /// The entries of this live manifest that the restored copy holds exactly.
-    pub(super) fn settled(&self, restored: &Self) -> Known {
+    pub(super) fn settled(&self, restored: &Self, cutoff: i64) -> Known {
         let copies: BTreeMap<&Path, &Entry> = restored
             .entries
             .iter()
@@ -183,6 +187,9 @@ impl Manifest {
             .collect();
         self.entries
             .iter()
+            .filter(|entry| {
+                !matches!(entry.content, Content::Regular(_)) || !entry.source.changed_after(cutoff)
+            })
             .filter(|entry| {
                 copies
                     .get(entry.relative.as_path())
@@ -201,9 +208,51 @@ impl Manifest {
         self.entries.iter().map(|entry| entry.relative.as_path())
     }
     pub(super) fn is_directory(&self, path: &Path) -> bool {
+        self.entry_at(path)
+            .is_some_and(|entry| matches!(entry.content, Content::Directory))
+    }
+    fn entry_at(&self, path: &Path) -> Option<&Entry> {
         self.entries
             .binary_search_by(|entry| entry.relative.as_path().cmp(path))
-            .is_ok_and(|index| matches!(self.entries[index].content, Content::Directory))
+            .ok()
+            .map(|index| &self.entries[index])
+    }
+
+    /// Rewrite any entry whose stopped contents or metadata differ from the base.
+    pub(super) fn delta_paths<'a>(&'a self, restored: &'a Known) -> BTreeSet<&'a Path> {
+        let mut paths = BTreeSet::new();
+        let mut links = BTreeSet::new();
+        for entry in &self.entries {
+            if restored
+                .get(&entry.relative)
+                .is_none_or(|copy| !entry.same_restored(copy))
+            {
+                paths.insert(entry.relative.as_path());
+                links.extend(entry.hardlink.as_deref());
+            }
+        }
+        // Include a whole stopped link group if any member must be rewritten.
+        // A tar containing only a new alias would otherwise create a new inode.
+        paths.extend(
+            self.entries
+                .iter()
+                .filter(|entry| {
+                    entry
+                        .hardlink
+                        .as_deref()
+                        .is_some_and(|key| links.contains(key))
+                })
+                .map(|entry| entry.relative.as_path()),
+        );
+        // Applying the removal list changes directory times in the base.
+        for path in restored.keys().filter(|path| self.entry_at(path).is_none()) {
+            paths.extend(
+                path.ancestors()
+                    .skip(1)
+                    .filter(|parent| self.is_directory(parent)),
+            );
+        }
+        paths
     }
     /// Entries that were read for this manifest instead of taken from `known`.
     pub(super) fn changed<'a>(&'a self, known: &'a Known) -> impl Iterator<Item = &'a Path> {
@@ -247,13 +296,8 @@ impl Manifest {
         let path = root.fd_path().join(name);
         let info = fs::symlink_metadata(&path)?;
         let before = native::Stamp::of(&info);
-        let moving = scan
-            .live
-            .is_some_and(|settled| info.is_file() && info.ctime().max(info.mtime()) > settled);
-        if !moving {
-            let entry = self.entry(root, relative, &info, scan)?;
-            self.admit(entry)?;
-        }
+        let entry = self.entry(root, relative, &info, scan)?;
+        self.admit(entry)?;
         if info.is_dir() {
             self.children(root, relative, scan)?;
         }
@@ -465,20 +509,22 @@ impl Manifest {
     }
 }
 pub(super) fn file_digest(file: &File, end: Instant) -> Result<String> {
-    let mut file = file.try_clone()?;
-    let result = (|| {
-        file.seek(SeekFrom::Start(0))?;
-        let mut digest = Sha256::new();
-        let mut buffer = [0u8; 65_536];
-        loop {
-            deadline(end)?;
-            let count = file.read(&mut buffer)?;
-            if count == 0 {
-                break;
+    // Archive extraction may be using the original open file description.
+    // Positioned reads leave the extractor's cursor under its own control.
+    let mut offset = 0u64;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 65_536];
+    loop {
+        deadline(end)?;
+        match file.read_at(&mut buffer, offset) {
+            Ok(0) => break,
+            Ok(count) => {
+                digest.update(&buffer[..count]);
+                offset += count as u64;
             }
-            digest.update(&buffer[..count]);
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
         }
-        Ok(format!("{:x}", digest.finalize()))
-    })();
-    super::combine(result, native::close(file).map_err(Into::into))
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }

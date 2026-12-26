@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { useFakeSubmitTimers, useRealSubmitTimers } from './helpers/submit-verifier-clock.js';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { composerBody, composerIsEmpty, placeholderHoldsPrompt, promptStillInComposer, SubmitVerifier } from '../src/session-submit-verifier.js';
@@ -14,7 +15,7 @@ const MIXED = `• earlier answer (esc to interrupt)\n› [Pasted Content 1024 c
 const FOOTER = 'GPT-6.1-Sol high · /owned/fixture';
 const EMPTY = `›\n\n${FOOTER}`;
 const CODEX = { glyph: '›', workingLine: 'esc to interrupt' };
-afterEach(() => vi.useRealTimers());
+afterEach(() => useRealSubmitTimers());
 
 describe('complete Codex composer ownership', () => {
   it('matches all chips plus the entire wrapped literal tail', () => {
@@ -67,7 +68,7 @@ describe('complete Codex composer ownership', () => {
     expect(promptStillInComposer(`› [Pasted Content 1024 chars][Pasted Content 1022 chars]${TAIL.replace('source', 's ource')}\n\n${FOOTER}`, PROMPT, '›')).toBeUndefined();
   });
   it('retries only the complete owned mixed paste and reports submission only after empty', async () => {
-    vi.useFakeTimers(); let screen = MIXED; let enters = 0; const outcomes: string[] = [];
+    useFakeSubmitTimers(); let screen = MIXED; let enters = 0; const outcomes: string[] = [];
     const verifier = new SubmitVerifier({ capture: () => screen, glyph: () => '›', delaysMs: [100, 100],
       sendEnter: () => { if (++enters === 2) screen = EMPTY; } });
     verifier.arm(PROMPT, value => outcomes.push(value));
@@ -75,7 +76,7 @@ describe('complete Codex composer ownership', () => {
     expect(enters).toBe(2); expect(outcomes).toEqual(['submitted']);
   });
   it('never presses Enter or issues a submitted receipt for changed/foreign content', async () => {
-    vi.useFakeTimers(); const enter = vi.fn(); const outcomes: string[] = [];
+    useFakeSubmitTimers(); const enter = vi.fn(); const outcomes: string[] = [];
     // Keep the extra text in the composer, before its blank/footer boundary.
     const foreign = MIXED.replace('final reply hint.', 'final reply hint. user draft');
     const second = new SubmitVerifier({ capture: () => foreign, glyph: () => '›', delaysMs: [100], sendEnter: enter });

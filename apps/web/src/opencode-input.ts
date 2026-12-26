@@ -13,6 +13,7 @@
  *  3. Before Enter, a pane whose footer says it is in shell mode gets Escape, which keeps the text and returns to normal mode.
  */
 import { markTypedUnsent, submitAndConfirm, waitForPasteSettle, writeGateOpen, type SubmitSettleIo, type TurnSignals } from './submit-settle.js';
+import { nativeOffice, type NativeTerminalCommand } from './owner-auth/native-module.js';
 
 /** The fullwidth exclamation mark that stands in for "!". */
 export const FULLWIDTH_BANG = '！';
@@ -22,15 +23,12 @@ export const FULLWIDTH_BANG = '！';
  * purpose, that first key is meant to start shell mode, and only the ones later in the line need the guard.
  */
 export function guardShellKey(text: string, options: { keepLeading?: boolean } = {}): string {
-  if (options.keepLeading && text.startsWith('!')) return `!${text.slice(1).replace(/!/g, FULLWIDTH_BANG)}`;
-  return text.replace(/!/g, FULLWIDTH_BANG);
+  return nativeOffice().officeGuardOpenCodeText(text, !!options.keepLeading);
 }
 
 /** Does the bottom of a captured pane show OpenCode's shell-mode footer? */
 export function footerShowsShellMode(capture: string | null | undefined): boolean {
-  if (!capture) return false;
-  const tail = capture.replace(/\s+$/, '').split('\n').slice(-8).join('\n');
-  return /esc\s+exit\s+shell\s+mode/i.test(tail);
+  return nativeOffice().officeOpenCodeShellFooter(capture);
 }
 
 /** Bracketed-paste delivery is opt-in: it needs OpenCode's `experimental.disable_paste_summary` set by the host. */
@@ -40,8 +38,8 @@ export function pasteDeliveryEnabled(env: Record<string, string | undefined> = p
 
 /** What typing needs from the multiplexer; injected so the sequence can be tested without tmux. */
 export interface OpencodeTypingIo {
-  /** Run one tmux command (arguments, not a shell string). `stdin` is given to the command. */
-  tmux(args: string[], stdin?: string): Promise<void>;
+  /** Issue one input operation on the admitted pane. */
+  write(command: NativeTerminalCommand): Promise<void>;
   /** The pane's visible text, or null when unknown. */
   capture(): string | null;
   /** The same read off the event loop, for the polls that only watch the pane (`SubmitSettleIo.captureAsync`). */
@@ -51,7 +49,6 @@ export interface OpencodeTypingIo {
 }
 
 export interface OpencodeTypingOptions {
-  target: string;
   /** Text without its Enter. */
   text: string;
   /** Press Enter after the text. */
@@ -63,27 +60,6 @@ export interface OpencodeTypingOptions {
   person?: boolean;
   /** Check that a turn started after Enter and press Enter once more if not (src/submit-settle.ts). */
   confirm?: TurnSignals & { label?: string };
-}
-
-/** Delay between the paste and Enter (the TUI handles a paste asynchronously). */
-export const PASTE_SETTLE_MS = 100;
-/** Delay between the text and Enter on the key path (same as the generic path). */
-export const KEYS_SETTLE_MS = 50;
-/** After Escape, wait this long before looking at the footer or pressing Enter, so the two keys are never read as one chord. */
-export const ESCAPE_SETTLE_MS = 120;
-/** The footer is read up to this many times, this far apart: the TUI draws on its own frame and can lag the keys. */
-export const FOOTER_POLLS = 3;
-export const FOOTER_POLL_MS = 50;
-/** Escapes sent at most; after that Enter is withheld rather than risk running the line in bash. */
-export const MAX_ESCAPES = 2;
-
-/** Does the footer show shell mode in any of a few reads taken a frame apart? */
-async function shellModeShown(io: OpencodeTypingIo): Promise<boolean> {
-  for (let i = 0; i < FOOTER_POLLS; i++) {
-    if (footerShowsShellMode(io.capture())) return true;
-    if (i < FOOTER_POLLS - 1) await io.sleep(FOOTER_POLL_MS);
-  }
-  return false;
 }
 
 /**
@@ -106,30 +82,32 @@ export async function typeIntoOpencode(io: OpencodeTypingIo, opts: OpencodeTypin
   };
   if (text) {
     if (opts.paste) {
-      await io.tmux(['load-buffer', '-b', opts.buffer, '-'], text);
+      await io.write({ kind: 'stage', buffer: opts.buffer, text });
       // Staging the buffer types nothing; a gate that closed meanwhile gets nothing pasted (the buffer is dropped, unused).
       if (!writeGateOpen()) {
-        await io.tmux(['delete-buffer', '-b', opts.buffer]).catch(() => {});
+        await io.write({ kind: 'discard', buffer: opts.buffer }).catch(() => {});
         return 'not-written';
       }
-      await io.tmux(['paste-buffer', '-p', '-d', '-b', opts.buffer, '-t', opts.target]);
+      await io.write({ kind: 'paste', buffer: opts.buffer });
     } else {
-      await io.tmux(['send-keys', '-t', opts.target, '-l', text]);
+      await io.write({ kind: 'literal', text });
     }
   }
   if (!opts.enter) return 'sent';
-  const enterIo: SubmitSettleIo = { ...io, sendEnter: () => io.tmux(['send-keys', '-t', opts.target, 'Enter']) };
+  const enterIo: SubmitSettleIo = { ...io, sendEnter: () => io.write({ kind: 'enter' }) };
   // A long line is a paste to OpenCode: Enter waits for it to settle, or it is folded into the paste chip.
-  await waitForPasteSettle(enterIo, text.length, opts.paste ? PASTE_SETTLE_MS : KEYS_SETTLE_MS);
-  // A person who typed a leading "!" meant shell mode: leave it be.
-  if (!opts.person || !opts.text.startsWith('!')) {
-    for (let escapes = 0; await shellModeShown(io); escapes++) {
-      if (escapes >= MAX_ESCAPES) return 'blocked';
+  const native = nativeOffice();
+  await waitForPasteSettle(enterIo, text.length, opts.paste ? native.officeOpenCodePasteFloor() : undefined);
+  const shell = new native.OfficeOpenCodeShellGuard(opts.text, !!opts.person);
+  while (shell.needsFooter) {
+    const decision = shell.observe(io.capture());
+    if (decision.action === 'ready') break;
+    if (decision.action === 'blocked') return 'blocked';
+    if (decision.action === 'escape') {
       if (!writeGateOpen()) return withheld();
-      // Back to normal mode with the text kept; then, a beat later and only once the footer agrees, Enter.
-      await io.tmux(['send-keys', '-t', opts.target, 'Escape']);
-      await io.sleep(ESCAPE_SETTLE_MS);
+      await io.write({ kind: 'escape' });
     }
+    await io.sleep(decision.delayMs);
   }
   if (!writeGateOpen()) return withheld();
   if (opts.confirm && text) await submitAndConfirm(enterIo, text, opts.confirm, opts.confirm.label);

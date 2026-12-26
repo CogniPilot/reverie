@@ -3,10 +3,10 @@
  * silently starts fresh or picks one of two differing transcript copies.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, mkdirSync, promises as fsp, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkClaudeResume, hasConversationEntry, requestedResumes, foreignResumes, resolveTakeoverPolicy, resumeAlias, resumeRefusalForAgent, resumeTakeoverRoom } from '../src/web/resume-guard.js';
+import { checkClaudeResume, requestedResumes, foreignResumes, resolveTakeoverPolicy, resumeAlias, resumeRefusalForAgent, resumeTakeoverRoom } from '../src/web/resume-guard.js';
 
 const MINE = 'mine-0000';
 const OTHER = 'other-1111';
@@ -263,28 +263,28 @@ describe('checkClaudeResume', () => {
     expect(readdirSync(join(a, 'projects', '-work'))).toEqual([`${ID}.jsonl`]);
   });
 
-  it('a refresh that fails leaves the target transcript and sidecar as they were, and no temp copy behind', async () => {
+  it('rolls back the transcript and sidecars when another target copy cannot be set aside', async () => {
     const { a, b, put, sidecar } = setup();
     const mine = put(a, conv(), 1000);
+    const other = put(a, conv('other target copy\n'), 2000, '-other');
     sidecar(a, 'old.txt', 'old');
     put(b, conv('newest\n'), 9000);
     sidecar(b, 'new.txt', 'new');
-    const rename = fsp.rename.bind(fsp);
-    vi.spyOn(fsp, 'rename').mockImplementation(async (from, to) => {
-      if (String(to).endsWith('.jsonl') && String(from).includes('.tmp-')) throw new Error('disk full');
-      return rename(from, to);
-    });
-    await expect(checkClaudeResume(ID, a, [b], true, () => 9)).rejects.toThrow('disk full');
+    const backup = `${other}.bak-9`;
+    writeFileSync(backup, 'existing recovery copy');
+    await expect(checkClaudeResume(ID, a, [b], true, () => 9)).rejects.toThrow('backup already exists');
     expect(readFileSync(mine, 'utf8')).toBe(conv());
+    expect(readFileSync(other, 'utf8')).toBe(conv('other target copy\n'));
+    expect(readFileSync(backup, 'utf8')).toBe('existing recovery copy');
     expect(readdirSync(join(a, 'projects', '-work', ID, 'tool-results'))).toEqual(['old.txt']);
-    expect(readdirSync(join(a, 'projects', '-work')).filter((n) => n.includes('.tmp-'))).toEqual([]);
+    expect(readdirSync(join(a, 'projects', '-work')).filter((n) => n.startsWith('.reverie-resume-'))).toEqual([]);
     expect(statSync(mine).isFile()).toBe(true);
   });
 
-  it('hasConversationEntry stops at the first match in a long transcript', async () => {
-    const { a, put } = setup();
-    const f = put(a, conv('#'.repeat(1 << 20) + '\n'), 1000);
-    expect(await hasConversationEntry(f, ID)).toBe(true);
+  it('accepts a long transcript once an exact conversation entry is found', async () => {
+    const { a, b, put } = setup();
+    put(a, conv('#'.repeat(1 << 20) + '\n'), 1000);
+    expect(await checkClaudeResume(ID, a, [b])).toEqual({ ok: true });
   });
 });
 

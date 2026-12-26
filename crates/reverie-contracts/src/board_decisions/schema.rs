@@ -44,7 +44,7 @@ fn length(units: &[u16], field: &str, min: usize, max: usize) -> Result<Value> {
     Ok(Value::String(units.to_vec()))
 }
 
-pub(super) fn options(value: &Value) -> Result<Value> {
+pub(crate) fn options(value: &Value) -> Result<Value> {
     let Value::Array(values) = value else {
         return Err(Problem::field("options", "expected a list of choices"));
     };
@@ -72,7 +72,7 @@ pub(super) fn options(value: &Value) -> Result<Value> {
     Ok(Value::Array(values))
 }
 
-pub(super) fn only(object: &Object, allowed: &[&str], path: &str) -> Result<()> {
+pub(crate) fn only(object: &Object, allowed: &[&str], path: &str) -> Result<()> {
     let unexpected = object
         .entries()
         .iter()

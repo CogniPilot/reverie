@@ -8,6 +8,7 @@ mod tests;
 use directory::{Directory, Entry};
 use flate2::read::MultiGzDecoder;
 use indexmap::IndexMap;
+pub use reverie_time_zone::chat_calendar;
 use serde::Deserialize;
 use std::{
     collections::HashMap,

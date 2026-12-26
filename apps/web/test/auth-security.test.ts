@@ -16,6 +16,7 @@ import { TmuxManager } from '../src/tmux-manager.js';
 import { SettingsUpdateSchema } from '../src/web/schemas.js';
 import { getHookSecret, HOOK_SECRET_HEADER } from '../src/config/hook-secret.js';
 
+import { startBehindFront } from './helpers/front.js';
 const TEST_USER = 'admin';
 const TEST_PASS = 'test-password-12345';
 
@@ -29,7 +30,7 @@ async function startAuthServer(): Promise<{ server: WebServer; baseUrl: string }
   process.env.REVERIE_PASSWORD = TEST_PASS;
   process.env.REVERIE_USERNAME = TEST_USER;
   const server = new WebServer(0, false, true);
-  await server.start();
+  await startBehindFront(server);
   return { server, baseUrl: `http://localhost:${server.boundPort}` };
 }
 
@@ -62,7 +63,7 @@ describe('Auth Security', () => {
     process.env.REVERIE_PASSWORD = TEST_PASS;
     process.env.REVERIE_USERNAME = TEST_USER;
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 
@@ -184,67 +185,6 @@ describe('Auth Security', () => {
     });
   });
 
-  describe('Rate Limiting', () => {
-    let rateServer: WebServer;
-    let rateBaseUrl: string;
-
-    beforeEach(async () => {
-      ({ server: rateServer, baseUrl: rateBaseUrl } = await startAuthServer());
-    });
-
-    afterEach(async () => {
-      await rateServer.stop();
-    });
-
-    it('should rate-limit wrong credentials after too many failed attempts', async () => {
-      await exhaustAuthFailures(rateBaseUrl, 'cod21-wrong');
-
-      const res = await fetch(`${rateBaseUrl}/api/status`, {
-        headers: { Authorization: basicAuthHeader(TEST_USER, 'wrong-again') },
-      });
-
-      expect(res.status).toBe(429);
-      expect(res.headers.get('retry-after')).toMatch(/^\d+$/);
-    });
-
-    it('should allow an existing valid session cookie during auth failure lockout', async () => {
-      const cookie = await getSessionCookie(rateBaseUrl);
-      await exhaustAuthFailures(rateBaseUrl, 'cod21-cookie');
-
-      const res = await fetch(`${rateBaseUrl}/api/status`, {
-        headers: { Cookie: cookie },
-      });
-
-      expect(res.status).toBe(200);
-    });
-
-    it('should allow correct credentials to recover from auth failure lockout', async () => {
-      await exhaustAuthFailures(rateBaseUrl, 'cod21-recover');
-
-      const res = await fetch(`${rateBaseUrl}/api/status`, {
-        headers: { Authorization: basicAuthHeader(TEST_USER, TEST_PASS) },
-      });
-
-      expect(res.status).toBe(200);
-      expect(res.headers.get('set-cookie')).toContain('reverie_session=');
-    });
-
-    it('should clear failed attempt count after correct credentials recover access', async () => {
-      await exhaustAuthFailures(rateBaseUrl, 'cod21-clear');
-
-      const recoveryRes = await fetch(`${rateBaseUrl}/api/status`, {
-        headers: { Authorization: basicAuthHeader(TEST_USER, TEST_PASS) },
-      });
-      expect(recoveryRes.status).toBe(200);
-
-      const wrongAfterRecovery = await fetch(`${rateBaseUrl}/api/status`, {
-        headers: { Authorization: basicAuthHeader(TEST_USER, 'wrong-after-recovery') },
-      });
-
-      expect(wrongAfterRecovery.status).toBe(401);
-    });
-  });
-
   describe('Hook Event Endpoint', () => {
     it('should allow hook events from localhost with the hook secret (no Basic auth)', async () => {
       const res = await fetch(`${baseUrl}/api/hook-event`, {
@@ -273,11 +213,79 @@ describe('Auth Security', () => {
   });
 });
 
+// Each case has a server of its own, so no other test's attempts count against it. They run once the suite above has
+// stopped its server: one process has one server behind the front at a time.
+describe('Rate Limiting', () => {
+  let rateServer: WebServer;
+  let rateBaseUrl: string;
+
+  beforeEach(async () => {
+    ({ server: rateServer, baseUrl: rateBaseUrl } = await startAuthServer());
+  });
+
+  afterEach(async () => {
+    await rateServer.stop();
+  });
+
+  afterAll(() => {
+    delete process.env.REVERIE_PASSWORD;
+    delete process.env.REVERIE_USERNAME;
+  });
+
+  it('should rate-limit wrong credentials after too many failed attempts', async () => {
+    await exhaustAuthFailures(rateBaseUrl, 'cod21-wrong');
+
+    const res = await fetch(`${rateBaseUrl}/api/status`, {
+      headers: { Authorization: basicAuthHeader(TEST_USER, 'wrong-again') },
+    });
+
+    expect(res.status).toBe(429);
+    expect(res.headers.get('retry-after')).toMatch(/^\d+$/);
+  });
+
+  it('should allow an existing valid session cookie during auth failure lockout', async () => {
+    const cookie = await getSessionCookie(rateBaseUrl);
+    await exhaustAuthFailures(rateBaseUrl, 'cod21-cookie');
+
+    const res = await fetch(`${rateBaseUrl}/api/status`, {
+      headers: { Cookie: cookie },
+    });
+
+    expect(res.status).toBe(200);
+  });
+
+  it('should allow correct credentials to recover from auth failure lockout', async () => {
+    await exhaustAuthFailures(rateBaseUrl, 'cod21-recover');
+
+    const res = await fetch(`${rateBaseUrl}/api/status`, {
+      headers: { Authorization: basicAuthHeader(TEST_USER, TEST_PASS) },
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get('set-cookie')).toContain('reverie_session=');
+  });
+
+  it('should clear failed attempt count after correct credentials recover access', async () => {
+    await exhaustAuthFailures(rateBaseUrl, 'cod21-clear');
+
+    const recoveryRes = await fetch(`${rateBaseUrl}/api/status`, {
+      headers: { Authorization: basicAuthHeader(TEST_USER, TEST_PASS) },
+    });
+    expect(recoveryRes.status).toBe(200);
+
+    const wrongAfterRecovery = await fetch(`${rateBaseUrl}/api/status`, {
+      headers: { Authorization: basicAuthHeader(TEST_USER, 'wrong-after-recovery') },
+    });
+
+    expect(wrongAfterRecovery.status).toBe(401);
+  });
+});
+
 describe('Settings Schema Security', () => {
   it('should accept valid known settings fields', () => {
     const result = SettingsUpdateSchema.safeParse({
       tunnelEnabled: true,
-      ralphTrackerEnabled: false,
+      subagentTrackingEnabled: false,
       defaultClaudeMdPath: '/some/path',
     });
     expect(result.success).toBe(true);
@@ -336,26 +344,24 @@ describe('Settings Schema Security', () => {
 });
 
 describe('No-Auth Server Startup Policy', () => {
-  let server: WebServer;
-
-  beforeAll(async () => {
+  const clearPolicy = () => {
     delete process.env.REVERIE_PASSWORD;
     delete process.env.REVERIE_USERNAME;
     delete process.env.REVERIE_ALLOW_UNAUTHENTICATED_NETWORK;
-    server = new WebServer(0, false, true, '127.0.0.1');
-    await server.start();
-  });
+  };
+  beforeAll(clearPolicy);
+  afterAll(clearPolicy);
 
-  afterAll(async () => {
-    delete process.env.REVERIE_PASSWORD;
-    delete process.env.REVERIE_USERNAME;
-    delete process.env.REVERIE_ALLOW_UNAUTHENTICATED_NETWORK;
-    await server.stop();
-  });
-
+  // Each case starts and stops its own server: one process has one server behind the front at a time.
   it('allows loopback requests without auth when no password is configured', async () => {
-    const res = await fetch(`http://localhost:${server.boundPort}/api/status`);
-    expect(res.status).toBe(200);
+    const server = new WebServer(0, false, true, '127.0.0.1');
+    await startBehindFront(server);
+    try {
+      const res = await fetch(`http://localhost:${server.boundPort}/api/status`);
+      expect(res.status).toBe(200);
+    } finally {
+      await server.stop();
+    }
   });
 
   it('starts with a loud warning (not a hard failure) on a non-loopback bind without a password', async () => {
@@ -365,7 +371,7 @@ describe('No-Auth Server Startup Policy', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const networkServer = new WebServer(0, false, true, '0.0.0.0');
 
-    await expect(networkServer.start()).resolves.toBeUndefined();
+    await expect(startBehindFront(networkServer)).resolves.toBeUndefined();
     const res = await fetch(`http://localhost:${networkServer.boundPort}/api/status`);
     expect(res.status).toBe(200);
 
@@ -381,7 +387,7 @@ describe('No-Auth Server Startup Policy', () => {
     process.env.REVERIE_PASSWORD = TEST_PASS;
     const networkServer = new WebServer(0, false, true, '0.0.0.0');
 
-    await networkServer.start();
+    await startBehindFront(networkServer);
     await networkServer.stop();
 
     delete process.env.REVERIE_PASSWORD;
@@ -390,7 +396,7 @@ describe('No-Auth Server Startup Policy', () => {
   it('allows non-loopback startup with the explicit unauthenticated-network override', async () => {
     const networkServer = new WebServer(0, false, true, '0.0.0.0', undefined, true);
 
-    await networkServer.start();
+    await startBehindFront(networkServer);
     const res = await fetch(`http://localhost:${networkServer.boundPort}/api/status`);
     expect(res.status).toBe(200);
     await networkServer.stop();
@@ -400,7 +406,7 @@ describe('No-Auth Server Startup Policy', () => {
     process.env.REVERIE_ALLOW_UNAUTHENTICATED_NETWORK = 'true';
     const networkServer = new WebServer(0, false, true, '0.0.0.0');
 
-    await networkServer.start();
+    await startBehindFront(networkServer);
     await networkServer.stop();
 
     delete process.env.REVERIE_ALLOW_UNAUTHENTICATED_NETWORK;

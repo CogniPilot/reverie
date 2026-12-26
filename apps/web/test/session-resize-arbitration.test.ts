@@ -1,31 +1,26 @@
+import { execFileSync } from 'node:child_process';
+import { spawn as spawnPty } from 'node-pty';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Session } from '../src/session.js';
 
-/** Must exceed Session.DESKTOP_CLAIM_IDLE_MS (90s) */
+/** Must exceed the native desktop sizing hold (90s). */
 const PAST_IDLE_MS = 91_000;
 
 type ResizeableSessionInternals = {
   ptyProcess: { resize: (cols: number, rows: number) => void };
-  _ptyCols: number;
-  _ptyRows: number;
+  terminalState: { recordPtySize(cols: number, rows: number): void };
 };
 
 function attachFakePty(session: Session, cols = 160, rows = 48) {
   const resize = vi.fn();
   const internals = session as unknown as ResizeableSessionInternals;
   internals.ptyProcess = { resize };
-  internals._ptyCols = cols;
-  internals._ptyRows = rows;
+  internals.terminalState.recordPtySize(cols, rows);
   return resize;
 }
 
 describe('Session.ptyGeometry', () => {
-  // ⚠️ `resize()` writes `_ptyCols`/`_ptyRows` only when `ptyProcess` is set,
-  // and nothing seeds them from the spawn geometry — so the fields hold the
-  // constructor defaults of 120x40 for any session whose pane is not running.
-  // Reporting those to a client made it adopt a width no process had ever been
-  // told, and on anything narrower than 120 columns claim another device owned
-  // the pane when none existed (issue #464).
+  // An unattached session has no geometry to report (issue #464).
   it('reports nothing for a session that has no pane', () => {
     const session = new Session({ workingDir: '/tmp', mode: 'shell' });
     expect(session.ptyGeometry).toBeNull();
@@ -47,6 +42,38 @@ describe('Session.ptyGeometry', () => {
 
     session.resize(62, 40, { viewportType: 'mobile' });
     expect(session.ptyGeometry).toEqual({ cols: 62, rows: 40 });
+  });
+
+  it('reports and deduplicates a new size only after the resize succeeds', () => {
+    const session = new Session({ workingDir: '/tmp', mode: 'shell' });
+    const resize = attachFakePty(session, 160, 48);
+    resize.mockImplementationOnce(() => { throw new Error('PTY resize failed'); });
+
+    expect(() => session.resize(62, 40)).toThrow('PTY resize failed');
+    expect(session.ptyGeometry).toEqual({ cols: 160, rows: 48 });
+    session.resize(62, 40);
+    expect(resize).toHaveBeenCalledTimes(2);
+    expect(session.ptyGeometry).toEqual({ cols: 62, rows: 40 });
+  });
+
+  it.runIf(process.platform === 'linux')('resizes the attached Linux terminal through Rust', async () => {
+    const session = new Session({ workingDir: '/tmp', mode: 'shell' });
+    const pty = spawnPty(process.execPath, ['-e', 'console.log("ready"); process.stdin.resume()'], { cols: 120, rows: 40 });
+    const tty = Reflect.get(pty, 'ptsName') as string;
+    const exited = new Promise<void>((resolve) => pty.onExit(() => resolve()));
+    const ready = new Promise<void>((resolve) => pty.onData(() => resolve()));
+    try {
+      await ready;
+      Object.assign(session, { ptyProcess: pty });
+      session.resize(94, 32);
+      expect(execFileSync('stty', ['-F', tty, 'size'], { encoding: 'utf8' }).trim()).toBe('32 94');
+      expect(session.ptyGeometry).toEqual({ cols: 94, rows: 32 });
+    } finally {
+      pty.kill();
+      await exited;
+    }
+    expect(() => session.resize(96, 33)).toThrow('attached terminal resize could not be confirmed');
+    expect(session.ptyGeometry).toEqual({ cols: 94, rows: 32 });
   });
 });
 
@@ -83,7 +110,7 @@ describe('Session resize arbitration', () => {
   it('ignores mobile resizes while a desktop connection holds a sizing claim', () => {
     const session = new Session({ workingDir: '/tmp', mode: 'shell' });
     const resize = attachFakePty(session, 160, 48);
-    const desktop = Symbol('desktop-conn');
+    const desktop = '1';
 
     session.claimDesktopSizing(desktop);
     session.resize(48, 28, { viewportType: 'mobile' });
@@ -97,7 +124,7 @@ describe('Session resize arbitration', () => {
     const session = new Session({ workingDir: '/tmp', mode: 'shell' });
     const resize = attachFakePty(session, 160, 48);
 
-    session.claimDesktopSizing(Symbol('desktop-conn'));
+    session.claimDesktopSizing('1');
     session.resize(120, 40, { viewportType: 'desktop' });
 
     expect(resize).toHaveBeenCalledWith(120, 40);
@@ -106,7 +133,7 @@ describe('Session resize arbitration', () => {
   it('restores mobile control once the desktop claim is released', () => {
     const session = new Session({ workingDir: '/tmp', mode: 'shell' });
     const resize = attachFakePty(session, 160, 48);
-    const desktop = Symbol('desktop-conn');
+    const desktop = '1';
 
     session.claimDesktopSizing(desktop);
     session.resize(48, 28, { viewportType: 'mobile' });
@@ -120,8 +147,8 @@ describe('Session resize arbitration', () => {
   it('keeps ignoring mobile resizes until every desktop claim is released', () => {
     const session = new Session({ workingDir: '/tmp', mode: 'shell' });
     const resize = attachFakePty(session, 160, 48);
-    const desktopA = Symbol('desktop-a');
-    const desktopB = Symbol('desktop-b');
+    const desktopA = '1';
+    const desktopB = '2';
 
     session.claimDesktopSizing(desktopA);
     session.claimDesktopSizing(desktopB);
@@ -138,7 +165,7 @@ describe('Session resize arbitration', () => {
     const session = new Session({ workingDir: '/tmp', mode: 'shell' });
     const resize = attachFakePty(session, 160, 48);
 
-    session.claimDesktopSizing(Symbol('desktop-conn'));
+    session.claimDesktopSizing('1');
     session.resize(100, 30);
 
     expect(resize).toHaveBeenCalledWith(100, 30);
@@ -163,7 +190,7 @@ describe('Session resize arbitration', () => {
       const session = new Session({ workingDir: '/tmp', mode: 'shell' });
       const resize = attachFakePty(session, 160, 48);
 
-      session.claimDesktopSizing(Symbol('desktop-conn'));
+      session.claimDesktopSizing('1');
       session.resize(48, 28, { viewportType: 'mobile' });
       expect(resize).not.toHaveBeenCalled(); // fresh claim → ignored
 
@@ -177,7 +204,7 @@ describe('Session resize arbitration', () => {
       const session = new Session({ workingDir: '/tmp', mode: 'shell' });
       const resize = attachFakePty(session, 160, 48);
 
-      session.claimDesktopSizing(Symbol('desktop-conn'));
+      session.claimDesktopSizing('1');
       vi.advanceTimersByTime(PAST_IDLE_MS - 10_000);
       session.noteDesktopActivity(); // user typed on desktop
       vi.advanceTimersByTime(20_000); // idle since claim, but not since input
@@ -192,7 +219,7 @@ describe('Session resize arbitration', () => {
       const resize = attachFakePty(session, 160, 48);
 
       session.resize(208, 45, { viewportType: 'desktop' }); // desktop sizes the pane
-      session.claimDesktopSizing(Symbol('desktop-conn'));
+      session.claimDesktopSizing('1');
       vi.advanceTimersByTime(PAST_IDLE_MS);
 
       session.resize(48, 28, { viewportType: 'mobile' }); // phone takes over

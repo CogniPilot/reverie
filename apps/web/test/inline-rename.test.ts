@@ -20,6 +20,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 let baseUrl: string;
 
 describe('Inline rename input', () => {
@@ -29,7 +30,7 @@ describe('Inline rename input', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true); // testMode = true
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
     browser = await chromium.launch({ headless: true });
     page = await browser.newPage();
@@ -665,7 +666,7 @@ describe('Inline rename write ordering', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     browser = await chromium.launch({ headless: true });
     page = await browser.newPage();
     await page.goto(`http://localhost:${server.boundPort}`, { waitUntil: 'domcontentloaded' });
@@ -1012,7 +1013,7 @@ describe('Vertical rail rename editor with a long prefix', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     const res = await fetch(`http://localhost:${server.boundPort}/api/sessions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

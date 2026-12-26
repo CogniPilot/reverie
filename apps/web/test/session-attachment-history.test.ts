@@ -2,10 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { resolveMuxAttachCwd, Session } from '../src/session.js';
 import type { SessionAttachmentHistoryItem } from '../src/types/session.js';
 import {
-  ATTACHMENT_HISTORY_LIMIT,
   buildDetectedAttachmentHistoryItem,
   buildExternalAttachmentHistoryItem,
-  upsertAttachmentHistory,
+  sanitizeAttachmentHistoryItem,
 } from '../src/session-attachment-history.js';
 
 describe('session attachment history', () => {
@@ -21,10 +20,13 @@ describe('session attachment history', () => {
     });
     const second = { ...first, size: 200, mtimeMs: 2, timestamp: 20 };
 
-    const result = upsertAttachmentHistory(upsertAttachmentHistory([], first), second);
+    const session = new Session({ workingDir: '/tmp' });
+    session.upsertAttachmentHistory(first);
+    session.upsertAttachmentHistory(second);
+    const result = session.getAttachmentHistoryForPersist();
 
     expect(result).toHaveLength(1);
-    expect(result[0]).toMatchObject({
+    expect(result?.[0]).toMatchObject({
       size: 200,
       mtimeMs: 2,
       timestamp: 20,
@@ -45,17 +47,19 @@ describe('session attachment history', () => {
     });
     const second = { ...first, size: 150, timestamp: 20 };
 
-    const result = upsertAttachmentHistory(upsertAttachmentHistory([], first), second);
+    const session = new Session({ workingDir: '/tmp' });
+    session.upsertAttachmentHistory(first);
+    session.upsertAttachmentHistory(second);
+    const result = session.attachmentHistory;
 
     expect(result).toHaveLength(1);
     expect(result[0]).toMatchObject({ relativePath: 'out/report.pdf', size: 150, timestamp: 20 });
   });
 
   it('caps history to newest 100 items', () => {
-    let history: SessionAttachmentHistoryItem[] = [];
-    for (let i = 0; i < ATTACHMENT_HISTORY_LIMIT + 5; i++) {
-      history = upsertAttachmentHistory(
-        history,
+    const session = new Session({ workingDir: '/tmp' });
+    for (let i = 0; i < 105; i++) {
+      session.upsertAttachmentHistory(
         buildDetectedAttachmentHistoryItem({
           sessionId: 's1',
           filePath: `${i}.png`,
@@ -69,7 +73,8 @@ describe('session attachment history', () => {
       );
     }
 
-    expect(history).toHaveLength(ATTACHMENT_HISTORY_LIMIT);
+    const history = session.attachmentHistory;
+    expect(history).toHaveLength(100);
     expect(history[0].fileName).toBe('104.png');
     expect(history.at(-1)?.fileName).toBe('5.png');
   });
@@ -133,6 +138,24 @@ describe('session attachment history', () => {
     expect(b.getAttachmentHistoryForPersist()?.[0].externalPath).toBe('/mnt/c/docs/deck.docx');
     // ...but the public copy stays sanitized after restore.
     expect(JSON.stringify(b.toState().attachmentHistory)).not.toContain('/mnt/c/docs/deck.docx');
+  });
+
+  it('keeps the legacy public ID and preserves UTF-16 history fields on restore', () => {
+    const fileName = 'report-\ud800.pdf';
+    const item = buildExternalAttachmentHistoryItem({
+      sessionId: 'session',
+      externalPath: '/outside/report.pdf',
+      fileName,
+      size: 10,
+    });
+    const legacy = { ...item, id: item.externalPath!, legacyHint: 'value-\udc00' };
+    const recovered = new Session({ workingDir: '/tmp', attachmentHistory: [legacy] });
+
+    expect(recovered.getAttachmentHistoryForPersist()).toEqual([legacy]);
+    expect(recovered.attachmentHistory).toEqual([sanitizeAttachmentHistoryItem(legacy)]);
+    expect(item.id).toBe(`external:fa376ee9260ab745:${fileName}`);
+    expect(recovered.attachmentHistory[0]).toMatchObject({ id: item.id, fileName });
+    expect(recovered.attachmentHistory[0]).not.toHaveProperty('externalPath');
   });
 
   it('ignores malformed saved history items during restore instead of throwing', () => {

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import * as asyncFs from 'node:fs/promises';
-import * as syncFs from 'node:fs';
+import * as stateFile from '../src/state-file-publication.js';
+import { StateFileWriteError } from '../src/state-file-publication.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { StateStore } from '../src/state-store.js';
@@ -10,31 +10,21 @@ import { CronJobSchema } from '../src/web/schemas.js';
 import type { CronJobInput } from '../src/cron/cron-input.js';
 import { readFixedPr } from '../src/cron/fixed-github-watch.js';
 import type { Fetcher } from '../src/cron/github-source.js';
-vi.mock('node:fs/promises', async (original) => {
-  const actual = await original<typeof import('node:fs/promises')>();
-  return { ...actual, open: vi.fn(actual.open) };
+vi.mock('../src/state-file-publication.js', async (original) => {
+  const actual = await original<typeof import('../src/state-file-publication.js')>();
+  return { ...actual, publishStateFile: vi.fn(actual.publishStateFile), saveStateFile: vi.fn(actual.saveStateFile) };
 });
-vi.mock('node:fs', async (original) => {
-  const actual = await original<typeof import('node:fs')>();
-  return { ...actual, fsyncSync: vi.fn(actual.fsyncSync), renameSync: vi.fn(actual.renameSync) };
-});
+const writer = await vi.importActual<typeof import('../src/state-file-publication.js')>('../src/state-file-publication.js');
 
-/** Pause the real writer's original descriptor, preserving sync/close ownership. */
 async function pauseNextStateWrite() {
-  const original = (await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')).open;
   let release!: () => void;
   let entered!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const writing = new Promise<void>((resolve) => { entered = resolve; });
-  vi.mocked(asyncFs.open).mockImplementationOnce(async (...args: Parameters<typeof asyncFs.open>) => {
-    const file = await original(...args);
-    const write = file.writeFile.bind(file);
-    vi.spyOn(file, 'writeFile').mockImplementation(async (...data: Parameters<typeof file.writeFile>) => {
-      entered();
-      await gate;
-      return write(...data);
-    });
-    return file;
+  vi.mocked(stateFile.saveStateFile).mockImplementationOnce(async (...args) => {
+    entered();
+    await gate;
+    return writer.saveStateFile(...args);
   });
   return { release, writing };
 }
@@ -345,11 +335,10 @@ describe('fixed watcher actual state/delivery integration', () => {
     const x = setup();
     const unrelatedConfig = x.store.getState().config;
     const job = x.service.createJob(input(), undefined, undefined, true);
-    const real = (await vi.importActual<typeof import('node:fs')>('node:fs')).fsyncSync;
     let calls = 0;
-    vi.mocked(syncFs.fsyncSync).mockImplementation((fd) => {
-      if (++calls === 3) throw new Error('synthetic ack fsync failure');
-      real(fd);
+    vi.mocked(stateFile.publishStateFile).mockImplementation((...args) => {
+      if (++calls === 2) throw new StateFileWriteError(false, new Error('synthetic acknowledgement preparation failure'));
+      writer.publishStateFile(...args);
     });
     expect((await x.service.runNow(job.id))?.status).toBe('failed');
     expect(x.posts).toHaveLength(1);
@@ -360,16 +349,15 @@ describe('fixed watcher actual state/delivery integration', () => {
     expect(restart.service.getJob(job.id)?.watchState?.pending).toBeTruthy();
     await restart.service.runNow(job.id);
     expect(restart.posts).toEqual([]);
-    vi.mocked(syncFs.fsyncSync).mockImplementation(real);
+    vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
   });
   it.each([1, 2])('reports an uncertain actual publication %s as held and never repeats its notice', async (at) => {
     const x = setup();
     const job = x.service.createJob(input(), undefined, undefined, true);
-    const real = (await vi.importActual<typeof import('node:fs')>('node:fs')).renameSync;
     let calls = 0;
-    vi.mocked(syncFs.renameSync).mockImplementation((from, to) => {
-      real(from, to);
-      if (++calls === at) throw new Error('synthetic lost publication reply');
+    vi.mocked(stateFile.publishStateFile).mockImplementation((...args) => {
+      writer.publishStateFile(...args);
+      if (++calls === at) throw new StateFileWriteError(true, new Error('synthetic lost publication reply'));
     });
     try {
       const failed = await x.service.runNow(job.id);
@@ -381,7 +369,7 @@ describe('fixed watcher actual state/delivery integration', () => {
       expect(x.posts).toHaveLength(at === 1 ? 0 : 1);
       expect(readFileSync(x.file, 'utf8')).toBe(published);
       expect(x.store.statePublicationHeld).toBe(true);
-    } finally { vi.mocked(syncFs.renameSync).mockImplementation(real); }
+    } finally { vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile); }
   });
   it('caps pre-effect query retries at three; errors contain no external/private strings', async () => {
     const x = setup();

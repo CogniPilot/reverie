@@ -32,8 +32,6 @@ import {
   MuxCreated,
   MuxDied,
   MuxKilled,
-  RemoteSessionDropped,
-  RemoteSessionReconnected,
   SessionCliInfo,
   SessionCompletion,
   SessionCreated,
@@ -167,7 +165,7 @@ export type SseEventClass = 'init' | 'heartbeat' | 'resync' | 'approval' | 'plan
  * list, which is the only source that also carries history rows, so this set
  * only has to answer "is a refetch worth it". `session:terminal` is
  * deliberately absent (it is the bulk of the stream and the preview pane pulls
- * its own tail), as are the ralph/respawn/subagent/orchestrator families, which
+ * its own tail), as is the subagent family, which
  * change nothing the dashboard draws.
  */
 const RESYNC_EVENTS: ReadonlySet<string> = new Set<string>([
@@ -186,8 +184,6 @@ const RESYNC_EVENTS: ReadonlySet<string> = new Set<string>([
   MuxCreated,
   MuxKilled,
   MuxDied,
-  RemoteSessionDropped,
-  RemoteSessionReconnected,
 ]);
 
 const APPROVAL_EVENTS: ReadonlySet<string> = new Set<string>([ApprovalPending, ApprovalUpdated, ApprovalResolved]);

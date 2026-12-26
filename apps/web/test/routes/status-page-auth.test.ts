@@ -14,6 +14,7 @@ import { OwnerAuthStore } from '../../src/owner-auth/store.js';
 import { OfficeAuthService } from '../../src/owner-auth/office.js';
 import * as admin from '../../src/owner-auth/admin.js';
 import { registerOwnerRoutes } from '../../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from '../helpers/console-sign-in.js';
 import { classify, registerOwnerPolicy, OWNER_COOKIE } from '../../src/owner-auth/policy.js';
 import { officeRouteAdmission } from '../helpers/office-route-admission.js';
 import { statusPageRoute } from '../../src/owner-auth/route-policy.js';
@@ -99,7 +100,8 @@ describe('status page route behind the owner policy', () => {
       basePath: BASE,
       relations: { known: () => true, related: (a, b) => a === b, upward: () => false, keeper: () => false, admin: () => false },
     });
-    registerOwnerRoutes(app, service, false);
+    registerOwnerRoutes(app, service);
+    registerConsoleSignIn(app, service, false);
     const rooms = new ChatroomStore();
     registerOfficeRoutes(app, service, { rooms: () => rooms.list(), room: (id: string) => rooms.get(id) } as unknown as ChatroomService);
     registerHtmlViewRoutes(app, { sessions } as unknown as SessionPort);

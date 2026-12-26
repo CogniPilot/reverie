@@ -8,13 +8,14 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 describe('reverse-proxy base path: server wiring', () => {
   let server: WebServer;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let app: any;
   beforeAll(async () => {
     server = new WebServer(0, false, true, '127.0.0.1', undefined, false, '/reverie');
-    await server.start();
+    await startBehindFront(server);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     app = (server as any).app;
   });

@@ -61,6 +61,13 @@ pub struct StoppedBackupEstimate {
     /// Across every verification read of the console, archive and rehearsal.
     pub bytes_read_while_stopped: u64,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EmployeeReadiness {
+    PendingOneSeatTrial,
+    OneSeatVerified,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct DeploymentStatus {
     pub operation: String,
@@ -68,6 +75,9 @@ pub struct DeploymentStatus {
     pub candidate_id: Option<String>,
     pub source_id: String,
     pub backup_verified: Option<bool>,
+    /// The employee trial phase recorded for the ready candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub employee_readiness: Option<EmployeeReadiness>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<Value>,
     /// Whether a failed apply brought the original console back, and why.
@@ -176,6 +186,30 @@ fn supported_base_selection(
     Ok(())
 }
 type Environment = BTreeMap<String, String>;
+
+pub(super) const EMPLOYEE_TRIAL_LABEL: &str = "org.reverie.website.employee-trial";
+pub(super) const EMPLOYEE_TRIAL_OBSERVED: &str = "employee-trial-observed";
+const EMPLOYEE_TRIAL_ENV: &str = "REVERIE_WEBSITE_EMPLOYEE_TRIAL";
+
+pub(super) fn pin_employee_trial(body: &mut Value, operation: &str) -> Result<()> {
+    let mut env = environment(body)?;
+    env.remove(EMPLOYEE_TRIAL_ENV);
+    if body["Labels"][EMPLOYEE_TRIAL_LABEL] == "1" {
+        env.insert(EMPLOYEE_TRIAL_ENV.into(), operation.into());
+    }
+    body["Env"] = wire_environment(env);
+    Ok(())
+}
+
+pub(super) fn employee_trial(body: &Value, operation: &str) -> Result<bool> {
+    let env = environment(body)?;
+    let offered = body["Labels"][EMPLOYEE_TRIAL_LABEL] == "1";
+    require(
+        env.get(EMPLOYEE_TRIAL_ENV).map(String::as_str) == offered.then_some(operation),
+        "DEPLOYMENT_EMPLOYEE_TRIAL_CONFIG_CHANGED",
+    )?;
+    Ok(offered)
+}
 
 fn wire_environment(values: Environment) -> Value {
     json!(
@@ -300,6 +334,12 @@ pub(super) fn create_body_selection(
         .collect();
     let mut body = source["Config"].clone();
     add_image_label_defaults(&mut body, &candidate["Config"])?;
+    if let Some(labels) = body.get_mut("Labels").and_then(Value::as_object_mut) {
+        labels.remove(EMPLOYEE_TRIAL_LABEL);
+        if candidate["Config"]["Labels"][EMPLOYEE_TRIAL_LABEL] == "1" {
+            labels.insert(EMPLOYEE_TRIAL_LABEL.into(), json!("1"));
+        }
+    }
     let fields = body
         .as_object_mut()
         .ok_or_else(|| DeploymentError::new("DEPLOYMENT_CONFIG_REQUIRED"))?;

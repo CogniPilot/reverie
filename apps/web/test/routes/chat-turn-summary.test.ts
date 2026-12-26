@@ -451,7 +451,7 @@ it('prioritizes direct owner, DM, mentions and coordinator traffic across rooms 
 });
 
 it('recognizes unstamped self history and linked answers through retired employee identity', async () => {
-  const f = await fixture();
+  const f = await fixture(undefined, true);
   try {
     const next = '00000077-0077-4077-8077-000000000077';
     const own = f.emit({ from: { kind: 'agent', sessionId: A, name: 'Earlier expert' }, text: 'old own text' });

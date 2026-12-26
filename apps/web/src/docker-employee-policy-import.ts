@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { DockerEmployeeResourcePolicy } from './docker-employee-continuation-data.js';
 import { dockerContinuationDigest } from './docker-employee-continuation.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 const defaultMemoryHighMiB = 48 * 1024;
 const mib = z.number().int().positive().max(1048576);
 const legacy = z
@@ -49,33 +50,8 @@ export interface DockerPolicyProposal {
   approved: false;
 }
 export function parseBoxedConfigurationJson(body: string): unknown {
-  const parsed: unknown = JSON.parse(body),
-    stack: Array<{ object: boolean; key: boolean; keys: Set<string> }> = [];
-  for (let index = 0; index < body.length; index++) {
-    const char = body[index];
-    if (char === '"') {
-      const start = index++;
-      for (; index < body.length; index++) {
-        if (body[index] === '\\') {
-          index++;
-          continue;
-        }
-        if (body[index] === '"') break;
-      }
-      const current = stack.at(-1);
-      if (current?.object && current.key) {
-        const key = JSON.parse(body.slice(start, index + 1)) as string;
-        if (current.keys.has(key)) throw Error('Ambiguous policy data');
-        current.keys.add(key);
-        current.key = false;
-      }
-    } else if (char === '{' || char === '[') {
-      if (stack.length >= 64) throw Error('Boxed configuration nesting exceeds bound');
-      stack.push({ object: char === '{', key: char === '{', keys: new Set() });
-    } else if (char === '}' || char === ']') stack.pop();
-    else if (char === ',' && stack.at(-1)?.object) stack.at(-1)!.key = true;
-  }
-  return parsed;
+  nativeOffice().officeValidateBoxedJson(body);
+  return JSON.parse(body) as unknown;
 }
 export function proposeLegacyDockerPolicy(body: string, employeeId: string): DockerPolicyProposal | undefined {
   if (Buffer.byteLength(body) > 4 * 1024 * 1024 || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(employeeId))

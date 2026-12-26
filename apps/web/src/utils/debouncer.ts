@@ -107,7 +107,7 @@ export class Debouncer {
  * ```
  */
 export class KeyedDebouncer {
-  private timers = new Map<string, NodeJS.Timeout>();
+  private timers = new Map<string, { timer: NodeJS.Timeout; run: () => void }>();
 
   constructor(private readonly delayMs: number) {}
 
@@ -117,20 +117,18 @@ export class KeyedDebouncer {
    */
   schedule(key: string, fn: () => void): void {
     this.cancelKey(key);
-    this.timers.set(
-      key,
-      setTimeout(() => {
-        this.timers.delete(key);
-        fn();
-      }, this.delayMs)
-    );
+    const timer = setTimeout(() => {
+      this.timers.delete(key);
+      fn();
+    }, this.delayMs);
+    this.timers.set(key, { timer, run: fn });
   }
 
   /** Cancel a pending callback for a specific key. */
   cancelKey(key: string): void {
     const existing = this.timers.get(key);
     if (existing) {
-      clearTimeout(existing);
+      clearTimeout(existing.timer);
       this.timers.delete(key);
     }
   }
@@ -152,23 +150,18 @@ export class KeyedDebouncer {
 
   /** Cancel all pending callbacks. */
   dispose(): void {
-    for (const timer of this.timers.values()) {
+    for (const { timer } of this.timers.values()) {
       clearTimeout(timer);
     }
     this.timers.clear();
   }
 
-  /**
-   * Cancel all pending callbacks and run a flush function for each active key.
-   * Useful for shutdown: cancel timers but run the action for each pending key.
-   *
-   * @param fn - Called once per active key with the key as argument
-   */
-  flushAll(fn: (key: string) => void): void {
-    const activeKeys = Array.from(this.timers.keys());
+  /** Cancel timers and run the callbacks that were originally scheduled. */
+  flushAll(): void {
+    const pending = Array.from(this.timers.values());
     this.dispose();
-    for (const key of activeKeys) {
-      fn(key);
+    for (const { run } of pending) {
+      run();
     }
   }
 }

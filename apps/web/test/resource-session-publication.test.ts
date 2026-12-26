@@ -66,7 +66,7 @@ beforeEach(async () => {
     setupSessionListeners: vi.fn(async () => {}), persistSessionStateNow: vi.fn(),
     persistSessionState: vi.fn(), cleanupSession: vi.fn(async () => {throw new Error('CLEANUP_FORBIDDEN');}),
     discardPartiallyBuiltSession: vi.fn(async () => {throw new Error('DISCARD_FORBIDDEN');}),
-    reapplyPersistedSessionState: vi.fn(), getSessionStateWithRespawn: vi.fn()};
+    preparePersistedSessionRestore: vi.fn(() => ({ beforeSpawn: async () => {}, afterSpawn: () => {} })), getSessionStateWithRespawn: vi.fn()};
 });
 afterEach(async () => {authority?.close(); await app?.close(); vi.restoreAllMocks();
   await rm(directory, {recursive: true, force: true});});

@@ -9,6 +9,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, normalize } from 'node:path';
 import type { GoalBrokerPorts, GoalNonceKey } from './goal-broker-auth.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const ID = /^[A-Za-z0-9_.:-]{1,64}$/;
@@ -39,6 +40,8 @@ export interface GoalNonceStoreOptions {
   readonly capacity: number;
   /** Explicit trusted absolute packaged flock executable; no PATH lookup/default. */
   readonly flockExecutable: string;
+  /** The existing worker recovery lock can be acquired in process on current-claim reads. */
+  readonly nativeWorkerRecoveryLock?: true;
   readonly authorityNamespace: string;
   /** Trusted purpose composition only. Goal proofs retain the default ten seconds. */
   readonly maxLifetimeMs?: number;
@@ -395,12 +398,24 @@ export class GoalNonceStore implements NoncePort {
 
   assertCurrent(handle: object, key: GoalNonceKey): void {
     let fd: number | undefined;
+    let nativeLock: { close(): void } | undefined;
     try {
       const expected = this.handles.get(handle);
       const hash = this.key(key);
       if (!expected || expected.key !== hash || expected.expiresAt !== key.expiresAt) throw new GoalNonceStoreError();
       fd = this.openLock();
-      this.acquireSync(fd);
+      if (this.config.nativeWorkerRecoveryLock) {
+        const descriptor = fd;
+        const original = this.io(() => fs.fstatSync(descriptor, { bigint: true }));
+        nativeLock = nativeOffice().officeLockWorkerRecoveryNonce(
+          this.storage.lock,
+          String(original.dev),
+          String(original.ino)
+        );
+        this.verifyLock(fd);
+      } else {
+        this.acquireSync(fd);
+      }
       this.transaction(fd, (state, now) => {
         if (
           expected.storeId !== state.storeId ||
@@ -415,7 +430,11 @@ export class GoalNonceStore implements NoncePort {
     } catch {
       throw new GoalNonceStoreError();
     } finally {
-      if (fd !== undefined) fs.closeSync(fd);
+      try {
+        nativeLock?.close();
+      } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+      }
     }
   }
 }

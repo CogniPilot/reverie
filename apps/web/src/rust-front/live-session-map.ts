@@ -1,0 +1,429 @@
+/** Map-compatible access to native live session registrations. */
+import { nativeOffice } from '../owner-auth/native-module.js';
+import type { Session } from '../session.js';
+import type { NativeSavedPaneRestore, NativeSavedSessions } from '../state-store.js';
+import { runSessionEffects, type NativeEffectDriver, type NativeEffectTurn, type SessionEffects } from './session-effects.js';
+import {
+  observeOwnerCapacity, SessionCapacityError,
+  type OwnerCapacityObservation, type SessionCapacityScope, type SessionCapacityState,
+} from '../session-capacity.js';
+
+declare const sessionCleanup: unique symbol;
+type NativeSessionCleanup = { readonly [sessionCleanup]: true };
+declare const sessionVacancy: unique symbol;
+type NativeSessionVacancy = { readonly [sessionVacancy]: true };
+declare const paneAdoption: unique symbol;
+type NativePaneAdoption = { readonly [paneAdoption]: true };
+declare const sessionRegistration: unique symbol;
+type NativeSessionRegistration = { readonly [sessionRegistration]: true };
+declare const sessionListeners: unique symbol;
+type NativeSessionListeners = {
+  readonly [sessionListeners]: true;
+  current(): boolean;
+};
+
+export type DetachedSessionRetirement = 'preserved' | 'removed' | 'absent' | 'held' | 'changed';
+
+export interface LiveSessionListeners {
+  current(): boolean;
+  authorizeInstall(): boolean;
+  release(): boolean;
+}
+
+export interface SessionSnapshot {
+  owner: string | undefined;
+  json: string;
+  supplied: string[];
+}
+
+export interface LiveSessionSnapshotRegistration {
+  current(): boolean;
+  publishSnapshot(saved: NativeSavedSessions, snapshot: SessionSnapshot): boolean;
+}
+
+export type TranscriptObservation =
+  | { kind: 'complete' | 'planMode' }
+  | { kind: 'toolStart'; tool: string }
+  | { kind: 'toolEnd'; tool: string; failed: boolean }
+  | { kind: 'userPrompt'; text: string }
+  | { kind: 'readError'; message: string };
+
+interface TranscriptUpdate {
+  watch: number;
+  eventsJson: string;
+}
+
+type SessionRebuildEffect = 'register' | 'prepare' | 'listen' | 'start' | 'restore-history'
+  | 'persist' | 'install-hooks' | 'seed-preamble' | 'announce';
+type PaneAdoptionEffect = 'restore-saved' | 'publish' | 'listen' | 'attach' | 'record-recovery';
+type SessionRemovalEffect = 'stop-guarded' | 'clear-displacement' | 'stop-subagents' | 'stop-session'
+  | 'detach-observers' | 'remove-session-files' | 'retire' | 'remove-slot' | 'record-usage'
+  | 'resolve-waits';
+type CleanupLifecycleEffect = 'prepare-cleanup' | 'clear-running-intent' | 'remove-with-layout' | 'announce-removal';
+type PartialSessionCleanupEffect = 'stop-guarded' | 'retire' | 'remove-slot';
+
+export interface NativeLiveSessions {
+  readonly size: number;
+  get(id: string): number | null | undefined;
+  captureRegistration(id: string): NativeSessionRegistration | null | undefined;
+  registrationCurrent(registration: NativeSessionRegistration): boolean;
+  publishRegisteredSnapshot(
+    registration: NativeSessionRegistration, saved: NativeSavedSessions, snapshot: SessionSnapshot,
+  ): boolean;
+  register(id: string, replacing: boolean): number;
+  remove(id: string): number | null | undefined;
+  claimVacancy(id: string): NativeSessionVacancy | null | undefined;
+  rebuildCurrent(vacancy: NativeSessionVacancy, ownerCurrent: boolean, offerCurrent: boolean): boolean;
+  reserveRebuild(vacancy: NativeSessionVacancy): NativeEffectDriver<SessionRebuildEffect> | null | undefined;
+  authorizeRebuildTurn(
+    vacancy: NativeSessionVacancy, turn: NativeEffectTurn<SessionRebuildEffect>, ownerCurrent: boolean, offerCurrent: boolean,
+  ): boolean;
+  vacancyCurrent(vacancy: NativeSessionVacancy): boolean;
+  vacancyPublished(vacancy: NativeSessionVacancy): boolean;
+  publishVacancy(vacancy: NativeSessionVacancy): number | null | undefined;
+  publishNew(vacancy: NativeSessionVacancy, owner?: OwnerCapacityObservation):
+    { slot?: number; refusal?: SessionCapacityState };
+  releaseVacancy(vacancy: NativeSessionVacancy): boolean;
+  claimPaneAdoption(saved: NativeSavedSessions, plan: NativeSavedPaneRestore): NativePaneAdoption | null | undefined;
+  paneAdoptionUnregistered(adoption: NativePaneAdoption, saved: NativeSavedSessions, admitted: boolean): boolean;
+  paneAdoptionRegistered(adoption: NativePaneAdoption, paneCurrent: boolean): boolean;
+  reservePaneAdoption(adoption: NativePaneAdoption): NativeEffectDriver<PaneAdoptionEffect> | null | undefined;
+  authorizePaneAdoptionTurn(
+    adoption: NativePaneAdoption, saved: NativeSavedSessions,
+    turn: NativeEffectTurn<PaneAdoptionEffect>, paneCurrent: boolean, mayPublish: boolean,
+  ): boolean;
+  publishPaneAdoption(adoption: NativePaneAdoption, saved: NativeSavedSessions, admitted: boolean): number | null | undefined;
+  releasePaneAdoption(adoption: NativePaneAdoption): boolean;
+  beginListenerSetup(id: string): { id: number; claim?: NativeSessionListeners } | null | undefined;
+  authorizeListenerInstall(listeners: NativeSessionListeners): boolean;
+  finishListenerSetup(listeners: NativeSessionListeners, installed: boolean): void;
+  listenerSetupOpen(): boolean;
+  stopListenerSetup(): void;
+  releaseListeners(listeners: NativeSessionListeners): boolean;
+  cleanupPending(id: string): boolean;
+  protectsSavedRecord(id: string): boolean;
+  cleanupKilling(id: string): boolean;
+  claimCleanup(id: string, killing: boolean): NativeSessionCleanup | null | undefined;
+  claimRegisteredCleanup(registration: NativeSessionRegistration, killing: boolean):
+    NativeSessionCleanup | null | undefined;
+  cleanupCurrent(claim: NativeSessionCleanup): boolean;
+  cleanupPublished(claim: NativeSessionCleanup): boolean;
+  beginRemoval(claim: NativeSessionCleanup, guarded: boolean, pinned: boolean): boolean | null | undefined;
+  reserveCleanupLifecycle(claim: NativeSessionCleanup): NativeEffectDriver<CleanupLifecycleEffect> | null | undefined;
+  authorizeCleanupTurn(claim: NativeSessionCleanup, turn: NativeEffectTurn<CleanupLifecycleEffect>): boolean;
+  reservePartialCleanupDriver(claim: NativeSessionCleanup, saved: boolean):
+    NativeEffectDriver<PartialSessionCleanupEffect> | null | undefined;
+  reserveRemovalDriver(claim: NativeSessionCleanup): NativeEffectDriver<SessionRemovalEffect> | null | undefined;
+  authorizeRemovalTurn(claim: NativeSessionCleanup, turn: NativeEffectTurn<SessionRemovalEffect>): boolean;
+  publishCleanup(claim: NativeSessionCleanup): { removedSlot?: number | null } | null | undefined;
+  publishRetiringCleanup(claim: NativeSessionCleanup, saved: NativeSavedSessions):
+    { removedSlot?: number | null; savedChanged: boolean } | null | undefined;
+  retireDetached(id: string, observed: string, saved: NativeSavedSessions): DetachedSessionRetirement;
+  publishCleanupSnapshot(claim: NativeSessionCleanup, saved: NativeSavedSessions, snapshot: SessionSnapshot, stopped: boolean):
+    { removedSlot?: number | null } | null | undefined;
+  releaseCleanup(claim: NativeSessionCleanup): boolean;
+  clearCleanups(): void;
+  watchTranscript(id: string, path: string, listener: (update: TranscriptUpdate) => void): void;
+  transcriptWatchCurrent(id: string, watch: number): boolean;
+  transcriptPath(id: string): string | null | undefined;
+  stopTranscript(id: string): void;
+  stopTranscriptWatches(): void;
+  clear(): void;
+  next(slot: number): { id: string; slot: number } | null | undefined;
+}
+
+export interface LiveSessionCleanup {
+  current(): boolean;
+  published(): boolean;
+  beginRemoval(guarded: boolean, pinned: boolean): boolean | null | undefined;
+  runLifecycle(assertCurrent: () => void, effects: SessionEffects<CleanupLifecycleEffect>): Promise<boolean>;
+  runPartialCleanup(saved: boolean, assertCurrent: () => void, effects: SessionEffects<PartialSessionCleanupEffect>):
+    Promise<boolean>;
+  runRemoval(assertCurrent: () => void, effects: SessionEffects<SessionRemovalEffect>): Promise<boolean>;
+  publish(): boolean;
+  retire(saved: NativeSavedSessions): boolean | undefined;
+  publishSnapshot(saved: NativeSavedSessions, snapshot: SessionSnapshot, stopped: boolean): boolean;
+  release(): boolean;
+}
+
+export interface LiveSessionVacancy {
+  current(): boolean;
+  published(): boolean;
+  rebuildCurrent(ownerCurrent: boolean, offerCurrent: boolean): boolean;
+  runRebuild(ownerCurrent: () => boolean, offerCurrent: () => boolean, effects: SessionEffects<SessionRebuildEffect>): Promise<boolean>;
+  publish(session: Session, capacity?: SessionCapacityScope): boolean;
+  release(): boolean;
+}
+
+export class LiveSessionMap implements Map<string, Session> {
+  readonly [Symbol.toStringTag] = 'Map';
+  private readonly records = new (nativeOffice().OfficeLiveSessions)();
+  // Keep Session objects in the JavaScript heap so collection can see their
+  // references back to the WebServer. Slots and their lifetime come from Rust.
+  private readonly projections = new Map<number, Session>();
+  private readonly listenerEffects = new Map<number, Promise<void>>();
+
+  get size(): number {
+    return this.records.size;
+  }
+
+  get(id: string): Session | undefined {
+    const slot = this.records.get(id);
+    return slot == null ? undefined : this.projections.get(slot);
+  }
+
+  has(id: string): boolean {
+    return this.records.get(id) != null;
+  }
+
+  watchTranscript(id: string, path: string, publish: (event: TranscriptObservation, current: () => boolean) => void): void {
+    this.records.watchTranscript(id, path, ({ watch, eventsJson }) => {
+      const current = () => this.records.transcriptWatchCurrent(id, watch);
+      const events: TranscriptObservation[] = JSON.parse(eventsJson);
+      for (const event of events) {
+        if (!current()) break;
+        publish(event, current);
+      }
+    });
+  }
+
+  transcriptPath(id: string): string | null {
+    return this.records.transcriptPath(id) ?? null;
+  }
+
+  stopTranscript(id: string): void {
+    this.records.stopTranscript(id);
+  }
+
+  stopTranscriptWatches(): void {
+    this.records.stopTranscriptWatches();
+  }
+
+  captureRegistration(session: Session): () => boolean {
+    const registration = this.registrationOf(session);
+    return () => registration != null && this.records.registrationCurrent(registration);
+  }
+
+  captureSnapshotRegistration(session: Session): LiveSessionSnapshotRegistration | undefined {
+    const registration = this.registrationOf(session);
+    if (registration == null) return;
+    const owner = session.owner;
+    return {
+      current: () => session.owner === owner && this.records.registrationCurrent(registration),
+      publishSnapshot: (saved, snapshot) => session.owner === owner && snapshot.owner === owner
+        && this.records.publishRegisteredSnapshot(registration, saved, snapshot),
+    };
+  }
+
+  private registrationOf(session: Session) {
+    const id = session.id;
+    return this.get(id) === session ? this.records.captureRegistration(id) : undefined;
+  }
+
+  set(id: string, session: Session): this {
+    const previous = this.get(id);
+    this.projections.set(this.records.register(id, previous !== undefined && previous !== session), session);
+    return this;
+  }
+
+  claimVacancy(id: string): LiveSessionVacancy | undefined {
+    const vacancy = this.records.claimVacancy(id);
+    if (!vacancy) return;
+    return {
+      current: () => this.records.vacancyCurrent(vacancy),
+      published: () => this.records.vacancyPublished(vacancy),
+      rebuildCurrent: (ownerCurrent, offerCurrent) => this.records.rebuildCurrent(vacancy, ownerCurrent, offerCurrent),
+      runRebuild: (ownerCurrent, offerCurrent, effects) => runSessionEffects(
+        this.records.reserveRebuild(vacancy),
+        turn => this.records.authorizeRebuildTurn(vacancy, turn, ownerCurrent(), offerCurrent()),
+        effects,
+      ),
+      publish: (session, capacity) => {
+        if (session.id !== id) return false;
+        const publication = capacity
+          ? this.records.publishNew(vacancy, observeOwnerCapacity(this, capacity === 'owner' ? session.owner : undefined))
+          : { slot: this.records.publishVacancy(vacancy) };
+        if ('refusal' in publication && publication.refusal) throw new SessionCapacityError(publication.refusal);
+        const slot = publication.slot;
+        if (slot == null) return false;
+        this.projections.set(slot, session);
+        return true;
+      },
+      release: () => this.records.releaseVacancy(vacancy),
+    };
+  }
+
+  claimPaneAdoption(id: string, saved: () => NativeSavedSessions, plan: NativeSavedPaneRestore) {
+    const adoption = this.records.claimPaneAdoption(saved(), plan);
+    if (!adoption) return;
+    return {
+      unregistered: (admitted: boolean) => this.records.paneAdoptionUnregistered(adoption, saved(), admitted),
+      registered: (paneCurrent: boolean) => this.records.paneAdoptionRegistered(adoption, paneCurrent),
+      run: (paneCurrent: () => boolean, mayPublish: () => boolean, effects: SessionEffects<PaneAdoptionEffect>) =>
+        runSessionEffects(this.records.reservePaneAdoption(adoption), turn => {
+          const observed = paneCurrent();
+          return this.records.authorizePaneAdoptionTurn(adoption, saved(), turn, observed,
+            observed && !this.records.paneAdoptionRegistered(adoption, observed) && mayPublish());
+        }, effects),
+      publish: (session: Session, admitted: boolean) => {
+        if (session.id !== id) return false;
+        const slot = this.records.publishPaneAdoption(adoption, saved(), admitted);
+        if (slot == null) return false;
+        this.projections.set(slot, session);
+        return true;
+      },
+      release: () => this.records.releasePaneAdoption(adoption),
+    };
+  }
+
+  cleanupPending(id: string): boolean {
+    return this.records.cleanupPending(id);
+  }
+
+  protectsSavedRecord(id: string): boolean {
+    return this.records.protectsSavedRecord(id);
+  }
+
+  retireDetached(id: string, observed: string, saved: NativeSavedSessions): DetachedSessionRetirement {
+    return this.records.retireDetached(id, observed, saved);
+  }
+
+  cleanupKilling(id: string): boolean {
+    return this.records.cleanupKilling(id);
+  }
+
+  async wireListeners(session: Session, install: (claim: LiveSessionListeners) => Promise<boolean>): Promise<void> {
+    if (this.get(session.id) !== session) return;
+    const setup = this.records.beginListenerSetup(session.id);
+    if (!setup) return;
+    const { id, claim } = setup;
+    if (!claim) return this.listenerEffects.get(id);
+    const listeners = {
+      current: () => claim.current(),
+      authorizeInstall: () => this.records.authorizeListenerInstall(claim),
+      release: () => this.records.releaseListeners(claim),
+    };
+    const ready = Promise.resolve().then(async () => {
+      let installed = false;
+      try {
+        installed = claim.current() && await install(listeners);
+      } finally {
+        this.records.finishListenerSetup(claim, installed);
+        this.listenerEffects.delete(id);
+      }
+    });
+    this.listenerEffects.set(id, ready);
+    return ready;
+  }
+
+  listenerSetupOpen(): boolean {
+    return this.records.listenerSetupOpen();
+  }
+
+  stopListenerSetup(): void {
+    this.records.stopListenerSetup();
+    this.listenerEffects.clear();
+  }
+
+  claimCleanup(id: string, killing: boolean): LiveSessionCleanup | undefined {
+    return this.bindCleanup(this.records.claimCleanup(id, killing));
+  }
+
+  captureCleanup(session: Session): (killing: boolean) => LiveSessionCleanup | undefined {
+    const registration = this.registrationOf(session);
+    const id = session.id;
+    const owner = session.owner;
+    return (killing) => {
+      if (!registration || session.id !== id || session.owner !== owner) return;
+      return this.bindCleanup(this.records.claimRegisteredCleanup(registration, killing));
+    };
+  }
+
+  private bindCleanup(claim: NativeSessionCleanup | null | undefined): LiveSessionCleanup | undefined {
+    if (!claim) return;
+    return {
+      current: () => this.records.cleanupCurrent(claim),
+      published: () => this.records.cleanupPublished(claim),
+      beginRemoval: (guarded, pinned) => this.records.beginRemoval(claim, guarded, pinned),
+      runLifecycle: (assertCurrent, effects) => runSessionEffects(this.records.reserveCleanupLifecycle(claim), turn => {
+        assertCurrent();
+        return this.records.authorizeCleanupTurn(claim, turn);
+      }, effects),
+      runPartialCleanup: (saved, assertCurrent, effects) => runSessionEffects(
+        this.records.reservePartialCleanupDriver(claim, saved),
+        turn => {
+          assertCurrent();
+          return this.records.authorizeRemovalTurn(claim, turn);
+        },
+        effects,
+      ),
+      runRemoval: (assertCurrent, effects) => runSessionEffects(this.records.reserveRemovalDriver(claim), turn => {
+        assertCurrent();
+        return this.records.authorizeRemovalTurn(claim, turn);
+      }, effects),
+      publish: () => {
+        const publication = this.records.publishCleanup(claim);
+        if (!publication) return false;
+        if (publication.removedSlot != null) this.projections.delete(publication.removedSlot);
+        return true;
+      },
+      retire: (saved) => {
+        const publication = this.records.publishRetiringCleanup(claim, saved);
+        if (!publication) return undefined;
+        if (publication.removedSlot != null) this.projections.delete(publication.removedSlot);
+        return publication.savedChanged;
+      },
+      publishSnapshot: (saved, snapshot, stopped) => {
+        const publication = this.records.publishCleanupSnapshot(claim, saved, snapshot, stopped);
+        if (!publication) return false;
+        if (publication.removedSlot != null) this.projections.delete(publication.removedSlot);
+        return true;
+      },
+      release: () => this.records.releaseCleanup(claim),
+    };
+  }
+
+  clearCleanups(): void {
+    this.records.clearCleanups();
+  }
+
+  delete(id: string): boolean {
+    const slot = this.records.remove(id);
+    if (slot == null) return false;
+    this.projections.delete(slot);
+    return true;
+  }
+
+  clear(): void {
+    this.records.clear();
+    this.projections.clear();
+  }
+
+  *entries(): MapIterator<[string, Session]> {
+    let cursor = 0;
+    for (;;) {
+      const row = this.records.next(cursor);
+      if (!row) return;
+      cursor = row.slot;
+      const session = this.projections.get(row.slot);
+      if (!session) throw new Error('Live session registration has no console projection');
+      yield [row.id, session];
+    }
+  }
+
+  *keys(): MapIterator<string> {
+    for (const [id] of this.entries()) yield id;
+  }
+
+  *values(): MapIterator<Session> {
+    for (const [, session] of this.entries()) yield session;
+  }
+
+  [Symbol.iterator](): MapIterator<[string, Session]> {
+    return this.entries();
+  }
+
+  forEach(callback: (session: Session, id: string, map: Map<string, Session>) => void, thisArg?: unknown): void {
+    for (const [id, session] of this) callback.call(thisArg, session, id, this);
+  }
+}

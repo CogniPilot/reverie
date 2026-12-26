@@ -18,7 +18,7 @@ pkgs.rustPlatform.buildRustPackage {
   doCheck = true;
   meta = {
     description = "Root-authorized, one-connection laptop soft memory limit helper";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
     mainProgram = "reverie-soft-limit-helper";
   };

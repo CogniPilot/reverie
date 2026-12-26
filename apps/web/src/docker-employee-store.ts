@@ -1,6 +1,6 @@
 import { EphemeralRestoration, allowedEphemeralTransition } from './docker-ephemeral-data.js';
 import { retainedDockerPoolTasks } from './docker-shared-pool-lineage.js';
-import { dockerEmployeeSource, dockerEmployeeProviderSourceDigest, legacyDockerProviderSourceMatches } from './docker-employee-source-correlation.js';
+import { dockerEmployeeSource, dockerEmployeeProviderSourceDigest, observeDockerWorkerSource } from './docker-employee-source-correlation.js';
 export {
   dockerEmployeeSourceDigest,
   dockerEmployeeProviderSourceDigest,
@@ -20,7 +20,7 @@ import { CompanyService, CompanyError } from './company-service.js';
 import type { CompanyEmployee, CompanyState } from './company-types.js';
 import type { SessionState } from './types.js';
 import { ownerStopPending } from './owner-stop-journal.js';
-import { nativeOffice, type NativeSelectedWorker } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeBoxedCompany, type NativeSelectedWorker } from './owner-auth/native-module.js';
 import {
   DockerEmployeeResourcePolicy,
   type DockerEmployeeBinding,
@@ -34,7 +34,7 @@ import {
 function providerPublication(employee: CompanyEmployee, row: DockerEmployeeContinuationRecord) {
   const { id, owner, sessionId, sessionGeneration, dockerBinding, desiredRunning, onVacation, bindingMigration } = employee;
   const { employeeId, owner: rowOwner, request, credentialId, phase, destination, policy } = row;
-  return nativeOffice().officeBoxedPublication(
+  return nativeOffice().officeHasBoxedPublication(
     JSON.stringify({ id, owner, sessionId, sessionGeneration, dockerBinding, desiredRunning, onVacation, bindingMigration }),
     JSON.stringify({ employeeId, owner: rowOwner, request, credentialId, phase, destination, policy })
   );
@@ -43,9 +43,11 @@ function persistedRecord(row: DockerEmployeeContinuationRecord): DockerEmployeeC
   return DockerEmployeeContinuationRecord.parse(JSON.parse(JSON.stringify(row)));
 }
 export class CompanyDockerContinuationStore implements DockerContinuationStore, DockerContinuationTaskJournal {
+  #selection?: { state: CompanyState; company: NativeBoxedCompany };
+
   constructor(
     readonly company: CompanyService,
-    private readonly saved: (id: string) => SessionState | undefined,
+    private readonly saved: (id: string) => SessionState | null | undefined,
     private readonly defaultPolicy?: (
       owner: string | undefined,
       policy: DockerEmployeeResourcePolicy
@@ -57,72 +59,46 @@ export class CompanyDockerContinuationStore implements DockerContinuationStore, 
     return this.subjectFromSnapshot(employeeId, this.company.store.view());
   }
   private subjectFromSnapshot(employeeId: string, state: CompanyState): DockerContinuationSubject | undefined {
-    const rows = state.employees.filter((e) => e.id === employeeId),
-      employee = rows[0];
-    if (
-      rows.length !== 1 ||
-      !employee ||
-      employee.bindingMigration ||
-      state.employees.filter((e) => e.sessionId === employee.sessionId).length !== 1 ||
-      !this.company.employeeRecoveryAvailable(employeeId, employee.owner, state) ||
-      ownerStopPending(employee.sessionId)
-    )
-      return;
-    const saved = this.saved(employee.sessionId);
-    if (
-      !saved ||
-      saved.id !== employee.sessionId ||
-      saved.owner !== employee.owner ||
-      saved.remote ||
-      saved.providerDispatchHeld ||
-      saved.terminalInputHeld
-    )
-      return;
-    if (saved.docker && (!employee.dockerBinding || saved.docker.containerName !== employee.dockerBinding.containerId))
-      return;
-    const source = dockerEmployeeSource(employee, saved);
-    return {
-      employeeId,
-      sessionId: employee.sessionId,
-      sessionGeneration: employee.sessionGeneration,
-      owner: employee.owner,
-      sourceDigest: source.launchDigest(),
-      providerSourceDigest: source.providerDigest(),
-      onVacation: employee.onVacation,
-      desiredRunning: employee.desiredRunning,
-    };
+    const wire = this.workerCompany(state).subject(employeeId, ...this.workerObservations(employeeId, state));
+    return wire ? JSON.parse(wire) as DockerContinuationSubject : undefined;
   }
   /** Existing-provider correlation is not authority for another launch. */
   existingSubject(employeeId: string, row: DockerEmployeeContinuationRecord): DockerContinuationSubject | undefined {
-    return this.existingProvider(employeeId, row)?.subject;
+    const state = this.company.store.view();
+    const provider = this.workerCompany(state).existingProvider(employeeId, JSON.stringify(row), ...this.workerObservations(employeeId, state));
+    return provider ? JSON.parse(provider.subject()) as DockerContinuationSubject : undefined;
   }
   selectedWorker(employeeId: string): { row: DockerEmployeeContinuationRecord; worker: NativeSelectedWorker } | undefined {
-    const row = this.record(employeeId);
-    if (!row) return;
-    const worker = this.existingProvider(employeeId, row)?.publication.selectedWorker();
-    return worker ? { row, worker } : undefined;
+    const state = this.company.store.view();
+    const provider = this.workerCompany(state).existingProvider(employeeId, undefined, ...this.workerObservations(employeeId, state));
+    const worker = provider?.selectedWorker();
+    const row = provider && state.dockerEmployeeContinuations?.[provider.rowIndex()];
+    return worker && row ? { row: structuredClone(row), worker } : undefined;
   }
-  private existingProvider(employeeId: string, row: DockerEmployeeContinuationRecord) {
-    const state = this.company.store.view(),
-      rows = state.dockerEmployeeContinuations?.filter((value) => value.employeeId === employeeId) ?? [],
-      employee = state.employees.find((value) => value.id === employeeId);
-    if (
-      !employee ||
-      rows.length !== 1 ||
-      !isDeepStrictEqual(rows[0], row)
-    )
-      return;
-    const publication = providerPublication(employee, row);
-    if (!publication?.providerReady()) return;
-    const subject = this.subjectFromSnapshot(employeeId, state);
-    if (!subject) return;
-    const saved = this.saved(employee.sessionId);
-    if (!saved) return;
-    const matches =
-      row.version !== 1
-        ? row.providerSourceDigest === subject.providerSourceDigest
-        : legacyDockerProviderSourceMatches(employee, saved, row.sourceDigest);
-    return matches ? { subject, publication } : undefined;
+  private workerCompany(state: CompanyState): NativeBoxedCompany {
+    if (this.#selection?.state !== state) {
+      // CompanyStore.view() is immutable and replaced on publication. The
+      // cache retains data only; every request observes current session holds.
+      const employees = state.employees.map(({ id, owner, sessionId, sessionGeneration, dockerBinding,
+        bindingMigration, desiredRunning, onVacation, runtimeRecipe, threadId }) => ({
+        id, owner, sessionId, sessionGeneration, dockerBinding, bindingMigration, desiredRunning, onVacation, runtimeRecipe, threadId,
+      }));
+      const company = nativeOffice().OfficeBoxedCompany.open(JSON.stringify({ employees, dockerEmployeeContinuations: state.dockerEmployeeContinuations }));
+      this.#selection = { state, company };
+    }
+    return this.#selection.company;
+  }
+  private workerObservations(employeeId: string, state: CompanyState) {
+    return [
+      (sessionId: string) => ({
+        recoveryAvailable: this.company.employeeRecoveryAvailable(employeeId, undefined, state),
+        stopPending: ownerStopPending(sessionId),
+      }),
+      (sessionId: string) => {
+        const saved = this.saved(sessionId);
+        return saved ? observeDockerWorkerSource(saved) : undefined;
+      },
+    ] as const;
   }
   private migrationSource(row: DockerEmployeeContinuationRecord, state: CompanyState) {
     const employees = state.employees.filter((value) => value.id === row.employeeId),

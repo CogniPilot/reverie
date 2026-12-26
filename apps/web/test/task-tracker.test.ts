@@ -1,18 +1,49 @@
 /**
- * @fileoverview Tests for task-tracker module
- *
- * Tests the TaskTracker class which tracks background tasks (subagents)
- * spawned by Claude Code during session execution.
+ * Native background tasks reported by Claude's transcript and terminal.
  */
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { TaskTracker, BackgroundTask } from '../src/task-tracker.js';
+import { EventEmitter } from 'node:events';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
+import type { BackgroundTask } from '../src/types/tools.js';
 
-describe('TaskTracker', () => {
-  let tracker: TaskTracker;
+class BackgroundTaskFixture extends EventEmitter<{
+  taskCreated: [BackgroundTask];
+  taskCompleted: [BackgroundTask];
+  taskFailed: [BackgroundTask, string];
+}> {
+  readonly #tasks = new (nativeOffice().OfficeBackgroundTasks)();
+
+  processMessage(message: unknown): void {
+    const wire = JSON.stringify(message);
+    if (wire !== undefined) this.publish(this.#tasks.observeMessage(wire, Date.now()).tasks);
+  }
+
+  processTerminalOutput(text: string): void {
+    this.publish(this.#tasks.terminal(text, Date.now()));
+  }
+
+  getAllTasks() { return new Map(this.#tasks.rows(false, true).map(task => [task.id, task])); }
+  getTask(id: string) { return this.#tasks.get(id) ?? undefined; }
+  getTaskTree() { return this.#tasks.rows(true, true); }
+  getStats() { return this.#tasks.stats(); }
+  getRunningCount() { return this.getStats().running; }
+  clear() { this.#tasks.clear(); }
+
+  private publish(tasks: BackgroundTask[]): void {
+    for (const task of tasks) {
+      if (task.status === 'running') this.emit('taskCreated', task);
+      else if (task.status === 'completed') this.emit('taskCompleted', task);
+      else this.emit('taskFailed', task, task.output || 'Unknown error');
+    }
+  }
+}
+
+describe('Native background task observations', () => {
+  let tracker: BackgroundTaskFixture;
 
   beforeEach(() => {
-    tracker = new TaskTracker();
+    tracker = new BackgroundTaskFixture();
   });
 
   describe('Initialization', () => {
@@ -102,6 +133,14 @@ describe('TaskTracker', () => {
       const task = tracker.getTask('task-789');
       expect(task?.description).toBe('Background task');
       expect(task?.subagentType).toBe('general');
+    });
+
+    it('preserves the UTF-16 boundary in a truncated prompt preview', () => {
+      const prompt = `${'a'.repeat(49)}🙂 more`;
+      tracker.processMessage({ message: { content: [
+        { type: 'tool_use', id: 'preview', name: 'Task', input: { prompt } },
+      ] } });
+      expect(tracker.getTask('preview')?.description).toBe(prompt.substring(0, 50));
     });
 
     it('should not process non-Task tool_use', () => {
@@ -604,9 +643,7 @@ describe('TaskTracker', () => {
   });
 
   describe('Cleanup Logic', () => {
-    it('should cleanup old pending tool uses', () => {
-      // This tests the internal cleanup mechanism
-      // We simulate creating many pending tool uses
+    it('keeps running tasks beyond the completed-task retention limit', () => {
       for (let i = 0; i < 150; i++) {
         tracker.processMessage({
           message: {
@@ -620,9 +657,7 @@ describe('TaskTracker', () => {
         });
       }
 
-      // Even with 150 tasks created, pending tool uses should be limited
-      // (The actual limit is MAX_PENDING_TOOL_USES = 100)
-      expect(tracker.getAllTasks().size).toBeGreaterThan(0);
+      expect(tracker.getAllTasks().size).toBe(150);
     });
 
     it('should cleanup old completed tasks', () => {

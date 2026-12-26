@@ -40,6 +40,7 @@ describe('what an agent has seen of a room', () => {
       s.submitOutcome = 'none'; // This fixture deliberately models typed input without a submission receipt.
       ctx.sessions.set(id, s as never);
     }
+    await service.init();
   });
   afterEach(async () => {
     await service.stop();

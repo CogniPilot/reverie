@@ -102,19 +102,23 @@ fn options(poll: &Object) -> std::result::Result<Vec<OptionLabel>, InvalidMutati
 pub(super) fn totals(poll: &Object) -> Result<Value> {
     let options = options(poll)?;
     let votes = object(poll.get("votes"))?;
-    let mut counts = vec![0; options.len()];
-    for (_, vote) in votes.entries() {
-        let vote: HashSet<_> = texts(Some(vote))?.into_iter().collect();
-        for (index, option) in options.iter().enumerate() {
-            if vote.contains(option.id.as_slice()) {
-                counts[index] += 1;
-            }
-        }
-    }
+    let selections: Vec<_> = votes
+        .entries()
+        .iter()
+        .map(|(_, vote)| Ok(texts(Some(vote))?.into_iter().collect::<HashSet<_>>()))
+        .collect::<Result<_>>()?;
+    let counts = chat_interaction::tally_votes(selections.into_iter().flatten());
     Ok(Value::Array(
-        counts
+        options
             .into_iter()
-            .map(|count| Value::Number(f64::from(count)))
+            .map(|option| {
+                Value::Number(
+                    counts
+                        .get(option.id.as_slice())
+                        .copied()
+                        .unwrap_or_default() as f64,
+                )
+            })
             .collect(),
     ))
 }

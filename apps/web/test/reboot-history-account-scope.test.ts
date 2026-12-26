@@ -3,10 +3,18 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { getDataDir } from '../src/config/instance.js';
 import { getCli, registryFilePath, reloadCliRegistry } from '../src/config/cli-registry/registry.js';
+import { StateStore } from '../src/state-store.js';
 import { WebServer } from '../src/web/server.js';
 import { rebootRestoreRegistry } from '../src/web/reboot-restore-registry.js';
 import { rebootResumeTarget } from '../src/utils/native-thread-profile.js';
 import type { SessionState } from '../src/types.js';
+
+function fixtureStore(file: string, rows: Record<string, SessionState>): StateStore {
+  const store = new StateStore(join(getDataDir(), file));
+  vi.spyOn(store, 'save').mockImplementation(() => {});
+  for (const [id, row] of Object.entries(rows)) store.setSession(id, row);
+  return store;
+}
 
 afterEach(() => {
   rebootRestoreRegistry.reset();
@@ -20,16 +28,34 @@ it('keeps the employee session out of the boot offer even if it is rebound later
     id, mode: 'claude', workingDir: process.cwd(), pid: 42, status: 'idle', createdAt: 1, lastActivityAt: 1,
   } as SessionState);
   const rows = { employee: state('employee'), personal: state('personal') };
+  const store = fixtureStore('boot-personal-state.json', rows);
+  const readFullTable = vi.spyOn(store, 'getSessions');
   const companySessions = new Set(['employee']);
   const method = (WebServer.prototype as unknown as {
     planRebootRestoreOffer(dead: string[], live: number): Promise<number>;
   }).planRebootRestoreOffer;
   expect(await method.call({
-    store: { getSessions: () => rows },
+    store,
     companyService: { allowsPersonalSessionRestore: (id: string) => !companySessions.has(id) },
   }, Object.keys(rows), 0)).toBe(1);
+  expect(readFullTable).not.toHaveBeenCalled();
   companySessions.clear();
   expect(rebootRestoreRegistry.list(() => true).map(entry => entry.sessionId)).toEqual(['personal']);
+});
+
+it('keeps the older activity comparison for imported string timestamps', async () => {
+  const row = {
+    id: 'legacy', mode: 'claude', workingDir: process.cwd(), pid: 42, status: 'idle', lastActivityAt: '1',
+  } as unknown as SessionState;
+  const store = fixtureStore('boot-legacy-activity.json', { legacy: row });
+  const method = (WebServer.prototype as unknown as {
+    planRebootRestoreOffer(dead: string[], live: number): Promise<number>;
+  }).planRebootRestoreOffer;
+  expect(await method.call({
+    store,
+    companyService: { allowsPersonalSessionRestore: () => true },
+  }, ['legacy'], 0)).toBe(1);
+  expect(rebootRestoreRegistry.list(() => true)[0]?.state).toEqual(row);
 });
 
 it('reads only the selected account and declared rollout codec, without granting restore eligibility', async () => {
@@ -113,6 +139,7 @@ it('reads only the selected account and declared rollout codec, without granting
     employee: saved('employee', 'codex', 'selected'),
     claimed: saved('claimed', 'codex', 'selected'),
     edited: saved('edited', 'codex', 'selected'),
+    replaced: saved('replaced', 'codex', 'selected'),
     default: saved('default', 'codex'),
     missing: saved('missing', 'codex', 'missing'),
     foreign: saved('foreign', 'codex', 'foreign'),
@@ -124,9 +151,9 @@ it('reads only the selected account and declared rollout codec, without granting
     rollout(defaultAccount, id, `default-${id}`);
     rollout(selected, id, `selected-${id}`);
   }
-  const setSession = vi.fn((id: keyof typeof rows, state: SessionState) => {
-    rows[id] = state;
-  });
+  const store = fixtureStore('boot-codex-repair-state.json', rows);
+  const save = vi.mocked(store.save);
+  save.mockClear();
   const method = (
     WebServer.prototype as unknown as {
       planRebootRestoreOffer(this: unknown, dead: string[], live: number): Promise<number>;
@@ -135,21 +162,24 @@ it('reads only the selected account and declared rollout codec, without granting
   // A surviving pane ensures the real method returns before any reboot offer/native recovery.
   const employees = new Set(['employee']);
   const pending = method.call({
-    store: { getSessions: () => rows, setSession },
+    store,
     companyService: { allowsPersonalSessionRestore: (id: string) => !employees.has(id) },
   }, Object.keys(rows), 1);
   employees.delete('employee');
   employees.add('claimed');
-  rows.edited.codexConfig!.resumeSessionId = 'newer-thread';
+  store.setSession('edited', {
+    ...rows.edited, codexConfig: { ...rows.edited.codexConfig, resumeSessionId: 'newer-thread' },
+  });
+  store.setSession('replaced', rows.replaced);
+  save.mockClear();
   expect(await pending).toBe(0);
-  expect(rows.employee.codexConfig?.resumeSessionId).toBe('preserved');
-  expect(rows.claimed.codexConfig?.resumeSessionId).toBe('preserved');
-  expect(rows.edited.codexConfig?.resumeSessionId).toBe('newer-thread');
-  expect(rows.selected.codexConfig?.resumeSessionId).toBe('selected-selected');
-  expect(rows.default.codexConfig?.resumeSessionId).toBe('default-default');
-  expect(rows.custom.codexConfig?.resumeSessionId).toBe('selected-custom');
-  for (const id of ['missing', 'foreign', 'nonreader', 'incompatible'] as const)
-    expect(rows[id].codexConfig?.resumeSessionId).toBe('preserved');
-  expect(setSession.mock.calls.map(([id]) => id).sort()).toEqual(['custom', 'default', 'selected']);
-  expect(rebootResumeTarget(rows.custom)).toBeUndefined();
+  const repaired = store.getSessions();
+  expect(repaired.edited.codexConfig?.resumeSessionId).toBe('newer-thread');
+  expect(repaired.selected.codexConfig?.resumeSessionId).toBe('selected-selected');
+  expect(repaired.default.codexConfig?.resumeSessionId).toBe('default-default');
+  expect(repaired.custom.codexConfig?.resumeSessionId).toBe('selected-custom');
+  for (const id of ['employee', 'claimed', 'replaced', 'missing', 'foreign', 'nonreader', 'incompatible'])
+    expect(repaired[id].codexConfig?.resumeSessionId).toBe('preserved');
+  expect(save).toHaveBeenCalledTimes(3);
+  expect(rebootResumeTarget(repaired.custom)).toBeUndefined();
 });

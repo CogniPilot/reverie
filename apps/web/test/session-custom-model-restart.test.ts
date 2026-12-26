@@ -72,7 +72,7 @@ function liveSession(mode: SessionMode, extra: Record<string, unknown> = {}) {
   muxSession.owner = session.owner;
   mux.registerSession(muxSession);
   sessions.push(session);
-  vi.spyOn(mux, 'muxSessionExists').mockReturnValue(true);
+  vi.spyOn(mux, 'observeStartupPane').mockResolvedValue('live');
   const respawn = vi.spyOn(mux, 'respawnPane').mockImplementation(async options => {await acknowledgeMuxFixture(options); return 4242;});
   return { session, respawn };
 }
@@ -155,7 +155,7 @@ describe('restartCli() must not kill a working pane', () => {
     // A pane that was launched and never prompted. `--session-id <this.id>` is
     // accepted on an id no transcript holds, so pinning would buy nothing and
     // cost two things: claude prints "No conversation found" into a pane with
-    // no history, and `wrapWithNice()` prefixes only the first branch of the
+    // no history, and the startup command prefixes only the first branch of the
     // rendered `a || b`, so the branch that actually runs loses its priority
     // for the life of the session.
     const { session, respawn } = liveSession('claude');

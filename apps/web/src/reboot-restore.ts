@@ -1,53 +1,11 @@
 /**
- * @fileoverview Decide which sessions a host reboot destroyed and may be rebuilt.
- *
- * A server restart and a host reboot both leave `reconcileSessions()` reporting
- * dead sessions, and they need opposite handling. A server restart leaves the
- * tmux panes running, so recovery ATTACHES to them. A host reboot takes the tmux
- * server down with it, so there is nothing to attach to and the pane has to be
- * created again. This module holds the decision half of that second case, kept
- * free of tmux and disk access so it can be unit tested without either. Every
- * observation it reads is gathered by the caller and passed in.
- *
- * "Eligible" here means a session the user did not end on purpose. The rule that
- * an intentional kill or detach is never auto-revived is enforced at runtime by
- * an in-memory guard in `TmuxManager`, and memory does not survive a reboot. The
- * durable equivalent is the record `cleanupSession()` leaves behind. An unpinned
- * kill deletes the record outright, so it is already absent here. A pinned kill
- * goes through `demoteOrRemoveSession()` and lands as `status: 'stopped'`, which
- * is the marker this module refuses. Pruning keeps a pinned record WITHOUT
- * touching its status, so a pinned session a reboot killed still reads `idle` or
- * `busy` and stays eligible.
- *
- * ⚠️ Ending the AGENT rather than the session leaves no trace in `status` or
- * `pid`. `/exit` ends the CLI inside the pane, `remain-on-exit` keeps the pane,
- * and the PTY Reverie owns is the `tmux attach-session` process, which stays
- * alive throughout — so no exit handler runs, no lifecycle `exit` is logged,
- * and the record keeps both its pid and `status: 'idle'`. Ark0N/Codeman#446
- * handles it in two steps. The pane-exit watcher persists `paneExit`, and the
- * clean-exit sweep (`pane-exit-sweep.ts`) closes a session whose agent exited
- * with status 0 through `cleanupSession()`, which leaves the durable record
- * described above. This module also refuses a record whose persisted
- * `paneExit` is a clean exit, which covers a session that exited moments
- * before the power went, before the sweep reached it. A crashed agent's record
- * stays eligible, like the row the sweep leaves on the board for it.
- *
- * The `pid` check below is NOT that rule. It refuses a record whose attach
- * process was already gone, which is a session that never started or whose
- * pane died outright.
- *
- * @dependencies types (SessionState), config/cli-registry
- * @consumedby web/server (plan build at boot), web/routes/reboot-restore-routes
- *
- * @module reboot-restore
+ * Read saved session records and workspace observations for the native reboot
+ * offer. Rust keeps the selected record intact until the owner spends the plan.
  */
 
 import type { SessionState } from './types.js';
-import {nativeThreadProfile, rebootResumeTarget} from './utils/native-thread-profile.js';
-import { isCleanPaneExit } from './pane-exit-sweep.js';
-
-/** Session statuses a reboot restore may rebuild. `stopped` is the kill marker. */
-const RESTORABLE_STATUSES: ReadonlySet<string> = new Set(['idle', 'busy', 'error']);
+import { nativeThreadProfile, observedStockThreadProtocol } from './utils/native-thread-profile.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 /** Observations the reboot heuristic reads. Gathered by the caller, never here. */
 export interface RebootEvidence {
@@ -97,11 +55,7 @@ export interface RebootEvidence {
  * `isRunningInContainer()`) rather than a wider heuristic.
  */
 export function looksLikeHostReboot(evidence: RebootEvidence): boolean {
-  if (evidence.deadSessionCount === 0) return false;
-  if (evidence.livePaneCount > 0) return false;
-  if (evidence.newestPersistedActivityAt <= 0) return false;
-  const bootedAt = evidence.initStartedAt ?? evidence.now - evidence.uptimeSeconds * 1000;
-  return bootedAt > evidence.newestPersistedActivityAt;
+  return nativeOffice().officeSuggestsReboot(evidence);
 }
 
 /**
@@ -141,6 +95,18 @@ export interface RebootRestoreRejection {
     | 'rebuild-failed';
 }
 
+export type RebootAdmission =
+  | 'ready'
+  | Extract<
+    RebootRestoreRejection['reason'],
+    'rebuild-failed' | 'operation-unconfirmed' | 'already-live' | 'capacity-reached' | 'workspace-missing'
+  >;
+
+export interface RebootObservations {
+  ownerCurrent: boolean;
+  live?: { sessions: string[]; conversations: string[] };
+}
+
 /** One restorable session, as the banner shows it and the rebuild replays it. */
 export interface RebootRestoreEntry {
   sessionId: string;
@@ -162,6 +128,28 @@ export interface RebootRestorePlan {
   skipped: RebootRestoreRejection[];
 }
 
+type NativeRestorePlan = { restore: string[]; skipped: RebootRestoreRejection[] };
+
+export interface NativeSavedBootOffer {
+  readonly latestActivity?: number | null;
+  plan(protocol: (mode: string) => string, workspaceExists: (directory: string) => boolean): NativeRestorePlan;
+}
+
+function decodePlan(plan: NativeRestorePlan): RebootRestorePlan {
+  return { restore: plan.restore.map(wire => JSON.parse(wire) as RebootRestoreEntry), skipped: plan.skipped };
+}
+
+function stockProtocolWire(mode: string): string {
+  return JSON.stringify(observedStockThreadProtocol(mode));
+}
+
+export function planSavedRebootOffer(
+  snapshot: NativeSavedBootOffer,
+  workspaceExists: (workingDir: string) => boolean,
+): RebootRestorePlan {
+  return decodePlan(snapshot.plan(stockProtocolWire, workspaceExists));
+}
+
 /**
  * Split the sessions reconciliation just killed into the ones a reboot restore
  * may offer and the ones it must leave alone.
@@ -180,83 +168,15 @@ export function planRebootRestore(
   workspaceExists: (workingDir: string) => boolean,
   options?: { allowMissingPid?: boolean }
 ): RebootRestorePlan {
-  const restore: RebootRestoreEntry[] = [];
-  const skipped: RebootRestoreRejection[] = [];
-
-  for (const sessionId of deadSessionIds) {
+  const plan = nativeOffice().officePlanRebootRestore(deadSessionIds, options?.allowMissingPid === true, (sessionId) => {
     const state = persisted[sessionId];
-    if (!state || state.id !== sessionId) {
-      // Only the record for the selected session can authorize rebuilding it.
-      skipped.push({ sessionId, reason: 'no-persisted-record' });
-      continue;
-    }
-    if (!RESTORABLE_STATUSES.has(state.status)) {
-      // A pinned kill was demoted to `stopped`. Reviving it would undo the kill.
-      skipped.push({ sessionId, reason: 'intentionally-ended' });
-      continue;
-    }
-    if (!options?.allowMissingPid && (state.pid === null || state.pid === undefined)) {
-      // No attach process when the record was last written: the session never
-      // started, or its pane died outright rather than its agent exiting inside a
-      // surviving pane. Either way there was nothing running to bring back.
-      //
-      // ⚠️ This does NOT catch a session the user ended with `/exit`. See the
-      // module header: that leaves the pid in place, because the pid is the tmux
-      // attach process and `remain-on-exit` keeps it alive. The `paneExit` check
-      // below catches it instead.
-      //
-      // Conservative on purpose. A session that somehow persisted no pid while
-      // genuinely running is not offered, and its conversation stays reachable
-      // from the Resume list, which is where every session would be without this
-      // feature.
-      skipped.push({ sessionId, reason: 'not-running' });
-      continue;
-    }
-    if (isCleanPaneExit(state.paneExit)) {
-      // The user ended the agent, and the clean-exit sweep would have closed the
-      // session had the power not gone first (Ark0N/Codeman#446). The same
-      // explicit-0 rule applies: an absent status is unknown, not clean.
-      skipped.push({ sessionId, reason: 'agent-exited' });
-      continue;
-    }
-    if (state.respawnBlocked === true) {
-      // The crash-loop breaker tripped on this pane. Re-creating it restarts the loop.
-      skipped.push({ sessionId, reason: 'respawn-blocked' });
-      continue;
-    }
-    if (state.remote || state.docker) {
-      // Both need another host or a container to be up, which a just-booted machine
-      // cannot promise. The remote reconnect watcher owns the remote case already.
-      skipped.push({ sessionId, reason: 'remote-or-docker' });
-      continue;
-    }
-    // Native representation and reboot eligibility are explicit, independent
-    // registry contracts. Transcript readability grants no restoration eligibility.
-    const resumeTarget = rebootResumeTarget(state);
-    if (resumeTarget === undefined) {
-      skipped.push({ sessionId, reason: 'unsupported-mode' });
-      continue;
-    }
-    if (!state.workingDir) {
-      skipped.push({ sessionId, reason: 'no-working-dir' });
-      continue;
-    }
-    if (!workspaceExists(state.workingDir)) {
-      skipped.push({ sessionId, reason: 'workspace-missing' });
-      continue;
-    }
-    restore.push({
-      sessionId,
-      name: state.name,
-      workingDir: state.workingDir,
-      owner: state.owner,
-      mode: state.mode ?? 'claude',
-      resumeConversationId: resumeTarget,
-      state,
-    });
-  }
-
-  return { restore, skipped };
+    if (!state) return undefined;
+    return {
+      record: JSON.stringify(state),
+      protocol: stockProtocolWire(state.mode ?? 'claude'),
+    };
+  }, workspaceExists);
+  return decodePlan(plan);
 }
 
 /**
@@ -268,19 +188,6 @@ export function planRebootRestore(
 export function nativeOpenCodeThread(state: Pick<SessionState, 'mode' | 'openCodeConfig'>): string | undefined {
   const profile = nativeThreadProfile(state.mode);
   return profile?.kind === 'forkable-continue' ? profile.read(state) : undefined;
-}
-
-/**
- * Restore entries the owner asked to come back on their own after a restart: pinned
- * sessions only. Pinning is what already keeps a record from being pruned and turns an
- * intentional kill into `stopped` (refused by the plan), so a pinned entry in the plan is
- * a persistent agent the restart, not the user, ended. Everything else stays an offer.
- */
-export function autoRestorableEntries(entries: readonly RebootRestoreEntry[]): RebootRestoreEntry[] {
-  // A pinned record whose agent had already crashed (any recorded pane exit) stays a
-  // click offer: a keep-alive replacement may hold its identity by now, under a
-  // different conversation the duplicate check cannot see.
-  return entries.filter((entry) => entry.state.pinned === true && !entry.state.paneExit);
 }
 
 /**
@@ -320,13 +227,14 @@ export function rejectAlreadyLive(
 ): RebootRestorePlan {
   const restore: RebootRestoreEntry[] = [];
   const skipped: RebootRestoreRejection[] = [];
-  for (const entry of entries) {
-    if (liveSessionIds.has(entry.sessionId) || liveConversationIds.has(entry.resumeConversationId)) {
+  const conflicts = nativeOffice().officeRebootRestoreConflicts(entries, [...liveSessionIds], [...liveConversationIds]);
+  entries.forEach((entry, index) => {
+    if (conflicts[index]) {
       skipped.push({ sessionId: entry.sessionId, reason: 'already-live' });
-      continue;
+    } else {
+      restore.push(entry);
     }
-    restore.push(entry);
-  }
+  });
   return { restore, skipped };
 }
 
@@ -337,7 +245,8 @@ export function newestPersistedActivity(persisted: Readonly<Record<string, Sessi
     const stamp = state.lastActivityAt ?? state.createdAt ?? 0;
     if (stamp > newest) newest = stamp;
   }
-  return newest;
+  // Legacy strings still participate in the original selection; reboot evidence needs a number.
+  return Number(newest);
 }
 
 /** Codex owns its rollout UUID; a Reverie session id is never a Codex resume target. */

@@ -1,10 +1,8 @@
-import { createHash } from 'node:crypto';
 import { basename, extname } from 'node:path';
 import type { SessionAttachmentHistoryItem } from './types/session.js';
 import type { AttachmentDetectedEvent } from './types/tools.js';
 import { getAttachmentType } from './attachment-registry.js';
-
-export const ATTACHMENT_HISTORY_LIMIT = 100;
+import { nativeOffice } from './owner-auth/native-module.js';
 
 export interface ExternalAttachmentHistoryInput {
   sessionId: string;
@@ -21,39 +19,8 @@ export function normalizeAttachmentExtension(extensionOrPath: string): string {
   return value.toLowerCase().replace(/^\./, '');
 }
 
-function historyKey(item: SessionAttachmentHistoryItem): string {
-  if (item.source === 'external' && item.externalPath) {
-    return `external:${item.externalPath}`;
-  }
-  return `detected:${item.relativePath || item.fileName}`;
-}
-
-function safeExternalHistoryId(item: SessionAttachmentHistoryItem): string {
-  const source = item.externalPath || item.id || item.fileName;
-  const digest = createHash('sha256').update(source).digest('hex').slice(0, 16);
-  return `external:${digest}:${item.fileName}`;
-}
-
 export function sanitizeAttachmentHistoryItem(item: SessionAttachmentHistoryItem): SessionAttachmentHistoryItem {
-  const { externalPath: _externalPath, ...safe } = item;
-  return {
-    ...safe,
-    id: item.source === 'external' ? safeExternalHistoryId(item) : item.id,
-  };
-}
-
-export function sanitizeAttachmentHistory(
-  history: readonly SessionAttachmentHistoryItem[]
-): SessionAttachmentHistoryItem[] {
-  return history.map(sanitizeAttachmentHistoryItem);
-}
-
-export function upsertAttachmentHistory(
-  history: readonly SessionAttachmentHistoryItem[],
-  item: SessionAttachmentHistoryItem
-): SessionAttachmentHistoryItem[] {
-  const nextKey = historyKey(item);
-  return [item, ...history.filter((existing) => historyKey(existing) !== nextKey)].slice(0, ATTACHMENT_HISTORY_LIMIT);
+  return JSON.parse(nativeOffice().officePublicAttachmentRow(JSON.stringify(item)));
 }
 
 export function buildDetectedAttachmentHistoryItem(event: AttachmentDetectedEvent): SessionAttachmentHistoryItem {
@@ -75,12 +42,11 @@ export function buildExternalAttachmentHistoryItem(
   input: ExternalAttachmentHistoryInput
 ): SessionAttachmentHistoryItem {
   const extension = normalizeAttachmentExtension(input.extension || input.fileName || input.externalPath);
+  const fileName = input.fileName || basename(input.externalPath);
   return {
-    id: `external:${createHash('sha256').update(input.externalPath).digest('hex').slice(0, 16)}:${
-      input.fileName || basename(input.externalPath)
-    }`,
+    id: nativeOffice().officeExternalAttachmentId(input.externalPath, fileName),
     sessionId: input.sessionId,
-    fileName: input.fileName || basename(input.externalPath),
+    fileName,
     extension,
     attachmentType: getAttachmentType(extension),
     size: input.size,

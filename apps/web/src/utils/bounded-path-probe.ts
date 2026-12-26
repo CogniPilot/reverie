@@ -47,8 +47,7 @@
  * cap engaging, so "my case vanished" and "hooks stopped firing" leave a trace.
  *
  * Writers should not use this at all: a writer that must tell "missing" apart
- * from "unreachable" wants an ENOENT-aware async `lstat` (see
- * `pathExistsForWrite` in hooks-config.ts).
+ * from "unreachable" needs an authoritative filesystem lookup.
  *
  * @module utils/bounded-path-probe
  */

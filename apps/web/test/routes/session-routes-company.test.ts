@@ -295,7 +295,7 @@ describe('temporary worker creation with company identity and channel inheritanc
       expect(ctx.addSession).not.toHaveBeenCalled();
     });
 
-    it('lets only one replacement of an employee run at a time', async () => {
+    it('holds a replacement while the old session is stopping past the preparation deadline', async () => {
       const abe = await hire();
       let release!: () => void;
       const gate = new Promise<void>((resolve) => (release = resolve));
@@ -305,12 +305,32 @@ describe('temporary worker creation with company identity and channel inheritanc
       });
       const first = owner({ employeeId: abe.id, mode: 'opencode' });
       await vi.waitFor(() => expect(ctx.cleanupSession).toHaveBeenCalled());
-      const second = await owner({ employeeId: abe.id, mode: 'opencode' });
-      expect(second.json().errorCode).toBe('CONFLICT');
-      expect(second.json().error).toContain('already being replaced');
-      release();
+      const later = Date.now() + 121_000;
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(later);
+      try {
+        const second = await owner({ employeeId: abe.id, mode: 'opencode' });
+        expect(second.json().errorCode).toBe('CONFLICT');
+        expect(second.json().error).toContain('already being replaced');
+      } finally {
+        clock.mockRestore();
+        release();
+      }
       expect((await first).statusCode).toBe(200);
+      expect(ctx.cleanupSession).toHaveBeenCalledTimes(1);
       expect(ctx.addSession).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports an unconfirmed original stop and refuses another replacement', async () => {
+      const abe = await hire();
+      ctx.cleanupSession.mockRejectedValueOnce(new Error('stop acknowledgement was lost'));
+      const failed = await owner({ employeeId: abe.id, mode: 'opencode' });
+      expect(failed.json()).toMatchObject({
+        errorCode: 'CONFLICT', recoveryRequired: true, sessionId: 'test-session-1', replacementClaim: 'held',
+      });
+      const retry = await owner({ employeeId: abe.id, mode: 'opencode' });
+      expect(retry.json().error).toContain('already being replaced');
+      expect(ctx.cleanupSession).toHaveBeenCalledTimes(1);
+      expect(ctx.addSession).not.toHaveBeenCalled();
     });
 
     it('does not stop the old session when the request is refused later for another reason', async () => {

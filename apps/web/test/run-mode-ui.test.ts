@@ -816,7 +816,8 @@ describe('case selector refresh', () => {
     const app = new (ReverieApp as any)();
     const cases = [
       { name: 'zeta' },
-      { name: 'moneytrove', location: 'remote', remote: { hostId: 'mac-mini', path: '/Users/saqeb/moneytrove' } },
+      { name: 'model-demo', location: 'docker', docker: { hostId: 'worker-east' } },
+      { name: 'retired-case', location: 'remote', remote: { hostId: 'old-host', path: '/fixture/retired-case' } },
       { name: 'Alpha' },
       { name: 'plex-previews' },
     ];
@@ -825,13 +826,13 @@ describe('case selector refresh', () => {
 
     expect(options.map((option: any) => option.name)).toEqual([
       'Alpha',
-      'moneytrove',
+      'model-demo',
       'plex-previews',
       'testcase',
       'zeta',
     ]);
-    expect(options.find((option: any) => option.name === 'moneytrove')?.label).toBe('moneytrove @ mac-mini');
-    expect(app.filterCasePickerOptions(options, 'MAC').map((option: any) => option.name)).toEqual(['moneytrove']);
+    expect(options.find((option: any) => option.name === 'model-demo')?.label).toBe('model-demo (worker-east)');
+    expect(app.filterCasePickerOptions(options, 'EAST').map((option: any) => option.name)).toEqual(['model-demo']);
     expect(app.filterCasePickerOptions(options, 'plex').map((option: any) => option.name)).toEqual(['plex-previews']);
   });
 
@@ -869,7 +870,7 @@ describe('case selector refresh', () => {
       dataset: {},
     };
     elements.quickStartCaseSearch = {
-      value: 'mon',
+      value: 'model',
       dataset: {},
       setAttribute: vi.fn(),
       removeAttribute: vi.fn(),
@@ -904,7 +905,7 @@ describe('case selector refresh', () => {
     const app = new (ReverieApp as any)();
     app.cases = [
       { name: 'Alpha' },
-      { name: 'moneytrove', location: 'remote', remote: { hostId: 'mac-mini', path: '/Users/saqeb/moneytrove' } },
+      { name: 'model-demo', location: 'docker', docker: { hostId: 'worker-east' } },
       { name: 'zeta' },
     ];
     app.updateDirDisplayForCase = vi.fn();
@@ -915,7 +916,7 @@ describe('case selector refresh', () => {
     app.setupQuickStartCasePicker();
     listeners.keydown({ key: 'Enter', preventDefault: vi.fn() });
 
-    expect(elements.quickStartCase.value).toBe('moneytrove');
+    expect(elements.quickStartCase.value).toBe('model-demo');
     expect(app.run).toHaveBeenCalledTimes(1);
   });
 

@@ -150,35 +150,35 @@ describe('Codex launch defaults', () => {
     expect(session.toState().model).toBeUndefined();
   });
 
-  it('does not record unused defaults for a remote attach', async () => {
-    await writeFile(
-      join(getDataDir(), 'remote-hosts.json'),
-      JSON.stringify([{ id: 'remote1', label: 'Remote', host: '10.0.0.5', username: 'dev' }])
-    );
-    expect(
-      await createdConfig('/api/sessions', {
-        workingDir: undefined,
+  it('refuses a retired SSH attach before launching Codex', async () => {
+    const before = harness.ctx.sessions.size;
+    const res = await harness.app.inject({
+      method: 'POST',
+      url: '/api/sessions',
+      payload: {
+        mode: 'codex',
         attachRemoteSession: { hostId: 'remote1', remoteSessionName: 'reverie-existing' },
-      })
-    ).toBeUndefined();
-    const session = [...harness.ctx.sessions.values()].at(-1) as Session;
-    expect(session.toState().remote?.hostId).toBe('remote1');
-    expect(session.toState().model).toBeUndefined();
+      },
+    });
+    expect(res.statusCode).toBe(410);
+    expect(harness.ctx.sessions.size).toBe(before);
+    expect(Session.prototype.startInteractive).not.toHaveBeenCalled();
   });
 
-  it('does not record unused defaults for a remote quick-start', async () => {
-    await writeFile(
-      join(getDataDir(), 'remote-hosts.json'),
-      JSON.stringify([{ id: 'remote1', label: 'Remote', host: '10.0.0.5', username: 'dev' }])
-    );
+  it('refuses quick-start of an archived SSH case before launching Codex', async () => {
     await writeFile(
       join(getDataDir(), 'remote-cases.json'),
       JSON.stringify([{ name: 'codex-default-test', type: 'remote', hostId: 'remote1', remotePath: '/home/dev/work' }])
     );
-    expect(await createdConfig('/api/quick-start')).toBeUndefined();
-    const session = [...harness.ctx.sessions.values()].at(-1) as Session;
-    expect(session.toState().remote?.hostId).toBe('remote1');
-    expect(session.toState().model).toBeUndefined();
+    const before = harness.ctx.sessions.size;
+    const res = await harness.app.inject({
+      method: 'POST',
+      url: '/api/quick-start',
+      payload: { caseName: 'codex-default-test', mode: 'codex' },
+    });
+    expect(res.statusCode).toBe(410);
+    expect(harness.ctx.sessions.size).toBe(before);
+    expect(Session.prototype.startInteractive).not.toHaveBeenCalled();
   });
 
   it('accepts, persists, clears and validates synced settings via HTTP', async () => {

@@ -19,7 +19,7 @@ import { trustedFixtureOwner } from '../helpers/trusted-owner-fixture.js';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyCookie from '@fastify/cookie';
-import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, renameSync, writeFileSync, utimesSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createMockRouteContext, createMockSession, type MockRouteContext } from '../mocks/index.js';
@@ -202,6 +202,30 @@ describe('GET /api/sessions/:id/last-response (codex)', () => {
 
     const { body } = await getLastResponse(session.id);
     expect(body.data.text).toBe('unclaimed answer');
+  });
+
+  it('rechecks ownership when a rollout at the same path gets replaced', async () => {
+    const original = writeRollout(
+      `rollout-2026-07-01T00-00-00-${UUID_A}.jsonl`,
+      [sessionMeta(workdir, `reverie_${session.id}`), assistantMsg('answer A')],
+      BASE_MTIME + 100,
+    );
+    writeRollout(
+      `rollout-2026-07-01T00-01-00-${UUID_B}.jsonl`,
+      [sessionMeta(workdir), assistantMsg('unclaimed answer')],
+      BASE_MTIME,
+    );
+    expect((await getLastResponse(session.id)).body.data.text).toBe('answer A');
+
+    const first = session.id.startsWith('x') ? 'y' : 'x';
+    const replacement = writeRollout(
+      'replacement.jsonl',
+      [sessionMeta(workdir, `reverie_${first}${session.id.slice(1)}`), assistantMsg('answer B')],
+      BASE_MTIME + 100,
+    );
+    renameSync(replacement, original);
+
+    expect((await getLastResponse(session.id)).body.data.text).toBe('unclaimed answer');
   });
 
   // ── Locator: resume-uuid match ───────────────────────────────────────────

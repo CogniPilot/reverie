@@ -1,9 +1,7 @@
 /**
  * @fileoverview Global concurrency limiter for the short-lived `ssh` children that
- * remote-case file access spawns (`src/remote-files.ts`: the realpath+stat probe and
- * the buffered text read). A remote session's full-history load reads its scrollback
- * from the remote tmux through the same pool (`src/remote-pane-history.ts`), with a
- * bounded wait (`maxWaitMs`) because it has the local capture to fall back on.
+ * remote-case file access spawns (`src/remote-files.ts`: the realpath and stat
+ * probe and the buffered text read).
  *
  * Two paths can fan those out without a human behind each one:
  *

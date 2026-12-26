@@ -35,11 +35,8 @@ const TOP_LEVEL: Record<string, string[]> = {
   skill: [],
   agent: [],
   session: ['s'],
-  task: ['t'],
-  ralph: ['r'],
   status: [],
   reset: [],
-  start: [],
   list: ['ls'],
   span: [],
   tui: [],
@@ -51,9 +48,7 @@ const TOP_LEVEL: Record<string, string[]> = {
 
 /** Subcommands per parent, with their aliases. */
 const SUBCOMMANDS: Record<string, Record<string, string[]>> = {
-  session: { start: [], stop: [], list: ['ls'], logs: [] },
-  task: { add: [], list: ['ls'], status: [], remove: ['rm'], clear: [] },
-  ralph: { start: [], stop: [], status: [] },
+  session: { list: ['ls'] },
   skill: { install: [], uninstall: [] },
   agent: { ls: ['list'], spawn: [], send: [], wait: [], read: [], interrupt: [], rm: [] },
   users: { add: [], passwd: [], list: ['ls'], rm: [] },
@@ -98,8 +93,6 @@ describe('registered commands', () => {
 
   it('resolves commands by alias, not just by name', () => {
     expect(find(program, 's')?.name()).toBe('session');
-    expect(find(program, 't')?.name()).toBe('task');
-    expect(find(program, 'r')?.name()).toBe('ralph');
     expect(find(program, 'ls')?.name()).toBe('list');
     expect(find(program, 'check-deps')?.name()).toBe('doctor');
     expect(find(find(program, 'session')!, 'ls')?.name()).toBe('list');
@@ -158,9 +151,10 @@ describe('registered options', () => {
     expect(flagsOf(find(users, 'rm')!)).toEqual(expect.arrayContaining(['--delete-space']));
   });
 
-  it('takes a working directory for the session commands', () => {
-    expect(flagsOf(find(find(program, 'session')!, 'start')!)).toEqual(expect.arrayContaining(['-d', '--dir']));
-    expect(flagsOf(find(program, 'start')!)).toEqual(expect.arrayContaining(['-d', '--dir']));
+  it('offers no command that starts or stops a session outside the web server', () => {
+    const session = find(program, 'session')!;
+    expect(session.commands.map((command) => command.name())).toEqual(['list']);
+    expect(find(program, 'start')).toBeUndefined();
   });
 
   it('scopes skill install/uninstall to a case', () => {
@@ -174,7 +168,6 @@ describe('registered options', () => {
 describe('registered arguments', () => {
   it.each([
     ['attach', ['path']],
-    ['start', []],
     // Optional: bare `reverie tui` opens the dashboard.
     ['tui', ['n']],
   ])('declares the operands of `%s`', (name, expected) => {
@@ -182,14 +175,6 @@ describe('registered arguments', () => {
     expect(args).toEqual(expected);
   });
 
-  it('requires an id for the commands that act on one session or task', () => {
-    const session = find(program, 'session')!;
-    expect(find(session, 'stop')!.registeredArguments.map((a) => a.name())).toEqual(['id']);
-    expect(find(session, 'logs')!.registeredArguments.map((a) => a.name())).toEqual(['id']);
-    const task = find(program, 'task')!;
-    expect(find(task, 'status')!.registeredArguments.map((a) => a.name())).toEqual(['id']);
-    expect(find(task, 'remove')!.registeredArguments.map((a) => a.name())).toEqual(['id']);
-  });
 });
 
 describe('help text', () => {

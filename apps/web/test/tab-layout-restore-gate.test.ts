@@ -8,9 +8,57 @@ import { CompanyStore } from '../src/company-store.js';
 import { EmployeeSchema } from '../src/company-types.js';
 import { StateStore } from '../src/state-store.js';
 import { TabLayoutService } from '../src/tab-layout-service.js';
+import { LiveSessionMap } from '../src/rust-front/live-session-map.js';
+import { Session } from '../src/session.js';
 import { WebServer } from '../src/web/server.js';
+import { registerSystemRoutes } from '../src/web/routes/system-routes.js';
+import { createRouteTestHarness } from './routes/_route-test-utils.js';
 
 describe('tab layout restore gate', () => {
+  it.each(['pane replacement', 'temporary slot reuse', 'identical saved row replacement'] as const)('refuses boot recovery after %s', async (change) => {
+    const directory = mkdtempSync(join(tmpdir(), 'reverie-restore-pane-'));
+    const original = {
+      sessionId: 'original', muxName: 'reverie-original', workingDir: directory, mode: 'shell' as const,
+      createdAt: 42, pid: 123, attached: false,
+    };
+    const store = new StateStore(join(directory, 'state.json'));
+    const saved = new Session({ id: original.sessionId, workingDir: directory, mode: 'shell' }).toState();
+    store.setSession(original.sessionId, saved);
+    let pane = original;
+    const sessions = new LiveSessionMap();
+    const setupSessionListeners = vi.fn();
+    const server = Object.assign(Object.create(WebServer.prototype) as { restoreMuxSessions(): Promise<boolean> }, {
+      sessions,
+      setupSessionListeners,
+      mux: {
+        reconcileSessions: async () => ({ alive: [original], dead: [], discovered: [] }),
+        getSessions: () => [original],
+        getSession: () => pane,
+      },
+      store,
+      planRebootRestoreOffer: vi.fn(),
+      getClaudeModeConfig: async () => {
+        if (change === 'pane replacement') {
+          pane = { ...original, pid: 456 };
+        } else if (change === 'temporary slot reuse') {
+          sessions.set(original.sessionId, new Session({ id: original.sessionId, workingDir: directory, mode: 'shell' }));
+          sessions.delete(original.sessionId);
+        } else {
+          store.setSession(original.sessionId, saved);
+        }
+        return { claudeMode: 'default', allowedTools: undefined };
+      },
+    });
+    try {
+      expect(await server.restoreMuxSessions()).toBe(false);
+      expect(sessions.size).toBe(0);
+      expect(setupSessionListeners).not.toHaveBeenCalled();
+    } finally {
+      store.flush();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('does not unlock pruning, cleanup stale state, or reconcile after a failed restore', async () => {
     const markRestorationComplete = vi.fn();
     const markRestorationFailed = vi.fn();
@@ -68,9 +116,13 @@ describe('tab layout restore gate', () => {
     expect(order).toEqual(['complete', 'cleanup', 'reconcile']);
   });
 
-  it.each([false, true])(
-    'keeps every unpinned OFF employee on boot with vacation=%s, while pruning orphans',
-    async (onVacation) => {
+  it.each([
+    { trigger: 'boot', onVacation: false },
+    { trigger: 'boot', onVacation: true },
+    { trigger: 'API', onVacation: false },
+  ])(
+    'keeps unpinned OFF employees and in-flight restores during $trigger cleanup with vacation=$onVacation',
+    async ({ trigger, onVacation }) => {
       const directory = mkdtempSync(join(tmpdir(), 'reverie-employee-stale-state-'));
       const file = join(directory, 'state.json');
       const store = new StateStore(file);
@@ -93,7 +145,8 @@ describe('tab layout restore gate', () => {
         await companyStore.update((state) => {
           state.employees = employees;
         });
-        for (const id of [...employees.map((employee) => employee.sessionId), 'orphan']) {
+        const retained = [...employees.map((employee) => employee.sessionId), 'rebuilding'];
+        for (const id of [...retained, 'orphan']) {
           store.setSession(id, {
             id,
             workingDir: directory,
@@ -112,10 +165,12 @@ describe('tab layout restore gate', () => {
           chatrooms: { rooms: () => [], room: () => undefined, addMember: vi.fn(), setStatus: vi.fn() },
           research: { start: vi.fn(), inspect: vi.fn(), stop: vi.fn() },
         });
-        const sessions = new Map();
+        const sessions = new LiveSessionMap();
+        expect(sessions.claimVacancy('rebuilding')).toBeDefined();
         const tabLayouts = new TabLayoutService({
           store,
           sessions,
+          sessionProtectsSavedRecord: (id) => sessions.protectsSavedRecord(id),
           readWebviews: async () => [],
           broadcast: vi.fn(),
           broadcastSessionOrder: vi.fn(),
@@ -125,17 +180,32 @@ describe('tab layout restore gate', () => {
           sessions,
           companyService,
           tabLayouts,
-        }) as { finalizeRestoredState(restored: boolean): Promise<void> };
+        }) as {
+          finalizeRestoredState(restored: boolean): Promise<void>;
+          cleanupStaleSessions(): Promise<number>;
+        };
 
-        await server.finalizeRestoredState(true);
+        if (trigger === 'boot') {
+          await server.finalizeRestoredState(true);
+        } else {
+          tabLayouts.markRestorationComplete();
+          const harness = await createRouteTestHarness((app, ctx) => registerSystemRoutes(app, {
+            ...ctx,
+            cleanupStaleSessions: server.cleanupStaleSessions.bind(server),
+          }));
+          try {
+            const response = await harness.app.inject({ method: 'POST', url: '/api/cleanup-state' });
+            expect(response.statusCode).toBe(200);
+            expect(response.json()).toEqual({ cleanedSessions: 1 });
+          } finally {
+            await harness.app.close();
+          }
+        }
         store.flush();
 
         const reloaded = new StateStore(file);
-        expect(Object.keys(reloaded.getSessions()).sort()).toEqual(
-          employees.map((employee) => employee.sessionId).sort()
-        );
-        for (const employee of employees)
-          expect(reloaded.getSession(employee.sessionId)).toEqual(before[employee.sessionId]);
+        expect(Object.keys(reloaded.getSessions()).sort()).toEqual(retained.sort());
+        for (const id of retained) expect(reloaded.getSession(id)).toEqual(before[id]);
         expect(reloaded.getSession('orphan')).toBeNull();
         expect(companyStore.snapshot().employees).toEqual(employees);
         expect(

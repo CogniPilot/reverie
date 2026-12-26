@@ -13,13 +13,17 @@ bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper-util.workspace = true
-nix = { workspace = true, features = ["fs", "poll", "user"] }
-reverie-http.workspace = true
+nix = { workspace = true, features = ["fs", "poll", "signal", "user"] }
+reverie-agent-cli.workspace = true
+reverie-contracts.workspace = true
+reverie-http = { workspace = true, features = ["platform-tls"] }
 reverie-office-cli.workspace = true
+reverie-worker-client-manifest = { workspace = true, features = ["observe"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "=1.1.4", default-features = false, features = ["std", "fs", "use-libc"] }

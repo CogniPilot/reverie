@@ -51,12 +51,12 @@ describe('expanded vertical session actions in Chromium', () => {
   let page: Page;
 
   beforeAll(async () => {
-    browser = await chromium.launch({ headless: true });
+    browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
     page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   });
 
   afterAll(async () => {
-    await browser.close();
+    await browser?.close();
   });
 
   for (const surface of ['sidebar', 'rail'] as const) {

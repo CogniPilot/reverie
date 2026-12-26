@@ -1,64 +1,46 @@
-import { describe, it, expect } from 'vitest';
-import { buildRemoteLaunchCommand } from '../src/tmux-manager.js';
+import { expect, it } from 'vitest';
+import { muxNameForSession } from '../src/mux-interface.js';
 import { parseRemoteSessionList } from '../src/remote-hosts.js';
-import type { SessionRemote } from '../src/types.js';
+import { TmuxManager } from '../src/tmux-manager.js';
+import type { MuxSession } from '../src/types.js';
+import { fakeTerminalOwner } from './helpers/fake-terminal-owner.js';
+import { fakeTmuxEffects } from './helpers/fake-tmux-effects.js';
 
-// COD-106 — shared/collaborative remote sessions: window-size policy so concurrent
-// clients don't fight, and a client-count surfaced for the "shared · N" badge.
-describe('COD-106 shared remote sessions', () => {
-  const remote: SessionRemote = {
-    hostId: 'h',
-    label: 'aa',
-    host: '192.168.55.170',
-    username: 'aakht',
-    remotePath: '/tmp',
-    commands: { shell: 'exec bash -l' },
+it.each([true, false])('preserves an archived SSH terminal without running effects (owned=%s)', async (owned) => {
+  const effects = fakeTmuxEffects();
+  const mux = new TmuxManager(fakeTerminalOwner({ effects: effects.transport }));
+  const sessionId = '70000000-0000-4000-8000-000000000004';
+  const remote = {
+    hostId: 'archived', label: 'Archived', host: 'fixture.invalid', username: 'fixture', remotePath: '/work', owned,
   };
+  const options = { sessionId, workingDir: '/synthetic', mode: 'shell' as const };
+  try {
+    const initialEffects = effects.seen.length;
+    await expect(mux.createSession({ ...options, remote, workerAttachOnly: !owned }))
+      .rejects.toThrow('Remote SSH sessions are retired');
+    const archived: MuxSession = {
+      ...options, muxName: muxNameForSession(sessionId), pid: 4242, attached: false, createdAt: 1, remote,
+    };
+    mux.registerSession(archived);
+    await expect(mux.createSession(options)).rejects.toThrow('Remote SSH sessions are retired');
+    await expect(mux.respawnPane({ ...options, remote })).resolves.toBeNull();
+    await expect(mux.respawnPane(options)).resolves.toBeNull();
+    expect(mux.getSession(sessionId)).toBe(archived);
+    expect(effects.seen).toHaveLength(initialEffects);
+  } finally {
+    mux.destroy();
+  }
+});
 
-  it('launch command sets window-size latest (so multi-client attach does not clamp to smallest)', () => {
-    const cmd = buildRemoteLaunchCommand({ mode: 'shell', remote, sessionId: 'cod106aaa' });
-    // Per-session scoped on the dedicated `reverie-remote` socket (PR #145 hardening).
-    expect(cmd).toContain('set -t reverie-ssh-cod106aa window-size latest');
-    // still has the COD-104 config (no regression)
-    expect(cmd).toContain('set -t reverie-ssh-cod106aa status off');
-    expect(cmd).toContain('new-session -A -s reverie-ssh-cod106aa');
-  });
-
-  it('remote omp relaunch resumes the pinned conversation instead of starting fresh (2026-08-29)', () => {
-    const cmd = buildRemoteLaunchCommand({
-      mode: 'omp',
-      remote,
-      sessionId: 'cod106aaa',
-      ompConfig: { model: 'llm-proxy/crof/glm-5.3-flash' },
-      resumeSessionId: '00000002-0002-4000-8000-000000000002',
-    });
-    // The remote pane command must carry the pinned omp session id so a
-    // dead-pane respawn lands back in the same conversation.
-    expect(cmd).toContain('omp --model llm-proxy/crof/glm-5.3-flash --resume 00000002-0002-4000-8000-000000000002');
-    // still a durable, idempotent remote tmux session
-    expect(cmd).toContain('new-session -A -s reverie-ssh-cod106aa');
-  });
-
-  it('remote omp relaunch falls back to --continue when no id is pinned', () => {
-    const cmd = buildRemoteLaunchCommand({
-      mode: 'omp',
-      remote,
-      sessionId: 'cod106aaa',
-      ompConfig: { continueSession: true },
-    });
-    expect(cmd).toContain('omp --continue');
-  });
-
-  it('parses session_attached as a CLIENT COUNT (>1 = shared)', () => {
-    const rows = parseRemoteSessionList(
-      ['reverie-solo\\t1\\t100\\t1', 'reverie-shared\\t2\\t200\\t3', 'reverie-idle\\t0\\t300\\t1'].join('\n')
-    );
-    const byName = Object.fromEntries(rows.map((r) => [r.name, r]));
-    expect(byName['reverie-solo'].attachedClients).toBe(1);
-    expect(byName['reverie-solo'].attached).toBe(true);
-    expect(byName['reverie-shared'].attachedClients).toBe(2); // shared
-    expect(byName['reverie-shared'].attached).toBe(true);
-    expect(byName['reverie-idle'].attachedClients).toBe(0);
-    expect(byName['reverie-idle'].attached).toBe(false);
-  });
+it('parses the client count in historical shared session listings', () => {
+  const rows = parseRemoteSessionList([
+    'reverie-solo\\t1\\t100\\t1',
+    'reverie-shared\\t2\\t200\\t3',
+    'reverie-idle\\t0\\t300\\t1',
+  ].join('\n'));
+  expect(rows).toMatchObject([
+    { name: 'reverie-solo', attachedClients: 1, attached: true },
+    { name: 'reverie-shared', attachedClients: 2, attached: true },
+    { name: 'reverie-idle', attachedClients: 0, attached: false },
+  ]);
 });

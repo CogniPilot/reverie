@@ -1,30 +1,11 @@
-use crate::{Result, capsule::PREFIX, refused};
+use crate::{Result, refused};
 use reverie_elf_bundle::digest;
-use serde::Serialize;
+use reverie_worker_client_manifest::{Entry, MAX_FILE_BYTES, MAX_FILES, MAX_TOTAL_BYTES, Manifest};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
-
-const MAX_FILES: usize = 256;
-const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
-#[derive(Serialize)]
-struct Manifest {
-    version: u8,
-    purpose: &'static str,
-    entry: String,
-    node: String,
-    files: Vec<Entry>,
-}
-#[derive(Serialize)]
-struct Entry {
-    path: String,
-    sha256: String,
-    bytes: u64,
-    mode: u32,
-}
 
 fn inventory(root: &Path) -> Result<Vec<Entry>> {
     let mut pending = vec![PathBuf::new()];
@@ -78,33 +59,7 @@ fn file_entry(root: &Path, path: &Path, metadata: &fs::Metadata) -> Result<Entry
 }
 
 pub(crate) fn write(root: &Path) -> Result<()> {
-    let files = inventory(root)?;
-    let roles = [
-        ("bin/node", 0o555),
-        ("bin/reverie", 0o555),
-        ("bin/reverie.mjs", 0o444),
-        ("claude-hooks.json", 0o444),
-    ];
-    if !roles.iter().all(|(path, mode)| {
-        files
-            .iter()
-            .any(|entry| entry.path == *path && entry.mode == *mode)
-    }) {
-        return Err(refused(
-            "complete executable client/runtime and read-only settings required",
-        ));
-    }
-    let manifest = Manifest {
-        version: 1,
-        purpose: "reverie-worker-client-v1",
-        entry: format!("{PREFIX}/bin/reverie"),
-        node: format!("{PREFIX}/bin/node"),
-        files,
-    };
-    let bytes = serde_json::to_vec(&manifest)?;
-    if bytes.len() > 128 * 1024 {
-        return Err(refused("bounded canonical client manifest required"));
-    }
+    let bytes = Manifest::encode(inventory(root)?)?;
     fs::write(root.join("manifest.json"), bytes)?;
     Ok(())
 }

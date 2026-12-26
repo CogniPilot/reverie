@@ -20,7 +20,7 @@ it('invariant: idle-only wake leaves a Claude draft untouched through the actual
   })};
   const session=new Session({id:'test-session-1',workingDir:'/tmp',mode:'claude',useMux:true,mux:mux as never,
     muxSession:{muxName:'reverie-owned-review',sessionId:'test-session-1',pid:42}as never});ctx.sessions.set(session.id,session as never);
-  registerSessionRoutes(app,ctx as never,{verifiedOwner:trustedFixtureOwner,remoteWake:{hasWakeTarget:async()=>false}as never});
+  registerSessionRoutes(app,ctx as never,{verifiedOwner:trustedFixtureOwner});
   installRouteErrorHandler(app);
   app.addHook('preSerialization',(_req,reply,payload:unknown,done)=>{
     if(payload===null||typeof payload!=='object')return done(null,payload);

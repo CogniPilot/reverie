@@ -1,4 +1,5 @@
 import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
+import { useFakeSubmitTimers, useRealSubmitTimers } from './helpers/submit-verifier-clock.js';
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { Session } from '../src/session.js';
 import { deliverRecoveryPrompt, submitRecoveryPrompt, recoveryComposerReady } from '../src/company-recovery-prompt.js';
@@ -118,7 +119,7 @@ function realRecoverySession(initial = '') {
 }
 afterEach(() => {
   for (const session of ownedSessions.splice(0)) (session as unknown as {_submitVerifier?: {cancel(): void}})._submitVerifier?.cancel();
-  vi.useRealTimers();
+  useRealSubmitTimers();
 });
 
 describe('actual Session recovery submission ownership', () => {
@@ -130,14 +131,14 @@ describe('actual Session recovery submission ownership', () => {
     expect(f.writes).toEqual([]); expect(f.pane()).toBe(before); expect(f.session.lastSubmitAt).toBe(0);
   });
   it('observes a genuine empty composer before typing one opaque handoff and verifies its empty transition', async () => {
-    vi.useFakeTimers(); const f = realRecoverySession(); const text = 'x'.repeat(2040);
+    useFakeSubmitTimers(); const f = realRecoverySession(); const text = 'x'.repeat(2040);
     await submitRecoveryPrompt(f.session, text, () => true, async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(f.writes.filter(value => value !== '\r')).toEqual([text + '\r']);
     expect(f.writes.filter(value => value === '\r')).toHaveLength(1);
     expect(f.pane()).toBe(codexPane(''));
   });
   it('does not retry Enter or paste again if a user changes the composer after the handoff write', async () => {
-    vi.useFakeTimers(); const f = realRecoverySession(); let ticks = 0;
+    useFakeSubmitTimers(); const f = realRecoverySession(); let ticks = 0;
     await expect(submitRecoveryPrompt(f.session, 'x'.repeat(2040), () => true, async () => {
       if (++ticks === 1) f.setPane('new owner draft');
       await vi.advanceTimersByTimeAsync(1000);

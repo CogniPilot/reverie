@@ -1,6 +1,6 @@
 /** Metadata-only admission over the SAME canonical store/registry; never Goal proof or action authority. */
 import type { CompanyStore } from './company-store.js';
-import type { SessionManager } from './session-manager.js';
+import type { SessionRegistryReader } from './rest-canonical-metadata.js';
 import type { ChatroomService } from './chatroom-service.js';
 import type { GoalAuthentication } from './goal-access.js';
 import type { CanonicalHealthBindingReader } from './session-health-provider.js';
@@ -11,7 +11,7 @@ export class CanonicalHealthMetadataReader implements CanonicalHealthBindingRead
   constructor(
     private readonly source: {
       store: Pick<CompanyStore, 'file' | 'healthMetadataSnapshot'>;
-      sessions: Pick<SessionManager, 'getSession'>;
+      sessions: Pick<SessionRegistryReader, 'getSession'>;
       retirement: Pick<ChatroomService, 'isRetired'>;
       custody: Pick<GoalAuthentication, 'assertPrivateCustody'>;
     }

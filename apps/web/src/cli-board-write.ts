@@ -4,9 +4,9 @@ import { createInterface } from 'node:readline';
 import { EXIT, type AgentDeps } from './cli-agent.js';
 import { ownerNativeBinary } from './owner-auth/native-store.js';
 import { GLYPH, palette } from './cli-style.js';
-import { WORKER_CLIENT_ENTRY } from './worker-client-manifest.js';
+import { WORKER_CLIENT_ENTRY } from './worker-client-paths.js';
 
-type Request = { kind: 'request'; path: string; method: 'GET' | 'POST' | 'PATCH'; body?: string };
+type Request = { kind: 'request'; path: string; method: 'GET' | 'POST' | 'PATCH'; body?: string; timeoutMs?: number };
 type Done = { kind: 'done'; data: string; text: string; warning?: string };
 type Refused = { kind: 'refused'; error: string };
 
@@ -17,6 +17,7 @@ async function forward(deps: AgentDeps, step: Request): Promise<{ status: number
     if (url.origin !== base) return { status: 0, raw: '' };
     const response = await deps.request(deps.ctx, {
       method: step.method, path: url.pathname,
+      ...(step.timeoutMs === undefined ? {} : { timeoutMs: step.timeoutMs }),
       ...(url.search ? { query: Object.fromEntries(url.searchParams) } : {}),
       ...(step.body === undefined ? {} : { body: JSON.parse(step.body) as Record<string, unknown> }),
     });
@@ -43,7 +44,7 @@ function show(deps: AgentDeps, result: Done | Refused, plain: boolean): number {
 }
 
 /** Send the same Clap arguments used by the installed native client through the scoped transport. */
-export async function runBoardCardWrite(deps: AgentDeps, args: string[], group: 'card' | 'track' | 'decision' = 'card'): Promise<number> {
+export async function runBoardCardWrite(deps: AgentDeps, args: string[], group: 'card' | 'track' | 'decision' | 'schedule' = 'card'): Promise<number> {
   const installed = deps.ctx.workerIdentity !== undefined;
   const binary = installed && existsSync(WORKER_CLIENT_ENTRY) ? WORKER_CLIENT_ENTRY : ownerNativeBinary();
   const child = spawn(binary, ['--office-board-write-protocol'], {
@@ -56,7 +57,7 @@ export async function runBoardCardWrite(deps: AgentDeps, args: string[], group: 
   let started = false;
   const plain = group !== 'card' && args[0] === 'show';
   try {
-    send({ args, worker: true, ...(group === 'track' ? { track: true } : group === 'decision' ? { group } : {}) });
+    send({ args, worker: true, ...(group === 'track' ? { track: true } : group !== 'card' ? { group } : {}) });
     for await (const line of lines) {
       started = true;
       const step = JSON.parse(line) as Request | Done | Refused;

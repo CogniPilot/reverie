@@ -168,8 +168,16 @@ mod tests {
     }
     #[test]
     fn actual_current_native_elf_is_read_without_executing_another_program() {
-        let bytes = program(&std::env::current_exe().unwrap()).unwrap();
+        let path = std::env::current_exe().unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let read = program(&path);
+        // An unoptimized test build can outgrow the bound the shipped broker is held to; it is then refused whole.
+        if size > MAXIMUM {
+            assert_eq!(read.unwrap_err().kind(), io::ErrorKind::InvalidData);
+            return;
+        }
+        let bytes = read.unwrap();
         assert!(bytes.starts_with(b"\x7fELF"));
-        assert!((1..=MAXIMUM).contains(&(bytes.len() as u64)));
+        assert_eq!(bytes.len() as u64, size);
     }
 }

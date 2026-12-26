@@ -5,18 +5,18 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { buildClaudeEnv, buildMuxAttachEnv, buildShellEnv } from '../src/session-cli-builder.js';
+import { directClaudeEnvironment, muxAttachEnvironment, directShellEnvironment } from '../src/config/cli-registry/startup.js';
 
 describe('session locale', () => {
   it('uses the built-in UTF-8 locale across direct and mux attach processes', () => {
-    for (const env of [buildClaudeEnv('test-session'), buildShellEnv('test-session'), buildMuxAttachEnv()]) {
+    for (const env of [directClaudeEnvironment('test-session'), directShellEnvironment('test-session'), muxAttachEnvironment()]) {
       expect(env.LANG).toBe('C.UTF-8');
       expect(env.LC_ALL).toBe('C.UTF-8');
     }
   });
 });
 
-describe('buildMuxAttachEnv', () => {
+describe('muxAttachEnvironment', () => {
   it('does not pass an inherited tmux context into tmux attach clients', () => {
     const originalTmux = process.env.TMUX;
     const originalTmuxPane = process.env.TMUX_PANE;
@@ -24,7 +24,7 @@ describe('buildMuxAttachEnv', () => {
     process.env.TMUX_PANE = '%9';
 
     try {
-      const env = buildMuxAttachEnv();
+      const env = muxAttachEnvironment();
 
       expect(env.TMUX).toBeUndefined();
       expect(env.TMUX_PANE).toBeUndefined();
@@ -57,7 +57,7 @@ describe('buildMuxAttachEnv', () => {
     process.env.CLAUDECODE = '1';
 
     try {
-      const env = buildMuxAttachEnv();
+      const env = muxAttachEnvironment();
 
       expect('TMUX' in env).toBe(false);
       expect('TMUX_PANE' in env).toBe(false);
@@ -88,10 +88,10 @@ describe('spawn env REVERIE_API_URL (no fallback)', () => {
   };
 
   it('passes the server-stamped URL through verbatim', async () => {
-    const { buildClaudeEnv, buildShellEnv } = await import('../src/session-cli-builder.js');
+    const { directClaudeEnvironment, directShellEnvironment } = await import('../src/config/cli-registry/startup.js');
     withApiUrl('https://127.0.0.1:3199', () => {
-      expect(buildClaudeEnv('test-session').REVERIE_API_URL).toBe('https://127.0.0.1:3199');
-      expect(buildShellEnv('test-session').REVERIE_API_URL).toBe('https://127.0.0.1:3199');
+      expect(directClaudeEnvironment('test-session').REVERIE_API_URL).toBe('https://127.0.0.1:3199');
+      expect(directShellEnvironment('test-session').REVERIE_API_URL).toBe('https://127.0.0.1:3199');
     });
   });
 
@@ -99,9 +99,9 @@ describe('spawn env REVERIE_API_URL (no fallback)', () => {
   // genuinely ABSENT when unset: present-with-undefined would serialize through
   // node-pty as the literal string "REVERIE_API_URL=undefined" (COD-115).
   it('leaves the key absent (not undefined, not a fallback) when the server has not stamped one', async () => {
-    const { buildClaudeEnv, buildShellEnv } = await import('../src/session-cli-builder.js');
+    const { directClaudeEnvironment, directShellEnvironment } = await import('../src/config/cli-registry/startup.js');
     withApiUrl(undefined, () => {
-      for (const env of [buildClaudeEnv('test-session'), buildShellEnv('test-session')]) {
+      for (const env of [directClaudeEnvironment('test-session'), directShellEnvironment('test-session')]) {
         expect('REVERIE_API_URL' in env).toBe(false);
         expect(JSON.stringify(env)).not.toContain('localhost:3000');
       }

@@ -88,6 +88,16 @@ it('observes pending then exact confirmation after one physical write, without r
   expect(write).toHaveBeenCalledOnce();
 });
 
+it.each(['', 'terminal-会話'])('retains paired client ID %j at the maximum safe sequence', async (clientId) => {
+  register();
+  const intent = { ...input, clientId, seq: Number.MAX_SAFE_INTEGER };
+  expect(begin(intent).writeRaw()).toBe(true);
+  const result = await probe(tag(intent));
+  expect(result.statusCode).toBe(200);
+  expect(result.json()).toEqual({ success: true, data: { version: 1, ...tag(intent), state: 'confirmed' } });
+  expect(write).toHaveBeenCalledOnce();
+});
+
 it.each(['session', 'provider', 'owner'] as const)(
   'never transfers a positive receipt to a changed %s',
   async (changed) => {
@@ -123,14 +133,6 @@ it('reads typed-unsent as a negative delivery result, preserving the composer wi
   const result = await probe(tag(intent));
   expect(result.json().data.state).toBe('typed-unsent');
   expect(session.writeViaMux).toHaveBeenCalledOnce();
-  expect(write).not.toHaveBeenCalled();
-});
-
-it('never upgrades a wake buffer acceptance into physical terminal delivery', async () => {
-  register();
-  expect(begin().acceptBuffered(ctx as never)).toBe(true);
-  expect((await probe()).json().data.state).toBe('held');
-  expect(ctx.terminalInput.begin(session, input, () => true).state).toBe('pending');
   expect(write).not.toHaveBeenCalled();
 });
 

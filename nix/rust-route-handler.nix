@@ -17,7 +17,7 @@ pkgs.rustPlatform.buildRustPackage {
   meta = {
     description = "Bounded native stdio handler for selected Reverie API routes";
     mainProgram = "reverie-route-handler";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
   };
 }

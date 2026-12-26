@@ -117,7 +117,7 @@ pub fn lowercase(input: &[u16]) -> Vec<u16> {
     result
 }
 
-pub(crate) fn whitespace(unit: u16) -> bool {
+pub fn whitespace(unit: u16) -> bool {
     matches!(
         unit,
         0x0009..=0x000d
@@ -132,3 +132,6 @@ pub(crate) fn whitespace(unit: u16) -> bool {
             | 0xfeff
     )
 }
+
+/// The same ECMAScript whitespace set as `whitespace`, for regular expressions.
+pub(crate) const WHITESPACE_PATTERN: &str = r"\x09-\x0d\x20\u{a0}\u{1680}\u{2000}-\u{200a}\u{2028}-\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";

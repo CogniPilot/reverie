@@ -10,11 +10,6 @@ pub fn office_board_decision(operation: String, body: String) -> OfficeBoardDeci
 }
 
 #[napi]
-pub fn office_board_decision_keys(decisions: String) -> OfficeBoardDecisionResult {
-    reply(board_decisions::keys(&decisions))
-}
-
-#[napi]
 pub fn office_board_decision_exact(
     decisions: String,
     id: String,
@@ -22,15 +17,6 @@ pub fn office_board_decision_exact(
     owner: bool,
 ) -> OfficeBoardDecisionResult {
     reply(board_decisions::exact(&decisions, &id, revision, owner))
-}
-
-#[napi]
-pub fn office_board_card_note(
-    current: String,
-    note: String,
-    actor: String,
-) -> OfficeBoardDecisionResult {
-    reply(board_decisions::apply_card_note(&current, &note, &actor))
 }
 
 #[napi]

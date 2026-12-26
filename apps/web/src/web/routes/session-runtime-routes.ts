@@ -2,11 +2,10 @@ import {TerminalInputUnconfirmedError} from '../../terminal-input-outcome.js';
 import { CompanyError, type CompanyService, type RuntimeRestartIntent } from '../../company-service.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { randomBytes } from 'node:crypto';
-import { z } from 'zod';
 import type { SessionPort } from '../ports/session-port.js';
 import type { EventPort } from '../ports/event-port.js';
 import { SseEvent } from '../sse-events.js';
-import { clearOwnerStop, ownerStopPending, pendingOwnerStops, recordOwnerStop } from '../../owner-stop-journal.js';
+import { clearOwnerStop, ownerStopPending, pendingOwnerStops, recordOwnerStop, settleOwnerStopRecord } from '../../owner-stop-journal.js';
 import {ProviderDispatchUnconfirmedError, type Session} from '../../session.js';
 import { getCli } from '../../config/cli-registry/registry.js';
 import { selectedSubscription } from '../../subscription-profiles.js';
@@ -14,26 +13,18 @@ import { readCustomModelHosts } from '../../custom-model-hosts.js';
 import { resolveLocalModelProfile } from '../../local-model-profile.js';
 import { applyCustomModelInjection, removeConfigDir } from '../../custom-model-injection-apply.js';
 import { getDataDir } from '../../config/instance.js';
-import { findSessionOrFail, parseBody, ownerFor, resolveParentSessionId } from '../route-helpers.js';
+import { findSessionOrFail, invalidBody, ownerFor, resolveParentSessionId } from '../route-helpers.js';
 import { hireEffort } from './company-hire-routes.js';
-import { ModelIdSchema } from '../../experts.js';
+import { nativeOffice, type NativeOwnerStopReply, type NativeRuntimeRequest } from '../../owner-auth/native-module.js';
 import type { SessionMode } from '../../types.js';
-import { restartEligibility } from '../../session-restart-policy.js';
+import { restartEligibility, runtimeSwitches } from '../../session-restart-policy.js';
+export { runtimeSwitches } from '../../session-restart-policy.js';
 
-const Recovery = z.object({
-  forceRestart: z.boolean().optional(),
-  confirmSessionId: z.string().min(1).max(100).optional(),
-}).strict();
-
-const Input = z.object({
-  ...Recovery.shape,
-  mode: z.string().min(1).max(100),
-  source: z.discriminatedUnion('kind', [
-    z.object({ kind: z.literal('subscription'), profileId: z.string().min(1).max(100) }).strict(),
-    z.object({ kind: z.literal('local'), endpointId: z.string().min(1).max(100) }).strict(),
-  ]),
-  model: ModelIdSchema.optional(), effort: z.string().max(30).optional(),
-}).strict();
+function decodeRuntime(body: unknown): NativeRuntimeRequest {
+  const input = nativeOffice().officeDecodeRuntimeRequest(JSON.stringify(body) ?? '');
+  if (typeof input === 'string') invalidBody(input);
+  return input;
+}
 
 export function runtimeView(session: Session) {
   const state = session.toState();
@@ -49,28 +40,16 @@ export function runtimeView(session: Session) {
   };
 }
 
-export const runtimeSwitches = new Set<string>();
-
 /**
  * An owner stop's timing. The laptop sends no signal after `dispatchMs` from the request. When the stop's answer is lost,
  * the website asks the laptop to settle it every `settleRetryMs`; no amount of elapsed time settles it by itself.
  */
 export interface StopBounds { dispatchMs: number; settleRetryMs: number }
 export const STOP_BOUNDS: StopBounds = { dispatchMs: 25_000, settleRetryMs: 5_000 };
-/** The laptop's owner stop of one agent and the settle of a stop whose answer was lost (laptop-power-routes). */
-/**
- * Settles an owner stop whose answer was lost: asks the laptop every retryMs until it answers that the stop is fenced (it
- * never signals from now on) or that it signalled and the exec that did so has exited (it can signal nothing later).
- * Nothing seen from the website settles it, a dead pane or viewer included: a stop accepted earlier could still run and
- * signal whatever then holds the pane. Never resolves on elapsed time. It also ends once the stop's record is gone
- * (another settling of the same stop finished first). The caller then removes the record and gives the input back.
- */
+/** Supplies the original laptop's settlement reply to the native journal. */
 export async function settleOwnerStop(laptopStop: LaptopAgentStop, sessionId: string, fence: string, retryMs: number): Promise<void> {
-  while (ownerStopPending(sessionId)) {
-    const answer = await laptopStop.settle(sessionId, fence).catch(() => undefined) as { signalled?: unknown } | undefined;
-    if (typeof answer?.signalled === 'boolean') return;
-    await new Promise((resolve) => setTimeout(resolve, retryMs));
-  }
+  return settleOwnerStopRecord(sessionId, fence, retryMs, async () =>
+    JSON.stringify(await laptopStop.settle(sessionId, fence)) ?? '');
 }
 
 /**
@@ -82,9 +61,13 @@ export async function settleOwnerStop(laptopStop: LaptopAgentStop, sessionId: st
 export function resumeOwnerStops(laptopStop: LaptopAgentStop, session?: (id: string) => Session | undefined,
   retryMs = STOP_BOUNDS.settleRetryMs): Promise<void>[] {
   return pendingOwnerStops().map(async ([id, stop]) => {
-    runtimeSwitches.add(id);
+    if (!stop.fence) return;
+    const release = runtimeSwitches.claim(id);
+    if (!release) return;
     console.log(`[owner-stop] holding ${session?.(id) ? 'restored' : 'unrestored'} session ${id.slice(0, 8)} until its stop is settled`);
-    void settleOwnerStop(laptopStop, id, stop.fence, retryMs).finally(() => { clearOwnerStop(id, stop.fence); runtimeSwitches.delete(id); });
+    void settleOwnerStop(laptopStop, id, stop.fence, retryMs)
+      .catch((error) => console.error('[owner-stop] settlement is unavailable; holding input:', error))
+      .finally(release);
   });
 }
 
@@ -107,7 +90,8 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
     catch (error) { if (error instanceof CompanyError) return reply.code(error.status).send({success:false,error:error.message}); throw error; }
     const authorized = () => action ? action.current() : authorize(req);
     if (!authorized()) return reply.code(403).send({ success: false, error: 'Office management permission is required' });
-    const recovery = parseBody(Recovery, req.body ?? {});
+    const recovery = nativeOffice().officeDecodeRecoveryRequest(JSON.stringify(req.body ?? {}));
+    if (typeof recovery === 'string') invalidBody(recovery);
     const employee = company?.view(ownerFor(req)).employees.find((e) => e.id === (req.params as { id: string }).id);
     if (!employee) return reply.code(404).send({ success: false, error: 'Unknown active company expert' });
     if (employee.onVacation) return reply.code(409).send({ success: false, error: 'Return this expert from vacation before restarting' });
@@ -135,46 +119,54 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
         return reply.code(409).send({ success: false, error: 'Wait for running tasks, an open dialog or an existing restart to finish' });
       if (session.lastSubmitAt > 0 && Date.now() - session.lastSubmitAt < 120_000)
         return reply.code(409).send({ success: false, error: 'Input reached this expert within two minutes; wait before recovering it' });
+      const registered = ctx.captureSessionRegistration(session);
+      const pane = session.captureOwnerStopPane(() => authorized() && registered());
+      if (!pane)
+        return reply.code(409).send({ success: false, error: 'The current expert pane could not be identified for recovery' });
       // The checks above and this hold run with no await between them: from here no input (a person's included) can reach
       // the agent the owner confirmed as stalled, so the stop below cannot kill newly accepted work. Held until the stop resolves.
       const releaseInput = session.holdInputForRecovery();
       if (!releaseInput)
         return reply.code(409).send({ success: false, error: 'Input is being typed to this expert; wait before recovering it' });
-      runtimeSwitches.add(session.id);
+      const release = runtimeSwitches.claim(session.id);
+      if (!release) {
+        releaseInput();
+        return reply.code(409).send({ success: false, error: 'An existing restart is holding this session' });
+      }
       const notAfter = Date.now() + stopBounds.dispatchMs, fence = randomBytes(16).toString('hex');
       // Written (fsync'd) before the request, so that a website restart keeps holding this agent's input until the stop is
       // settled: every Session for this id refuses input while the record exists, and startup resumes settling it.
       try { recordOwnerStop(session.id, { fence, notAfter }); }
       catch {
-        runtimeSwitches.delete(session.id); releaseInput();
+        release(); releaseInput();
         return reply.code(503).send({ success: false, error: 'The stop could not be recorded safely, so nothing was stopped. Try again.' });
       }
-      const settled = () => { clearOwnerStop(session.id, fence); runtimeSwitches.delete(session.id); releaseInput(); };
-      let outcome: unknown;
-      if (!authorized()) { settled(); return reply.code(409).send({success:false,error:'Office permission or employee binding changed'}); }
+      const releaseClaims = () => { release(); releaseInput(); };
+      const settled = () => { clearOwnerStop(session.id, fence); releaseClaims(); };
+      let outcome: NativeOwnerStopReply;
+      if (!pane.current()) { settled(); return reply.code(409).send({success:false,error:'Office permission or employee binding changed'}); }
       try {
-        outcome = await laptopStop.stop(session.id, notAfter, fence);
+        const answer = await laptopStop.stop(session.id, notAfter, fence);
+        outcome = nativeOffice().officeOwnerStopReply(JSON.stringify(answer) ?? '', session.id, fence);
+        if (outcome.kind === 'unknown') throw new Error('The laptop returned an unconfirmed stop reply');
       } catch (error) {
         // Unknown outcome (timeout, lost connection, a failure after the signal): an engine exec the laptop accepted can
         // still run, however long ago the client gave up, and would signal whatever then holds the pane. Neither elapsed
         // time nor a dead pane releases anything: input, restarts and pane respawns stay held until the laptop settles
         // this stop's fence (it never signals, or its signal has run and exited).
-        void settleOwnerStop(laptopStop, session.id, fence, stopBounds.settleRetryMs).finally(settled);
+        void settleOwnerStop(laptopStop, session.id, fence, stopBounds.settleRetryMs)
+          .catch((error) => console.error('[owner-stop] settlement is unavailable; holding input:', error))
+          .finally(releaseClaims);
         return reply.code(409).send({ success: false, error: `The laptop did not confirm the stop (${error instanceof Error ? error.message : 'unknown error'}). ` +
           'This expert\'s input, restarts and any new process in its pane stay held until the laptop confirms whether the stop ran; then open Restart again.' });
       }
-      if ((outcome as { dispatched?: unknown } | null)?.dispatched === false) {
+      if (outcome.kind === 'refused') {
         // Definitive: the broker sent no signal, so the agent keeps running and its input is given back now.
         settled();
-        const why = (outcome as { error?: unknown }).error;
-        return reply.code(409).send({ success: false, error: `The laptop agent was not stopped: ${typeof why === 'string' ? why : 'refused'}` });
+        return reply.code(409).send({ success: false, error: `The laptop agent was not stopped: ${outcome.message ?? 'refused'}` });
       }
-      try {
-        // The terminal viewer notices the dead inner pane within its two-second check and the pane here exits.
-        const deadline = Date.now() + deadPaneWaitMs;
-        while (!session.hasDeadPane?.() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100));
-      } finally { settled(); }
-      if (!session.hasDeadPane?.())
+      const ended = await pane.wait(deadPaneWaitMs).finally(settled);
+      if (!ended || !session.hasDeadPane?.())
         return reply.code(409).send({ success: false, error: 'The agent was stopped but its session has not reported the exit yet. Open Restart again in a moment.' });
     }
     if (!authorized()) return reply.code(409).send({ success:false,error:'Office permission or employee binding changed' });
@@ -187,14 +179,18 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
         return reply.code(409).send({ success: false, error: 'Confirm this current expert session before recovery' });
       if (runtimeSwitches.has(session.id) || ownerStopPending(session.id) || session.runningTaskCount > 0)
         return reply.code(409).send({ success: false, error: 'Wait for running tasks or an existing restart to finish' });
-      runtimeSwitches.add(session.id);
+      const release = runtimeSwitches.claim(session.id);
+      if (!release) return reply.code(409).send({ success: false, error: 'An existing restart is holding this session' });
+      const registered = ctx.captureSessionRegistration(session);
       let intent: RuntimeRestartIntent | undefined;
       try {
-        intent = company?.prepareRuntimeRestart(session.id, ownerFor(req), authorized);
-        if (!intent) return reply.code(409).send({ success: false, error: 'Current expert binding is unavailable' });
+        const selected = session.captureRuntimeSelection();
         const expectedRuntime = JSON.stringify(runtimeView(session));
-        const current = () => authorized() && !!intent?.current() && ctx.sessions.get(session.id) === session &&
+        const original = () => authorized() && registered() && selected() &&
           JSON.stringify(runtimeView(session)) === expectedRuntime;
+        intent = company?.prepareRuntimeRestart(session.id, ownerFor(req), original);
+        if (!intent) return reply.code(409).send({ success: false, error: 'Current expert binding is unavailable' });
+        const current = () => original() && !!intent?.current();
         await intent.claim();
         if (!current() || !await session.restartDeadCli(current))
           return reply.code(409).send({ success: false, error: 'Recovery was not confirmed; the expert changed, stopped or its pane is already live' });
@@ -207,11 +203,14 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
         return { success: true, data: { employee: company?.view(ownerFor(req)).employees.find(e => e.id === employee.id),
           sessionId: session.id, recovery: 'normal-launch-requested' } };
       } catch (error) {
-        if (error instanceof ProviderDispatchUnconfirmedError) {ctx.persistSessionStateNow(session); return reply.code(409).send({success: false, error: error.message});}
+        if (error instanceof ProviderDispatchUnconfirmedError) {
+          if (registered()) ctx.persistSessionStateNow(session);
+          return reply.code(409).send({ success: false, error: error.message });
+        }
         if (error instanceof CompanyError) return reply.code(error.status).send({ success: false, error: error.message });
         // No automatic second launch, rollback restart, lease break or provider signal.
         return reply.code(409).send({ success: false, error: 'Recovery outcome is unconfirmed. Reconnect to inspect this expert before another action.' });
-      } finally { intent?.finish(); runtimeSwitches.delete(session.id); }
+      } finally { intent?.finish(); release(); }
     }
     // A live isolated laptop is never replaced in place: the runtime route refuses it before any work check, with
     // or without stalled-session recovery. Leaving and entering the office stops and starts that laptop under the same
@@ -220,7 +219,7 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
       return reply.code(409).send({ success: false, error: `${employee.name || 'This expert'}’s laptop is running, so Restart cannot replace it in place. To recover them, use Leave office, then Enter office. That stops and starts their laptop and keeps their identity, saved conversation, memory and files.` });
     const runtime = runtimeView(session);
     if (!runtime.source) return reply.code(409).send({ success: false, error: 'Choose a plan or local model profile in runtime settings before restarting' });
-    const result = await changeRuntime(req, reply, employee.sessionId, Input.parse({ ...runtime, ...recovery }), authorized, true);
+    const result = await changeRuntime(req, reply, employee.sessionId, decodeRuntime({ ...runtime, ...recovery }), authorized, true);
     if (!result.success) return result;
     return {success:true,data:{employee:company?.view(ownerFor(req)).employees.find(e=>e.id===employee.id),sessionId:employee.sessionId,recovery:'normal-launch-requested'}};
   });
@@ -232,7 +231,7 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
     return { success: true, data: runtimeView(session) };
   });
   const changeRuntime = async (req: FastifyRequest, reply: import('fastify').FastifyReply, id: string,
-    body: z.infer<typeof Input>, authorized: () => boolean, preserveRecipe = false) => {
+    body: NativeRuntimeRequest, authorized: () => boolean, preserveRecipe = false) => {
     if (!authorized()) return reply.code(403).send({ success: false, error: 'Runtime action is no longer authorized' });
     const detached = !ctx.sessions.has(id);
     const session = detached ? loadSession?.(id, req) : findSessionOrFail(ctx, id, req);
@@ -257,16 +256,26 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
     if (!entry?.enabled || entry.kind !== 'agent') return fail(400, 'Choose an enabled agent harness');
     const effort = hireEffort(body.mode);
     if (body.effort && !effort.values.includes(body.effort)) return fail(400, 'Choose an effort supported by this harness');
-    switching.add(id);
-    let rollback: (() => void) | undefined;
+    const flight = switching.claimRecipe(id, detached);
+    if (!flight) return fail(409, 'An existing restart is holding this session');
+    const vacancy = detached ? ctx.claimSessionVacancy(id) : undefined;
+    if (detached && !vacancy) {
+      flight.release();
+      return fail(409, 'The original session registration changed');
+    }
+    const registered = vacancy ? () => vacancy.current() || vacancy.published() : ctx.captureSessionRegistration(session);
+    let runtimeCurrent = session.captureRuntimeSelection();
+    let rollback: (() => boolean) | undefined;
     let configDir: string | undefined;
     let intent: RuntimeRestartIntent | undefined;
-    let launchAttempted = false;
     const wasPinned = session.pinned;
+    const selected = () => registered() && runtimeCurrent();
+    const original = () => flight.current() && selected() && authorized();
+    const current = () => original() && (!intent || intent.current());
     try {
-      intent = company?.prepareRuntimeRestart?.(id, ownerFor(req), authorized);
+      intent = company?.prepareRuntimeRestart?.(id, ownerFor(req), original);
       const requireIntent = () => {
-        if (!authorized() || (intent && !intent.current())) throw new CompanyError('This expert changed or stopped during restart', 409);
+        if (!current()) throw new CompanyError('This expert changed or stopped during restart', 409);
       };
       let selection: typeof session.subscriptionProfile;
       let env: Record<string, string> = {};
@@ -291,66 +300,86 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
         custom = { ...resolved.customModel, label: host.label, envKeys: applied.envKeys, configDir, launchModel: applied.launchModel };
         model = applied.launchModel;
       }
-      if (!authorized() || workBlocked() || (!detached && ctx.sessions.get(id) !== session) || (detached && loadSession && !loadSession(id, req)))
+      if (!current() || workBlocked() || (detached && loadSession && !loadSession(id, req)))
         return fail(409, 'This expert changed or stopped while runtime settings were being validated');
-      // The laptop broker reads this durable flag before accepting any launch.
-      await intent?.claim();
-      requireIntent();
       const sourceKey = body.source.kind === 'subscription' ? 'subscription:' + body.source.profileId : 'local:' + body.source.endpointId;
-      rollback = session.configureRuntime({ mode: body.mode as SessionMode, selection, env, sourceKey, model, effort: body.effort, effortField: effort.field, preserveRecipe });
-      ctx.mux?.updateSessionMode(id, session.mode);
-      if (custom && !preserveRecipe) session.setCustomModel(custom, env);
-      session.setPinned(true);
-      launchAttempted = true;
-      if (detached) {
-        await session.startInteractive();
-        requireIntent();
-        await ctx.addSession(session);
-        requireIntent();
-        await ctx.setupSessionListeners(session);
-      } else if (!await session.restartCli(() => authorized() && ctx.sessions.get(id) === session
-        && (!intent || intent.current()), () => !workBlocked())) throw new Error('The selected runtime did not start');
-      requireIntent();
-      ctx.persistSessionStateNow(session);
-      await onRuntimeSaved?.(session, () => authorized() && (!intent || intent.current()), preserveRecipe);
-      requireIntent();
-      const state = ctx.getSessionStateWithRespawn?.(session);
-      if (state !== undefined) ctx.broadcast?.(detached ? SseEvent.SessionCreated : SseEvent.SessionUpdated,
-        detached ? state : { session: state });
+      const complete = await flight.run(current, {
+        'claim-intent': async () => { await intent?.claim(); },
+        'configure': () => {
+          rollback = session.configureRuntime({
+            mode: body.mode as SessionMode, selection, env, sourceKey, model,
+            effort: body.effort, effortField: effort.field, preserveRecipe,
+          }, current);
+          runtimeCurrent = session.captureRuntimeSelection();
+          ctx.mux?.updateSessionMode(id, session.mode);
+          if (custom && !preserveRecipe) session.setCustomModel(custom, env);
+          session.setPinned(true);
+        },
+        'start-detached': async () => {
+          await session.startInteractive(current);
+          requireIntent();
+          await ctx.addSession(session, undefined, current, vacancy);
+          requireIntent();
+          await ctx.setupSessionListeners(session);
+        },
+        'restart-attached': async () => {
+          if (!await session.restartCli(current, () => current() && !workBlocked()))
+            throw new Error('The selected runtime did not start');
+        },
+        'persist': async () => {
+          ctx.persistSessionStateNow(session);
+          await onRuntimeSaved?.(session, current, preserveRecipe);
+        },
+        'notify': () => {
+          const state = ctx.getSessionStateWithRespawn?.(session);
+          if (state !== undefined) ctx.broadcast?.(detached ? SseEvent.SessionCreated : SseEvent.SessionUpdated,
+            detached ? state : { session: state });
+        },
+      });
+      if (!complete) throw new CompanyError('This expert changed or stopped during restart', 409);
       return { success: true, data: runtimeView(session) };
     } catch (error) {
       if (error instanceof ProviderDispatchUnconfirmedError) {
         // Keep the attempted recipe and desired intent. Never replay a launch,
         // roll its metadata back, or stop an unknown old/new provider here.
-        ctx.persistSessionStateNow(session);
-        const state = ctx.getSessionStateWithRespawn?.(session);
-        if (state !== undefined) ctx.broadcast?.(SseEvent.SessionUpdated, {session: state});
+        if (registered()) {
+          ctx.persistSessionStateNow(session);
+          const state = ctx.getSessionStateWithRespawn?.(session);
+          if (state !== undefined) ctx.broadcast?.(SseEvent.SessionUpdated, {session: state});
+        }
         return fail(409, error.message);
       }
-      if (rollback) {
-        rollback(); session.setPinned(wasPinned);
+      const originalCurrent = registered();
+      const selectionCurrent = runtimeCurrent();
+      const restored = originalCurrent && selectionCurrent && rollback?.();
+      if (restored) {
+        const launchAttempted = flight.launched();
+        runtimeCurrent = session.captureRuntimeSelection();
+        session.setPinned(wasPinned);
         ctx.mux?.updateSessionMode(id, session.mode);
         // Restore the previous account environment in the pane as well as in memory.
         if (launchAttempted && detached) {
           // A failed start may have created a pane before registration; discard cannot see it yet.
-          if (ctx.sessions.get(id) === session) await ctx.discardPartiallyBuiltSession(id).catch(() => undefined);
+          if (vacancy?.published()) await ctx.discardPartiallyBuiltSession(id, 'current').catch(() => undefined);
           else await session.stop().catch(() => undefined);
         } else if (launchAttempted && (!authorized() || intent?.originallyStopped || (intent && !intent.current()))) {
           await session.stop().catch(() => undefined);
-        } else if (!preserveRecipe && launchAttempted && ctx.sessions.get(id) === session) await session.restartCli().catch(() => false);
-        ctx.persistSessionStateNow(session);
+        } else if (!preserveRecipe && launchAttempted) await session.restartCli(selected).catch(() => false);
+        if (selected()) ctx.persistSessionStateNow(session);
       }
       await intent?.rollback();
       if (configDir) removeConfigDir(configDir);
+      if (!registered()) return fail(409, 'The original session registration changed');
+      if (!runtimeCurrent() || (rollback && !restored)) return fail(409, 'The original runtime selection changed');
       if (error instanceof CompanyError) return fail(error.status, error.message);
       return preserveRecipe
         ? fail(409, 'Runtime start outcome is unconfirmed. Inspect the expert before another explicit action.')
         : fail(400, 'Runtime change failed; previous settings were restored. Check the account and harness compatibility.');
-    } finally { intent?.finish(); switching.delete(id); }
+    } finally { vacancy?.release(); intent?.finish(); flight.release(); }
   };
   app.post('/api/sessions/:id/runtime', async (req, reply) => {
     if (!authorize(req)) return reply.code(403).send({success:false,error:'Only the verified owner may change runtime settings'});
-    return changeRuntime(req, reply, (req.params as {id:string}).id, parseBody(Input,req.body), () => authorize(req));
+    return changeRuntime(req, reply, (req.params as {id:string}).id, decodeRuntime(req.body), () => authorize(req));
   });
   // Internal closed same-recipe entry for an explicit attendance action. No HTTP identity is fabricated.
   return async (id: string, req: FastifyRequest, reply: import('fastify').FastifyReply, authorized: () => boolean) => {
@@ -362,6 +391,6 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
     if (!session) throw new CompanyError('No saved runtime recipe is available for this expert',409);
     const runtime=runtimeView(session);
     if (!runtime.source) throw new CompanyError('Saved runtime source is unavailable',409);
-    return changeRuntime(req,reply,employee.sessionId,Input.parse(runtime),authorized,true);
+    return changeRuntime(req,reply,employee.sessionId,decodeRuntime(runtime),authorized,true);
   };
 }

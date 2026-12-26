@@ -14,7 +14,7 @@
  * What blocks: the target has no copy, the target holds copies that differ (under two project slugs), or another account
  * holds a DIFFERENT copy that is NEWER than the target's (resuming would silently lose that work). An older differing copy
  * elsewhere does not block: it is what an account switch always leaves behind, and the target is the live one; it is
- * returned for the caller's warnings. Two differing copies whose times are within AMBIGUOUS_MS cannot be ordered (clock
+ * returned for the caller's warnings. Two differing copies whose times are within the ambiguity window cannot be ordered (clock
  * and mtime granularity), so they are refused as well, and a refresh will not pick between them either.
  * A copy with no conversation entry for the id (empty, truncated, not JSON lines) is refused too (422): Claude would
  * answer "No conversation found" and the agent would start over without anyone seeing why.
@@ -25,10 +25,8 @@
  * the same way, so the next resume finds exactly one. The project's memory/ dir is NOT carried: it belongs to the
  * project in that account, not to one conversation.
  */
-import { createHash } from 'node:crypto';
-import { createReadStream, promises as fs } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
-import { createInterface } from 'node:readline';
+import { join } from 'node:path';
+import { nativeOffice } from '../owner-auth/native-module.js';
 
 interface ResumeBody {
   resumeSessionId?: string;
@@ -185,162 +183,28 @@ export function resumeAlias(body: ResumeBody): string | undefined {
   return requestedResumes(body).ids[0]?.id;
 }
 
-export interface TranscriptCopy {
+interface TranscriptCopy {
   dir: string;
   path: string;
   size: number;
   mtimeMs: number;
 }
 
-/** Every copy of a Claude conversation's transcript under these config dirs (each searched as <dir>/projects/<slug>/<id>.jsonl). */
-export async function findTranscripts(id: string, configDirs: readonly string[]): Promise<TranscriptCopy[]> {
-  const copies: TranscriptCopy[] = [];
-  for (const dir of [...new Set(configDirs)]) {
-    let slugs: string[];
-    try {
-      slugs = await fs.readdir(join(dir, 'projects'));
-    } catch {
-      continue;
-    }
-    for (const slug of slugs) {
-      const path = join(dir, 'projects', slug, `${id}.jsonl`);
-      try {
-        const st = await fs.stat(path);
-        if (st.isFile()) copies.push({ dir, path, size: st.size, mtimeMs: st.mtimeMs });
-      } catch {
-        // Not in this project dir.
-      }
-    }
-  }
-  return copies;
-}
+type ConflictReason = 'missing-target' | 'target-diverged' | 'ambiguous' | 'newer-elsewhere';
 
-async function sha256(path: string): Promise<string> {
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
-  return hash.digest('hex');
-}
-
-/** Whether the transcript holds at least one conversation entry (a user or assistant line) of this session. */
-export async function hasConversationEntry(path: string, id: string): Promise<boolean> {
-  const stream = createReadStream(path, { encoding: 'utf8' });
-  const lines = createInterface({ input: stream, crlfDelay: Infinity });
-  try {
-    for await (const line of lines) {
-      try {
-        const entry = JSON.parse(line) as { type?: unknown; sessionId?: unknown };
-        if (entry?.sessionId === id && (entry.type === 'user' || entry.type === 'assistant')) return true;
-      } catch {
-        // Not a JSON line: keep looking.
-      }
-    }
-    return false;
-  } finally {
-    lines.close();
-    stream.destroy();
-  }
-}
-
-/** Differing copies modified this close together cannot be told apart by time: refused, never ordered. */
-export const AMBIGUOUS_MS = 2000;
+type ResumeDecision =
+  | { kind: 'missing' }
+  | { kind: 'ready'; older: TranscriptCopy[] }
+  | { kind: 'conflict'; reason: ConflictReason; newest: TranscriptCopy; copies: TranscriptCopy[]; windowSeconds: number }
+  | { kind: 'refresh-ambiguous'; newest: TranscriptCopy; other: TranscriptCopy; windowSeconds: number }
+  | { kind: 'unusable'; copy: TranscriptCopy }
+  | { kind: 'refreshed'; refreshed: string; setAside: string[] };
 
 const describe = (c: TranscriptCopy) => `${c.path} (${c.size} bytes, modified ${new Date(c.mtimeMs).toISOString()})`;
 
 export type ResumeCheck =
   | { ok: true; refreshed?: string; setAside?: string[]; olderElsewhere?: string[] }
   | { ok: false; status: 404 | 409 | 422; error: string };
-
-/**
- * The sidecar dirs (<slug>/<id>/: tool-results, subagents) of a conversation in one config dir, by project slug. Claude
- * writes them under the CURRENT working dir's slug, which need not be the slug of the transcript (a conversation resumed
- * from another dir keeps its transcript where it began), so every slug is searched.
- */
-async function sidecarsIn(configDir: string, id: string): Promise<Map<string, string>> {
-  const found = new Map<string, string>();
-  let slugs: string[] = [];
-  try {
-    slugs = await fs.readdir(join(configDir, 'projects'));
-  } catch {
-    return found;
-  }
-  for (const slug of slugs) {
-    const dir = join(configDir, 'projects', slug, id);
-    try {
-      if ((await fs.lstat(dir)).isDirectory()) found.set(slug, dir);
-    } catch {
-      // None under this slug.
-    }
-  }
-  return found;
-}
-
-async function fsyncPath(path: string): Promise<void> {
-  const fh = await fs.open(path, 'r');
-  try {
-    await fh.sync();
-  } finally {
-    await fh.close();
-  }
-}
-
-/** fsync every file under a tree, and the tree's dirs. */
-async function fsyncTree(path: string): Promise<void> {
-  const st = await fs.lstat(path);
-  if (st.isDirectory()) for (const name of await fs.readdir(path)) await fsyncTree(join(path, name));
-  if (st.isDirectory() || st.isFile()) await fsyncPath(path);
-}
-
-async function exists(path: string): Promise<boolean> {
-  try {
-    await fs.lstat(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Copy `src` (file or dir) over `dest` atomically: a temp copy beside `dest`, fsynced, then a rename. An existing `dest`
- * is kept as <dest>.bak-<stamp> first (a hard link for a file, so `dest` never goes missing; a rename for a dir, put
- * back if the swap fails). On failure the temp copy is removed and `dest` is as it was.
- */
-async function replaceAtomically(src: string, dest: string, stamp: string): Promise<void> {
-  const tmp = join(dirname(dest), `.${basename(dest)}.tmp-${stamp}`);
-  const isDir = (await fs.stat(src)).isDirectory();
-  try {
-    if (isDir) await fs.cp(src, tmp, { recursive: true, errorOnExist: true, force: false });
-    else await fs.copyFile(src, tmp);
-    await fsyncTree(tmp);
-    if (isDir) {
-      const bak = `${dest}.bak-${stamp}`;
-      const had = await exists(dest);
-      if (had) await fs.rename(dest, bak);
-      try {
-        await fs.rename(tmp, dest);
-      } catch (err) {
-        if (had) await fs.rename(bak, dest);
-        throw err;
-      }
-    } else {
-      if (await exists(dest)) {
-        try {
-          await fs.link(dest, `${dest}.bak-${stamp}`);
-        } catch {
-          await fs.copyFile(dest, `${dest}.bak-${stamp}`);
-        }
-      }
-      await fs.rename(tmp, dest);
-    }
-    await fsyncPath(dirname(dest));
-  } catch (err) {
-    await fs.rm(tmp, { recursive: true, force: true });
-    throw err;
-  }
-}
-
-async function differs(a: TranscriptCopy, b: TranscriptCopy): Promise<boolean> {
-  return a.size !== b.size || (await sha256(a.path)) !== (await sha256(b.path));
-}
 
 /**
  * May a Claude session in `targetDir` resume conversation `id`? Refuses rather than start fresh or pick a copy. With
@@ -353,94 +217,47 @@ export async function checkClaudeResume(
   refresh = false,
   now: () => number = Date.now
 ): Promise<ResumeCheck> {
-  const copies = await findTranscripts(id, [targetDir, ...knownDirs]);
-  if (!copies.length) {
-    return { ok: false, status: 404, error: `No transcript for conversation ${id} in any account; refusing to start a fresh thread in its place (create without resumeSessionId for a new conversation)` };
-  }
-  const newestOf = (list: TranscriptCopy[]) => list.reduce((a, b) => (b.mtimeMs > a.mtimeMs ? b : a));
-  const unusable = (c: TranscriptCopy) => ({
-    ok: false as const,
-    status: 422 as const,
-    error: `The transcript ${describe(c)} holds no conversation entry for ${id} (empty, truncated or not a Claude transcript); refusing to resume it, since Claude would start over. Repair or remove it, or create without resumeSessionId for a new conversation.`,
-  });
-  const inTarget = copies.filter((c) => c.dir === targetDir);
-  const elsewhere = copies.filter((c) => c.dir !== targetDir);
-  let why: string | undefined;
-  const older: TranscriptCopy[] = [];
-  if (!inTarget.length) {
-    why = `it is not in ${targetDir}`;
-  } else {
-    const own = newestOf(inTarget);
-    for (const c of inTarget) if (c !== own && (await differs(c, own))) why = `its copies in ${targetDir} differ`;
-    if (!why) {
-      for (const c of elsewhere) {
-        if (!(await differs(c, own))) continue;
-        if (Math.abs(c.mtimeMs - own.mtimeMs) <= AMBIGUOUS_MS) why = `its copies differ and were modified within ${AMBIGUOUS_MS / 1000} s of each other, so which is newer cannot be told`;
-        else if (c.mtimeMs > own.mtimeMs) why = `its copies differ and a newer one is in another account`;
-        else older.push(c);
-      }
-    }
-    if (!why) {
-      if (!(await hasConversationEntry(own.path, id))) return unusable(own);
-      return older.length ? { ok: true, olderElsewhere: older.map(describe) } : { ok: true };
-    }
-  }
-  const newest = newestOf(copies);
-  if (!refresh) {
-    return {
-      ok: false,
-      status: 409,
-      error: `Conversation ${id} cannot be resumed as is: ${why}. Copies: ${copies.map(describe).join('; ')}. Pass refreshResumeFromNewest to copy the newest (${newest.path}) into ${targetDir} (any older copy there is kept as a backup).`,
-    };
-  }
-  for (const c of copies) {
-    if (c !== newest && newest.mtimeMs - c.mtimeMs <= AMBIGUOUS_MS && (await differs(c, newest))) {
+  const roots = [targetDir, ...knownDirs].map((account) => ({ account, projects: join(account, 'projects') }));
+  const decision = JSON.parse(
+    await nativeOffice().officeInspectClaudeResume(id, targetDir, roots, refresh ? String(now()) : undefined),
+  ) as ResumeDecision;
+  switch (decision.kind) {
+    case 'missing':
+      return {
+        ok: false,
+        status: 404,
+        error: `No transcript for conversation ${id} in any account; refusing to start a fresh thread in its place (create without resumeSessionId for a new conversation)`,
+      };
+    case 'ready':
+      return decision.older.length ? { ok: true, olderElsewhere: decision.older.map(describe) } : { ok: true };
+    case 'conflict':
       return {
         ok: false,
         status: 409,
-        error: `Conversation ${id} cannot be refreshed: the newest copies differ and were modified within ${AMBIGUOUS_MS / 1000} s of each other (${describe(newest)}; ${describe(c)}), so which is newest cannot be told. Resolve by hand.`,
+        error: `Conversation ${id} cannot be resumed as is: ${conflictMessage(decision, targetDir)}. Copies: ${decision.copies.map(describe).join('; ')}. Pass refreshResumeFromNewest to copy the newest (${decision.newest.path}) into ${targetDir} (any older copy there is kept as a backup).`,
       };
-    }
+    case 'refresh-ambiguous':
+      return {
+        ok: false,
+        status: 409,
+        error: `Conversation ${id} cannot be refreshed: the newest copies differ and were modified within ${decision.windowSeconds} s of each other (${describe(decision.newest)}; ${describe(decision.other)}), so which is newest cannot be told. Resolve by hand.`,
+      };
+    case 'unusable':
+      return {
+        ok: false,
+        status: 422,
+        error: `The transcript ${describe(decision.copy)} holds no conversation entry for ${id} (empty, truncated or not a Claude transcript); refusing to resume it, since Claude would start over. Repair or remove it, or create without resumeSessionId for a new conversation.`,
+      };
+    case 'refreshed':
+      return { ok: true, refreshed: decision.refreshed, ...(decision.setAside.length ? { setAside: decision.setAside } : {}) };
   }
-  if (!(await hasConversationEntry(newest.path, id))) return unusable(newest);
-  const stamp = String(now());
-  const slug = basename(dirname(newest.path));
-  const dest = join(targetDir, 'projects', slug, `${id}.jsonl`);
-  if (dest !== newest.path) {
-    // Sidecars first (every slug the source account has them under; the target's under any other slug are set aside),
-    // then the transcript. If anything fails, the sidecar changes are undone in reverse, so the target is as it was.
-    const undo: Array<() => Promise<void>> = [];
-    try {
-      const from = await sidecarsIn(newest.dir, id);
-      const into = await sidecarsIn(targetDir, id);
-      for (const [s, src] of from) {
-        const to = join(targetDir, 'projects', s, id);
-        const had = into.has(s);
-        await fs.mkdir(dirname(to), { recursive: true, mode: 0o700 });
-        await replaceAtomically(src, to, stamp);
-        undo.push(async () => {
-          await fs.rm(to, { recursive: true, force: true });
-          if (had) await fs.rename(`${to}.bak-${stamp}`, to);
-        });
-      }
-      for (const [s, old] of into) {
-        if (from.has(s)) continue;
-        await fs.rename(old, `${old}.bak-${stamp}`);
-        undo.push(() => fs.rename(`${old}.bak-${stamp}`, old));
-      }
-      await fs.mkdir(dirname(dest), { recursive: true, mode: 0o700 });
-      await replaceAtomically(newest.path, dest, stamp);
-    } catch (err) {
-      for (const step of undo.reverse()) await step().catch(() => undefined);
-      throw err;
-    }
+}
+
+function conflictMessage(decision: Extract<ResumeDecision, { kind: 'conflict' }>, targetDir: string): string {
+  switch (decision.reason) {
+    case 'missing-target': return `it is not in ${targetDir}`;
+    case 'target-diverged': return `its copies in ${targetDir} differ`;
+    case 'ambiguous': return `its copies differ and were modified within ${decision.windowSeconds} s of each other, so which is newer cannot be told`;
+    case 'newer-elsewhere': return 'its copies differ and a newer one is in another account';
   }
-  // Every other copy in the target, under any slug, is set aside, so the next resume finds exactly one.
-  const setAsidePaths: string[] = [];
-  for (const c of inTarget) {
-    if (c.path === dest) continue;
-    await fs.rename(c.path, `${c.path}.bak-${stamp}`);
-    setAsidePaths.push(c.path);
-  }
-  return { ok: true, refreshed: dest, ...(setAsidePaths.length ? { setAside: setAsidePaths } : {}) };
 }

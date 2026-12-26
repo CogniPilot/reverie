@@ -1,18 +1,19 @@
 import {issueInputAdmission, TerminalInputUnconfirmedError} from '../../src/terminal-input-outcome.js';
+import {nativeOffice, type NativeInputSubject} from '../../src/owner-auth/native-module.js';
 import {issueSessionProviderLease, type SessionProviderLease} from '../../src/session-provider-lease.js';
 /**
  * Shared MockSession for tests that need terminal simulation.
- * Used by respawn, route, and subagent tests.
+ * Used by route and subagent tests.
  */
 import { EventEmitter } from 'node:events';
 import {getCli} from '../../src/config/cli-registry/registry.js';
 import { vi } from 'vitest';
-import type { SessionWriteOptions, PromptCacheStatus, SessionAttachmentHistoryItem, SessionStatus, SessionRemote } from '../../src/types.js';
+import type { HookEventType, SessionWriteOptions, PromptCacheStatus, SessionAttachmentHistoryItem, SessionStatus, SessionRemote, SessionMode } from '../../src/types.js';
 import type { ProviderHoldClaim, ProviderHoldReconciliation } from '../../src/provider-hold-reconcile.js';
+import type { NativeCompactionReport, NativeReplayInput, NativeSessionContextReset, NativeSessionTerminal, NativeTerminalReplay } from '../../src/owner-auth/native-module.js';
 
 /**
- * Enhanced mock session for testing RespawnController.
- * Extends the existing MockSession pattern with additional utilities.
+ * Mock session with terminal simulation and input receipt controls.
  */
 export class MockSession extends EventEmitter {
   id: string;
@@ -29,6 +30,10 @@ export class MockSession extends EventEmitter {
   /** Mirrors Session.getAttachmentHistoryForPersist(). */
   getAttachmentHistoryForPersist(): SessionAttachmentHistoryItem[] {
     return this.attachmentHistory;
+  }
+
+  prepareTerminalReplay(replay: NativeTerminalReplay, input: NativeReplayInput) {
+    return replay.compose({ ...input, recording: this.terminalBuffer });
   }
   /**
    * The REAL union, deliberately. This used to be `'idle' | 'working'`, and
@@ -54,11 +59,15 @@ export class MockSession extends EventEmitter {
     return changed;
   }
   private _activeChildProcesses: { pid: number; command: string }[] = [];
-  ralphTracker: null = null;
   writeBuffer: string[] = [];
   terminalBuffer: string = '';
   /** Mirrors Session.lastSubmitAt — the response viewer credits history entries by it. */
-  lastSubmitAt: number = 0;
+  get lastSubmitAt(): number {
+    return this.hookState.lastSubmitAt;
+  }
+  set lastSubmitAt(at: number) {
+    this.hookState.restoreSubmission(at);
+  }
   /** Mirrors Session.claudeSessionId — the conversation the viewer reads. */
   claudeSessionId: string | null = null;
   /** Mirrors Session.claudeSessionIdIsFirstHand — set only by a hook adoption. */
@@ -67,18 +76,37 @@ export class MockSession extends EventEmitter {
   claudeSessionChain: string[] = [];
 
   /** Mirrors Session.adoptClaudeSessionId, including the first-hand chain rule. */
-  adoptClaudeSessionId(newId: string, options: { firstHand?: boolean } = {}): void {
-    if (!newId) return;
+  adoptClaudeSessionId(newId: string, options: { firstHand?: boolean } = {}) {
+    const idChanged = Boolean(newId) && this.claudeSessionId !== newId;
+    const tailChanged = Boolean(newId && options.firstHand) && this.claudeSessionChain.at(-1) !== newId;
     if (options.firstHand) {
       this.claudeSessionIdIsFirstHand = true;
-      if (this.claudeSessionChain[this.claudeSessionChain.length - 1] !== newId) {
+      if (tailChanged) {
         const existing = this.claudeSessionChain.indexOf(newId);
         if (existing !== -1) this.claudeSessionChain.splice(existing, 1);
         this.claudeSessionChain.push(newId);
       }
     }
-    if (newId === this.claudeSessionId) return;
-    this.claudeSessionId = newId;
+    if (idChanged) {
+      this.claudeSessionId = newId;
+      this.claudeSessionIdIsFirstHand = options.firstHand === true;
+    }
+    return { idChanged, tailChanged, recordChanged: idChanged || tailChanged };
+  }
+
+  observeProviderHookConversation(event: HookEventType, id?: string) {
+    const conversation = new (nativeOffice().OfficeSessionConversation)(
+      { sessionId: this.claudeSessionId ?? '' }, this.claudeSessionChain, false,
+    );
+    conversation.useLaunchAlias(this.claudeSessionId ?? '');
+    const change = conversation.observeProviderHook(this.hookState, event, Date.now(), performance.now(), id);
+    if (id) {
+      this.claudeSessionId = conversation.id;
+      this.claudeSessionIdIsFirstHand = conversation.firstHand;
+      this.claudeSessionChain = [...conversation.chain];
+    }
+    if (change.idChanged) this.promptCache = null;
+    return change;
   }
 
   /** Mirrors Session.markPromptSubmitted. */
@@ -88,6 +116,7 @@ export class MockSession extends EventEmitter {
 
   /** Mirrors Session.trackUserInput (the send-key route feeds it around the write path). */
   trackUserInput(_data: string): void {}
+  refusesAgentDecisionInput(_data: string): boolean { return false; }
 
   private _muxName: string | null = null;
 
@@ -113,21 +142,13 @@ export class MockSession extends EventEmitter {
   /** Successful input is confirmed by default; receipt tests can opt out explicitly. */
   submitOutcome: 'submitted' | 'stranded' | 'unverified' | 'none' = 'submitted';
 
-  /** Write via mux (used by respawn controller). */
+  /** Write via mux. */
   async writeViaMux(data: string, options?: SessionWriteOptions): Promise<boolean> {
     if (this.failWrites || (options?.admitted && !options.admitted())) return false;
     this.writeBuffer.push(data);
     if (this.submitOutcome !== 'none') options?.onOutcome?.(this.submitOutcome);
     return true;
   }
-
-  /**
-   * Mirrors `Session.reattachRemote()` — the COD-108 transport re-establish that
-   * the wake-on-LAN flow calls once a sleeping host is back. Defaults to success;
-   * set `reattachRemote.mockResolvedValue(false)` to model a pane that could not
-   * be respawned.
-   */
-  reattachRemote = vi.fn(async (): Promise<boolean> => true);
 
   /** Exactly-once input dedup — mirrors Session.shouldApplyInput so route tests
    *  exercising the reliable-delivery path behave like production. */
@@ -298,6 +319,9 @@ export class MockSession extends EventEmitter {
     const capability = getCli(this.mode)?.capabilities.hooks;
     return capability === 'supervised' ? 'supervised' : capability === 'always' ? 'legacy-attachment' : 'refused';
   }
+  notifyAttachedHook(): boolean {
+    return false;
+  }
 
   /** This synthetic existing transport never owns a private restored-provider view. */
   providerDispatchHeld = false;
@@ -319,11 +343,11 @@ export class MockSession extends EventEmitter {
   holdUnconfirmedInput(cause?: unknown): TerminalInputUnconfirmedError {
     return this.terminalInputError ??= cause instanceof TerminalInputUnconfirmedError ? cause : new TerminalInputUnconfirmedError(cause);
   }
-  private inputSubject?: {identity: () => boolean; token: object};
+  private inputSubject?: {identity: () => boolean; token: NativeInputSubject};
   captureInputAdmission(caller?: () => boolean): () => boolean {
     const epoch = this.providerEpoch, mode = this.mode, owner = this.owner;
     const identity = () => this.providerEpoch === epoch && this.mode === mode && this.owner === owner;
-    if (!this.inputSubject?.identity()) this.inputSubject = {identity, token: Object.freeze({})};
+    if (!this.inputSubject?.identity()) this.inputSubject = {identity, token: new (nativeOffice().OfficeInputSubject)()};
     return issueInputAdmission(this.inputSubject.token, () => !this.providerInputHeld && !this.terminalInputHeld && (!caller || caller()) && identity());
   }
   private providerEpoch = 0;
@@ -335,9 +359,35 @@ export class MockSession extends EventEmitter {
   }
 
   /** Mirrors Session.setMode (POST /api/sessions/:id/mode). */
-  setMode = vi.fn((mode: string) => {
+  private modeRuntime?: import('../../src/owner-auth/native-module.js').NativeSessionRuntime;
+  prepareModeSwitch(target: SessionMode) {
+    if (this.modeRuntime?.mode !== this.mode) {
+      this.modeRuntime = new (nativeOffice().OfficeSessionRuntime)(this.mode as SessionMode, this.mode !== 'shell');
+    }
+    const change = this.modeRuntime.modeSwitch(target);
+    return {
+      change,
+      select: (current: () => boolean) => {
+        if (!change.select(current(), target !== 'shell')) return false;
+        this.publishModeSelection(target);
+        return true;
+      },
+      restore: (current: () => boolean) => {
+        if (!change.restore(current(), change.original !== 'shell')) return false;
+        this.publishModeSelection(change.original);
+        return true;
+      },
+    };
+  }
+
+  publishModeSelection = vi.fn((mode: string) => {
     this.providerEpoch++;
     this.mode = mode;
+  });
+
+  setMode = vi.fn((mode: string) => {
+    this.modeRuntime?.select(mode as SessionMode, mode !== 'shell');
+    this.publishModeSelection(mode);
   });
 
   /** Mirrors Session.openCodeThread / setOpenCodeThread (PUT /api/sessions/:id/opencode-thread). */
@@ -360,15 +410,6 @@ export class MockSession extends EventEmitter {
   /** Error buffer */
   errorBuffer: string = '';
 
-  /** Ralph loop state */
-  ralphLoopState: Record<string, unknown> | null = null;
-
-  /** Ralph todo items */
-  ralphTodos: unknown[] = [];
-
-  /** Ralph todo statistics */
-  ralphTodoStats: Record<string, unknown> = {};
-
   /** Currently active tools */
   activeTools: unknown[] = [];
 
@@ -376,11 +417,6 @@ export class MockSession extends EventEmitter {
   inputTokens: number = 0;
   outputTokens: number = 0;
   totalCost: number = 0;
-
-  /** Terminal buffer byte length */
-  get terminalBufferLength(): number {
-    return this.terminalBuffer.length;
-  }
 
   /** Return a state-like object for route handlers */
   toState(): Record<string, unknown> {
@@ -401,19 +437,23 @@ export class MockSession extends EventEmitter {
   autoResumeEnabled: boolean = false;
   autoResumeAt: number | null = null;
   isLimitPaused: boolean = false;
-  /** Mirrors Session: when the harness reported a compaction starting, until it ended. */
-  compactingSince: number | null = null;
-  noteCompaction(active: boolean): boolean {
-    const next = active ? this.compactingSince ?? Date.now() : null;
-    const changed = next !== this.compactingSince;
-    this.compactingSince = next;
-    return changed;
+  private hookTerminal?: NativeSessionTerminal;
+  private get hookState(): NativeSessionTerminal {
+    return this.hookTerminal ??= new (nativeOffice().OfficeSessionTerminal)({
+      docker: false, remote: false, workerSocket: false, discovered: false, dockerContinuation: false, restoredHold: false,
+    });
   }
-  /** Mirrors Session: each new or shortened context its harness reported. */
-  contextReset: { count: number; at: number; cause: string; conversationAt: number } = { count: 0, at: 0, cause: 'none', conversationAt: 0 };
-  noteContextReset(cause: string): void {
-    const at = Date.now();
-    this.contextReset = { count: this.contextReset.count + 1, at, cause, conversationAt: cause === 'compaction' ? this.contextReset.conversationAt : at };
+  get compactingSince(): number | null {
+    return this.hookState.compactingSince ?? null;
+  }
+  noteCompaction(report: NativeCompactionReport): boolean {
+    return this.hookState.noteCompaction(report, Date.now(), performance.now());
+  }
+  get contextReset(): NativeSessionContextReset {
+    return this.hookState.contextReset;
+  }
+  noteContextReset(cause: Exclude<NativeSessionContextReset['cause'], 'none'>): void {
+    this.hookState.noteContextReset(cause, Date.now());
   }
   setAutoResume = vi.fn((enabled: boolean) => {
     this.autoResumeEnabled = enabled;
@@ -433,7 +473,16 @@ export class MockSession extends EventEmitter {
 
   /** Set session color */
   setColor = vi.fn((c: string) => {
-    this.color = c;
+    const tab = new (nativeOffice().OfficeSessionTab)(this.name);
+    if (!tab.setColor(c)) return false;
+    this.color = tab.color;
+    return true;
+  });
+
+  renameIfChanged = vi.fn((name: string) => {
+    if (this.name === name) return false;
+    this.name = name;
+    return true;
   });
 
   /** Custom Model Endpoint Profiles (docs/custom-model-endpoints-plan.md) */

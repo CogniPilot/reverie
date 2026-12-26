@@ -267,7 +267,7 @@ impl Operation {
         crate::installation::exclusive_bytes(&self.directory.join(format!("{name}.json")), &raw)?;
         Ok(raw)
     }
-    fn read_record(&self, name: &str) -> Result<Value> {
+    pub(super) fn read_record(&self, name: &str) -> Result<Value> {
         let path = self.directory.join(format!("{name}.json"));
         if std::fs::symlink_metadata(&path)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
@@ -572,6 +572,7 @@ impl Operation {
         if self.boot_check_unsettled()? {
             stage = "BOOT_REHEARSAL_UNSETTLED";
         }
+        let employee_readiness = self.employee_readiness(stage)?;
         Ok(DeploymentStatus {
             operation: self.plan.operation.clone(),
             stage: stage.into(),
@@ -588,12 +589,32 @@ impl Operation {
             } else {
                 None
             },
+            employee_readiness,
             diagnostic: self.snapshot_diagnostic()?,
             automatic_restore: self.automatic_restore()?,
             external_start: self.external_start()?,
             readiness_failure: None,
             backup_retention: None,
         })
+    }
+
+    fn employee_readiness(&self, stage: &str) -> Result<Option<crate::EmployeeReadiness>> {
+        if stage != "HYBRID_READY" {
+            return Ok(None);
+        }
+        let mut ready = self.read_record("ready")?;
+        let readiness = serde_json::from_value(ready["employeeReadiness"].take()).ok();
+        if readiness == Some(crate::EmployeeReadiness::OneSeatVerified)
+            && (!ready["employeeTrial"].is_object()
+                || ready["employeeTrial"]["candidate"] != self.candidate()?
+                || !self.boot_effect_recorded(
+                    model::EMPLOYEE_TRIAL_OBSERVED,
+                    &ready["employeeTrial"],
+                )?)
+        {
+            return Ok(None);
+        }
+        Ok(readiness)
     }
     fn receipt_valid(&self, file: &str) -> bool {
         match file {

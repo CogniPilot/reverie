@@ -13,10 +13,8 @@
  * one-line stub — an earlier version of this function left four registrations
  * behind and every route test still passed.
  *
- * The retry assertion is the important one. `setupSessionListeners()` returns
- * early when `sessionListenerRefs` still holds the session id, so a discard that
- * leaves that entry makes the next attempt wire nothing at all, and the user
- * gets a tab that never shows output.
+ * The retry assertions verify that the original listener receipt is retired
+ * and the next registration at the same session ID wires its observers.
  */
 import { mkdirSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -30,9 +28,8 @@ import { Session } from '../src/session.js';
 import { TmuxManager } from '../src/tmux-manager.js';
 import { SINGLE_USER_LAYOUT_OWNER, type TabLayoutWebviewRecord } from '../src/tab-layout-persistence.js';
 import { StateStore } from '../src/state-store.js';
-import { readProcStat } from '../src/signal-target.js';
-import * as signalTarget from '../src/signal-target.js';
-import * as processExitWait from '../src/utils/process-exit-wait.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
+import type { RunSummaries } from '../src/run-summary.js';
 
 /** Reach the private collections the discard is responsible for emptying. */
 interface ServerInternals {
@@ -42,12 +39,16 @@ interface ServerInternals {
     withOwner<T>(owner: string, action: () => Promise<T>): Promise<T>;
     deps: { readWebviews(): Promise<readonly TabLayoutWebviewRecord[]> };
   };
-  store: Pick<StateStore, 'getTabLayout' | 'commitTabLayoutProjection'>;
+  store: Pick<StateStore, 'getSession' | 'removeSession' | 'setSessionFromOwner' | 'getTabLayout' | 'commitTabLayoutProjection'>;
   sessionListenerRefs: Map<string, unknown>;
-  runSummaryTrackers: Map<string, unknown>;
+  runSummaryTrackers: RunSummaries;
   registerSessionWithLayout(session: Session): Promise<void>;
   setupSessionListeners(session: Session): Promise<void>;
-  discardPartiallyBuiltSession(sessionId: string): Promise<void>;
+  persistSessionState(session: Session): void;
+  _persistSessionStateNow(session: Session): boolean;
+  persistDeb: { flushAll(): void };
+  stopCompanySession(sessionId: string): Promise<void>;
+  discardPartiallyBuiltSession(sessionId: string, snapshot?: 'current' | 'stopped'): Promise<void>;
   cleanupSession(sessionId: string, killMux: boolean): Promise<void>;
   isImageWatcherEnabled(): Promise<boolean>;
 }
@@ -123,24 +124,102 @@ describe('discarding a session whose pane never started', () => {
     expect(retryRefs).not.toBe(firstRefs);
   });
 
-  it('stops the run-summary tracker, whose interval would otherwise keep firing', async () => {
+  it('forgets the run-summary tracker', async () => {
     const session = buildSession();
     await internals.registerSessionWithLayout(session);
     await internals.setupSessionListeners(session);
-    const tracker = internals.runSummaryTrackers.get(SESSION_ID) as { stop: () => void };
-    expect(tracker).toBeDefined();
-    // Dropping the map entry is not enough: the tracker arms a setInterval in its
-    // constructor, and only stop() clears it, so a discard that merely forgot the
-    // entry would leave the timer running for the life of the process.
-    const stopped = vi.spyOn(tracker, 'stop');
+    // The tracker holds no timer of its own, so dropping the map entry releases it.
+    expect(internals.runSummaryTrackers.get(SESSION_ID)).toBeDefined();
 
     await internals.discardPartiallyBuiltSession(SESSION_ID);
-    expect(stopped).toHaveBeenCalled();
     expect(internals.runSummaryTrackers.has(SESSION_ID)).toBe(false);
   });
 
   it('does nothing at all for a session it never registered', async () => {
     await expect(internals.discardPartiallyBuiltSession('never-existed')).resolves.toBeUndefined();
+  });
+
+  it('persists the stopped company session before releasing its registration', async () => {
+    const session = buildSession();
+    await internals.registerSessionWithLayout(session);
+    try {
+      await internals.stopCompanySession(SESSION_ID);
+      expect(internals.sessions.has(SESSION_ID)).toBe(false);
+      expect(internals.store.getSession(SESSION_ID)).toMatchObject({
+        id: SESSION_ID, name: session.name, status: 'stopped', pid: null,
+      });
+    } finally {
+      internals.store.removeSession(SESSION_ID);
+    }
+  });
+
+  it('retains the original session and observers if Rust refuses its cleanup snapshot', async () => {
+    const session = buildSession();
+    await internals.registerSessionWithLayout(session);
+    await internals.setupSessionListeners(session);
+    const refs = internals.sessionListenerRefs.get(SESSION_ID);
+    const original = session.toPersistedState();
+    internals.store.setSessionFromOwner(session, original);
+    const snapshot = vi.spyOn(session, 'toPersistedState')
+      .mockReturnValueOnce({ ...original, id: 'different-session' });
+    try {
+      await expect(internals.stopCompanySession(SESSION_ID)).rejects.toThrow(/Original persisted Session changed/);
+      expect(internals.sessions.get(SESSION_ID)).toBe(session);
+      expect(internals.sessionListenerRefs.get(SESSION_ID)).toBe(refs);
+      expect(internals.store.getSession(SESSION_ID)).toEqual(JSON.parse(JSON.stringify(original)));
+      await internals.stopCompanySession(SESSION_ID);
+      expect(internals.sessions.has(SESSION_ID)).toBe(false);
+    } finally {
+      snapshot.mockRestore();
+      internals.store.removeSession(SESSION_ID);
+    }
+  });
+
+  it.each(['timer', 'shutdown flush'])('publishes a deferred snapshot only for the original registration through %s', async (trigger) => {
+    const session = buildSession();
+    await internals.registerSessionWithLayout(session);
+    const snapshot = vi.spyOn(session, 'toPersistedState');
+    vi.useFakeTimers();
+    const publish = () => {
+      if (trigger === 'timer') vi.advanceTimersByTime(100);
+      else internals.persistDeb.flushAll();
+    };
+    try {
+      internals.persistSessionState(session);
+      internals.sessions.delete(SESSION_ID);
+      internals.sessions.set(SESSION_ID, session);
+      publish();
+      expect(snapshot).not.toHaveBeenCalled();
+
+      internals.persistSessionState(session);
+      publish();
+      expect(snapshot).toHaveBeenCalledOnce();
+      expect(internals.store.getSession(SESSION_ID)).toMatchObject({ id: SESSION_ID, name: session.name });
+    } finally {
+      vi.useRealTimers();
+      snapshot.mockRestore();
+      internals.store.removeSession(SESSION_ID);
+    }
+  });
+
+  it('preserves the saved row when registration changes while a live snapshot is assembled', async () => {
+    const session = buildSession();
+    await internals.registerSessionWithLayout(session);
+    const original = session.toPersistedState();
+    internals.store.setSessionFromOwner(session, original);
+    const snapshot = vi.spyOn(session, 'toPersistedState').mockImplementationOnce(() => {
+      internals.sessions.delete(SESSION_ID);
+      internals.sessions.set(SESSION_ID, session);
+      return { ...original, name: 'stale name' };
+    });
+    try {
+      expect(internals._persistSessionStateNow(session)).toBe(false);
+      expect(internals.store.getSession(SESSION_ID)?.name).toBe(original.name);
+      expect(internals._persistSessionStateNow(session)).toBe(true);
+    } finally {
+      snapshot.mockRestore();
+      internals.store.removeSession(SESSION_ID);
+    }
   });
 
   it('retains a native attempt and its observers when generic cleanup has no original stop authority', async () => {
@@ -149,7 +228,7 @@ describe('discarding a session whose pane never started', () => {
     await internals.registerSessionWithLayout(session);
     await internals.setupSessionListeners(session);
     const refs = internals.sessionListenerRefs.get(SESSION_ID);
-    const tracker = internals.runSummaryTrackers.get(SESSION_ID);
+    const started = internals.runSummaryTrackers.get(SESSION_ID)!.getRecentEvents(1)[0]!.id;
     const stop = vi.spyOn(session, 'stop');
     const kill = vi.spyOn(mux, 'killSession');
     try {
@@ -160,7 +239,7 @@ describe('discarding a session whose pane never started', () => {
       expect(kill).not.toHaveBeenCalled();
       expect(internals.sessions.get(SESSION_ID)).toBe(session);
       expect(internals.sessionListenerRefs.get(SESSION_ID)).toBe(refs);
-      expect(internals.runSummaryTrackers.get(SESSION_ID)).toBe(tracker);
+      expect(internals.runSummaryTrackers.get(SESSION_ID)?.getRecentEvents(1)[0]?.id).toBe(started);
     } finally {
       vi.unstubAllEnvs();
       vi.restoreAllMocks();
@@ -174,7 +253,7 @@ describe('discarding a session whose pane never started', () => {
     await internals.registerSessionWithLayout(session);
     await internals.setupSessionListeners(session);
     const refs = internals.sessionListenerRefs.get(SESSION_ID);
-    const tracker = internals.runSummaryTrackers.get(SESSION_ID);
+    const started = internals.runSummaryTrackers.get(SESSION_ID)!.getRecentEvents(1)[0]!.id;
     const stop = vi.spyOn(session, 'stop').mockRejectedValueOnce(new Error('Synthetic original stop outcome unknown'));
     const kill = vi.spyOn(mux, 'killSession');
     try {
@@ -183,7 +262,7 @@ describe('discarding a session whose pane never started', () => {
       expect(kill).not.toHaveBeenCalled();
       expect(internals.sessions.get(SESSION_ID)).toBe(session);
       expect(internals.sessionListenerRefs.get(SESSION_ID)).toBe(refs);
-      expect(internals.runSummaryTrackers.get(SESSION_ID)).toBe(tracker);
+      expect(internals.runSummaryTrackers.get(SESSION_ID)?.getRecentEvents(1)[0]?.id).toBe(started);
     } finally {
       vi.restoreAllMocks();
       await internals.cleanupSession(SESSION_ID, false);
@@ -235,7 +314,7 @@ describe('discarding a session whose pane never started', () => {
     await internals.registerSessionWithLayout(original);
     await internals.setupSessionListeners(original);
     const refs = internals.sessionListenerRefs.get(SESSION_ID);
-    const tracker = internals.runSummaryTrackers.get(SESSION_ID);
+    const started = internals.runSummaryTrackers.get(SESSION_ID)!.getRecentEvents(1)[0]!.id;
     const stop = vi.spyOn(original, 'stop').mockImplementationOnce(async () => {
       // Simulate another producer publishing while the original I/O is pending.
       internals.sessions.set(SESSION_ID, replacement);
@@ -243,13 +322,13 @@ describe('discarding a session whose pane never started', () => {
     const replacementStop = vi.spyOn(replacement, 'stop');
     const kill = vi.spyOn(mux, 'killSession');
     try {
-      await expect(internals.discardPartiallyBuiltSession(SESSION_ID)).rejects.toThrow(/original session changed/);
+      await expect(internals.discardPartiallyBuiltSession(SESSION_ID, 'current')).rejects.toThrow(/original session changed/);
       expect(stop).toHaveBeenCalledOnce();
       expect(replacementStop).not.toHaveBeenCalled();
       expect(kill).not.toHaveBeenCalled();
       expect(internals.sessions.get(SESSION_ID)).toBe(replacement);
       expect(internals.sessionListenerRefs.get(SESSION_ID)).toBe(refs);
-      expect(internals.runSummaryTrackers.get(SESSION_ID)).toBe(tracker);
+      expect(internals.runSummaryTrackers.get(SESSION_ID)?.getRecentEvents(1)[0]?.id).toBe(started);
     } finally {
       vi.restoreAllMocks();
       // Only the fixture restores its original object to detach its observers.
@@ -270,6 +349,8 @@ describe('discarding a session whose pane never started', () => {
     const setting = vi.spyOn(internals, 'isImageWatcherEnabled').mockReturnValueOnce(gate);
     const wiring = internals.setupSessionListeners(original);
     try {
+      await Promise.resolve();
+      expect(setting).toHaveBeenCalledTimes(1);
       internals.sessions.set(SESSION_ID, replacement);
       release(false);
       await wiring;
@@ -283,6 +364,52 @@ describe('discarding a session whose pane never started', () => {
       await wiring;
       setting.mockRestore();
       await original.stop(false);
+    }
+  });
+
+  it('leaves the replacement observers intact when an old exit callback arrives', async () => {
+    const original = buildSession();
+    const replacement = buildSession();
+    await internals.registerSessionWithLayout(original);
+    await internals.setupSessionListeners(original);
+    const staleExit = original.listeners('exit')[0]!;
+    try {
+      internals.sessions.set(SESSION_ID, replacement);
+      await internals.setupSessionListeners(replacement);
+      const replacementRefs = internals.sessionListenerRefs.get(SESSION_ID);
+      const replacementStarted = internals.runSummaryTrackers.get(SESSION_ID)!.getRecentEvents(1)[0]!.id;
+      expect(replacement.listenerCount('exit')).toBe(1);
+      expect(original.listenerCount('exit')).toBe(0);
+
+      staleExit(42);
+      expect(replacement.listenerCount('exit')).toBe(1);
+      expect(internals.sessionListenerRefs.get(SESSION_ID)).toBe(replacementRefs);
+      expect(internals.runSummaryTrackers.get(SESSION_ID)?.getRecentEvents(1)[0]?.id).toBe(replacementStarted);
+    } finally {
+      await original.stop(false);
+    }
+  });
+
+  it('joins the pending listener setup instead of returning before listeners attach', async () => {
+    const session = buildSession();
+    await internals.registerSessionWithLayout(session);
+    let release!: (enabled: boolean) => void;
+    const gate = new Promise<boolean>((resolve) => { release = resolve; });
+    const setting = vi.spyOn(internals, 'isImageWatcherEnabled').mockReturnValue(gate);
+    const first = internals.setupSessionListeners(session);
+    const ready = vi.fn(() => session.listenerCount('exit'));
+    const second = internals.setupSessionListeners(session).then(ready);
+    try {
+      await Promise.resolve();
+      expect(ready).not.toHaveBeenCalled();
+      expect(setting).toHaveBeenCalledTimes(1);
+      release(false);
+      await first;
+      expect(await second).toBe(1);
+    } finally {
+      release(false);
+      await Promise.allSettled([first, second]);
+      setting.mockRestore();
     }
   });
 
@@ -335,7 +462,7 @@ describe('discarding a session whose pane never started', () => {
     }
   });
 
-  it('refuses stale registration before publishing its tab after an asynchronous fact read', async () => {
+  it.each(['replacement', 'reinserted original'])('refuses stale tab publication after %s', async (change) => {
     const original = buildSession();
     const successor = buildSession();
     let entered!: () => void;
@@ -358,9 +485,11 @@ describe('discarding a session whose pane never started', () => {
       await reading;
       expect(internals.sessions.get(SESSION_ID)).toBe(original);
       internals.sessions.set(SESSION_ID, successor);
+      const current = change === 'replacement' ? successor : original;
+      if (current === original) internals.sessions.set(SESSION_ID, original);
       release();
       await expect(registration).rejects.toThrow(/registration changed/);
-      expect(internals.sessions.get(SESSION_ID)).toBe(successor);
+      expect(internals.sessions.get(SESSION_ID)).toBe(current);
       expect(publication).not.toHaveBeenCalled();
     } finally {
       release();
@@ -372,7 +501,7 @@ describe('discarding a session whose pane never started', () => {
   });
 
   it.skipIf(process.platform !== 'linux')(
-    'joins the original owned PTY exit even when the liveness wait finishes before its callback',
+    'joins the real exit callback and verifies reaping of the original direct PTY',
     async () => {
       vi.stubEnv('REVERIE_WORKER_SOCKET', '');
       // Node's REPL is the disposable shell: no user shell startup files or model
@@ -386,42 +515,21 @@ describe('discarding a session whose pane never started', () => {
         useMux: false,
         publicationStore,
       });
-      let callbackObserved = false;
-      const exited = vi.fn(() => { callbackObserved = true; });
+      const exited = vi.fn();
       session.on('exit', exited);
-      let restoreWait: (() => void) | undefined;
-      let restoreStat: (() => void) | undefined;
       try {
         await session.startShell();
         const pid = session.pid;
         expect(pid).not.toBeNull();
-        const original = readProcStat(pid!);
-        expect(original?.ppid).toBe(process.pid);
-        const readKernelStat = signalTarget.readProcStat;
-        let waits = 0;
-        const wait = vi.spyOn(processExitWait, 'waitForProcessesExit').mockImplementation(async () => {
-          // The second wait follows the final signal. Model the zombie interval:
-          // liveness has ended, but the original PID metadata remains until the
-          // actual node-pty exit callback arrives. Signal verification itself
-          // always reads the real kernel metadata for this owned child.
-          if (++waits === 2) {
-            const stat = vi.spyOn(signalTarget, 'readProcStat').mockImplementation((subject) =>
-              subject === pid && !callbackObserved ? original : readKernelStat(subject));
-            restoreStat = () => stat.mockRestore();
-          }
-          return [];
-        });
-        restoreWait = () => wait.mockRestore();
+        const original = nativeOffice().officeCaptureConsolePty(pid!);
+        expect(original?.current()).toBe(true);
 
         await expect(session.captureCleanupStop(() => true).stop()).resolves.toBeUndefined();
 
-        expect(readProcStat(pid!)?.startTime).not.toBe(original!.startTime);
+        expect(original?.reaped()).toBe(true);
         expect(exited).toHaveBeenCalledOnce();
-        expect(wait).toHaveBeenCalled();
         expect(session.pid).toBeNull();
       } finally {
-        restoreStat?.();
-        restoreWait?.();
         await session.stop(true);
         await publicationStore.saveNowAsync();
         vi.unstubAllEnvs();

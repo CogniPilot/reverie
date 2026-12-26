@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { mkdirSync } from 'node:fs';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 describe('Interactive Session Lifecycle', () => {
   let server: WebServer;
   let baseUrl: string;
@@ -11,7 +12,7 @@ describe('Interactive Session Lifecycle', () => {
     // validation requires the dir to exist, so ensure it does (idempotent, CI-safe).
     mkdirSync('/tmp/test', { recursive: true });
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 

@@ -7,18 +7,53 @@ use std::{
 mod boot_check;
 pub(super) mod compatible_trial;
 mod data_check;
+mod employee_trial;
 mod live_accounts;
 mod live_backup;
 mod preflight;
 mod restore;
 mod retained_copy;
 
+/// The durable destination for a live backup's base and delta.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LiveArchivePlacement {
+    #[default]
+    Operation,
+    RehearsalDisk,
+}
+
 #[derive(Clone, Copy)]
 enum BackupFormat {
     Tar,
     Gzip,
     /// Taken while the office runs; see `live_backup`.
-    Live(Option<NonZeroU32>),
+    Live {
+        archive: LiveArchivePlacement,
+        budget: Option<NonZeroU32>,
+    },
+}
+
+impl BackupFormat {
+    fn bounded(self) -> bool {
+        matches!(
+            self,
+            Self::Live {
+                budget: Some(_),
+                ..
+            }
+        )
+    }
+
+    fn archive_on_rehearsal_disk(self) -> bool {
+        matches!(
+            self,
+            Self::Gzip
+                | Self::Live {
+                    archive: LiveArchivePlacement::RehearsalDisk,
+                    ..
+                }
+        )
+    }
 }
 
 /// Ordinary legacy budgets remain unchanged. The whole initial owner passes
@@ -108,7 +143,8 @@ impl DeploymentService {
         operation.require_settled_forward()?;
         operation.require_boot_closed()?;
         require(
-            !operation.trial_created_without_restart()?,
+            !operation.trial_created_without_restart()?
+                && !model::employee_trial(&operation.plan.body, &operation.plan.operation)?,
             "DEPLOYMENT_BOUNDED_TRIAL_REQUIRED",
         )?;
         operation.require_forward_open()?;
@@ -199,7 +235,8 @@ impl DeploymentService {
         let operation = self.effect_operation(id)?;
         operation.require_boot_closed()?;
         require(
-            !operation.trial_created_without_restart()?,
+            !operation.trial_created_without_restart()?
+                && !model::employee_trial(&operation.plan.body, &operation.plan.operation)?,
             "DEPLOYMENT_BOUNDED_TRIAL_REQUIRED",
         )?;
         operation.require_forward_open()?;
@@ -270,12 +307,7 @@ impl DeploymentService {
     /// Archive, extract and verify the data while the office runs. The office
     /// stops only to read what changed since and to swap.
     pub fn apply_with_live_backup(&self, id: &str, root: &Path) -> Result<DeploymentStatus> {
-        self.apply_scoped(
-            id,
-            OperationDeadline::Ordinary,
-            false,
-            Some((root, BackupFormat::Live(None))),
-        )
+        self.apply_with_live_archive(id, root, None, LiveArchivePlacement::Operation)
     }
 
     /// Keep one cutover budget across the stopped delta, candidate readiness,
@@ -286,11 +318,21 @@ impl DeploymentService {
         root: &Path,
         seconds: NonZeroU32,
     ) -> Result<DeploymentStatus> {
+        self.apply_with_live_archive(id, root, Some(seconds), LiveArchivePlacement::Operation)
+    }
+
+    pub fn apply_with_live_archive(
+        &self,
+        id: &str,
+        root: &Path,
+        budget: Option<NonZeroU32>,
+        archive: LiveArchivePlacement,
+    ) -> Result<DeploymentStatus> {
         self.apply_scoped(
             id,
             OperationDeadline::Ordinary,
             false,
-            Some((root, BackupFormat::Live(Some(seconds)))),
+            Some((root, BackupFormat::Live { archive, budget })),
         )
     }
 
@@ -313,7 +355,8 @@ impl DeploymentService {
         let operation = self.effect_operation(id)?;
         operation.require_settled_forward()?;
         operation.require_forward_open()?;
-        if !matches!(rehearsal_path, Some((_, BackupFormat::Live(Some(_))))) {
+        let bounded = rehearsal_path.is_some_and(|(_, format)| format.bounded());
+        if !bounded {
             operation.require_boot_closed()?;
             require(
                 !operation.trial_created_without_restart()?,
@@ -345,8 +388,7 @@ impl DeploymentService {
                 skip_live_backup,
                 rehearsal.as_ref().map(|(root, format)| (root, *format)),
             );
-            let owns_recovery = matches!(rehearsal_path, Some((_, BackupFormat::Live(Some(_)))));
-            let applied = if deadline.restores_source() && !owns_recovery {
+            let applied = if deadline.restores_source() && !bounded {
                 self.restoring_source(&operation, &pins, stopped_before, applied)
             } else {
                 applied
@@ -399,6 +441,8 @@ impl DeploymentService {
             current["Name"] == format!("/{}", temporary_name(operation, "candidate")),
             "DEPLOYMENT_CANDIDATE_NAME_CHANGED",
         )?;
+        let bounded = rehearsal.is_some_and(|(_, format)| format.bounded());
+        self.employee_trial_preflight(operation, bounded && !skip_live_backup)?;
         if operation.plan.live_account_writers.is_some() {
             return self.apply_live_accounts(
                 operation,
@@ -417,7 +461,7 @@ impl DeploymentService {
         // Last refusals that leave the office running: destination and space.
         self.admit_backup(operation, &source_root, rehearsal, deadline)?;
         self.check_candidate_data(operation)?;
-        if matches!(rehearsal, Some((_, BackupFormat::Live(Some(_))))) {
+        if bounded {
             self.check_candidate_boot(operation)?;
             self.select_compatible_trial(operation)?;
         }
@@ -426,9 +470,9 @@ impl DeploymentService {
             // Retention later removes only what this journal names.
             operation.record_rehearsal_root(root.path(), root.identity())?;
         }
-        if let Some((root, BackupFormat::Live(seconds))) = rehearsal {
-            let base = self.live_base(operation, &source_root, root, deadline)?;
-            let cutover = seconds.map_or(
+        if let Some((root, BackupFormat::Live { archive, budget })) = rehearsal {
+            let base = self.live_base(operation, &source_root, root, archive, deadline)?;
+            let cutover = budget.map_or(
                 live_backup::Cutover::Ordinary(deadline),
                 live_backup::Cutover::Budget,
             );
@@ -512,6 +556,7 @@ impl DeploymentService {
         let old = model::string(&operation.plan.source, "Id")?;
         self.source_current(operation, false)?;
         self.verify_effect_pins(operation, pins)?;
+        let trial = self.arm_employee_trial(operation)?;
         operation.attempt("old-rename-attempt")?;
         deadline.check()?;
         self.engine
@@ -528,6 +573,9 @@ impl DeploymentService {
         deadline.check()?;
         self.engine.start(candidate)?;
         operation.record("started", &json!({"id":candidate}))?;
+        if let Some(trial) = trial {
+            self.observe_employee_trial(trial, operation, candidate, deadline)?;
+        }
         self.await_ready_scoped(candidate, true, deadline)?;
         self.publish_ready(operation, candidate, pins, deadline)
     }
@@ -557,15 +605,20 @@ impl DeploymentService {
         )?;
         pins.running_mounts(&running)?;
         self.verify_effect_pins(operation, pins)?;
+        let trial = employee_trial::observation(operation, candidate, &running)?;
+        deadline.check()?;
+        let mut ready = json!({"containerId":candidate,"mode":"hybrid-rust-front", "brokerChanged":false,
+            "employeeReadiness":crate::EmployeeReadiness::PendingOneSeatTrial,"rollbackContainerId":old,
+            "backupVerified":!operation.exists("unverified-backup-accepted")});
+        if let Some(trial) = trial {
+            self.settle_employee_trial(operation)?;
+            ready["employeeTrial"] = trial;
+            ready["employeeReadiness"] = json!(crate::EmployeeReadiness::OneSeatVerified);
+        }
         deadline.check()?;
         self.promote_ready_trial_restart(operation, candidate, pins, &running)?;
         deadline.check()?;
-        operation.record(
-            "ready",
-            &json!({"containerId":candidate,"mode":"hybrid-rust-front", "brokerChanged":false,
-            "employeeReadiness":"PENDING_ONE_SEAT_TRIAL","rollbackContainerId":old,
-            "backupVerified":!operation.exists("unverified-backup-accepted")}),
-        )
+        operation.record("ready", &ready)
     }
     pub(crate) fn await_ready(&self, id: &str, front: bool) -> Result<()> {
         self.await_ready_scoped(id, front, OperationDeadline::Ordinary)

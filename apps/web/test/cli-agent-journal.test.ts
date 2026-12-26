@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { agentJournalBrief, agentJournalMap, agentJournalRecall, agentJournalSave, elapsed, journalRoom } from '../src/cli-agent-journal.js';
 import type { AgentDeps, RequestOptions } from '../src/cli-agent.js';
 import { MEMORY_BRIEF_UNREADABLE } from '../src/memory-brief.js';
@@ -60,6 +60,18 @@ describe('journal CLI', () => {
     expect(JSON.parse(offline.output[0]).hookSpecificOutput.additionalContext).toBe(MEMORY_BRIEF_UNREADABLE);
     expect(MEMORY_BRIEF_UNREADABLE).toMatch(/^Your memory: .*do not act on what you think you remember/);
     expect(await agentJournalBrief(ok.deps, 'PostToolUse')).not.toBe(0);
+  });
+
+  it('reports unavailable memory at session start when the native reader cannot launch', async () => {
+    const f = fixture(false, { status: 200, json: {} });
+    vi.stubEnv('REVERIE_OWNER_STORE_BIN', '/dev/null/reverie-backend');
+    try {
+      expect(await agentJournalBrief(f.deps, 'SessionStart')).toBe(0);
+      expect(f.calls).toEqual([]);
+      expect(JSON.parse(f.output[0]).hookSpecificOutput.additionalContext).toBe(MEMORY_BRIEF_UNREADABLE);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('shows exact UTC times with a coarse elapsed time', () => {

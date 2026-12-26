@@ -18,6 +18,9 @@ import {
   workerToolsMembers,
   capsuleReplacementArguments,
   build,
+  WORKER_PROVIDER_PROBE_LABEL,
+  WORKER_PLAN_INIT_PROBE_LABEL,
+  WORKER_PLAN_SOURCE_READ_LABEL,
   WORKER_TOOLS_LABEL,
 } from "./build-boxed-worker-image.mts";
 import { fileURLToPath } from "node:url";
@@ -58,6 +61,9 @@ test("the one fixed Dockerfile replaces the entire client tree before COPY, rest
         "LABEL " + WORKER_TOOLS_LABEL + "=${REVERIE_TOOLS_MANIFEST}",
       ),
     );
+    assert(lines.includes("LABEL " + WORKER_PROVIDER_PROBE_LABEL + "=v1"));
+    assert(lines.includes("LABEL " + WORKER_PLAN_INIT_PROBE_LABEL + "=v1"));
+    assert(lines.includes("LABEL " + WORKER_PLAN_SOURCE_READ_LABEL + "=v1"));
   }
 });
 test("only the exact canonical inspected UID:GID enters the fixed restoration argument", () => {
@@ -137,6 +143,9 @@ const target = () => ({
       original: "preserved",
       "org.reverie.worker-client.manifest": manifest,
       "org.reverie.worker-tools.manifest": toolsManifest,
+      [WORKER_PROVIDER_PROBE_LABEL]: "v1",
+      [WORKER_PLAN_INIT_PROBE_LABEL]: "v1",
+      [WORKER_PLAN_SOURCE_READ_LABEL]: "v1",
     },
   },
   RootFS: { Type: "layers", Layers: [layer, "sha256:" + "e".repeat(64)] },

@@ -88,19 +88,17 @@ attaches, `F1` comes back. You can also use tmux directly on the `reverie` socke
 
 ### I hit my Claude usage limit overnight. Can Reverie resume automatically?
 
-Yes, and it is the reason the feature exists. Turn on auto-resume at the top of the Respawn
-tab for that session. When Claude halts on a subscription limit, Reverie parses the reset
+Yes, and it is the reason the feature exists. Turn on auto-resume at the top of the Limits
+tab in Session Options for that session. When Claude halts on a subscription limit, Reverie parses the reset
 time from the message, waits until two minutes past it, and continues the conversation.
 
-Respawn cycles are blocked while a session is limit-paused, which is what stops a `/clear`
-from wiping the conversation you are waiting to resume. Claude-only.
+Nothing else is sent to the session while it waits. Claude-only.
 
 ### Will it keep prompting my agent forever?
 
-Only if you configure it to. Respawn cycling is per session and off unless you turn it on,
-and it has presets ranging from a 60 minute solo session to an 8 hour overnight run. There
-are circuit breakers to stop a thrashing session from spinning indefinitely. See
-[Keeping Agents Running](Keeping-Agents-Running).
+No. Reverie no longer prompts an idle session on a timer. It sends a prompt only when a cron
+job you scheduled fires, or once to continue after a usage limit if you turned auto-resume
+on. See [Keeping Agents Running](Keeping-Agents-Running).
 
 ### Does an idle session cost tokens?
 
@@ -194,15 +192,13 @@ directory.
 
 ## Features
 
-### What is the difference between respawn, Ralph, and the orchestrator?
+### What happened to respawn, Ralph, and the orchestrator?
 
-- **Respawn** restarts a session's CLI when it goes idle, to keep a long run going. It is the
-  one most people want.
-- **Ralph loop** is an autonomous single-session task loop with its own tracker.
-- **Orchestrator** turns one goal into a phased plan and drives it across agents.
-
-[Keeping Agents Running](Keeping-Agents-Running) and [Autonomous Loops](Autonomous-Loops)
-cover them properly.
+All three have been retired. Respawn restarted a session's CLI when it went idle, the Ralph
+loop was an autonomous single-session task loop, and the orchestrator drove a phased plan
+across agents. Their saved settings stay in your data files untouched. Use
+[Cron Jobs](Cron-Jobs) to start work on a schedule and auto-resume to continue after a usage
+limit: see [Keeping Agents Running](Keeping-Agents-Running).
 
 ### Can agents start and supervise other agents?
 

@@ -25,6 +25,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 let baseUrl: string;
 const MAIN_ID = 'shift-enter-probe-main';
 const PANE_B_ID = 'shift-enter-probe-pane-b';
@@ -45,7 +46,7 @@ describe('Shift/Ctrl+Enter through the shipped key handlers (keypress must be sw
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
     browser = await chromium.launch({ headless: true });
     page = await browser.newPage();

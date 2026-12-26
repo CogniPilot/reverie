@@ -3,11 +3,13 @@ use reverie_elf_bundle::{
     ImageLayout, Libraries, Tools, copy, executable_machine, immutable_input, machine, readonly,
     require_static_elf64, tree,
 };
+use reverie_worker_client_manifest::PREFIX;
 use std::{fs, path::Path};
 
 const LAYOUT: ImageLayout = ImageLayout::WorkerClient;
-pub(crate) const PREFIX: &str = LAYOUT.prefix();
 const MAX_SCRIPT_BYTES: u64 = 16 * 1024 * 1024;
+/// Where the bundled client loads the office module from (apps/web/src/owner-auth/native-module.ts).
+const OFFICE_MODULE: &str = "lib/owner-sessions.node";
 
 pub(crate) fn build(args: Arguments) -> Result<()> {
     // A pre-existing path is never an output scratch directory.
@@ -28,6 +30,12 @@ pub(crate) fn build(args: Arguments) -> Result<()> {
     let hooks = immutable_input(&args.hooks)?;
     let legal = immutable_input(&args.legal)?;
     let closure = immutable_input(&args.closure)?;
+    let office_module = immutable_input(&args.office_module)?;
+    if machine(&office_module)? != Some(architecture)
+        || tools.interpreter(&office_module)?.is_some()
+    {
+        return Err(refused("same-architecture shared office module required"));
+    }
     for file in [&bundle, &hooks, &legal] {
         if fs::metadata(file)?.len() > MAX_SCRIPT_BYTES {
             return Err(refused("bounded script/config build input required"));
@@ -47,6 +55,7 @@ pub(crate) fn build(args: Arguments) -> Result<()> {
     }
     let mut libraries = Libraries::new(&closure)?;
     libraries.include(&node, &tools)?;
+    libraries.include(&office_module, &tools)?;
     for library in libraries.selected().values() {
         if machine(library)? != Some(architecture) {
             return Err(refused("same-architecture client closure required"));
@@ -67,6 +76,9 @@ pub(crate) fn build(args: Arguments) -> Result<()> {
     let installed_node = target.join("bin/node");
     copy(&node, &installed_node)?;
     LAYOUT.relocate(&installed_node, loader_name, &tools)?;
+    let installed_module = target.join(OFFICE_MODULE);
+    copy(&office_module, &installed_module)?;
+    LAYOUT.relocate(&installed_module, loader_name, &tools)?;
     let entry = target.join("bin/reverie.mjs");
     fs::write(&entry, script)?;
     copy(&native_entry, &target.join("bin/reverie"))?;

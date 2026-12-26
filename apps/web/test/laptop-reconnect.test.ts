@@ -16,7 +16,7 @@ describe('website reconnects existing laptops', () => {
   it('includes Hands with the same identity and private model bookkeeping', async () => {
     const f = fixture();
     expect((await reattachLaptops(f.deps)).connected).toEqual([f.sid]);
-    expect(f.deps.restore.mock.calls[0][0].state).toBe(f.saved);
+    expect(f.deps.restore.mock.calls[0][0].state).toStrictEqual(f.saved);
   });
   it('reconnects an employee without a subscription account first, and still tries the others when that one fails', async () => {
     const f = fixture();

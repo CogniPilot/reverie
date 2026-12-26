@@ -6,7 +6,7 @@ import { EmployeeRecoveryGrantRef } from './employee-recovery-operation.js';
 import {
   MuxMetadataPublicationUnconfirmedError,
   MuxMetadataReconciliationRefusedError,
-} from './mux-session-metadata-store.js';
+} from './rust-front/mux-publication.js';
 import { NativeOwnerId } from './native-owner-data.js';
 import { OfficeScopedActionPublisher } from './office-scoped-action-publisher.js';
 import type { OwnerVerifier } from './owner-auth/marks.js';

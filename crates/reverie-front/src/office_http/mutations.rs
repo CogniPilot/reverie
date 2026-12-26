@@ -1,32 +1,25 @@
-//! Asynchronous account commands from the paired HTTP child on its inherited socket.
+//! Asynchronous roster and room commands from the paired HTTP child on its inherited socket.
+//!
+//! Sign-in, password, second-factor and remembered-device requests do not come this way: the
+//! paired Office answers their routes itself.
 use super::{
     Accounts, Problem,
-    account::{
-        factors::Changed,
-        login::{Login, Password, SecondFactor},
-        roster::{EditCommand, InviteCommand, Invited, Reset},
-    },
+    account::roster::{EditCommand, InviteCommand, Invited, Reset},
     people::{self, Rooms, Roster},
     rooms::{self, Attendance, Detail, Presence, RoomId},
     run_account,
     setup::Gate,
-    valid_device_id,
 };
 use crate::{
-    owner_identity::{self, CurrentStatus, Reader, browser_token, now_ms},
+    owner_identity::{self, CurrentStatus, Reader, browser_token},
     owner_sessions::SessionRegistry,
     owner_streams::OwnerStreams,
 };
 use reverie_store::chat_database::office_rooms::Member;
-use reverie_store::owner_account::{
-    credential_changes,
-    manage_factor::browser::{Change, Input as FactorInput},
-    office_identity::roster::Cursor,
-    setup,
-};
+use reverie_store::owner_account::office_identity::roster::Cursor;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
-use std::{io, net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{io, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
@@ -53,13 +46,6 @@ struct Service {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Operation {
-    FirstSetup,
-    SignIn,
-    CompleteSignIn,
-    ChangePassword,
-    LogoutEverywhere,
-    ChangeAuthenticator,
-    RevokeDevice,
     ListOfficeRoster,
     ListOfficeRooms,
     ReadOfficeRoom,
@@ -72,9 +58,6 @@ enum Operation {
 }
 
 enum Command {
-    Setup(setup::Input),
-    SignIn(Password, Option<String>),
-    CompleteSignIn(SecondFactor),
     Observe(Observation),
     Browser(BrowserCommand),
 }
@@ -88,24 +71,10 @@ enum Observation {
 }
 
 enum BrowserCommand {
-    Password {
-        input: credential_changes::Input,
-        device_cookie: Option<String>,
-    },
-    LogoutEverywhere,
-    Factor(FactorCommand),
-    RevokeDevice(String),
     InvitePerson(InviteCommand),
     EditPerson(EditCommand),
     ResetPerson(String),
     AdvanceRosterCursor(Cursor),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FactorCommand {
-    change: Change,
-    input: FactorInput,
 }
 
 #[derive(Deserialize)]
@@ -114,23 +83,17 @@ struct Request {
     version: u8,
     operation: Operation,
     token: Option<Box<RawValue>>,
-    device_cookie: Option<String>,
     input: Option<Box<RawValue>>,
     blocked_scopes: Vec<String>,
     mixed_identity: bool,
     same_origin: bool,
     #[serde(default)]
     cross_site: bool,
-    source: Option<String>,
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Receipt {
-    Session {
-        session: String,
-    },
-    Login(Login),
     Roster(Roster),
     Rooms(Rooms),
     Detail(Detail<Member>),
@@ -143,14 +106,6 @@ enum Receipt {
     },
     RosterCursor {
         at: f64,
-    },
-    SignedOut {
-        #[serde(rename = "signedOut")]
-        signed_out: bool,
-    },
-    Factor(Changed),
-    Revoked {
-        revoked: bool,
     },
     Refused {
         status: u16,
@@ -168,71 +123,39 @@ impl Operation {
         match (self, same_origin) {
             (_, true)
             | (
-                Self::SignIn
-                | Self::CompleteSignIn
-                | Self::ListOfficeRoster
+                Self::ListOfficeRoster
                 | Self::ListOfficeRooms
                 | Self::ReadOfficeRoom
                 | Self::ReadOfficeAttendance,
                 false,
             ) => Ok(()),
-            (Self::FirstSetup, false) => Err(Problem::new(
-                403,
-                "Setup must come from this console in your browser",
-            )),
             _ => Err(Problem::ORIGIN),
         }
     }
 
-    fn command(
-        self,
-        input: Option<&RawValue>,
-        device_cookie: Option<String>,
-    ) -> Result<Command, Problem> {
-        match (self, input, device_cookie) {
-            (Self::FirstSetup, Some(input), None) => decode(input).map(Command::Setup),
-            (Self::SignIn, Some(input), cookie) => Ok(Command::SignIn(decode(input)?, cookie)),
-            (Self::CompleteSignIn, Some(input), None) => decode(input).map(Command::CompleteSignIn),
-            (Self::ListOfficeRoster, None, None) => Ok(Command::Observe(Observation::Roster)),
-            (Self::ListOfficeRooms, None, None) => Ok(Command::Observe(Observation::Rooms)),
-            (Self::ReadOfficeRoom, Some(input), None) => {
+    fn command(self, input: Option<&RawValue>) -> Result<Command, Problem> {
+        match (self, input) {
+            (Self::ListOfficeRoster, None) => Ok(Command::Observe(Observation::Roster)),
+            (Self::ListOfficeRooms, None) => Ok(Command::Observe(Observation::Rooms)),
+            (Self::ReadOfficeRoom, Some(input)) => {
                 Ok(Command::Observe(Observation::Detail(decode_room(input))))
             }
-            (Self::ReadOfficeAttendance, input, None) => Ok(Command::Observe(
-                Observation::Attendance(input.and_then(decode_room)),
-            )),
-            (Self::OfficeHeartbeat, None, None) => Ok(Command::Observe(Observation::Heartbeat)),
-            (Self::InvitePerson, Some(input), None) => Ok(Command::Browser(
+            (Self::ReadOfficeAttendance, input) => Ok(Command::Observe(Observation::Attendance(
+                input.and_then(decode_room),
+            ))),
+            (Self::OfficeHeartbeat, None) => Ok(Command::Observe(Observation::Heartbeat)),
+            (Self::InvitePerson, Some(input)) => Ok(Command::Browser(
                 BrowserCommand::InvitePerson(decode(input)?),
             )),
-            (Self::EditPerson, Some(input), None) => {
+            (Self::EditPerson, Some(input)) => {
                 Ok(Command::Browser(BrowserCommand::EditPerson(decode(input)?)))
             }
-            (Self::ResetPerson, Some(input), None) => Ok(Command::Browser(
-                BrowserCommand::ResetPerson(decode(input)?),
-            )),
-            (Self::AdvanceRosterCursor, Some(input), None) => Ok(Command::Browser(
+            (Self::ResetPerson, Some(input)) => Ok(Command::Browser(BrowserCommand::ResetPerson(
+                decode(input)?,
+            ))),
+            (Self::AdvanceRosterCursor, Some(input)) => Ok(Command::Browser(
                 BrowserCommand::AdvanceRosterCursor(decode(input)?),
             )),
-            (Self::ChangePassword, Some(input), device_cookie) => {
-                Ok(Command::Browser(BrowserCommand::Password {
-                    input: decode(input)?,
-                    device_cookie,
-                }))
-            }
-            (Self::LogoutEverywhere, None, None) => {
-                Ok(Command::Browser(BrowserCommand::LogoutEverywhere))
-            }
-            (Self::ChangeAuthenticator, Some(input), None) => {
-                Ok(Command::Browser(BrowserCommand::Factor(decode(input)?)))
-            }
-            (Self::RevokeDevice, Some(input), None) => {
-                let id: String = decode(input)?;
-                if !valid_device_id(&id) {
-                    return Err(Problem::new(404, "No such device"));
-                }
-                Ok(Command::Browser(BrowserCommand::RevokeDevice(id)))
-            }
             _ => Err(Problem::new(400, "Invalid Office account request")),
         }
     }
@@ -268,29 +191,7 @@ impl Service {
         request
             .operation
             .admit_origin(request.same_origin, request.cross_site)?;
-        let command = request
-            .operation
-            .command(request.input.as_deref(), request.device_cookie)?;
-        let source = request
-            .source
-            .as_deref()
-            .and_then(|value| value.parse().ok());
-        match command {
-            Command::Setup(input) => {
-                let session =
-                    run_account(&self.accounts, move |auth| auth.setup(input, source)).await?;
-                Ok(Receipt::Session { session })
-            }
-            Command::SignIn(input, cookie) => run_account(&self.accounts, move |auth| {
-                auth.password(input, cookie, source)
-            })
-            .await
-            .map(Receipt::Login),
-            Command::CompleteSignIn(input) => run_account(&self.accounts, move |auth| {
-                auth.second_factor(input, source)
-            })
-            .await
-            .map(Receipt::Login),
+        match request.operation.command(request.input.as_deref())? {
             Command::Observe(observation) => {
                 let browser = self
                     .browser(request.token.as_deref(), &request.blocked_scopes)
@@ -301,7 +202,7 @@ impl Service {
                 let browser = self
                     .browser(request.token.as_deref(), &request.blocked_scopes)
                     .await?;
-                self.dispatch_browser(browser, command, source).await
+                self.dispatch_browser(browser, command).await
             }
         }
     }
@@ -354,21 +255,16 @@ impl Service {
         &self,
         browser: CurrentStatus,
         command: BrowserCommand,
-        source: Option<IpAddr>,
     ) -> Result<Receipt, Problem> {
-        if browser.restricted && !matches!(&command, BrowserCommand::Password { .. }) {
+        if browser.restricted {
             return Err(owner_identity::ReadRefusal::Restricted.into());
         }
         let sessions = self.sessions.clone();
         let streams = self.streams.clone();
         run_account(&self.accounts, move |auth| {
             let previous = sessions.blocking_lock().revocations();
-            let result = apply(auth, browser, command, source);
-            let sessions = sessions.blocking_lock();
-            if sessions.revocations() != previous {
-                let now = now_ms();
-                streams.request_close(|ticket| !sessions.browser_is_live(ticket, now));
-            }
+            let result = apply(auth, browser, command);
+            streams.close_revoked(&sessions.blocking_lock(), previous);
             result
         })
         .await
@@ -379,27 +275,8 @@ fn apply(
     auth: &mut Accounts,
     browser: owner_identity::CurrentStatus,
     command: BrowserCommand,
-    source: Option<IpAddr>,
 ) -> Result<Receipt, Problem> {
     match command {
-        BrowserCommand::Password {
-            input,
-            device_cookie,
-        } => {
-            let session = auth.change_password(browser, input, device_cookie, source)?;
-            Ok(Receipt::Session { session })
-        }
-        BrowserCommand::LogoutEverywhere => {
-            auth.sign_out_everywhere(browser, source)?;
-            Ok(Receipt::SignedOut { signed_out: true })
-        }
-        BrowserCommand::Factor(factor) => auth
-            .change_factor(browser, factor.change, factor.input, source)
-            .map(Receipt::Factor),
-        BrowserCommand::RevokeDevice(id) => {
-            auth.revoke_device(browser, id, source)?;
-            Ok(Receipt::Revoked { revoked: true })
-        }
         BrowserCommand::InvitePerson(input) => {
             auth.invite_person(browser, input).map(Receipt::Invited)
         }
@@ -531,8 +408,8 @@ mod tests {
         let invalid = exchange(&mut peer, b"{").await;
         assert_eq!(invalid["status"], 400);
         let mut request = json!({
-            "version":1,"operation":"changePassword","mixedIdentity":false,"sameOrigin":false,
-            "blockedScopes":[],"input":{"current":"synthetic","next":"fixture"},
+            "version":1,"operation":"resetPerson","mixedIdentity":false,"sameOrigin":false,
+            "blockedScopes":[],"input":"00000000-0000-4000-8000-000000000001",
         });
         assert_eq!(
             exchange(&mut peer, request.to_string().as_bytes()).await["status"],

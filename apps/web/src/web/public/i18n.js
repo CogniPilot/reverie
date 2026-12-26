@@ -228,7 +228,6 @@
     'Reverie version': '{name}版本',
     Stop: '停止',
     Watching: '监视中',
-    Orchestrator: '编排器',
     Close: '关闭',
     'Close window': '关闭窗口',
     'Session unavailable': '会话不可用',
@@ -307,7 +306,6 @@
     Enabled: '已启用',
     Disabled: '已禁用',
     Active: '活动',
-    'Not active': '未活动',
     On: '开',
     Off: '关',
     Yes: '是',
@@ -453,7 +451,7 @@
     'Tiles (label over value)': '磁贴（标签在数值上方）',
     // The connection tile's value word in that style (app.js
     // _connectionTileValueText). Scoped keys on purpose: the bare words also
-    // name other things ("retry" is the orchestrator's Retry button, "LIVE" a
+    // name other things ("retry" is a button label elsewhere, "LIVE" a
     // badge in the resume list), and a bare key would translate those too.
     'Connection tile: live': '已连接',
     'Connection tile: fallback': '回退',
@@ -629,7 +627,6 @@
     'Allowed Tools Only': '仅允许指定工具',
     'Allowed Tools': '允许的工具',
     'Comma-separated list of tools to allow': '以逗号分隔允许使用的工具',
-    'Enable Ralph / Todo Tracker': '启用 Ralph / 待办跟踪器',
     'Claude Permissions': 'Claude 权限',
     'Agent Teams': '智能体团队',
     'Claude Model': 'Claude 模型',
@@ -667,8 +664,7 @@
     'Questions from Claude': 'Claude 提问',
     'Session idle': '会话空闲',
     'Response complete': '回复完成',
-    'Respawn cycles': '重生循环',
-    'Task complete': '任务完成',
+    'Context auto-clear': '上下文自动清空',
     'Subagent activity': '子智能体活动',
     Browser: '浏览器',
     Audio: '声音',
@@ -813,7 +809,6 @@
     'Task Completed': '任务已完成',
     'Teammate Idle': '队友空闲',
     'Session Error': '会话错误',
-    'Respawn Blocked': '重生已阻止',
     'Task Complete': '任务完成',
     'Copied to clipboard': '已复制到剪贴板',
     'Nothing to copy': '没有可复制的内容',
@@ -848,7 +843,6 @@
     'The previous version is still running.': '先前版本仍在运行。',
 
     // Remaining settings, wizard, case and management surfaces
-    'Advanced Options': '高级选项',
     'Advanced container settings': '高级容器设置',
     Basics: '基本设置',
     Behavior: '行为',
@@ -858,7 +852,6 @@
     Notes: '备注',
     Context: '上下文',
     Duration: '持续时间',
-    Iterations: '迭代次数',
     Elapsed: '已用时间',
     Launch: '启动',
     'Launch Command': '启动命令',
@@ -870,42 +863,16 @@
     'Test Tasks': '测试任务',
     'Review Tasks': '审查任务',
     'Agent Type': '智能体类型',
-    'Implementation Plan': '实施计划',
     Plan: '计划',
     'Plan:': '计划：',
     'Plan Usage Limits': '套餐使用限制',
-    'Plan Wizard Agents': '计划向导智能体',
-    'Fix Plan Menu': '修复计划菜单',
-    'View Fix Plan': '查看修复计划',
-    'Regenerate Plan': '重新生成计划',
-    'Cancel plan generation': '取消生成计划',
-    'Describe your task below. Claude will generate an implementation plan with testing steps.':
-      '请在下方描述任务，Claude 将生成包含测试步骤的实施计划。',
-    'What do you want to build?': '你想构建什么？',
     'A brief description...': '简要描述…',
-    Describe: '描述',
     Enhanced: '增强',
-    'Enhanced: parallel subagents + verification (slower but more thorough)':
-      '增强：并行子智能体 + 验证（速度较慢，但更全面）',
     Standard: '标准',
-    'Single-pass generation with Opus 4.5': '使用 Opus 4.5 单轮生成',
-    'Initializing deep reasoning model': '正在初始化深度推理模型',
-    'Starting Opus 4.5...': '正在启动 Opus 4.5…',
-    'Auto-launch when plan completes': '计划完成后自动启动',
-    'Auto-accept prompts': '自动接受提示',
-    'Presses Enter for plan approvals and default question options': '对计划审批和默认问题选项自动按 Enter',
-    'Auto-accepts, auto-clears, agent completions': '自动接受、自动清理和智能体完成提醒',
     'Or click Run to start': '或点击“运行”开始',
-    'to edit your task, or': '以编辑任务，或',
-    'to continue without a plan': '以不使用计划直接继续',
 
-    // Ralph / respawn
-    Respawn: '重生',
-    'Respawn loop': '重生循环',
-    'Enable Respawn': '启用重生',
-    'Stop Respawn': '停止重生',
+    // Session limits and context
     'Auto-resume when usage limit resets': '使用限制重置后自动继续',
-    'Auto-restart sessions when context fills up (usually not needed)': '上下文已满时自动重启会话（通常不需要）',
     'Auto-Compact': '自动压缩',
     'Auto-Clear': '自动清空',
     'Token Management': 'Token 管理',
@@ -913,46 +880,12 @@
     'Use 1M token context window for new sessions': '新会话使用 100 万 Token 上下文窗口',
     'Full context reset at threshold (use higher than compact)': '达到阈值时完全重置上下文（阈值应高于压缩阈值）',
     'Idle Threshold': '空闲阈值',
-    'Max Iterations': '最大迭代次数',
-    'Max Iterations:': '最大迭代次数：',
-    'Max Todos': '最大待办数',
-    'Todo Expiration': '待办过期时间',
-    'Completion Phrase': '完成短语',
-    'Completion Phrase:': '完成短语：',
-    'Phrase Claude outputs when loop is complete (without <promise> tags)':
-      '循环完成时 Claude 输出的短语（不含 <promise> 标签）',
-    'Prompt to send when idle': '空闲时发送的提示词',
     'Prompt to send into the session': '发送到会话的提示词',
     'Prompt Source': '提示词来源',
     'Prompt File Path': '提示词文件路径',
     'Prompt file path': '提示词文件路径',
-    'Prompt Preview': '提示词预览',
-    'Load Preset': '加载预设',
     Presets: '预设',
-    'Apply preset': '应用预设',
-    'Save Preset': '保存预设',
-    'Save Respawn Preset': '保存重生预设',
-    'Save current config as preset': '将当前配置保存为预设',
-    'Preset Name': '预设名称',
     'Description (optional)': '描述（可选）',
-    'When to use this preset': '此预设的适用场景',
-    'Start Loop': '启动循环',
-    'Start Ralph Loop': '启动 Ralph 循环',
-    'Start Ralph Loop →': '启动 Ralph 循环 →',
-    'Enable Tracker': '启用跟踪器',
-    'Ralph / Todo': 'Ralph / 待办',
-    'Ralph / Todo Tracker': 'Ralph / 待办跟踪器',
-    'Cycle Steps': '循环步骤',
-    '1. Update Prompt': '1. 更新提示词',
-    '2. Send /clear': '2. 发送 /clear',
-    '3. Send /init': '3. 发送 /init',
-    '4. Kickstart Prompt': '4. 启动提示词',
-    'Sent only when /init completes but Claude stays idle · Auto-accept presses Enter for plan approvals and default options':
-      '仅在 /init 完成后 Claude 仍空闲时发送；自动接受会对计划审批和默认选项按 Enter',
-    'One autonomous work cycle: whenever Claude goes idle, Reverie sends the update prompt, optionally runs /clear + /init, and kickstarts the next round — repeating for the chosen duration. All settings below belong to this loop; configure them, then press Enable.':
-      '一个自主工作循环：Claude 每次空闲时，{name}都会发送更新提示词，可选执行 /clear + /init，并启动下一轮，持续到设定时长。下方设置均属于此循环；配置后点击“启用”。',
-    'If Claude pauses on a usage limit ("limit reached · resets 3pm"), Reverie waits for the reset time and automatically continues the work. Independent of the respawn loop below.':
-      '如果 Claude 因使用限制暂停（“limit reached · resets 3pm”），{name}会等待限制重置并自动继续工作。此功能独立于下方的重生循环。',
 
     // Search, session and panel surfaces
     'Search sessions, events, files…': '搜索会话、事件和文件…',
@@ -1037,7 +970,6 @@
     'Restore Terminal Size': '恢复终端大小',
     'Clear Terminal': '清空终端',
     'Stop current run': '停止当前运行',
-    'Stop respawn': '停止重生',
     'Stop (Ctrl+C)': '停止（Ctrl+C）',
 
     // Case, remote and Docker details
@@ -1145,8 +1077,6 @@
       '启用摄像头手势跟踪覆盖层（重新加载后生效）；实例必须以 REVERIE_GESTURE=1 运行。',
     'How Claude CLI is started in screen sessions. Auto Mode runs without routine prompts behind a background safety classifier (needs Claude Code 2.1.207+ and Opus 4.6+/Sonnet 4.6+/Fable 5)':
       '设置 Claude CLI 在会话中的启动方式。自动模式由后台安全分类器保护，无需常规确认（需要 Claude Code 2.1.207+ 和 Opus 4.6+/Sonnet 4.6+/Fable 5）。',
-    'Auto-enable for new sessions (otherwise auto-enables on Ralph pattern detection)':
-      '为新会话自动启用（否则检测到 Ralph 模式时自动启用）',
     'Enable experimental Agent Teams for all new Claude sessions (disabled by default)':
       '为所有新 Claude 会话启用实验性智能体团队（默认关闭）',
     'Automatically re-establish remote (SSH) sessions when the connection drops, reattaching to the durable remote tmux session (on by default; bounded backoff)':

@@ -16,6 +16,8 @@ import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
  */
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { Session } from '../src/session.js';
+import type { NativeSessionTerminal } from '../src/owner-auth/native-module.js';
+import { useFirstRunTestClock } from './helpers/first-run-clock.js';
 import { readAccountLimit } from '../src/plan-limit-policy.js';
 import {
   FirstRunScan,
@@ -38,13 +40,16 @@ import {
   FIRST_RUN_MAX_MS,
   FIRST_RUN_MAX_ATTEMPTS,
   FIRST_RUN_RETRY_MS,
-} from '../src/session-first-run-screens.js';
+  FIRST_RUN_SCAN_BYTES,
+  CROSS_ACCOUNT_SCREEN_IDS,
+} from './helpers/legacy-first-run-reference.js';
 import {
   PlanMoveComposerNotReady,
   planMoveComposerWaitContinues,
-  PLAN_MOVE_COMPOSER_WAIT_MS,
-  PLAN_MOVE_FIRST_RUN_GRACE_MS,
 } from '../src/plan-move.js';
+
+const PLAN_MOVE_COMPOSER_WAIT_MS = 120_000;
+const PLAN_MOVE_FIRST_RUN_GRACE_MS = 60_000;
 
 const THEME = [
   ' Welcome to Claude Code',
@@ -395,6 +400,8 @@ describe('FirstRunScan', () => {
   it('never outlives its hard limit, however many screens extend it', () => {
     const limits = { windowMs: 1000, extensionMs: 1000, maxMs: 2500, retryMs: 10, maxAttempts: 6 };
     const scan = new FirstRunScan(limits);
+    expect(scan.retryDelayMs).toBe(limits.retryMs + 100);
+    expect(scan.captureUnits).toBe(FIRST_RUN_SCAN_BYTES);
     scan.arm(0);
     expect(readAt(scan, 900, THEME).action).toBe('press');
     expect(readAt(scan, 1800, SECURITY_NOTES).action).toBe('press');
@@ -577,26 +584,63 @@ describe('a plan move waiting on a candidate that is not at its composer', () =>
 });
 
 describe('Session first-run screen scan', () => {
-  afterEach(() => vi.useRealTimers());
+  it('requires a matching inner provider selection for each boxed hold observation', () => {
+    const scan = new FirstRunScan();
+    const screen = 'This session belongs to another account.\n\n ❯ 1. Exit Claude Code\n' +
+      '   2. Change login\n   3. Copy to new account and continue\n';
+    const options = { crossAccount: 'ask' as const, composerMark: 'shift+tab', composerGlyph: '❯' };
+    const observe = (at: number, selection: string) => scan.observeDecision(at, 'boxed provider', screen, options,
+      JSON.stringify({ purpose: 'reverie-boxed-decision-v1', selection }));
+    expect(observe(1000, 'exit')).toEqual({ heldMs: 0, expired: false });
+    expect(observe(6000, 'exit')).toEqual({ heldMs: 5000, expired: false });
+    expect(observe(8000, 'copy')).toBeNull();
+    expect(observe(9000, 'exit')).toEqual({ heldMs: 0, expired: false });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
 
   /** How long the scan waits before it reads the pane again by itself. */
   const READ_MS = FIRST_RUN_RETRY_MS + 100;
+
+  it('retries an unavailable direct recording without answering until it can read', () => {
+    useFirstRunTestClock();
+    const session = new Session({ workingDir: '/tmp', mode: 'claude' });
+    const internals = session as unknown as { _armFirstRunScan(): void; _terminalBuffer: { tail(size: number): string } };
+    const read = vi.spyOn(internals._terminalBuffer, 'tail')
+      .mockImplementationOnce(() => { throw new Error('Office terminals are unavailable'); })
+      .mockReturnValue(COMPOSER);
+    internals._armFirstRunScan();
+    vi.advanceTimersByTime(READ_MS);
+    expect(read).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(READ_MS * 2);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
 
   /**
    * A session whose pane renders `screen()`, recording every key that reaches the
    * pane. Nothing here feeds the session PTY output: the scan has to drive itself.
    */
-  function launched(screen: () => string, options: { deliver?: (key: string) => boolean; docker?: boolean } = {}) {
+  function launched(screen: () => string, options: {
+    deliver?: (key: string) => boolean | Promise<boolean>;
+    beforeInput?: () => Promise<void>;
+    docker?: boolean;
+    capture?: () => Promise<string>;
+  } = {}) {
     const writes: string[] = [];
     const registry = registeredMuxFixture({ mode: 'claude', sessionId: 'first-run', muxName: 'reverie-first-run', pid: 42 });
     const mux = {
       ...registry,
       isAvailable: () => true,
       capturePaneText: () => screen(),
-      sendInput: (_id: string, data: string) => {
-        const delivered = options.deliver ? options.deliver(data) : true;
+      captureActivityScreen: options.capture,
+      sendInput: async (_id: string, data: string, authority?: { admitted?(): boolean; settled?(): boolean }) => {
+        await options.beforeInput?.();
+        if (authority?.admitted?.() === false) return false;
+        const delivered = options.deliver ? await options.deliver(data) : true;
         if (delivered) writes.push(data);
-        return Promise.resolve(delivered);
+        return delivered && authority?.settled?.() !== false;
       },
     };
     const session = new Session({
@@ -651,7 +695,7 @@ describe('Session first-run screen scan', () => {
   }
 
   it.each([false, true])('answers a whole first run by itself and stops at the composer (boxed=%s)', async (docker) => {
-    vi.useFakeTimers();
+    useFirstRunTestClock();
     const run = firstRun();
     const { session, writes, launch } = launched(run.screen, { deliver: run.key, docker });
     launch();
@@ -672,7 +716,7 @@ describe('Session first-run screen scan', () => {
   });
 
   it('does not type into a conversation that quotes the screens', async () => {
-    vi.useFakeTimers();
+    useFirstRunTestClock();
     const { writes, launch } = launched(() => QUOTING_TRANSCRIPT);
     launch();
     await vi.advanceTimersByTimeAsync(5 * 60_000);
@@ -680,7 +724,7 @@ describe('Session first-run screen scan', () => {
   });
 
   it('reports a sign-in screen by name and never types at it', async () => {
-    vi.useFakeTimers();
+    useFirstRunTestClock();
     const { session, writes, launch } = launched(() => CLAUDE_SIGN_IN);
     launch();
     await vi.advanceTimersByTimeAsync(5 * 60_000);
@@ -695,7 +739,7 @@ describe('Session first-run screen scan', () => {
   });
 
   it('says whether it is still answering the screen a candidate is waiting at', async () => {
-    vi.useFakeTimers();
+    useFirstRunTestClock();
     // A dialog that never moves: the arrows are dropped.
     const { session, writes, launch } = launched(() => BYPASS);
     expect(session.startupScreen()).toMatchObject({ id: 'claude-bypass-permissions', kind: 'first-run', answering: false });
@@ -707,7 +751,7 @@ describe('Session first-run screen scan', () => {
   });
 
   it('keeps trying a key the pane refused, without spending the screen budget on it', async () => {
-    vi.useFakeTimers();
+    useFirstRunTestClock();
     let refusals = FIRST_RUN_MAX_ATTEMPTS * 2;
     const { writes, launch } = launched(() => (writes.length ? COMPOSER : SECURITY_NOTES), {
       deliver: () => refusals-- <= 0,
@@ -717,8 +761,58 @@ describe('Session first-run screen scan', () => {
     expect(writes).toEqual([SCREEN_KEY_CONFIRM]);
   });
 
+  it('waits for a startup key write to settle before looking for a second answer', async () => {
+    useFirstRunTestClock();
+    let finishKey!: (value: boolean) => void;
+    const firstKey = new Promise<boolean>((resolve) => { finishKey = resolve; });
+    const deliver = vi.fn<(key: string) => boolean | Promise<boolean>>()
+      .mockReturnValueOnce(firstKey).mockReturnValue(true);
+    let screen = THEME;
+    const { launch, writes } = launched(() => screen, { deliver });
+    launch();
+    await vi.advanceTimersByTimeAsync(READ_MS * 3);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    screen = TRUST;
+    finishKey(true);
+    await vi.advanceTimersByTimeAsync(READ_MS);
+    expect(writes).toEqual([SCREEN_KEY_CONFIRM, SCREEN_KEY_DOWN]);
+  });
+
+  it('refuses a queued answer when the composer appeared before its key went out', async () => {
+    useFirstRunTestClock();
+    let release!: () => void;
+    const queued = new Promise<void>((resolve) => { release = resolve; });
+    const beforeInput = vi.fn(() => queued);
+    let screen = THEME;
+    const { session, writes, launch } = launched(() => screen, { beforeInput });
+    launch();
+    await vi.advanceTimersByTimeAsync(READ_MS);
+    expect(beforeInput).toHaveBeenCalledOnce();
+    screen = COMPOSER;
+    expect(session.startupScreen()).toBeNull();
+    release();
+    await vi.advanceTimersByTimeAsync(READ_MS);
+    expect(writes).toEqual([]);
+  });
+
+  it('accepts a key already issued when the composer appears before its acknowledgment', async () => {
+    useFirstRunTestClock();
+    let screen = THEME;
+    const f = launched(() => screen, {
+      deliver: () => {
+        screen = COMPOSER;
+        expect(f.session.startupScreen()).toBeNull();
+        return true;
+      },
+    });
+    f.launch();
+    await vi.advanceTimersByTimeAsync(READ_MS * 2);
+    expect(f.writes).toEqual([SCREEN_KEY_CONFIRM]);
+    expect(f.session.terminalInputHeld).toBe(false);
+  });
+
   it('is armed again when the pane is relaunched', async () => {
-    vi.useFakeTimers();
+    useFirstRunTestClock();
     let screen = COMPOSER;
     const { writes, launch } = launched(() => screen);
     launch();
@@ -730,6 +824,70 @@ describe('Session first-run screen scan', () => {
     launch(); // a respawn: a new CLI process, possibly on a config directory it has never seen
     await vi.advanceTimersByTimeAsync(READ_MS + 10);
     expect(writes).toEqual([SCREEN_KEY_CONFIRM]);
+  });
+
+  it('ignores an earlier launch capture even when the pane registration looks unchanged', async () => {
+    useFirstRunTestClock();
+    let completeOldCapture!: (screen: string) => void;
+    const oldCapture = new Promise<string>((resolve) => { completeOldCapture = resolve; });
+    const capture = vi.fn<() => Promise<string>>().mockReturnValueOnce(oldCapture).mockResolvedValue(THEME);
+    const { writes, launch } = launched(() => THEME, { capture });
+    launch();
+    await vi.advanceTimersByTimeAsync(READ_MS * 2);
+    expect(capture).toHaveBeenCalledTimes(1);
+    launch();
+    completeOldCapture(TRUST);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(writes).toEqual([]);
+    await vi.advanceTimersByTimeAsync(READ_MS);
+    vi.useRealTimers();
+    await vi.waitFor(() => expect(writes).toEqual([SCREEN_KEY_CONFIRM]));
+    expect(capture).toHaveBeenCalledTimes(2);
+  });
+
+  it('drops a returned frame when the session owner changed during its read', async () => {
+    useFirstRunTestClock();
+    let complete!: (screen: string) => void;
+    const oldFrame = new Promise<string>((resolve) => { complete = resolve; });
+    const { session, writes, launch } = launched(() => THEME);
+    const reader = session as unknown as { _readPaneStatus(): Promise<string> };
+    const read = vi.spyOn(reader, '_readPaneStatus').mockReturnValue(oldFrame);
+    launch();
+    await vi.advanceTimersByTimeAsync(READ_MS);
+    expect(read).toHaveBeenCalledOnce();
+    session.owner = 'replacement-owner';
+    complete(THEME);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(writes).toEqual([]);
+  });
+
+  it('delivers a native retry once and keeps the next retry scoped to its launch', async () => {
+    const scan = new FirstRunScan({ windowMs: 10_000, extensionMs: 500, maxMs: 10_000, retryMs: 1, maxAttempts: 6 });
+    const now = Date.now();
+    scan.arm(now);
+    const old = scan.nextRetry()!;
+    scan.arm(now + 1);
+    const current = scan.nextRetry()!;
+    expect(scan.nextRetry()).toBeUndefined();
+    expect(scan.claimRead(now + 2, false, old.id)).toBeUndefined();
+    await new Promise<void>((resolve) => current.listen(resolve));
+    const claim = scan.claimRead(Date.now(), false, current.id)!;
+    expect(claim).toBeDefined();
+    expect(scan.claimRead(Date.now(), false, current.id)).toBeUndefined();
+    expect(scan.readClaimed(claim, Date.now(), THEME, {})).toMatchObject({ action: 'press', attempt: 1 });
+    expect(scan.readClaimed(claim, Date.now(), THEME, {})).toEqual({ action: 'none' });
+    expect(scan.claimKey(claim)).toBe(true);
+    expect(scan.claimKey(claim)).toBe(false);
+
+    scan.arm(now + 500);
+    const fresh = scan.claimRead(now + 501, false)!;
+    expect(scan.readClaimed(fresh, now + 501, THEME, {})).toMatchObject({ action: 'press', attempt: 1 });
+    expect(scan.claimKey(fresh)).toBe(true);
+    scan.settleKey(claim, true);
+    expect(scan.claimRead(now + 502, false)).toBeUndefined();
+    scan.settleKey(fresh, false);
+    const next = scan.claimRead(now + 503, false)!;
+    expect(scan.readClaimed(next, now + 503, THEME, {})).toMatchObject({ action: 'press', attempt: 2 });
   });
 });
 
@@ -786,10 +944,12 @@ function scanAfter(frames: string[], options: { attached?: boolean; until?: numb
 }
 
 describe('a decision screen has one standing answer', () => {
-  it('leaves no row that only reports a decision', () => {
-    // A row is answered, or it is a credential prompt. A decision that waits for the owner cannot be written.
+  it('leaves no row that only reports a decision, except the cross-account screens the owner answers', () => {
+    // A row is answered, or it is a credential prompt. The cross-account rows only report as written; the standing
+    // answer `copy` (the default) answers them, and only an explicit `ask` leaves them reported.
     for (const screen of PROVIDER_SCREENS)
-      if (screen.answer.kind === 'report') expect(screen.answer.reason).toBe('credential');
+      if (screen.answer.kind === 'report')
+        expect(screen.answer.reason === 'credential' || (CROSS_ACCOUNT_SCREEN_IDS as readonly string[]).includes(screen.id)).toBe(true);
   });
 
   it('confirms "No (recommended)" on the API key question, so a key found in the environment is never billed', () => {
@@ -1015,12 +1175,12 @@ describe('a session parked on a screen the office does not answer', () => {
       },
     };
     const session = new Session({ id: registry.subject.sessionId, workingDir: '/tmp', mode: 'claude', mux, muxSession: registry.subject } as ConstructorParameters<typeof Session>[0]);
-    const internals = session as unknown as { _armFirstRunScan(): void; _firstRunScan: FirstRunScan };
-    return { session, writes, launch: () => internals._armFirstRunScan(), scan: internals._firstRunScan };
+    const internals = session as unknown as { _armFirstRunScan(): void; terminalState: NativeSessionTerminal };
+    return { session, writes, launch: () => internals._armFirstRunScan(), terminal: internals.terminalState };
   }
 
   it('reports a screen it cannot read as proved by its own launch, types nothing, and logs the shape once', async () => {
-    vi.useFakeTimers();
+    useFirstRunTestClock();
     const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const { session, writes, launch } = pane(() => REDRAWN_THEME_SCREEN);
     launch();
@@ -1038,7 +1198,7 @@ describe('a session parked on a screen the office does not answer', () => {
   });
 
   it('reports a screen no row names once its start-up window closed, and never types at it', async () => {
-    vi.useFakeTimers();
+    useFirstRunTestClock();
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const { session, writes, launch } = pane(() => UNNAMED_SCREEN);
     launch();
@@ -1049,12 +1209,12 @@ describe('a session parked on a screen the office does not answer', () => {
   });
 
   it('proves nothing on a pane it only attached to, or one that has been at its composer', async () => {
-    vi.useFakeTimers();
+    useFirstRunTestClock();
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     let screen = REDRAWN_THEME_SCREEN;
     const attached = pane(() => screen);
     attached.launch();
-    attached.scan.attached();
+    attached.terminal.firstRunViewerAttached();
     await vi.advanceTimersByTimeAsync(FIRST_RUN_MAX_MS + 1000);
     expect(attached.session.startupScreen()).toMatchObject({ id: 'claude-theme', shown: 'words' });
     screen = UNNAMED_SCREEN;
@@ -1122,7 +1282,7 @@ describe('a parked pane after an office restart, and the usage-limit menu', () =
   });
 
   it('lets a session take the carried proof only once its pane is attached, and never types', async () => {
-    vi.useFakeTimers();
+    useFirstRunTestClock();
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const registry = registeredMuxFixture({ mode: 'claude', sessionId: 'carried', muxName: 'reverie-carried', pid: 42 });
     const writes: string[] = [];
@@ -1136,9 +1296,9 @@ describe('a parked pane after an office restart, and the usage-limit menu', () =
       },
     };
     const session = new Session({ id: registry.subject.sessionId, workingDir: '/tmp', mode: 'claude', mux, muxSession: registry.subject } as ConstructorParameters<typeof Session>[0]);
-    const internals = session as unknown as { _armFirstRunScan(): void; _firstRunScan: FirstRunScan };
+    const internals = session as unknown as { _armFirstRunScan(): void; terminalState: NativeSessionTerminal };
     internals._armFirstRunScan();
-    internals._firstRunScan.attached();
+    internals.terminalState.firstRunViewerAttached();
     await vi.advanceTimersByTimeAsync(FIRST_RUN_WINDOW_MS + 5000);
     expect(session.startupScreen()).toBeNull();
     expect(session.carryParkedLaunch()).toBe(true);

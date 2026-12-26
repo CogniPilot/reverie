@@ -29,7 +29,6 @@ import { BoardStore } from '../src/board-store.js';
 import { CompanyStore } from '../src/company-store.js';
 import { CompanyService } from '../src/company-service.js';
 import { EmployeeSchema } from '../src/company-types.js';
-import { agentCapabilities } from '../src/cli-agent-capabilities.js';
 import { httpRequest } from '../src/cli-agent.js';
 
 const binding: DockerWorkerIdentityBinding = {
@@ -413,45 +412,35 @@ describe('boxed capability reads through actual owner policy', () => {
     }
   });
 
-  it('carries the real agent CLI capability request through Fastify, signed proof and current CompanyService', async () => {
+  it('carries the agent CLI capability request through Fastify, signed proof and current CompanyService', async () => {
     const f = await fixture('enforce', false, true, { requireMachineProof: true, owner: true, board: true });
     const before = f.board!.snapshot();
     await f.app.listen({ host: '127.0.0.1', port: 0 });
     const address = f.app.server.address();
     if (!address || typeof address === 'string') throw Error('Owned fixture listener unavailable');
-    const output: string[] = [];
-    const error: string[] = [];
     const ctx = {
       apiUrl: 'http://127.0.0.1:' + address.port,
       selfId: binding.sessionId,
       workerIdentity: f.headers[DOCKER_WORKER_IDENTITY_HEADER],
     };
-    const result = await agentCapabilities(
-      {
-        ctx,
-        request: httpRequest,
-        json: true,
-        io: { out: (text) => output.push(text), err: (text) => error.push(text) },
-      },
-      async () => ({ directory: 'synthetic-no-credential-directory', bindings: [], note: 'No personal files read.' })
-    );
-    expect(result).toBe(0);
-    expect(error).toEqual([]);
-    expect(output).toHaveLength(1);
-    expect(JSON.parse(output[0])).toMatchObject({
+    // The request `reverie agent capabilities` sends (crates/reverie-agent-cli/src/capabilities.rs), over the
+    // same transport the Node commands use.
+    const response = await httpRequest(ctx, {
+      method: 'GET',
+      path: '/api/board/capabilities',
+      bounds: { maxBytes: 64 * 1024, deadlineMs: 10000 },
+    });
+    expect(response.status).toBe(200);
+    expect((response.json?.data as { capabilities?: unknown }).capabilities).toMatchObject({
       identity: { kind: 'agent', sessionId: binding.sessionId, employeeId: binding.employeeId },
       board: { manageBoard: false, createDecision: false },
-    });
-    const identity = await httpRequest(ctx, { method: 'GET', path: '/api/board/identity' });
-    expect(identity.status).toBe(200);
-    expect(identity.json?.data).toMatchObject({
-      identity: { kind: 'agent', sessionId: binding.sessionId, employeeId: binding.employeeId },
     });
     expect(f.board!.snapshot()).toEqual(before);
   });
   it('keeps missing, wrong-session and revoked proof denied, with owner writes still closed', async () => {
     const f = await fixture('enforce', false, true, { requireMachineProof: true, owner: true, board: true });
-    for (const path of ['/api/board/capabilities', '/api/board/identity']) {
+    {
+      const path = '/api/board/capabilities';
       expect(
         (await f.app.inject({ url: path, headers: { 'x-reverie-parent-session': binding.sessionId } })).statusCode
       ).toBe(403);
@@ -464,7 +453,6 @@ describe('boxed capability reads through actual owner policy', () => {
       (await f.app.inject({ method: 'PUT', url: '/api/settings', headers: f.headers, payload: {} })).statusCode
     ).toBe(403);
     f.revoke();
-    for (const path of ['/api/board/capabilities', '/api/board/identity'])
-      expect((await f.app.inject({ url: path, headers: f.headers })).statusCode).toBe(403);
+      expect((await f.app.inject({ url: '/api/board/capabilities', headers: f.headers })).statusCode).toBe(403);
   });
 });

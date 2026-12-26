@@ -26,6 +26,8 @@ pub const MAX_RESPONSE_BYTES: usize = 8 << 20;
 pub const MAX_PROFILES: usize = 32;
 pub const CONTENT_TYPE: &str = "application/json; charset=utf-8";
 pub const FILE_NAME: &str = "subscription-profiles.json";
+pub const PATH: &str = "/api/subscription-profiles";
+pub const ALLOCATIONS_PATH: &str = "/api/plans/allocations";
 
 /// A JS string value: UTF-16 code units, which `JSON.parse` lets carry lone surrogates.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -47,13 +49,21 @@ impl From<Vec<u16>> for JsString {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     Anthropic,
     Openai,
 }
 impl Provider {
+    pub fn for_native_relocation(name: &str) -> Option<Self> {
+        match name {
+            "CLAUDE_CONFIG_DIR" => Some(Self::Anthropic),
+            "CODEX_HOME" => Some(Self::Openai),
+            _ => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Anthropic => "anthropic",
@@ -179,7 +189,7 @@ pub struct PlanRequest {
 }
 
 /// The only runtime observations needed to place a session on a subscription.
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PlanSelection {
     pub profile_id: Option<JsString>,

@@ -16,7 +16,6 @@ import {
   readDockerPlanHistoryNarrowResult,
   type DockerPlanHistoryNarrowSpec,
 } from '../src/docker-plan-source-history.js';
-import { DOCKER_PLAN_SOURCE_READ_PROGRAM } from '../src/docker-plan-source-native.js';
 
 const HOME_SOURCE = '/home/owner/reverie/runtime/workers/employees/e1/home';
 const nativeId = '12345678-1234-4234-8234-123456789abc';
@@ -120,56 +119,13 @@ function narrow(h: ReturnType<typeof home>, relative: unknown, history = 'projec
   );
   return { status: r.status ?? -1, stdout: r.stdout };
 }
-function read(h: ReturnType<typeof home>, relative: string[]) {
-  const declaration = "const HOME='/home/agent',ACCOUNT='/source-account';";
-  const program = DOCKER_PLAN_SOURCE_READ_PROGRAM.replace(
-    declaration,
-    'const HOME=' + JSON.stringify(h.dir) + ",ACCOUNT='/nonexistent';"
-  );
-  const values = [
-    'context',
-    h.dev,
-    h.ino,
-    'anthropic',
-    'legacy',
-    '',
-    '',
-    '',
-    nativeId,
-    '',
-    '',
-    '',
-    JSON.stringify(relative),
-  ];
-  const r = spawnSync(
-    'setpriv',
-    [
-      '--no-new-privs',
-      '--inh-caps=-all',
-      '--ambient-caps=-all',
-      process.execPath,
-      '--input-type=commonjs',
-      '-e',
-      program,
-      '--',
-      ...values,
-    ],
-    {
-      encoding: 'utf8',
-      timeout: 11000,
-      env: { PATH: process.env.PATH },
-    }
-  );
-  return { status: r.status ?? -1, stdout: r.stdout, stderr: r.stderr };
-}
 const mode = (path: string) => fs.statSync(path).mode & 0o7777;
 
 describe('making a stopped source history readable', () => {
   const seat = ['.reverie', 'seat-auth', 'anthropic-a'];
-  it('lets the source read take a seat history that a laptop with umask 0 left writable to others', () => {
+  it('narrows all writable directories in a seat history', () => {
     const h = home(seat);
-    // Before: the read refuses the history, as it did for the held moves.
-    expect(read(h, seat).stderr).toBe('Source metadata refused: custody\n');
+    expect(mode(join(h.config, 'projects'))).toBe(0o777);
     const r = narrow(h, seat);
     expect(r.status).toBe(0);
     expect(JSON.parse(r.stdout)).toEqual({
@@ -178,13 +134,7 @@ describe('making a stopped source history readable', () => {
       narrowed: 4,
       home: { dev: h.dev, ino: h.ino },
     });
-    const after = read(h, seat);
-    expect(after.status, after.stderr).toBe(0);
-    expect(JSON.parse(after.stdout).context).toMatchObject({
-      source: { kind: 'home', relative: seat },
-      roles: ['claude-projects'],
-      conversation: { nativeId, relative: ['projects', '-reverie-workspace-cases-expert', nativeId + '.jsonl'] },
-    });
+    expect(mode(join(h.config, 'projects'))).toBe(0o755);
   });
   it('takes away only the write access of others, and nothing but directories', () => {
     const h = home(seat);
@@ -204,7 +154,7 @@ describe('making a stopped source history readable', () => {
     expect(again.status).toBe(0);
     expect(JSON.parse(again.stdout).narrowed).toBe(0);
   });
-  it('reads a laptop rebuilt after an earlier plan move, whose history is that move\'s link to a seat', () => {
+  it('narrows a rebuilt laptop\'s seat history through its retained history link', () => {
     const h = home(seat),
       moved = ['.reverie', 'plan-moves', 'op', 'generation-a', 'claude'],
       config = join(h.dir, ...moved);
@@ -213,13 +163,8 @@ describe('making a stopped source history readable', () => {
     const r = narrow(h, moved);
     expect(r.status, r.stdout).toBe(0);
     expect(JSON.parse(r.stdout).narrowed).toBe(4);
-    const after = read(h, moved);
-    expect(after.status, after.stderr).toBe(0);
-    // The source is the folder that holds the history, so the next move links to it directly.
-    expect(JSON.parse(after.stdout).context).toMatchObject({
-      source: { kind: 'home', relative: seat, ino: String(fs.statSync(h.config, { bigint: true }).ino) },
-      conversation: { nativeId, relative: ['projects', '-reverie-workspace-cases-expert', nativeId + '.jsonl'] },
-    });
+    expect(mode(join(h.config, 'projects'))).toBe(0o755);
+    expect(fs.readlinkSync(join(config, 'projects'))).toBe('/home/agent/' + seat.join('/') + '/projects');
   });
   it.each([
     ['/instances/default/projects', 'history-link'],
@@ -234,7 +179,6 @@ describe('making a stopped source history readable', () => {
     fs.mkdirSync(config, { recursive: true, mode: 0o700 });
     fs.symlinkSync(target, join(config, 'projects'));
     expect(narrow(h, moved).stdout).toBe('REFUSED ' + reason + '\n');
-    expect(read(h, moved).stderr).toMatch(/^Source metadata refused: (history-link|path)\n$/);
     expect(mode(join(h.config, 'projects'))).toBe(0o777);
   });
   it('never follows a link out of the history', () => {

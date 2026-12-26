@@ -15,6 +15,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { Readable } from 'node:stream';
 import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { createRouteTestHarness, type RouteTestHarness } from './_route-test-utils.js';
 import { registerFileRoutes } from '../../src/web/routes/file-routes.js';
 
@@ -399,6 +400,23 @@ describe('file-routes attachment path guard (COD-53)', () => {
       });
       expect(event.fileName).toBe('report.pdf');
       attachmentRegistry.clearSession('test-session-mlc');
+    });
+
+    it('does not publish a passive attachment when its listener is revoked during lookup', async () => {
+      const id = harness.ctx._sessionId;
+      const file = join(harness.ctx._session.workingDir, 'report.pdf');
+      let current = true;
+      mockedStat.mockImplementationOnce(async () => {
+        current = false;
+        return { size: 10, isFile: () => true, mtimeMs: 1 } as never;
+      });
+
+      await expect(registerExternalAttachment(id, file, {
+        sessionWorkingDir: harness.ctx._session.workingDir,
+        forceWorkspaceConfinement: true,
+        stillCurrent: () => current,
+      })).rejects.toMatchObject({ statusCode: 409 });
+      expect(attachmentRegistry.findByFilePath(id, file)).toBeUndefined();
     });
   });
 

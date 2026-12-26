@@ -12,6 +12,12 @@ import { installRouteErrorHandler } from '../src/web/route-error-handler.js';
 import { trustedFixtureOwner } from './helpers/trusted-owner-fixture.js';
 import { webviewFetch } from '../src/web/webview-egress.js';
 
+vi.mock('../src/rust-front/direct-pty.js', async (importOriginal) => {
+  const native = await importOriginal<typeof import('../src/rust-front/direct-pty.js')>();
+  const { spawn } = await import('node-pty');
+  const { directPtySpawnFixture } = await import('./helpers/direct-pty-fixture.js');
+  return { ...native, spawnDirectPty: directPtySpawnFixture(spawn) };
+});
 vi.mock('node-pty', () => ({
   spawn: vi.fn(() => {
     throw Error('No provider spawn is permitted');

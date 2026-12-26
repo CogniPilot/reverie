@@ -113,6 +113,18 @@ describe('normalizeOrMigrateOwnerTabLayout', () => {
     ]);
   });
 
+  it('observes only tab fields from live runtime objects', () => {
+    const live = {
+      id: 'live',
+      createdAt: 1,
+      toJSON() {
+        throw new Error('The runtime object must not be serialized');
+      },
+    };
+    const result = normalizeOrMigrateOwnerTabLayout(baseInput({ liveSessions: [live] }));
+    expect(result.layout.ungrouped).toEqual([{ kind: 'session', id: 'live' }]);
+  });
+
   it('marks migrated children manual when their parent is live and same-owner', () => {
     const result = normalizeOrMigrateOwnerTabLayout(
       baseInput({

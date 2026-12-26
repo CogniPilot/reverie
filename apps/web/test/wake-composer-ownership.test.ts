@@ -64,11 +64,10 @@ describe('idle-only writes own the Claude Code composer before Enter', () => {
     expect(enters).toBe(1);
   });
 
-  it('an ordinary (not idle-only) send keeps its old behaviour', async () => {
+  it('an ordinary send presses Enter even if its text does not own the whole composer', async () => {
     const p = pane(claude(`${WAKE} and more`), claude(''));
-    // No ownership check for an ordinary send: Enter is pressed as before (outcome reporting is unchanged too).
-    expect(await typeAndSubmit(p.io, WAKE, CLAUDE, 'send')).not.toBe('unverified');
-    expect(p.enters()).toBeGreaterThanOrEqual(1);
+    expect(await typeAndSubmit(p.io, WAKE, CLAUDE, 'send')).toBe('unverified');
+    expect(p.enters()).toBe(1);
   });
 });
 

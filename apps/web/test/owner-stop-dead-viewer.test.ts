@@ -1,5 +1,6 @@
 // Review control (stop-recovery-7e7bb483-review-r6, recovery-dead-viewer-unfenced.private.test.ts), unchanged below this line.
 import Fastify from 'fastify';
+import { liveSessionFixture } from './helpers/live-session-fixture.js';
 import {afterEach,describe,expect,it,vi} from 'vitest';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -8,8 +9,8 @@ import {Session} from '../src/session.js';
 import {WebServer} from '../src/web/server.js';
 import {CompanyStore} from '../src/company-store.js';
 import {CompanyService} from '../src/company-service.js';
-import {registerSessionRuntimeRoutes,resumeOwnerStops,runtimeSwitches,type LaptopAgentStop,type StopBounds} from '../src/web/routes/session-runtime-routes.js';
-import {ownerStopPending,useOwnerStopJournal,recordOwnerStop} from '../src/owner-stop-journal.js';
+import {registerSessionRuntimeRoutes,resumeOwnerStops,runtimeSwitches,settleOwnerStop,type LaptopAgentStop,type StopBounds} from '../src/web/routes/session-runtime-routes.js';
+import {clearOwnerStop,ownerStopPending,useOwnerStopJournal,recordOwnerStop} from '../src/owner-stop-journal.js';
 import {chmodSync,mkdirSync,readdirSync,statSync} from 'node:fs';
 import type {TerminalMultiplexer,MuxSession} from '../src/mux-interface.js';
 
@@ -28,7 +29,7 @@ async function setup(stop?:LaptopAgentStop,waitMs?:number,bounds?:StopBounds){
  const company=new CompanyService(store,{getSession:(id:string)=>id===session.id?session:undefined,
   chatrooms:{rooms:()=>[]},research:{}}as never);
  const employee=await company.hire({name:'Owned',icon:'🦉',position:'Engineer',expertise:['systems'],sessionId:session.id,researchEnabled:false}as never);
- const ctx={sessions:new Map([[session.id,session]]),persistSessionStateNow:vi.fn(),getSessionStateWithRespawn:(s:Session)=>s.toState(),broadcast:vi.fn()};
+ const ctx={...liveSessionFixture(session),persistSessionStateNow:vi.fn(),getSessionStateWithRespawn:(s:Session)=>s.toState(),broadcast:vi.fn()};
  const app=Fastify();registerSessionRuntimeRoutes(app,ctx as never,req=>req.headers.cookie==='fixture-owner=yes',undefined,company,undefined,stop,waitMs,bounds);
  await app.ready();cleanups.push(()=>app.close());
  return {app,session,mux,store,company,employee,ctx,url:`/api/company/employees/${employee.id}/restart`};
@@ -36,6 +37,28 @@ async function setup(stop?:LaptopAgentStop,waitMs?:number,bounds?:StopBounds){
 const headers={cookie:'fixture-owner=yes'};
 
 describe('a dead old viewer does not fence an accepted stop',()=>{
+ it('ends an original settlement when another fence has taken its place', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'owner-stop-replaced-'));
+  useOwnerStopJournal(join(root, 'owner-stops'));
+  cleanups.push(async () => { useOwnerStopJournal(); await rm(root, { recursive: true, force: true }); });
+  const sessionId = 'owner-stop-replaced';
+  const first = '1'.repeat(32);
+  const replacement = '2'.repeat(32);
+  const notAfter = Date.now() + 25_000;
+  recordOwnerStop(sessionId, { fence: first, notAfter });
+  let respond!: (reply: unknown) => void;
+  const reply = new Promise<unknown>((resolve) => { respond = resolve; });
+  const settle = vi.fn(() => reply);
+  const finished = settleOwnerStop({ stop: vi.fn(), settle }, sessionId, first, 1);
+  await vi.waitFor(() => expect(settle).toHaveBeenCalledOnce());
+  expect(clearOwnerStop(sessionId, first)).toBe(true);
+  recordOwnerStop(sessionId, { fence: replacement, notAfter });
+  respond({});
+  await finished;
+  expect(settle).toHaveBeenCalledExactlyOnceWith(sessionId, first);
+  expect(ownerStopPending(sessionId)).toBe(true);
+  expect(clearOwnerStop(sessionId, replacement)).toBe(true);
+ });
  it('keeps its record until the broker fences an accepted request, even if the old viewer pane is dead',async()=>{
   vi.stubEnv('REVERIE_WORKER_SOCKET','/run/fixture/broker.sock');
   const settle=vi.fn(async()=>{throw new Error('accepted stop not yet scheduled; broker settle unavailable');});

@@ -5,7 +5,8 @@
  * provide persisted/live session facts plus saved webviews in server-store order.
  */
 
-import { normalizeTabLayout, type TabLayout, type TabRef, type TabRefMetadata } from './tab-layout.js';
+import { nativeOffice } from './owner-auth/native-module.js';
+import { TabLayoutValidationError, type TabLayout, type TabRefMetadata } from './tab-layout.js';
 
 export const SINGLE_USER_LAYOUT_OWNER = '@single';
 
@@ -29,6 +30,7 @@ export interface TabLayoutMigrationInput {
   liveSessions: readonly TabLayoutSessionRecord[];
   /** Saved webviews in authoritative server-store order. */
   webviews: readonly TabLayoutWebviewRecord[];
+  deletedWebviewId?: string;
   /** Required only when creating a layout, making migration deterministic in tests. */
   updatedAt?: string;
 }
@@ -37,6 +39,34 @@ export interface TabLayoutMigrationResult {
   layout: TabLayout;
   layouts: Record<string, TabLayout>;
   created: boolean;
+  metadata: TabRefMetadata[];
+}
+
+export interface OwnerTabLayoutPublication {
+  owner: string;
+  previous: TabLayout | null;
+  next: TabLayout;
+  metadata: readonly TabRefMetadata[];
+  excludedSessionIds?: readonly string[];
+}
+
+export interface TabLayoutPublication {
+  owners: readonly OwnerTabLayoutPublication[];
+  preferred?: readonly string[];
+}
+
+export interface TabLayoutOrderProjection {
+  sessionOrder: string[];
+  changedOwnerOrders: Record<string, string[]>;
+  globalChanged: boolean;
+}
+
+export function previewTabLayoutOrder(
+  latest: readonly string[],
+  publication: TabLayoutPublication
+): TabLayoutOrderProjection {
+  return JSON.parse(nativeOffice().officePreviewTabLayoutOrder(JSON.stringify(latest), JSON.stringify(publication))) as
+    TabLayoutOrderProjection;
 }
 
 /** Resolve the persistence key without accepting an owner key from a client. */
@@ -44,101 +74,32 @@ export function ownerLayoutKey(username?: string): string {
   return username || SINGLE_USER_LAYOUT_OWNER;
 }
 
-function recordOwner(record: { owner?: string }): string {
-  return record.owner ?? SINGLE_USER_LAYOUT_OWNER;
-}
-
-function compareSessions(a: TabLayoutSessionRecord, b: TabLayoutSessionRecord): number {
-  return a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-}
-
-function collectSessions(input: TabLayoutMigrationInput): Map<string, TabLayoutSessionRecord> {
-  const sessions = new Map<string, TabLayoutSessionRecord>();
-  for (const record of input.persistedSessions) sessions.set(record.id, { ...record });
-  // A matching live record is authoritative as a whole. In particular, absent
-  // optional owner/parent fields mean single-user ownership and root lineage;
-  // retaining those fields from a stale persisted copy changes their semantics.
-  for (const record of input.liveSessions) sessions.set(record.id, { ...record });
-  return sessions;
-}
-
-function buildMetadata(
-  input: TabLayoutMigrationInput,
-  sessions: ReadonlyMap<string, TabLayoutSessionRecord>
-): TabRefMetadata[] {
-  const ownerSessions = [...sessions.values()]
-    .filter((record) => recordOwner(record) === input.owner)
-    .sort(compareSessions);
-  const sessionOrder = new Map(ownerSessions.map((record, index) => [record.id, index]));
-  const metadata: TabRefMetadata[] = [...sessions.values()].map((record) => ({
-    kind: 'session',
-    id: record.id,
-    ownerValid: recordOwner(record) === input.owner,
-    visible: true,
-    order: sessionOrder.get(record.id) ?? record.createdAt,
-    parentSessionId: record.parentSessionId,
-  }));
-  const webviewOffset = ownerSessions.length;
-  input.webviews.forEach((record, index) => {
-    metadata.push({
-      kind: 'webview',
-      id: record.id,
-      ownerValid: recordOwner(record) === input.owner,
-      visible: true,
-      order: webviewOffset + index,
-    });
-  });
-  return metadata;
+function observedSession({ id, owner, createdAt, parentSessionId }: TabLayoutSessionRecord): TabLayoutSessionRecord {
+  return { id, owner, createdAt, parentSessionId };
 }
 
 /**
- * Normalize an existing owner layout, or idempotently migrate legacy flat order.
- * Unknown stored refs remain unknown to metadata and are therefore preserved.
- * No input object is mutated; validation/capacity failure is atomic.
+ * Normalize an existing layout or import a legacy flat order. The native
+ * projection also returns the facts used to choose and place its tabs.
  */
 export function normalizeOrMigrateOwnerTabLayout(input: TabLayoutMigrationInput): TabLayoutMigrationResult {
-  const sessions = collectSessions(input);
-  const metadata = buildMetadata(input, sessions);
-  const existing = input.layouts && Object.hasOwn(input.layouts, input.owner) ? input.layouts[input.owner] : undefined;
-  if (existing) {
-    const layout = normalizeTabLayout(existing, metadata);
-    return { layout, layouts: { ...(input.layouts ?? {}), [input.owner]: layout }, created: false };
+  const { layouts, owner } = input;
+  const current = layouts && Object.hasOwn(layouts, owner) ? layouts[owner] : undefined;
+  try {
+    const snapshot = {
+      owner,
+      current,
+      sessionOrder: input.sessionOrder,
+      persistedSessions: input.persistedSessions.map(observedSession),
+      liveSessions: input.liveSessions.map(observedSession),
+      webviews: input.webviews.map(({ id, owner }) => ({ id, owner })),
+      deletedWebviewId: input.deletedWebviewId,
+      updatedAt: input.updatedAt ?? (current ? undefined : new Date().toISOString()),
+    };
+    const plan = JSON.parse(nativeOffice().officePrepareOwnerTabLayout(JSON.stringify(snapshot))) as
+      Omit<TabLayoutMigrationResult, 'layouts'>;
+    return { ...plan, layouts: { ...layouts, [owner]: plan.layout } };
+  } catch (error) {
+    throw new TabLayoutValidationError(error instanceof Error ? error.message : 'Invalid tab layout snapshot');
   }
-
-  const ownerSessions = [...sessions.values()].filter((record) => recordOwner(record) === input.owner);
-  const ownerSessionById = new Map(ownerSessions.map((record) => [record.id, record]));
-  const liveOwnerIds = new Set(
-    input.liveSessions.filter((record) => recordOwner(record) === input.owner).map((record) => record.id)
-  );
-  const seen = new Set<string>();
-  const orderedSessions: TabLayoutSessionRecord[] = [];
-  for (const id of input.sessionOrder ?? []) {
-    const record = ownerSessionById.get(id);
-    if (!record || seen.has(id)) continue;
-    seen.add(id);
-    orderedSessions.push(record);
-  }
-  for (const record of ownerSessions.filter((item) => !seen.has(item.id)).sort(compareSessions)) {
-    seen.add(record.id);
-    orderedSessions.push(record);
-  }
-
-  const refs: TabRef[] = orderedSessions.map((record) => {
-    const manual = record.parentSessionId !== undefined && liveOwnerIds.has(record.parentSessionId);
-    return manual ? { kind: 'session', id: record.id, placement: 'manual' } : { kind: 'session', id: record.id };
-  });
-  for (const webview of input.webviews) {
-    if (recordOwner(webview) === input.owner) refs.push({ kind: 'webview', id: webview.id });
-  }
-
-  const layout = normalizeTabLayout(
-    {
-      version: 0,
-      groups: [],
-      ungrouped: refs,
-      updatedAt: input.updatedAt ?? new Date().toISOString(),
-    },
-    metadata
-  );
-  return { layout, layouts: { ...(input.layouts ?? {}), [input.owner]: layout }, created: true };
 }

@@ -1,7 +1,9 @@
 //! Existing Office plan decision/capability wire. A checked document is DATA;
 //! the console still owns current authorization, binding, expiry and replay.
-use crate::legacy_json::{self, Node, Text, Value};
-use reverie_core::{PythonTextRef, ids::ProfileSessionId};
+use reverie_core::ids::ProfileSessionId;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 #[cfg(test)]
 mod tests;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -10,18 +12,22 @@ pub struct PlanDecision {
     request: String,
     handoff: Option<String>,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Approval {
+    handoff: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rejection {}
 pub fn is_plan_decision(path: &str) -> bool {
     decision(path).is_some()
 }
 fn decision(path: &str) -> Option<(&str, bool)> {
     let (id, action) = path.strip_prefix("/api/plans/requests/")?.split_once('/')?;
-    if id.is_empty()
-        || id.len() > 100
-        || !id.as_bytes()[0].is_ascii_alphanumeric()
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
+    if !valid_id(id) {
         return None;
     }
     match action {
@@ -29,6 +35,93 @@ fn decision(path: &str) -> Option<(&str, bool)> {
         "reject" => Some((id, false)),
         _ => None,
     }
+}
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && crate::plan_move_status::valid_id(id)
+}
+
+#[derive(Clone, Copy)]
+pub struct CapabilityKey<'a> {
+    request: &'a str,
+    session: &'a str,
+}
+
+impl<'a> CapabilityKey<'a> {
+    pub fn new(request: &'a str, session: &'a str) -> Result<Self, PlanApprovalError> {
+        if !valid_id(request) || !valid_id(session) {
+            return Err(PlanApprovalError);
+        }
+        Ok(Self { request, session })
+    }
+
+    pub fn session(self) -> &'a str {
+        self.session
+    }
+
+    pub fn filename(self) -> String {
+        format!("{}.json", self.request)
+    }
+}
+
+pub const CAPABILITY_BYTES: usize = 4096;
+
+fn valid_nonce(nonce: &str) -> bool {
+    nonce.len() == 64
+        && nonce
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn nonce_hash(nonce: &str) -> Result<String, PlanApprovalError> {
+    if !valid_nonce(nonce) {
+        return Err(PlanApprovalError);
+    }
+    Ok(format!("{:x}", Sha256::digest(nonce.as_bytes())))
+}
+
+pub fn nonce_matches(expected: &str, nonce: &str) -> bool {
+    valid_nonce(expected)
+        && nonce_hash(nonce)
+            .is_ok_and(|hash| bool::from(expected.as_bytes().ct_eq(hash.as_bytes())))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Capability {
+    request_id: String,
+    session_id: String,
+    nonce: String,
+}
+
+impl Capability {
+    pub fn decode(bytes: &[u8]) -> Result<Self, PlanApprovalError> {
+        if bytes.len() > CAPABILITY_BYTES {
+            return Err(PlanApprovalError);
+        }
+        let parsed: Self = decode_object(bytes)?;
+        parsed.key()?;
+        if !valid_nonce(&parsed.nonce) {
+            return Err(PlanApprovalError);
+        }
+        Ok(parsed)
+    }
+
+    pub fn key(&self) -> Result<CapabilityKey<'_>, PlanApprovalError> {
+        CapabilityKey::new(&self.request_id, &self.session_id)
+    }
+
+    pub fn matches(&self, key: CapabilityKey<'_>) -> bool {
+        self.request_id == key.request && self.session_id == key.session
+    }
+}
+
+fn decode_object<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, PlanApprovalError> {
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(PlanApprovalError);
+    }
+    serde_json::from_slice(bytes).map_err(|_| PlanApprovalError)
 }
 impl PlanDecision {
     pub fn decode(
@@ -41,32 +134,18 @@ impl PlanDecision {
             return Err(PlanApprovalError);
         }
         let (request, approve) = decision(path).ok_or(PlanApprovalError)?;
-        let value = legacy_json::decode_engine_stopped(raw).map_err(|_| PlanApprovalError)?;
-        let Node::Object(fields) = &value.0 else {
-            return Err(PlanApprovalError);
-        };
         let handoff = if approve {
-            if fields.len() != 1 {
-                return Err(PlanApprovalError);
-            }
-            let Some(Value(Node::String(text))) = fields.get(&key("handoff")) else {
-                return Err(PlanApprovalError);
-            };
-            let text = PythonTextRef::from_codepoints(&text.0).map_err(|_| PlanApprovalError)?;
-            let length = text.trimmed().codepoints().len();
-            if !(1..=12000).contains(&length)
-                || text
-                    .codepoints()
-                    .iter()
-                    .any(|&cp| matches!(cp, 0..=8 | 11 | 12 | 14..=31 | 127))
+            let Approval { handoff } = decode_object(raw)?;
+            if !(1..=12_000).contains(&handoff.trim().chars().count())
+                || handoff
+                    .bytes()
+                    .any(|byte| matches!(byte, 0..=8 | 11 | 12 | 14..=31 | 127))
             {
                 return Err(PlanApprovalError);
             }
-            Some(text.scalar_text().ok_or(PlanApprovalError)?.into_owned())
+            Some(handoff)
         } else {
-            if !fields.is_empty() {
-                return Err(PlanApprovalError);
-            }
+            let Rejection {} = decode_object(raw)?;
             None
         };
         Ok(Self {
@@ -84,41 +163,15 @@ impl PlanDecision {
         session: &ProfileSessionId,
         raw: &[u8],
     ) -> Result<Vec<u8>, PlanApprovalError> {
-        if raw.len() > 4096 {
+        let capability = Capability::decode(raw)?;
+        if !capability.matches(CapabilityKey::new(&self.request, session.as_str())?) {
             return Err(PlanApprovalError);
         }
-        let value = legacy_json::decode_engine_stopped(raw).map_err(|_| PlanApprovalError)?;
-        let Node::Object(fields) = &value.0 else {
-            return Err(PlanApprovalError);
-        };
-        if fields.len() != 3
-            || !text_is(fields.get(&key("requestId")), &self.request)
-            || !text_is(fields.get(&key("sessionId")), session.as_str())
-        {
-            return Err(PlanApprovalError);
-        }
-        let Some(Value(Node::String(nonce))) = fields.get(&key("nonce")) else {
-            return Err(PlanApprovalError);
-        };
-        if nonce.0.len() != 64 || !nonce.0.iter().all(|&cp| matches!(cp, 48..=57 | 97..=102)) {
-            return Err(PlanApprovalError);
-        }
-        let nonce: String = nonce
-            .0
-            .iter()
-            .map(|&cp| char::from_u32(cp).expect("ASCII nonce"))
-            .collect();
         let mut output = serde_json::Map::new();
         if let Some(handoff) = &self.handoff {
             output.insert("handoff".into(), handoff.clone().into());
         }
-        output.insert("nonce".into(), nonce.into());
+        output.insert("nonce".into(), capability.nonce.into());
         serde_json::to_vec(&output).map_err(|_| PlanApprovalError)
     }
-}
-fn key(text: &str) -> Text {
-    Text(text.chars().map(u32::from).collect())
-}
-fn text_is(value: Option<&Value>, expected: &str) -> bool {
-    matches!(value, Some(Value(Node::String(text))) if text.equals_ascii(expected))
 }

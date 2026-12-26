@@ -1,3 +1,5 @@
+import { sessionTerminal } from './helpers/session-terminal.js';
+import { liveSessionFixture } from './helpers/live-session-fixture.js';
 import { acknowledgeMuxFixture } from './helpers/acknowledged-mux-fixture.js';
 import { StateStore } from '../src/state-store.js';
 import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
@@ -6,6 +8,7 @@ import {afterEach,describe,expect,it,vi} from 'vitest';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
+import {randomUUID} from 'node:crypto';
 import {Session} from '../src/session.js';
 import {WebServer} from '../src/web/server.js';
 import {CompanyStore} from '../src/company-store.js';
@@ -13,15 +16,18 @@ import {CompanyService} from '../src/company-service.js';
 import {registerSessionRuntimeRoutes,resumeOwnerStops,type LaptopAgentStop,type StopBounds} from '../src/web/routes/session-runtime-routes.js';
 import {ownerStopPending,recordOwnerStop,useOwnerStopJournal} from '../src/owner-stop-journal.js';
 import {chmodSync,mkdirSync,readdirSync,statSync} from 'node:fs';
-import type {TerminalMultiplexer,RespawnPaneOptions} from '../src/mux-interface.js';
+import {muxNameForSession,type TerminalMultiplexer,type RespawnPaneOptions} from '../src/mux-interface.js';
 
 const cleanups:Array<()=>Promise<void>>=[];
 afterEach(async()=>{vi.unstubAllEnvs();vi.restoreAllMocks();for(const clean of cleanups.splice(0).reverse())await clean();});
 async function setup(stop?:LaptopAgentStop,waitMs?:number,bounds?:StopBounds){
  const dir=await mkdtemp(join(tmpdir(),'dead-pane-owner-'));cleanups.push(()=>rm(dir,{recursive:true,force:true}));
  const publicationStore=new StateStore(join(dir,'sessions.json'));
- const registry=registeredMuxFixture({sessionId:'owned',muxName:'reverie-owned',pid:41,mode:'opencode',workingDir:dir});
- const mux={...registry,isAvailable:()=>true,muxSessionExists:vi.fn(()=>true),isPaneDead:vi.fn(()=>true),
+ const sessionId=randomUUID();
+ const registry=registeredMuxFixture({sessionId,muxName:muxNameForSession(sessionId),pid:41,mode:'opencode',workingDir:dir});
+ const isPaneDead=vi.fn(()=>true);
+ const mux={...registry,isAvailable:()=>true,muxSessionExists:vi.fn(()=>true),isPaneDead,
+  readPaneLiveness:vi.fn(async()=>isPaneDead()?{state:'dead' as const}:{state:'live' as const,pid:registry.subject.pid}),
   respawnPane:vi.fn(async(options:RespawnPaneOptions)=>{await acknowledgeMuxFixture(options);return 42;}),clearPaneExit:vi.fn()};
  const session=new Session({publicationStore,id:registry.subject.sessionId,workingDir:dir,mode:'opencode',useMux:true,mux:mux as unknown as TerminalMultiplexer,
   muxSession:registry.subject,
@@ -32,7 +38,7 @@ async function setup(stop?:LaptopAgentStop,waitMs?:number,bounds?:StopBounds){
  const company=new CompanyService(store,{getSession:(id:string)=>id===session.id?session:undefined,
   chatrooms:{rooms:()=>[]},research:{}}as never);
  const employee=await company.hire({name:'Owned',icon:'🦉',position:'Engineer',expertise:['systems'],sessionId:session.id,researchEnabled:false}as never);
- const ctx={sessions:new Map([[session.id,session]]),persistSessionStateNow:vi.fn(),getSessionStateWithRespawn:(s:Session)=>s.toState(),broadcast:vi.fn()};
+ const ctx={...liveSessionFixture(session),persistSessionStateNow:vi.fn(),getSessionStateWithRespawn:(s:Session)=>s.toState(),broadcast:vi.fn()};
  const app=Fastify();registerSessionRuntimeRoutes(app,ctx as never,req=>req.headers.cookie==='fixture-owner=yes',undefined,company,undefined,stop,waitMs,bounds);
  await app.ready();cleanups.push(()=>app.close());
  return {app,session,mux,registry,publicationStore,store,company,employee,ctx,url:`/api/company/employees/${employee.id}/restart`};
@@ -121,9 +127,10 @@ describe('verified owner dead-pane recovery',()=>{
   await worker.company.setDesiredRunning(worker.session.id,true);
   worker.session.setPaneExit({status:0,at:Date.now()});
   vi.unstubAllEnvs();const local=await setup();local.session.setPaneExit({status:0,at:Date.now()});
+  const { LiveSessionMap } = await import('../src/rust-front/live-session-map.js');
   const cleanup=vi.fn(async()=>{});const server={mux:{getPaneExitReadCount:()=>2},
-   sessions:new Map([[worker.session.id,worker.session],[local.session.id,local.session]]),
-   cleanExitCloseAttempts:new Set<string>(),cleaningUp:new Set<string>(),cleanupSession:cleanup};
+   sessions:new LiveSessionMap().set(worker.session.id,worker.session).set(local.session.id,local.session),
+   cleanupSession:cleanup};
   const sweep=(WebServer.prototype as unknown as {closeCleanlyExitedSessions():void}).closeCleanlyExitedSessions;
   sweep.call(server);
   expect(cleanup).toHaveBeenCalledExactlyOnceWith(local.session.id,true,'agent exited cleanly (status 0)');
@@ -190,6 +197,20 @@ describe('verified owner recovery of a wedged laptop agent (stop-agent)',()=>{
   expect(response.statusCode).toBe(409);expect(response.json().error).toContain('has not reported the exit');
   expect(f.recover).not.toHaveBeenCalled();
  });
+ it('refuses to use a replacement pane as confirmation of the original stop',async()=>{
+  const f=await wedged(async state=>{
+   const replacement={...state.registry.subject,pid:42};
+   state.registry.sessions.set(state.session.id,replacement);
+   Object.assign(state.session,{_muxSession:replacement});
+   state.mux.isPaneDead.mockReturnValue(true);
+   return {stopped:true};
+  });
+  const response=await f.app.inject({method:'POST',url:f.url,headers,payload:confirm(f)});
+  expect(response.statusCode,response.body).toBe(409);
+  expect(f.stop).toHaveBeenCalledOnce();
+  expect(f.mux.readPaneLiveness).not.toHaveBeenCalled();
+  expect(f.recover).not.toHaveBeenCalled();
+ });
  it('is not used without the host laptop manager',async()=>{
   const f=await wedged();vi.stubEnv('REVERIE_WORKER_SOCKET','');
   await f.app.inject({method:'POST',url:f.url,headers,payload:confirm(f)});
@@ -248,13 +269,12 @@ describe('verified owner recovery of a wedged laptop agent (stop-agent)',()=>{
  });
  it('does not ask for a stop while a start, restart or attach of the pane is in progress',async()=>{
   const f=await wedged();
-  vi.spyOn(f.session,'paneLifecycleInFlight','get').mockReturnValue(true);
+  const terminal=sessionTerminal(f.session), operation=terminal.beginLifecycle()!;
   const response=await f.app.inject({method:'POST',url:f.url,headers,payload:confirm(f)});
   expect(response.statusCode).toBe(409);expect(response.json().error).toContain('existing restart');
   expect(f.stop).not.toHaveBeenCalled();expect(ownerStopPending(f.session.id)).toBe(false);
-  (f.session as unknown as {_paneLifecycleOps:number})._paneLifecycleOps=1;  // and the hold itself refuses meanwhile
   expect(f.session.holdInputForRecovery()).toBeUndefined();
-  (f.session as unknown as {_paneLifecycleOps:number})._paneLifecycleOps=0;
+  terminal.finishLifecycle(operation, Date.now());
  });
  it('passes the broker a dispatch deadline and a fresh fence for each stop',async()=>{
   const before=Date.now();const f=await wedged(undefined,undefined,{dispatchMs:25_000});
@@ -285,19 +305,41 @@ describe('verified owner recovery of a wedged laptop agent (stop-agent)',()=>{
   const laptop:{answer?:unknown}={};
   const f=await wedged(async()=>{throw new Error('lost connection');},undefined,{dispatchMs:10,settleRetryMs:20},
    async()=>{if(laptop.answer)return laptop.answer;throw new Error('the laptop has not answered');});
+  const terminal=sessionTerminal(f.session);
   Object.assign(f.mux,{sendInput:vi.fn(async()=>true)});
   expect((await f.app.inject({method:'POST',url:f.url,headers,payload:confirm(f)})).statusCode).toBe(409);
   await new Promise(resolve=>setTimeout(resolve,400));  // far past the deadline and every engine-call bound used before
   expect(f.settle.mock.calls.length).toBeGreaterThan(3);
+  expect(terminal.composerHeldForRecovery).toBe(true);
   expect(await f.session.writeViaMux('still held\r',{fromUser:true})).toBe(false);
   laptop.answer={signalled:false};
-  await vi.waitFor(()=>expect((f.session as unknown as {_recoveryHold:boolean})._recoveryHold).toBe(false));
+  await vi.waitFor(()=>expect(terminal.composerHeldForRecovery).toBe(false));
   expect(await f.session.writeViaMux('after the fence\r',{fromUser:true})).toBe(true);
+ });
+ it('keeps a stop held until the laptop confirms the original fence',async()=>{
+  let answer:unknown={action:'settle-stop',success:false,signalled:false};
+  const f=await wedged(async state=>{
+   state.mux.isPaneDead.mockReturnValue(true);
+   return {action:'stop-agent',success:true,dispatched:true};
+  },undefined,{settleRetryMs:20},async()=>answer);
+  const response=await f.app.inject({method:'POST',url:f.url,headers,payload:confirm(f)});
+  expect(response.statusCode,response.body).toBe(409);
+  expect(f.recover).not.toHaveBeenCalled();
+  await vi.waitFor(()=>expect(f.settle).toHaveBeenCalled());
+  expect(ownerStopPending(f.session.id)).toBe(true);
+  const attempts=f.settle.mock.calls.length;
+  answer={action:'settle-stop',success:true,signalled:false,fence:'other'};
+  await vi.waitFor(()=>expect(f.settle.mock.calls.length).toBeGreaterThan(attempts));
+  expect(ownerStopPending(f.session.id)).toBe(true);
+  expect(await f.session.writeViaMux('stop still held\r',{fromUser:true})).toBe(false);
+  answer={action:'settle-stop',success:true,signalled:false,fence:f.fences[0]};
+  await vi.waitFor(()=>expect(ownerStopPending(f.session.id)).toBe(false));
+  expect(f.stop).toHaveBeenCalledOnce();
  });
  it('gives input back once the laptop says the stop signalled and its exec has exited, and stops asking',async()=>{
   const f=await wedged(async()=>{throw new Error('lost connection');},undefined,{dispatchMs:10,settleRetryMs:20},async()=>({signalled:true}));
   expect((await f.app.inject({method:'POST',url:f.url,headers,payload:confirm(f)})).statusCode).toBe(409);
-  await vi.waitFor(()=>expect((f.session as unknown as {_recoveryHold:boolean})._recoveryHold).toBe(false));
+  await vi.waitFor(()=>expect(sessionTerminal(f.session).composerHeldForRecovery).toBe(false));
   await new Promise(resolve=>setTimeout(resolve,100));
   expect(f.settle).toHaveBeenCalledTimes(1);
   expect(ownerStopPending(f.session.id)).toBe(false);
@@ -396,12 +438,13 @@ describe('an unsettled owner stop across a website restart',()=>{
   vi.spyOn(f.session,'lastSubmitAt','get').mockReturnValue(Date.now()-3*3600_000);
   const keys:string[]=[];Object.assign(f.mux,{sendInput:vi.fn(async(_id:string,text:string)=>{keys.push(text);return true;})});
   const response=await f.app.inject({method:'POST',url:f.url,headers,payload:{forceRestart:true,confirmSessionId:f.session.id}});
-  expect(response.statusCode).toBe(409);
+  expect(response.statusCode,response.body).toBe(409);
+  expect(laptop.stop,response.body).toHaveBeenCalledOnce();
   return {...f,laptop,keys};
  }
  it('writes the stop down before asking for it, so a restarted website keeps the input held and refuses a second recovery',async()=>{
   const laptopSays:{answer?:unknown}={};const f=await unconfirmed(async()=>{if(laptopSays.answer)return laptopSays.answer;throw new Error('settlement unavailable');});
-  expect(readdirSync(journal)).toEqual([`${f.session.id}.json`]);
+  expect(readdirSync(journal).sort()).toEqual(['.owner-stops.lock', `${f.session.id}.json`]);
   expect(statSync(join(journal,`${f.session.id}.json`)).mode&0o777).toBe(0o600);
   const restored=await restartedWebsite(f);
   expect(ownerStopPending(f.session.id)).toBe(true);
@@ -417,7 +460,7 @@ describe('an unsettled owner stop across a website restart',()=>{
   await Promise.all(resumeOwnerStops(f.laptop,(id)=>f.ctx.sessions.get(id),20));
   await vi.waitFor(()=>expect(ownerStopPending(f.session.id)).toBe(false));
   expect(f.laptop.settle.mock.calls.every(([id,asked])=>id===f.session.id&&asked===fence)).toBe(true);
-  expect(readdirSync(journal)).toEqual([]);
+  expect(readdirSync(journal)).toEqual(['.owner-stops.lock']);
   expect(await restored.writeViaMux('after the fence\r',{fromUser:true})).toBe(true);
   expect(f.keys).toEqual(['after the fence\r']);
  });
@@ -443,7 +486,7 @@ describe('an unsettled owner stop across a website restart',()=>{
   vi.spyOn(f.session,'lastSubmitAt','get').mockReturnValue(Date.now()-3*3600_000);
   const keys:string[]=[];Object.assign(f.mux,{sendInput:vi.fn(async(_id:string,text:string)=>{keys.push(text);return true;})});
   const response=await f.app.inject({method:'POST',url:f.url,headers,payload:{forceRestart:true,confirmSessionId:f.session.id}});
-  expect(response.statusCode).toBe(503);expect(response.json().error).toContain('nothing was stopped');
+  expect(response.statusCode,response.body).toBe(503);expect(response.json().error).toContain('nothing was stopped');
   expect(laptop.stop).not.toHaveBeenCalled();
   expect(await f.session.writeViaMux('after a refused stop\r',{fromUser:true})).toBe(true);expect(keys).toEqual(['after a refused stop\r']);
  });
@@ -455,9 +498,10 @@ describe('an unsettled owner stop across a website restart',()=>{
   journal=join(f.session.workingDir,'owner-stops');useOwnerStopJournal(journal);
   vi.spyOn(f.session,'lastSubmitAt','get').mockReturnValue(Date.now()-3*3600_000);
   vi.spyOn(f.session,'restartDeadCli').mockResolvedValue(true);
-  expect((await f.app.inject({method:'POST',url:f.url,headers,payload:{forceRestart:true,confirmSessionId:f.session.id}})).statusCode).toBe(200);
+  const response=await f.app.inject({method:'POST',url:f.url,headers,payload:{forceRestart:true,confirmSessionId:f.session.id}});
+  expect(response.statusCode,response.body).toBe(200);
   useOwnerStopJournal(journal);
-  expect(ownerStopPending(f.session.id)).toBe(false);expect(readdirSync(journal)).toEqual([]);
+  expect(ownerStopPending(f.session.id)).toBe(false);expect(readdirSync(journal)).toEqual(['.owner-stops.lock']);
  });
  // Review control (stop-recovery-69878950-review-r5, recovery-server-recreate.private.test.ts), body unchanged.
  it('does not admit new work into the same native pane while its accepted stop remains unknown',async()=>{
@@ -468,7 +512,7 @@ describe('an unsettled owner stop across a website restart',()=>{
   const f=await setup(stop,20,{dispatchMs:25_000,settleRetryMs:20});f.mux.isPaneDead.mockReturnValue(false);
   vi.spyOn(f.session,'lastSubmitAt','get').mockReturnValue(Date.now()-3*3600_000);
   const response=await f.app.inject({method:'POST',url:f.url,headers,payload:{forceRestart:true,confirmSessionId:f.session.id}});
-  expect(response.statusCode).toBe(409);expect(queued).toBe(true);
+  expect(response.statusCode,response.body).toBe(409);expect(queued,response.body).toBe(true);
   const keys:string[]=[];Object.assign(f.mux,{sendInput:vi.fn(async(_id:string,text:string)=>{keys.push(text);return true;})});
   expect(await f.session.writeViaMux('before website restoration\r',{fromUser:true})).toBe(false);
   // Server.stop persists toState without killing the native pane. restoreMuxSessions makes a new Session with the
@@ -493,7 +537,6 @@ describe('no new process at the mux while an owner stop is unsettled',()=>{
  afterEach(()=>useOwnerStopJournal());
  it('TmuxManager.respawnPane refuses before any tmux command when it is not admitted',async()=>{
   const {TmuxManager}=await import('../src/tmux-manager.js');
-  vi.spyOn(TmuxManager.prototype as never,'loadSessions').mockImplementation(()=>{});
   const mux=new TmuxManager();
   (mux as unknown as {sessions:Map<string,unknown>}).sessions.set('held-session',{muxName:'reverie-held',sessionId:'held-session',pid:41,mode:'opencode'});
   const env=vi.spyOn(mux as never,'_configureCliEnv' as never).mockImplementation((()=>{}) as never);

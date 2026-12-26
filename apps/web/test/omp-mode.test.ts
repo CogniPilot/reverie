@@ -118,7 +118,7 @@ describe('OMP spawn command', () => {
 });
 
 describe('OMP mode gates', () => {
-  it('is an external CLI mode (readiness/ralph/respawn gating)', () => {
+  it('is an external CLI mode (readiness gating)', () => {
     expect(isExternalCliMode('omp')).toBe(true);
   });
 

@@ -1,4 +1,57 @@
 use super::*;
+use clap::Parser;
+
+#[test]
+fn decision_add_keeps_each_transport_on_its_own_authentication_headers() {
+    let args = crate::Args::parse_from([
+        "reverie", "board", "decision", "add", "Proceed?", "--option", "Yes", "--option", "No",
+    ]);
+    let crate::Action::Board(Action::Decision(decision)) = args.command else {
+        panic!("expected a decision command");
+    };
+    let cases = [
+        (
+            true,
+            "http://office:3000",
+            "X-Reverie-Worker-Identity",
+            None,
+        ),
+        (
+            false,
+            "https://office.example",
+            "Cookie",
+            Some("https://office.example"),
+        ),
+    ];
+    for (worker, base, credential, expected_origin) in cases {
+        let written = decision::run(
+            &decision,
+            base,
+            vec![(credential, "fixture".into())],
+            worker,
+            |request| {
+                assert_eq!(request.method.as_str(), "POST");
+                assert_eq!(request.url, format!("{base}/api/board/decisions"));
+                assert_eq!(request.headers[0], (credential, "fixture".into()));
+                let origin = request.headers.iter().find(|(name, _)| *name == "Origin");
+                assert_eq!(origin.map(|(_, value)| value.as_str()), expected_origin);
+                Err(crate::ReadError::Status(409))
+            },
+        );
+        assert!(written.err().unwrap().contains("revision"));
+    }
+}
+
+#[test]
+fn waiting_uses_the_board_attention_endpoint_and_renders_the_server_order() {
+    let action = Action::Waiting;
+    assert_eq!(path(&action, true).unwrap(), WAITING_PATH);
+    let data = r#"{"count":2,"decisions":1,"polls":1,"items":[{"kind":"poll","key":"r:p","text":"Coffee?"},{"kind":"decision","key":"d-1","text":"Review"}]}"#;
+    let wrapper = format!(r#"{{"success":true,"data":{data}}}"#);
+    let (json, text) = report(&action, false, &wrapper).unwrap();
+    assert_eq!(data, json);
+    assert_eq!(text, "poll \"r:p\"  Coffee?\ndecision \"d-1\"  Review");
+}
 
 #[test]
 fn list_without_filters_uses_only_the_issue_endpoint() {

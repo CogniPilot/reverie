@@ -3,12 +3,28 @@
 
 #[path = "office_http/board.rs"]
 mod board;
+#[path = "office_http/docker_resources.rs"]
+mod docker_resources;
+#[path = "office_http/experts.rs"]
+mod experts;
 #[path = "office_http/factors.rs"]
 mod factors;
 #[path = "office_http/journal.rs"]
 mod journal;
+#[path = "office_http/mux.rs"]
+mod mux;
 #[path = "office_http/people.rs"]
 mod people;
+#[path = "office_http/plan_logins.rs"]
+mod plan_logins;
+#[path = "office_http/plan_moves.rs"]
+mod plan_moves;
+#[path = "office_http/plan_quotas.rs"]
+mod plan_quotas;
+#[path = "office_http/sign_in.rs"]
+mod sign_in;
+#[path = "office_http/subscription_profiles.rs"]
+mod subscription_profiles;
 
 use http_body_util::{BodyExt, Full};
 use hyper::{HeaderMap, Request, body::Bytes, client::conn::http1};
@@ -93,6 +109,12 @@ struct Reply {
     json: Value,
 }
 
+struct Raw {
+    status: u16,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
 impl Reply {
     fn cookie(&self) -> String {
         let value = self.headers["set-cookie"].to_str().unwrap();
@@ -107,11 +129,16 @@ impl Running {
     }
 
     async fn with_setup(root: &Path, setup: bool) -> Self {
+        Self::with_env(root, setup, &[]).await
+    }
+
+    async fn with_env(root: &Path, setup: bool, env: &[(&str, &std::ffi::OsStr)]) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_reverie-front"));
         command
             .args(["--office-listen", "127.0.0.1:0", "--data-dir"])
             .arg(root)
-            .env_clear();
+            .env_clear()
+            .envs(env.iter().copied());
         if setup {
             command.env("REVERIE_OWNER_SETUP", "1");
         }
@@ -138,6 +165,40 @@ impl Running {
     }
 
     async fn send(&self, method: &str, path: &str, body: &str, headers: &[(&str, &str)]) -> Reply {
+        let raw = self.raw(method, path, body.as_bytes(), headers).await;
+        Reply {
+            status: raw.status,
+            headers: raw.headers,
+            json: serde_json::from_slice(&raw.body).unwrap(),
+        }
+    }
+
+    /// One exchange with its body as sent, for routes that take or return bytes.
+    async fn raw(&self, method: &str, path: &str, body: &[u8], headers: &[(&str, &str)]) -> Raw {
+        let exchange = async {
+            let (response, conn) = self.request(method, path, body, headers).await;
+            let (parts, body) = response.into_parts();
+            let body = body.collect().await.unwrap().to_bytes();
+            conn.await.unwrap().unwrap();
+            Raw {
+                status: parts.status.as_u16(),
+                headers: parts.headers,
+                body,
+            }
+        };
+        timeout(LIMIT, exchange).await.unwrap()
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> (
+        hyper::Response<hyper::body::Incoming>,
+        tokio::task::JoinHandle<Result<(), hyper::Error>>,
+    ) {
         let tcp = TcpStream::connect(&self.authority).await.unwrap();
         let (mut http, conn) = http1::handshake(TokioIo::new(tcp)).await.unwrap();
         let conn = tokio::spawn(conn);
@@ -151,19 +212,12 @@ impl Running {
         for (key, value) in headers {
             request = request.header(*key, *value);
         }
-        let body = Full::new(Bytes::copy_from_slice(body.as_bytes()));
-        let (parts, body) = http
+        let body = Full::new(Bytes::copy_from_slice(body));
+        let response = http
             .send_request(request.body(body).unwrap())
             .await
-            .unwrap()
-            .into_parts();
-        let bytes = body.collect().await.unwrap().to_bytes();
-        conn.await.unwrap().unwrap();
-        Reply {
-            status: parts.status.as_u16(),
-            headers: parts.headers,
-            json: serde_json::from_slice(&bytes).unwrap(),
-        }
+            .unwrap();
+        (response, conn)
     }
 
     async fn post(&self, path: &str, body: Value) -> Reply {

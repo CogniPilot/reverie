@@ -6,10 +6,14 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+indexmap.workspace = true
 unicode-properties.workspace = true
 unicode-segmentation.workspace = true
 blake2.workspace = true
 memchr.workspace = true
+regex-lite.workspace = true
+serde.workspace = true
+subtle.workspace = true
 unicode_names2.workspace = true
 
 [dev-dependencies]

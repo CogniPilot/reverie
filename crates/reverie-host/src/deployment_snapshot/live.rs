@@ -1,13 +1,13 @@
 //! A verified console copy whose long part is done while the console runs.
 //!
 //! `LiveBase::capture` archives the running console, extracts the archive and
-//! reads both back. Only an entry whose extracted copy is exactly what was read
-//! from the source counts as settled. After the console has stopped,
+//! reads both back. A settled entry must match the extraction and predate the
+//! live settling window. After the console has stopped,
 //! `LiveBase::finish` reads again every entry that is new, unsettled or has
-//! another stamp, archives exactly those, applies that archive to the extracted
-//! copy the way a restore would, and requires the whole copy to equal the whole
-//! stopped source. Nothing read while the console ran is trusted beyond an
-//! unchanged stamp, change time included.
+//! another stamp. It archives what differs from the verified extraction, applies
+//! that archive to the copy and requires it to equal the stopped source.
+//! Recently written files are copied provisionally and always read again after
+//! the stop.
 //!
 //! Restoring is: extract `base.tar`, remove the paths of `removed`, extract
 //! `delta.tar`. Both archives stay in the private destination.
@@ -24,6 +24,7 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::Arc,
+    thread,
     time::Instant,
 };
 
@@ -75,11 +76,28 @@ impl LiveBase {
         end: Instant,
     ) -> Result<Self> {
         let settled = manifest::SETTLED_SECONDS;
-        Self::capture_settling(tools, (source, destination), rehearsal, settled, end)
+        Self::capture_settling(tools, (source, Some(destination)), rehearsal, settled, end)
+    }
+
+    /// Keep the live archives and verified extraction in separate children of
+    /// the same pinned private root.
+    pub fn capture_on_rehearsal_disk(
+        tools: &SnapshotTools,
+        source: &Path,
+        rehearsal: &RehearsalRoot,
+        end: Instant,
+    ) -> Result<Self> {
+        Self::capture_settling(
+            tools,
+            (source, None),
+            rehearsal,
+            manifest::SETTLED_SECONDS,
+            end,
+        )
     }
     pub(super) fn capture_settling(
         tools: &SnapshotTools,
-        (source, destination): (&Path, &Path),
+        (source, destination): (&Path, Option<&Path>),
         rehearsal: &RehearsalRoot,
         settled_seconds: i64,
         end: Instant,
@@ -87,13 +105,24 @@ impl LiveBase {
         deadline(end)?;
         let source = SnapshotSource::observe(source)?;
         let opened = (|| {
-            let mut mounts = admit(&source, destination, end)?;
-            let destination = Arc::new(Directory::create(destination)?);
+            let staged = rehearsal.path().join("snapshot");
+            let path = destination.unwrap_or(&staged);
+            let mut mounts = admit(&source, path, end)?;
             mounts.include(rehearsal.directory().path())?;
             mounts.disjoint(source.root.path(), rehearsal.directory().path())?;
-            mounts.disjoint(destination.path(), rehearsal.directory().path())?;
+            let archive = match destination {
+                Some(path) => {
+                    let archive = Directory::create(path)?;
+                    mounts.disjoint(archive.path(), rehearsal.directory().path())?;
+                    archive
+                }
+                None => rehearsal.directory().create_child("snapshot")?,
+            };
             let copy = Arc::new(rehearsal.directory().create_child("rehearsal")?);
-            Ok((mounts, destination, copy))
+            mounts.disjoint(archive.path(), copy.path())?;
+            rehearsal.directory().check()?;
+            mounts.require_current(end)?;
+            Ok((mounts, Arc::new(archive), copy))
         })();
         let (mounts, destination, copy) = match opened {
             Ok(opened) => opened,
@@ -127,7 +156,7 @@ impl LiveBase {
         settled_seconds: i64,
         end: Instant,
     ) -> Result<(Archive, Known, Known)> {
-        let seen =
+        let (seen, cutoff) =
             Manifest::capture_live(&source.root, destination, &tools.0, settled_seconds, end)?;
         let file = destination.create_file("base.tar")?;
         let listed: Vec<&Path> = seen.paths().collect();
@@ -137,7 +166,7 @@ impl LiveBase {
         let base = seal(file, destination, end)?;
         tools.0.extract(copy, destination, &base.file, end)?;
         let restored = Manifest::capture(copy, destination, &tools.0, end)?;
-        Ok((base, seen.settled(&restored), restored.known()))
+        Ok((base, seen.settled(&restored, cutoff), restored.known()))
     }
     /// What `finish` would read if the console stopped now. This changes
     /// nothing and reads no content.
@@ -188,7 +217,7 @@ impl LiveBase {
     fn complete(&self, end: Instant) -> Result<LiveSnapshot> {
         self.mounts.require_current(end)?;
         let stopped = self.source_manifest(&self.settled, end)?;
-        let changed: Vec<&Path> = stopped.changed(&self.settled).collect();
+        let changed = stopped.delta_paths(&self.restored);
         let removed = self.withdraw(&stopped, &changed, end)?;
         // Writing an entry changes the times of its directory in the copy, so
         // every directory above a changed entry is written again as well.
@@ -207,21 +236,21 @@ impl LiveBase {
             end,
             false,
         )?;
-        let delta = seal(file, &self.destination, end)?;
-        let result = self.verify(&stopped, &delta, end);
-        let snapshot = result.map(|()| LiveSnapshot {
-            base: self.destination.path().join("base.tar"),
-            base_sha256: self.base.digest.clone(),
-            delta: self.destination.path().join("delta.tar"),
-            delta_sha256: delta.digest.clone(),
-            removed: self.destination.path().join("removed"),
-            removed_sha256: removed,
-            manifest_sha256: stopped.digest(),
-            entries: stopped.entry_count(),
-            regular_bytes: stopped.regular_bytes(),
-            read_after_stop: changed.len(),
-        });
-        combine(snapshot, native::close(delta.file).map_err(Into::into))
+        let snapshot = self
+            .verify_delta(&stopped, &file, end)
+            .map(|delta_sha256| LiveSnapshot {
+                base: self.destination.path().join("base.tar"),
+                base_sha256: self.base.digest.clone(),
+                delta: self.destination.path().join("delta.tar"),
+                delta_sha256,
+                removed: self.destination.path().join("removed"),
+                removed_sha256: removed,
+                manifest_sha256: stopped.digest(),
+                entries: stopped.entry_count(),
+                regular_bytes: stopped.regular_bytes(),
+                read_after_stop: stopped.changed(&self.settled).count(),
+            });
+        combine(snapshot, native::close(file).map_err(Into::into))
     }
     fn source_manifest(&self, known: &Known, end: Instant) -> Result<Manifest> {
         Manifest::capture_reusing(
@@ -232,10 +261,31 @@ impl LiveBase {
             end,
         )
     }
-    fn verify(&self, stopped: &Manifest, delta: &Archive, end: Instant) -> Result<()> {
+    fn verify_delta(&self, stopped: &Manifest, file: &File, end: Instant) -> Result<String> {
+        self.destination.check_file("delta.tar", file)?;
+        let written = native::Stamp::of(&file.metadata()?);
+        let digest = thread::scope(|scope| {
+            let seal = thread::Builder::new()
+                .name("reverie-delta-seal".into())
+                .spawn_scoped(scope, || seal_bytes(file, &self.destination, end))?;
+            let restored = self.verify_extraction(stopped, file, end);
+            let digest = seal
+                .join()
+                .unwrap_or_else(|_| Err(SnapshotError::refused("SNAPSHOT_DELTA_SEAL_UNCONFIRMED")));
+            combine(digest, restored)
+        })?;
+        self.verify_source(stopped, end)?;
+        self.destination.check_file("delta.tar", file)?;
+        require(
+            native::Stamp::of(&file.metadata()?) == written,
+            "SNAPSHOT_DELTA_CHANGED",
+        )?;
+        Ok(digest)
+    }
+    fn verify_extraction(&self, stopped: &Manifest, delta: &File, end: Instant) -> Result<()> {
         self.tools
             .0
-            .extract(&self.copy, &self.destination, &delta.file, end)?;
+            .extract(&self.copy, &self.destination, delta, end)?;
         let restored = Manifest::capture_reusing(
             &self.copy,
             &self.destination,
@@ -246,7 +296,9 @@ impl LiveBase {
         require(
             stopped.same_restored(&restored),
             "SNAPSHOT_RESTORE_MISMATCH",
-        )?;
+        )
+    }
+    fn verify_source(&self, stopped: &Manifest, end: Instant) -> Result<()> {
         let after = self.source_manifest(&stopped.known(), end)?;
         require(stopped.same_source(&after), "SNAPSHOT_SOURCE_CHANGED")?;
         self.mounts.require_current(end)?;
@@ -257,9 +309,13 @@ impl LiveBase {
     /// Take out of the extracted copy what the source no longer has and every
     /// changed file, so that applying the delta cannot write through an old
     /// hard link or into an entry of another type. The removed paths are kept.
-    fn withdraw(&self, stopped: &Manifest, changed: &[&Path], end: Instant) -> Result<String> {
+    fn withdraw(
+        &self,
+        stopped: &Manifest,
+        changed: &BTreeSet<&Path>,
+        end: Instant,
+    ) -> Result<String> {
         let present: BTreeSet<&Path> = stopped.paths().collect();
-        let changed: BTreeSet<&Path> = changed.iter().copied().collect();
         let mut list = self.destination.create_file("removed")?;
         // Deepest first, so that a directory is empty when its turn comes.
         for path in self.restored.keys().rev() {
@@ -289,13 +345,15 @@ impl LiveBase {
 }
 
 fn seal(file: File, directory: &Directory, end: Instant) -> Result<Archive> {
-    let sealed = (|| {
-        file.sync_all()?;
-        directory.sync()?;
-        manifest::file_digest(&file, end)
-    })();
-    match sealed {
+    match seal_bytes(&file, directory, end) {
         Ok(digest) => Ok(Archive { file, digest }),
         Err(error) => combine(Err(error), native::close(file).map_err(Into::into)),
     }
+}
+
+fn seal_bytes(file: &File, directory: &Directory, end: Instant) -> Result<String> {
+    deadline(end)?;
+    file.sync_all()?;
+    directory.sync()?;
+    manifest::file_digest(file, end)
 }

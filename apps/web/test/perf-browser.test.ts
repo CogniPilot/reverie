@@ -14,6 +14,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 let baseUrl: string;
 
 // Thresholds (ms)
@@ -120,7 +121,7 @@ async function getHeapMB(page: Page): Promise<number> {
 
 beforeAll(async () => {
   server = new WebServer(0, false, true); // testMode
-  await server.start();
+  await startBehindFront(server);
   baseUrl = `http://localhost:${server.boundPort}`;
   browser = await chromium.launch({ headless: true });
 }, 30_000);
@@ -606,7 +607,7 @@ describe('Session options modal performance', () => {
       await page.waitForSelector('#sessionOptionsModal.active', { timeout: 2000 });
     }
 
-    const tabs = ['respawn', 'context', 'ralph'];
+    const tabs = ['limits', 'context', 'summary'];
     const timings: number[] = [];
 
     for (const tab of tabs) {

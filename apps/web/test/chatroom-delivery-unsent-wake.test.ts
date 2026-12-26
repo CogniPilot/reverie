@@ -1,3 +1,5 @@
+import { WAKE_LINE } from './helpers/wake-payload.js';
+import { useFakeSubmitTimers, useRealSubmitTimers } from './helpers/submit-verifier-clock.js';
 /**
  * A wake line that was typed and never submitted must not hold a seat for good.
  *
@@ -12,23 +14,26 @@
  * and the Enter's authority included "the pane is idle", which a taken Enter ends. The fake mux below now reads authority
  * after the key as the real one does, and the last block pins what may and may not hold the terminal.
  */
+import { sessionTerminal, setPaneWorking } from './helpers/session-terminal.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ChatroomDelivery, DELIVERY_SPACING_MS, UNSENT_WAKE_RETRY_MS, WAKE_LINE, type DeliverySession, type DeliveryStall } from '../src/chatroom-delivery.js';
+import { ChatroomDelivery, UNSENT_WAKE_RETRY_MS, type DeliverySession, type DeliveryStall } from '../src/chatroom-delivery.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { Session } from '../src/session.js';
 import { typeAndSubmit } from '../src/submit-settle.js';
 import { TerminalInputAttempt } from '../src/terminal-input-outcome.js';
 import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
 
 type Options = Parameters<DeliverySession['writeViaMux']>[1];
+const DELIVERY_SPACING_MS = 8_000;
 
 /** A Claude pane as delivery sees it: what its composer holds, and whether a turn is running. */
-function fixture(composer = WAKE_LINE) {
+function fixture(composer = WAKE_LINE, docker?: DeliverySession['docker']) {
   const clock = { now: 1_000_000 };
   const pane = { composer, working: false, canResubmit: true };
   const typed: string[] = [];
   const entered: string[] = [];
   const session: DeliverySession & { paneDialog?: unknown; canAcceptChatInput?: () => boolean } = {
-    id: 's', name: 'Ada', mode: 'claude', pid: 42,
+    id: 's', name: 'Ada', mode: 'claude', pid: 42, docker,
     get isWorking() { return pane.working; },
     composerProvablyIdle: () => !pane.working && pane.composer === '',
     // The wake as the session makes it: refused before any key unless the pane is idle with an empty composer.
@@ -63,6 +68,84 @@ function fixture(composer = WAKE_LINE) {
 }
 
 describe('a wake line left unsent in the composer', () => {
+  it('keeps a managed continuation on the hook channel before its first poll', async () => {
+    const f = fixture('', { continuation: {
+      operationId: 'launch', employeeId: 'employee', sessionGeneration: 1,
+      clientManifestDigest: 'test', apiUrl: 'http://office.test',
+    } });
+    expect(await f.poll()).toBe(false);
+    expect(f.typed).toEqual([]);
+    expect(f.entered).toEqual([]);
+    expect(f.delivery.pendingFor('s')).toBe(1);
+
+    const controller = new AbortController();
+    let current = true;
+    expect(await f.delivery.waitForHookWake(f.session, 'current', () => current, () => true, controller.signal)).toBe('wake');
+    current = false;
+    expect(await f.poll()).toBe(false);
+    expect(f.typed).toEqual([]);
+    expect(f.delivery.pendingFor('s')).toBe(1);
+  });
+
+  it('offers a wake to the exact hook and leaves the draft and unread message intact', async () => {
+    const f = fixture('a draft the owner is editing');
+    let current = true;
+    const abort = new AbortController();
+    const hook = () => f.delivery.waitForHookWake(f.session, 'generation', () => current, () => true, abort.signal);
+    expect(await hook()).toBe('wake');
+    expect(f.delivery.pendingFor('s')).toBe(1);
+    expect(await f.poll()).toBe(false);
+    expect(f.typed).toEqual([]);
+    expect(f.entered).toEqual([]);
+    expect(f.pane.composer).toBe('a draft the owner is editing');
+    expect(f.delivery.lastDeliveryRooms('s')).toBeUndefined();
+
+    f.clock.now += 30_001;
+    expect(await f.poll()).toBe(false);
+    expect(f.delivery.waitingFor('s')?.reason).toBe('hook_unavailable');
+    expect(f.typed).toEqual([]);
+    f.delivery.acknowledgeRead('s', 'office', ['m-1']);
+    expect(f.delivery.pendingFor('s')).toBe(0);
+    expect(f.delivery.lastDeliveryRooms('s')?.roomIds).toEqual(['office']);
+    const waiting = hook();
+    expect(await hook()).toBe('covered');
+    current = false;
+    abort.abort();
+    expect(await waiting).toBe('closed');
+  });
+
+  it('lets a replacement hook poll on the same generation text while the original request is closing', async () => {
+    const f = fixture('owner draft');
+    const original = new AbortController();
+    const replacement = new AbortController();
+    const authority = new (nativeOffice().OfficeHookAuthority)();
+    const generation = 'original';
+    authority.attachVerifiedWorker(generation);
+    const firstPoll = authority.admitManagedPoll(true, 'always', generation);
+    if (firstPoll.status !== 'open') throw Error('Missing original hook poll');
+    f.pane.working = true;
+    const first = f.delivery.waitForHookWake(f.session, firstPoll.lease.generation,
+      () => authority.managedPollCurrent(firstPoll.lease, true, 'always'), () => true, original.signal);
+    try {
+      authority.attachVerifiedWorker(generation);
+      const secondPoll = authority.admitManagedPoll(true, 'always', generation);
+      if (secondPoll.status !== 'open') throw Error('Missing replacement hook poll');
+      expect(authority.managedPollCurrent(firstPoll.lease, true, 'always')).toBe(false);
+      f.pane.working = false;
+      const second = f.delivery.waitForHookWake(f.session, secondPoll.lease.generation,
+        () => authority.managedPollCurrent(secondPoll.lease, true, 'always'), () => true, replacement.signal);
+      expect(await second).toBe('wake');
+      expect(f.delivery.pendingFor('s')).toBe(1);
+      expect(f.typed).toEqual([]);
+      expect(f.entered).toEqual([]);
+      expect(f.pane.composer).toBe('owner draft');
+    } finally {
+      replacement.abort();
+      original.abort();
+      expect(await first).toBe('closed');
+    }
+  });
+
   it('is submitted on the next attempt instead of holding every later line', async () => {
     const f = fixture();
     // The first attempt finds the composer in the way, as it always did.
@@ -260,16 +343,16 @@ function paneSession(initial: string, mode = 'claude') {
   /** What the pane's own output does to the session when the agent takes an Enter: its turn is running. */
   const turnStarts = () => {
     screen.text = claude('');
-    Object.assign(session, { _isWorking: true, _status: 'busy' });
+    setPaneWorking(session, true, 'busy');
   };
   return { session, screen, keys, hooks, close, registered, turnStarts };
 }
 
 describe('Session.resubmitStranded', () => {
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => useRealSubmitTimers());
 
   it('presses Enter for exactly that line, types nothing, and reports the submission', async () => {
-    vi.useFakeTimers();
+    useFakeSubmitTimers();
     const p = paneSession(WAKE_LINE);
     try {
       const outcomes: string[] = [];
@@ -287,7 +370,7 @@ describe('Session.resubmitStranded', () => {
   });
 
   it('keeps pressing while the CLI ignores Enter and the composer still holds exactly the line', async () => {
-    vi.useFakeTimers();
+    useFakeSubmitTimers();
     const p = paneSession(WAKE_LINE);
     try {
       let ignored = 2;
@@ -315,22 +398,28 @@ describe('Session.resubmitStranded', () => {
   });
 
   it('does nothing while a turn runs, input is held, the pane cannot be read or the harness has no verified composer', async () => {
-    const blocked: Array<[string, (p: ReturnType<typeof paneSession>) => void]> = [
-      ['a turn is running', (p) => Object.assign(p.session, { _isWorking: true })],
-      ['a viewer holds the input', (p) => Object.assign(p.session, { _viewerInputHeld: true })],
-      ['a plan move holds the composer', (p) => Object.assign(p.session, { _moveHolds: 1 })],
-      ['the session is stopped', (p) => Object.assign(p.session, { _isStopped: true })],
-      ['a capacity retry owns the composer', (p) => Object.assign(p.session, { _capacityTextPending: true })],
+    const blocked: Array<[string, (p: ReturnType<typeof paneSession>) => void | (() => void)]> = [
+      ['a turn is running', (p) => setPaneWorking(p.session, true)],
+      ['a viewer holds the input', (p) => sessionTerminal(p.session).holdViewer()],
+      ['a plan move holds the composer', (p) => p.session.pauseCapacityRetry()],
+      ['the session is stopped', (p) => sessionTerminal(p.session).markStopped()],
+      ['a capacity retry owns the composer', (p) => {
+        const terminal = sessionTerminal(p.session);
+        const write = terminal.beginCapacityComposerWrite();
+        if (!write) throw new Error('The fixture could not reserve the capacity composer');
+        return () => terminal.finishCapacityComposerWrite(write, false, false);
+      }],
       ['the pane cannot be read', (p) => { p.screen.text = null; }],
     ];
     for (const [title, set] of blocked) {
       const p = paneSession(WAKE_LINE);
+      let release: void | (() => void);
       try {
-        set(p);
+        release = set(p);
         expect([title, p.session.resubmitStranded(WAKE_LINE)]).toEqual([title, false]);
         expect(p.keys).toEqual([]);
       } finally {
-        Object.assign(p.session, { _isStopped: false });
+        if (release) release();
         await p.close();
       }
     }
@@ -343,7 +432,7 @@ describe('Session.resubmitStranded', () => {
   });
 
   it('presses nothing once a person has added to the line before the check looks', async () => {
-    vi.useFakeTimers();
+    useFakeSubmitTimers();
     const p = paneSession(WAKE_LINE);
     try {
       const outcomes: string[] = [];
@@ -358,11 +447,11 @@ describe('Session.resubmitStranded', () => {
   });
 
   it('presses nothing once a turn has started before the check looks', async () => {
-    vi.useFakeTimers();
+    useFakeSubmitTimers();
     const p = paneSession(WAKE_LINE);
     try {
       expect(p.session.resubmitStranded(WAKE_LINE)).toBe(true);
-      Object.assign(p.session, { _isWorking: true });
+      setPaneWorking(p.session, true);
       await vi.advanceTimersByTimeAsync(5_000);
       expect(p.keys).toEqual([]);
     } finally {
@@ -372,19 +461,19 @@ describe('Session.resubmitStranded', () => {
 });
 
 describe('delivery and the real session together', () => {
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => useRealSubmitTimers());
 
   it('an idle agent with the unsent wake line is woken by the next attempt, and typed to again afterwards', async () => {
-    vi.useFakeTimers();
+    useFakeSubmitTimers();
     const p = paneSession(WAKE_LINE);
     try {
       const clock = { now: 1_000_000 };
       const delivery = new ChatroomDelivery({ getSession: () => p.session as unknown as DeliverySession, now: () => clock.now });
       delivery.enqueue('unsent-wake-1', { id: 'office', name: 'office' }, '@Ada please look at the build', { messageId: 'm-1' });
-      // As the room showed it for six hours: the terminal "was not idle", and nothing was typed.
+      // The room showed this for six hours as "not idle"; it is reported as an idle terminal whose composer holds text.
       clock.now += DELIVERY_SPACING_MS;
       expect(await delivery.flush('unsent-wake-1')).toBe(false);
-      expect(delivery.waitingFor('unsent-wake-1')?.reason).toBe('not_idle');
+      expect(delivery.waitingFor('unsent-wake-1')?.reason).toBe('composer_text'); // idle, its composer merely holds the line: not reported as busy
       expect(p.keys).toEqual([]);
       clock.now += DELIVERY_SPACING_MS;
       expect(await delivery.flush('unsent-wake-1')).toBe(false);
@@ -402,10 +491,10 @@ describe('delivery and the real session together', () => {
 });
 
 describe('an Enter the agent took is a delivered Enter', () => {
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => useRealSubmitTimers());
 
   it('does not hold the terminal when the Enter for a stranded line starts the turn', async () => {
-    vi.useFakeTimers();
+    useFakeSubmitTimers();
     const p = paneSession(WAKE_LINE);
     try {
       p.hooks.onEnter = p.turnStarts;
@@ -421,7 +510,7 @@ describe('an Enter the agent took is a delivered Enter', () => {
   });
 
   it('does not hold the terminal when a later Enter of an idle-only wake starts the turn', async () => {
-    vi.useFakeTimers();
+    useFakeSubmitTimers();
     const p = paneSession('');
     try {
       // The wake's own Enter is ignored (a CLI that has just started): the line stays in the composer.
@@ -444,7 +533,7 @@ describe('an Enter the agent took is a delivered Enter', () => {
   });
 
   it('does not hold the terminal when another write arms its own check while the Enter is out', async () => {
-    vi.useFakeTimers();
+    useFakeSubmitTimers();
     const p = paneSession(WAKE_LINE);
     try {
       p.hooks.onEnter = () => {
@@ -461,7 +550,7 @@ describe('an Enter the agent took is a delivered Enter', () => {
   });
 
   it('still holds the terminal when the pane the Enter went to is no longer the same one', async () => {
-    vi.useFakeTimers();
+    useFakeSubmitTimers();
     const p = paneSession(WAKE_LINE);
     try {
       // Another process took the pane's place in the registry while the key was on its way.
@@ -476,15 +565,18 @@ describe('an Enter the agent took is a delivered Enter', () => {
   });
 
   it('presses nothing when the gate closes before the key', async () => {
-    vi.useFakeTimers();
+    useFakeSubmitTimers();
     const p = paneSession(WAKE_LINE);
+    let release: (() => void) | undefined;
     try {
       expect(p.session.resubmitStranded(WAKE_LINE)).toBe(true);
-      Object.assign(p.session, { _moveHolds: 1 });
+      release = p.session.pauseCapacityRetry();
+      expect(p.session.composerHeldByMove).toBe(true);
       await vi.advanceTimersByTimeAsync(5_000);
       expect(p.keys).toEqual([]);
       expect(p.session.terminalInputHeld).toBe(false);
     } finally {
+      release?.();
       await p.close();
     }
   });

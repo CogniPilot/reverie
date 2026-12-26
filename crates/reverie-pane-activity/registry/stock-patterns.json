@@ -1,0 +1,169 @@
+{
+  "clis": [
+    {
+      "id": "claude",
+      "capabilities": {
+        "composerReadyMark": "shift+tab",
+        "workDetect": {
+          "promptGlyph": "❯",
+          "workingLine": "…\\s*\\((?:\\d+h\\s+)?(?:\\d+m\\s+)?\\d+s\\b|esc to interrupt",
+          "watchingLine": "^(?!.*Artifact).*?·\\s*(\\d+ (?:monitors?|shells?|teams?|local agents?|cloud sessions?|MCP tasks?|background tasks?|(?:background|remote) dynamic workflows?))",
+          "awaitingLine": "^✻ Waiting for \\d+ (?:background agents?|dynamic workflows?)\\b"
+        }
+      },
+      "discovery": {
+        "version": {
+          "regex": "(\\d+\\.\\d+\\.\\d+)"
+        }
+      }
+    },
+    {
+      "id": "shell",
+      "capabilities": {},
+      "discovery": {}
+    },
+    {
+      "id": "opencode",
+      "capabilities": {
+        "composerReadyMark": "tab agents",
+        "workDetect": {
+          "promptGlyph": "┃",
+          "workingLine": "[⬝■]{8}"
+        },
+        "modelDetect": {
+          "screenLine": "┃ {2}[^\\s·]+ {2}(?!No provider )([^ \\n](?:[^ \\n]| (?! ))*)(?: {2}.*)?\\n *╹(?![\\s\\S]*\\n *╹)",
+          "screenLines": 8
+        }
+      },
+      "discovery": {
+        "version": {
+          "regex": "(\\d+\\.\\d+\\.\\d+)"
+        }
+      }
+    },
+    {
+      "id": "codex",
+      "capabilities": {
+        "composerReadyMark": "? for shortcuts",
+        "workDetect": {
+          "promptGlyph": "›",
+          "workingLine": "[Ee]sc to interrupt",
+          "watchingLine": "^\\s{0,4}(\\d+ background terminals?) running · /ps to view · /stop to close$",
+          "watchingLines": 6
+        },
+        "modelDetect": {
+          "screenLine": "(?:^|\\n) {2}([A-Za-z0-9][\\w.:/@+-]{0,79}) (?:none|minimal|low|medium|high|xhigh|max|ultra|default) · [^\\n]*(?:\\n {2}[^\\n]*)?$",
+          "screenLines": 2
+        }
+      },
+      "discovery": {
+        "version": {
+          "regex": "(\\d+\\.\\d+\\.\\d+)"
+        }
+      }
+    },
+    {
+      "id": "gemini",
+      "capabilities": {
+        "workDetect": {
+          "promptGlyph": "▀",
+          "workingLine": "\\(esc to cancel, \\d|(?:^|\\n) ?[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] "
+        }
+      },
+      "discovery": {
+        "version": {
+          "regex": "(\\d+\\.\\d+\\.\\d+)"
+        }
+      }
+    },
+    {
+      "id": "antigravity",
+      "capabilities": {},
+      "discovery": {
+        "version": {
+          "regex": "(\\d+\\.\\d+\\.\\d+)"
+        }
+      }
+    },
+    {
+      "id": "pi",
+      "capabilities": {
+        "workDetect": {
+          "promptGlyph": "─",
+          "workingLine": "── [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] "
+        },
+        "modelDetect": {
+          "screenLine": "[%?]/[\\d.]+[kKM]?(?: \\(auto\\))?(?: • xp)? {2}(?: +|(?=(?:\\(\\S{1,40}\\) )?\\S{1,80} [•→]))(?:\\([\\w.@-]{1,40}\\) )?([A-Za-z0-9][\\w.:/@+-]{0,79})(?= [•→]|\\n|$)",
+          "screenLines": 2,
+          "rejectWords": [
+            "no-model"
+          ]
+        }
+      },
+      "discovery": {
+        "version": {
+          "regex": "(?:^|\\s)(\\d+\\.\\d+\\.\\d+)"
+        }
+      }
+    },
+    {
+      "id": "grok",
+      "capabilities": {},
+      "discovery": {
+        "version": {
+          "regex": "(?:^|\\s)(\\d+\\.\\d+\\.\\d+)"
+        }
+      }
+    },
+    {
+      "id": "deepseek",
+      "capabilities": {
+        "composerReadyMark": "❯",
+        "modelDetect": {
+          "screenLine": "╰─+╯\\n ?([A-Za-z0-9][\\w.:/@+-]{0,79})(?= · |\\n|$)",
+          "screenLines": 3,
+          "rejectWords": [
+            "off",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "default",
+            "plan",
+            "full"
+          ],
+          "configResolver": "deepseek-route"
+        }
+      },
+      "discovery": {
+        "version": {
+          "regex": "(?:^|\\s)v?(\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?)"
+        },
+        "identity": {
+          "regex": "DeepSeek\\s+Harness"
+        }
+      }
+    },
+    {
+      "id": "omp",
+      "capabilities": {
+        "workDetect": {
+          "promptGlyph": "╰─",
+          "workingLine": "[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] [0-9hms ]+> |⎋ Working"
+        }
+      },
+      "discovery": {
+        "version": {
+          "regex": "(?:^|\\s)omp/(\\d+\\.\\d+\\.\\d+)"
+        }
+      }
+    },
+    {
+      "id": "hands",
+      "capabilities": {},
+      "discovery": {}
+    }
+  ]
+}

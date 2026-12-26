@@ -16,6 +16,7 @@ import { selectedSubscription } from '../src/subscription-profiles.js';
 import { restartEligibility } from '../src/session-restart-policy.js';
 import { registerSessionRuntimeRoutes, runtimeView } from '../src/web/routes/session-runtime-routes.js';
 import type { SessionPort } from '../src/web/ports/session-port.js';
+import { liveSessionFixture } from './helpers/live-session-fixture.js';
 
 vi.mock('../src/subscription-profiles.js', async (original) => ({
   ...await original<typeof import('../src/subscription-profiles.js')>(),
@@ -55,6 +56,69 @@ describe('owner runtime transaction', () => {
     expect(runtimeView(session).source).toEqual({ kind: 'subscription', profileId: 'first' });
   });
 
+  it('keeps saved thread metadata through rollback and resumes only a string thread ID', () => {
+    const saved = JSON.parse('{"codex:subscription:legacy":123,"codex:subscription:second":"stored-second"}');
+    const profile = { id: 'first', label: 'First', provider: 'openai' as const, retained: '\uD800' };
+    const session = new Session({
+      publicationStore, id: 'loaded-fixture', workingDir: '/workspace', mode: 'opencode',
+      subscriptionProfile: profile,
+      openCodeConfig: { continueSession: 'original-thread', autoAllowTools: false },
+      runtimeThreads: saved,
+    });
+    const rollback = session.configureRuntime({
+      mode: 'codex', sourceKey: 'subscription:legacy',
+      selection: { id: 'legacy', label: 'Legacy', provider: 'openai' }, env: {},
+    });
+    expect(session.subscriptionProfile?.id).toBe('legacy');
+    expect(session.toState().codexConfig?.resumeSessionId).toBeUndefined();
+    expect(session.toPersistedState().runtimeThreads).toEqual({ ...saved, 'opencode:subscription:first': 'original-thread' });
+    expect(rollback()).toBe(true);
+    expect(session.toPersistedState().subscriptionProfile).toEqual(profile);
+    expect(session.toPersistedState().runtimeThreads).toEqual(saved);
+    expect(session.toState().openCodeConfig).toEqual({
+      continueSession: 'original-thread',
+      autoAllowTools: false,
+    });
+    session.configureRuntime({
+      mode: 'codex', sourceKey: 'subscription:second',
+      selection: { id: 'second', label: 'Second', provider: 'openai' }, env: {},
+    });
+    expect(session.toState().codexConfig?.resumeSessionId).toBe('stored-second');
+  });
+
+  it('cannot restore the previous environment after a mode has been reselected', () => {
+    const session = makeSession();
+    const rollback = session.configureRuntime({
+      mode: 'codex', selection: { id: 'second', label: 'Second', provider: 'openai' },
+      sourceKey: 'subscription:second', env: { CODEX_HOME: '/accounts/second' },
+    });
+    session.setMode('shell');
+    session.setMode('codex');
+    expect(rollback()).toBe(false);
+    expect(session.mode).toBe('codex');
+    expect(session.subscriptionProfile?.id).toBe('second');
+    expect(session.getEnvOverridesForPersist()?.CODEX_HOME).toBe('/accounts/second');
+  });
+
+  it('keeps a credential refresh observed during runtime preparation', () => {
+    const session = makeSession();
+    session.once('workspaceHookGenerationChanged', () => {
+      session.configureRuntime({
+        mode: 'opencode', sourceKey: 'subscription:first', selection: session.subscriptionProfile,
+        env: { CODEX_HOME: '/accounts/refreshed' }, preserveRecipe: true,
+      });
+    });
+    expect(() => session.configureRuntime({
+      mode: 'codex', sourceKey: 'subscription:second',
+      selection: { id: 'second', label: 'Second', provider: 'openai' },
+      env: { CODEX_HOME: '/accounts/second' },
+    })).toThrow('The original runtime selection changed');
+    expect(session.mode).toBe('opencode');
+    expect(session.subscriptionProfile?.id).toBe('first');
+    expect(session.toState().openCodeConfig?.continueSession).toBe('ses_exact');
+    expect(session.getEnvOverridesForPersist()?.CODEX_HOME).toBe('/accounts/refreshed');
+  });
+
   it('same-recipe credential refresh preserves every public recipe field and rejects a different source', async () => {
     const {expertRuntimeRecipe}=await import('../src/expert-runtime-recipe.js');
     const session=makeSession();const before=expertRuntimeRecipe(session);
@@ -74,10 +138,25 @@ describe('owner runtime transaction', () => {
     expect(expertRuntimeRecipe(session)).toEqual(before);
   });
 
+  it('only rolls back the most recent credential refresh and consumes that receipt', () => {
+    const session = makeSession();
+    const refresh = (home: string) => session.configureRuntime({
+      mode: session.mode, sourceKey: 'subscription:first', selection: session.subscriptionProfile,
+      env: { CODEX_HOME: home }, preserveRecipe: true,
+    });
+    const older = refresh('/accounts/first-refresh');
+    const current = refresh('/accounts/second-refresh');
+    expect(older()).toBe(false);
+    expect(session.getEnvOverridesForPersist()?.CODEX_HOME).toBe('/accounts/second-refresh');
+    expect(current()).toBe(true);
+    expect(session.getEnvOverridesForPersist()?.CODEX_HOME).toBe('/accounts/first-refresh');
+    expect(current()).toBe(false);
+  });
+
   async function harness(detached = false) {
     const session = makeSession();
-    const sessions = new Map(detached ? [] : [[session.id, session]]);
-    const ctx = { sessions, persistSessionStateNow: vi.fn(), addSession: vi.fn(async (s: Session) => { sessions.set(s.id, s); }),
+    const registration = liveSessionFixture(...(detached ? [] : [session]));
+    const ctx = { ...registration, persistSessionStateNow: vi.fn(), addSession: vi.fn(registration.addSession),
       setupSessionListeners: vi.fn(), discardPartiallyBuiltSession: vi.fn() };
     const app = Fastify();
     registerSessionRuntimeRoutes(app, ctx as unknown as SessionPort, (req) => req.headers['x-owner-test'] === 'yes', () => session);
@@ -86,6 +165,107 @@ describe('owner runtime transaction', () => {
   }
   const payload = { mode: 'codex', source: { kind: 'subscription', profileId: 'second' }, model: 'gpt-5', effort: 'high' };
   const headers = { 'x-owner-test': 'yes' };
+
+  it('rejects invalid runtime request fields before looking up an account or restarting', async () => {
+    const { app, session, ctx } = await harness();
+    const initialLookups = vi.mocked(selectedSubscription).mock.calls.length;
+    const restart = vi.spyOn(session, 'restartCli').mockResolvedValue(true);
+    try {
+      for (const invalid of [
+        { ...payload, source: { ...payload.source, endpointId: 'a-second-source' } },
+        { ...payload, model: 'invalid model' },
+        { ...payload, forceRestart: 'true' },
+        { ...payload, confirmSessionId: '😀'.repeat(51) },
+        { ...payload, unexpected: true },
+      ]) {
+        const response = await app.inject({
+          method: 'POST', url: '/api/sessions/expert-id/runtime', payload: invalid, headers,
+        });
+        expect(response.statusCode).toBe(400);
+      }
+      expect(vi.mocked(selectedSubscription)).toHaveBeenCalledTimes(initialLookups);
+      expect(restart).not.toHaveBeenCalled();
+      expect(ctx.persistSessionStateNow).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('rejects an account result after the original runtime was reselected', async () => {
+    const { app, session, ctx } = await harness();
+    const configure = vi.spyOn(session, 'configureRuntime');
+    const restart = vi.spyOn(session, 'restartCli').mockResolvedValue(true);
+    vi.mocked(selectedSubscription).mockImplementationOnce(async () => {
+      session.setMode('codex');
+      session.setMode('opencode');
+      return { selection: { id: 'second', label: 'Second', provider: 'openai' }, env: {} };
+    });
+    try {
+      const response = await app.inject({ method: 'POST', url: '/api/sessions/expert-id/runtime', headers, payload });
+      expect(response.statusCode).toBe(409);
+      expect(session.subscriptionProfile?.id).toBe('first');
+      expect(configure).not.toHaveBeenCalled();
+      expect(restart).not.toHaveBeenCalled();
+      expect(ctx.persistSessionStateNow).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([true, false])('keeps the newer selection when the original restart returns %s', async (restarted) => {
+    const { app, ctx, session } = await harness();
+    const restart = vi.spyOn(session, 'restartCli').mockImplementation(async (stillCurrent) => {
+      expect(stillCurrent?.()).toBe(true);
+      session.setMode('opencode');
+      session.configureRuntime({
+        mode: 'codex', selection: { id: 'third', label: 'Third', provider: 'openai' },
+        sourceKey: 'subscription:third', env: { CODEX_HOME: '/accounts/third' }, model: 'new-model',
+      });
+      session.setPinned(true);
+      expect(stillCurrent?.()).toBe(false);
+      return restarted;
+    });
+    try {
+      const response = await app.inject({ method: 'POST', url: '/api/sessions/expert-id/runtime', headers, payload });
+      expect(response.statusCode).toBe(409);
+      expect(response.json().error).toContain('runtime selection changed');
+      expect(session.mode).toBe('codex');
+      expect(runtimeView(session).model).toBe('new-model');
+      expect(session.subscriptionProfile?.id).toBe('third');
+      expect(session.getEnvOverridesForPersist()?.CODEX_HOME).toBe('/accounts/third');
+      expect(session.pinned).toBe(true);
+      expect(restart).toHaveBeenCalledOnce();
+      expect(ctx.persistSessionStateNow).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([false, true])('refuses an intervening registration during account lookup (detached=%s)', async (detached) => {
+    const { app, session, ctx } = await harness(detached);
+    const configure = vi.spyOn(session, 'configureRuntime');
+    const start = vi.spyOn(session, 'startInteractive').mockResolvedValue();
+    const restart = vi.spyOn(session, 'restartCli').mockResolvedValue(true);
+    vi.mocked(selectedSubscription).mockImplementationOnce(async () => {
+      if (detached) {
+        ctx.sessions.set(session.id, session);
+        ctx.sessions.delete(session.id);
+      } else {
+        ctx.sessions.delete(session.id);
+        ctx.sessions.set(session.id, session);
+      }
+      return { selection: { id: 'second', label: 'Second', provider: 'openai' }, env: {} };
+    });
+    try {
+      expect((await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/runtime`, headers, payload })).statusCode).toBe(409);
+      expect(configure).not.toHaveBeenCalled();
+      expect(start).not.toHaveBeenCalled();
+      expect(restart).not.toHaveBeenCalled();
+      expect(ctx.persistSessionStateNow).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
 
   it.each(['null', 'throw'] as const)('retains the attempted recipe after uncertain physical dispatch without rollback launch (%s)', async outcome => {
     const {app, session, ctx} = await harness();
@@ -98,7 +278,8 @@ describe('owner runtime transaction', () => {
       pid: 999_999_991, createdAt: Date.now(), workingDir: session.workingDir, mode: session.mode, attached: false};
     const registered = new Map([[subject.sessionId, subject]]);
     Object.assign(session, {_useMux: true, _muxSession: subject,
-      _mux: {getSession: (id: string) => registered.get(id), muxSessionExists: () => true,
+      _mux: {getSession: (id: string) => registered.get(id),
+        observeStartupPane: async () => 'live' as const, muxSessionExists: () => true,
         respawnPane: respawn, clearPaneExit: vi.fn()}});
     const stop = vi.spyOn(session, 'stop');
     const change = {mode: 'opencode', source: {kind: 'subscription', profileId: 'second'}};
@@ -263,7 +444,8 @@ describe('owner runtime transaction', () => {
   it('moves an OpenCode expert on a local model to Claude Code on the same model', async () => {
     const { app, session } = await harness();
     session.setCustomModel({ endpointId: 'qwen-box', modelId: 'qwen3.8-27b', label: 'Qwen box',
-      envKeys: ['OPENCODE_CONFIG_CONTENT'] }, { OPENCODE_CONFIG_CONTENT: '{"model":"custom/qwen3.8-27b"}' });
+      envKeys: ['OPENCODE_CONFIG_CONTENT', 'REVERIE_FIXTURE_LOCAL_ONLY'] },
+      { OPENCODE_CONFIG_CONTENT: '{"model":"custom/qwen3.8-27b"}', REVERIE_FIXTURE_LOCAL_ONLY: 'old-endpoint' });
     try {
       const restart = vi.spyOn(session, 'restartCli').mockResolvedValue(true);
       const result = await app.inject({ method: 'POST', url: '/api/sessions/expert-id/runtime', headers,
@@ -278,6 +460,7 @@ describe('owner runtime transaction', () => {
         ANTHROPIC_DEFAULT_OPUS_MODEL: 'qwen3.8-27b', CLAUDE_CODE_MAX_CONTEXT_TOKENS: '262144' });
       expect(env.CLAUDE_CONFIG_DIR).toBe(session.getCustomModelForPersist()?.configDir);
       expect(env.OPENCODE_CONFIG_CONTENT).toBeUndefined();
+      expect(env.REVERIE_FIXTURE_LOCAL_ONLY).toBeUndefined();
       expect(env.CODEX_HOME).toBeUndefined();
     } finally { await app.close(); }
   });
@@ -291,7 +474,7 @@ describe('owner runtime transaction', () => {
       const result = await app.inject({ method: 'POST', url: '/api/sessions/expert-id/runtime', headers, payload });
       expect(result.statusCode).toBe(200);
       expect(result.json().data).toMatchObject({ mode: 'codex', source: { profileId: 'second' }, model: 'gpt-5', effort: 'high' });
-      expect(ctx.addSession).toHaveBeenCalledWith(session);
+      expect(ctx.addSession).toHaveBeenCalledWith(session, undefined, expect.any(Function), expect.anything());
       expect(session.id).toBe('expert-id');
     } finally { await app.close(); }
   });
@@ -302,13 +485,17 @@ describe('explicit company restart', () => {
     const app = Fastify();
     const employee = { id: 'person', sessionId: 'lost', onVacation: false };
     const company = { view: () => ({ employees: [employee] }) };
-    const ctx = { sessions: new Map() };
+    const ctx = liveSessionFixture();
     registerSessionRuntimeRoutes(app, ctx as never, () => true, () => undefined, company as never);
     try {
       const missing = await app.inject({ method: 'POST', url: '/api/company/employees/person/restart', payload: {} });
       expect(missing.statusCode).toBe(409);
       expect(missing.json().error).toContain('No saved runtime recipe');
       expect(missing.json().code).toBe('EMPLOYEE_RUNTIME_RECIPE_MISSING');
+      const invalid = await app.inject({
+        method: 'POST', url: '/api/company/employees/person/restart', payload: { forceRestart: 'true' },
+      });
+      expect(invalid.statusCode).toBe(400);
       Object.assign(employee, { runtimeRecipe: { mode: 'codex' } });
       const detached = await app.inject({ method: 'POST', url: '/api/company/employees/person/restart' });
       expect(detached.statusCode).toBe(409);
@@ -328,7 +515,7 @@ describe('explicit company restart', () => {
     vi.spyOn(session, 'lastActivityAt', 'get').mockReturnValue(Date.now() - 300_000);
     const restart = vi.spyOn(session, 'restartCli').mockResolvedValue(true);
     const company = { view: () => ({ employees: [{ id: 'person', sessionId: session.id }] }) };
-    const ctx = { sessions: new Map([[session.id, session]]), persistSessionStateNow: vi.fn() };
+    const ctx = { ...liveSessionFixture(session), persistSessionStateNow: vi.fn() };
     registerSessionRuntimeRoutes(app, ctx as never, () => true, undefined, company as never);
     try {
       expect((await app.inject({ method: 'POST', url: '/api/company/employees/person/restart', payload: {} })).statusCode).toBe(409);
@@ -345,7 +532,7 @@ describe('explicit company restart', () => {
     vi.spyOn(session, 'paneDialog', 'get').mockReturnValue('permission');
     const restart = vi.spyOn(session, 'restartCli').mockResolvedValue(true);
     const company = { view: () => ({ employees: [{ id: 'person', sessionId: session.id }] }) };
-    const ctx = { sessions: new Map([[session.id, session]]), persistSessionStateNow: vi.fn() };
+    const ctx = { ...liveSessionFixture(session), persistSessionStateNow: vi.fn() };
     registerSessionRuntimeRoutes(app, ctx as never, () => true, undefined, company as never);
     try {
       for (const payload of [{}, { forceRestart: true, confirmSessionId: session.id }]) {
@@ -360,7 +547,7 @@ describe('explicit company restart', () => {
     vi.spyOn(session, 'lastActivityAt', 'get').mockReturnValue(Date.now() - 300_000);
     const restart = vi.spyOn(session, 'restartCli').mockResolvedValue(true);
     const company = { view: () => ({ employees: [{ id: 'person', name: 'Alex', sessionId: session.id }] }) };
-    const ctx = { sessions: new Map([[session.id, session]]), persistSessionStateNow: vi.fn() };
+    const ctx = { ...liveSessionFixture(session), persistSessionStateNow: vi.fn() };
     registerSessionRuntimeRoutes(app, ctx as never, () => true, undefined, company as never);
     vi.stubEnv('REVERIE_WORKER_SOCKET', '/run/owned-fixture/broker.sock');
     try {
@@ -379,8 +566,8 @@ describe('explicit company restart', () => {
     const employee = { id: 'person', sessionId: session.id, onVacation: false };
     const company = { view: () => ({ employees: [employee] }) };
     const start = vi.spyOn(session, 'startInteractive').mockResolvedValue();
-    const sessions = new Map();
-    const ctx = { sessions, addSession: vi.fn(async (s: Session) => sessions.set(s.id, s)), setupSessionListeners: vi.fn(), persistSessionStateNow: vi.fn() };
+    const registration = liveSessionFixture();
+    const ctx = { ...registration, addSession: vi.fn(registration.addSession), setupSessionListeners: vi.fn(), persistSessionStateNow: vi.fn() };
     registerSessionRuntimeRoutes(app, ctx as never, () => true, () => session, company as never);
     try {
       const response = await app.inject({ method: 'POST', url: '/api/company/employees/person/restart', payload: {} });
@@ -419,7 +606,8 @@ describe('owner restart across the durable laptop boundary', () => {
     const store = new CompanyStore(join(directory, 'company.json'));
     await store.init();
     const session = makeSession();
-    const sessions = new Map(detached ? [] : [[session.id, session]]);
+    const registration = liveSessionFixture(...(detached ? [] : [session]));
+    const { sessions } = registration;
     const employee = EmployeeSchema.parse({ id: 'person', name: 'Expert', icon: 'E', position: 'Developer',
       expertise: ['systems'], sessionId: session.id, createdAt: 1, desiredRunning: initiallyRunning });
     const other = EmployeeSchema.parse({ ...employee, id: 'other', name: 'Other', sessionId: 'other-session' });
@@ -428,11 +616,15 @@ describe('owner restart across the durable laptop boundary', () => {
       stopSession: vi.fn(async () => {}), chatrooms: {} as never, research: {} as never });
     const timeline: string[] = [];
     const state = { id: session.id, name: session.name, status: 'idle', pid: 123 };
-    const ctx = { sessions, addSession: vi.fn(async (s: Session) => {
-      timeline.push('add'); sessions.set(s.id, s);
+    const ctx = { ...registration, addSession: vi.fn(async (...args: Parameters<typeof registration.addSession>) => {
+      timeline.push('add'); await registration.addSession(...args);
     }), setupSessionListeners: vi.fn(async () => { timeline.push('listeners'); }),
     persistSessionStateNow: vi.fn(() => { timeline.push('persist'); }),
-    discardPartiallyBuiltSession: vi.fn(async (id: string) => { sessions.delete(id); await session.stop(); }),
+    discardPartiallyBuiltSession: vi.fn(async (id: string, snapshot?: 'current' | 'stopped') => {
+      await session.stop();
+      if (snapshot) timeline.push(`cleanup:${snapshot}`);
+      sessions.delete(id);
+    }),
     getSessionStateWithRespawn: vi.fn(() => state),
     broadcast: vi.fn(() => { timeline.push('broadcast'); }) };
     const stop = vi.spyOn(session, 'stop').mockResolvedValue();
@@ -524,7 +716,7 @@ describe('owner restart across the durable laptop boundary', () => {
       };
       expect((await f.request()).statusCode).toBe(409);
       expect(f.readEmployee()).toMatchObject({ desiredRunning: false, onVacation: change === 'vacation' });
-      expect(f.ctx.discardPartiallyBuiltSession).toHaveBeenCalledWith(f.session.id);
+      expect(f.ctx.discardPartiallyBuiltSession).toHaveBeenCalledWith(f.session.id, 'current');
       expect(f.ctx.broadcast).not.toHaveBeenCalled();
       expect(f.stop).toHaveBeenCalledOnce();
     } finally { await f.close(); }
@@ -537,7 +729,8 @@ describe('owner restart across the durable laptop boundary', () => {
       f.hooks.saved = async () => { throw new Error('synthetic save failure'); };
       expect((await f.request()).statusCode).toBe(409);
       expect(f.ctx.persistSessionStateNow).toHaveBeenCalled();
-      expect(f.ctx.discardPartiallyBuiltSession).toHaveBeenCalledWith(f.session.id);
+      expect(f.ctx.discardPartiallyBuiltSession).toHaveBeenCalledWith(f.session.id, 'current');
+      expect(f.timeline).toEqual(['add', 'listeners', 'persist', 'saved', 'cleanup:current']);
       expect(f.stop).toHaveBeenCalledOnce();
       expect(f.readEmployee().desiredRunning).toBe(false);
       expect(f.ctx.broadcast).not.toHaveBeenCalled();
@@ -634,7 +827,8 @@ describe('delegated attendance uses the closed saved-recipe executor', () => {
     const store=new CompanyStore(join(directory,'company.json'));await store.init();
     const session=makeSession();
     const actor=new Session({id:'manager-session',name:'Manager',mode:'codex',workingDir:'/workspace'});
-    const sessions=new Map([[actor.id,actor]]);
+    const registration = liveSessionFixture(actor);
+    const { sessions } = registration;
     const target=EmployeeSchema.parse({id:'target',name:'Expert',icon:'E',position:'Expert',expertise:['systems'],
       sessionId:session.id,createdAt:1,onVacation:true,desiredRunning:false,runtimeRecipe:expertRuntimeRecipe(session)});
     if(sparseRecipe)delete target.runtimeRecipe!.runtimeThreads;
@@ -643,7 +837,7 @@ describe('delegated attendance uses the closed saved-recipe executor', () => {
     await store.update(state=>{state.employees=[manager,target];});
     const company=new CompanyService(store,{getSession:id=>sessions.get(id),stopSession:vi.fn(async()=>{}),
       chatrooms:{} as never,research:{} as never});
-    const ctx={sessions,addSession:vi.fn(async(s:Session)=>{sessions.set(s.id,s);}),setupSessionListeners:vi.fn(),
+    const ctx={...registration,addSession:vi.fn(registration.addSession),setupSessionListeners:vi.fn(),
       persistSessionStateNow:vi.fn(),discardPartiallyBuiltSession:vi.fn(async(id:string)=>{sessions.delete(id);})};
     const app=Fastify();const verified=(req:{headers:Record<string,unknown>})=>req.headers['x-owner-test']==='yes';
     // This controlled loader represents the existing server's recipe-derived Session;
@@ -668,7 +862,8 @@ describe('delegated attendance uses the closed saved-recipe executor', () => {
       const response=await f.request();
       expect(response.statusCode,response.body).toBe(200);
       expect(response.json().data.startup).toEqual({state:'started'});
-      expect(f.launch).toHaveBeenCalledOnce();expect(f.ctx.addSession).toHaveBeenCalledExactlyOnceWith(f.session);
+      expect(f.launch).toHaveBeenCalledOnce();
+      expect(f.ctx.addSession).toHaveBeenCalledExactlyOnceWith(f.session, undefined, expect.any(Function), expect.anything());
       expect(f.session.id).toBe(before.id);expect(f.session.mode).toBe(before.mode);
       expect(f.session.toState().openCodeConfig?.continueSession).toBe('ses_exact');
       expect(f.store.snapshot().employees.find(e=>e.id===f.target.id)).toMatchObject({

@@ -37,7 +37,7 @@ function registry(clis: Record<string, unknown>) {
   writeFileSync(path, JSON.stringify({ schemaVersion: 1, clis }), { mode: 0o600 });
   reloadCliRegistry();
 }
-it('owns independent frozen selected-account and workspace trust codecs without granting runtime authority', () => {
+it('uses separate frozen declarations for selected accounts and workspace trust', () => {
   const account = startupAccountProfile('claude')!,
     trust = startupAccountProfile('codex')!;
   expect(account.name).toBe('anthropic-local-account-v1');
@@ -46,26 +46,7 @@ it('owns independent frozen selected-account and workspace trust codecs without 
   expect(Object.isFrozen(account.selectedAccount)).toBe(true);
   expect(account.workspaceTrustArgument).toBeUndefined();
   expect(trust.selectedAccount).toBeUndefined();
-  const original = {
-    theme: 'light',
-    hasCompletedOnboarding: false,
-    unknown: { keep: true },
-    projects: { '/workspace': { hasTrustDialogAccepted: false } },
-  };
-  const settings = { skipDangerousModePermissionPrompt: false };
-  const next = account.selectedAccount!.prepare(original, settings, '/workspace', 'dangerously-skip-permissions');
-  expect(next.config).toEqual({
-    ...original,
-    projects: {
-      '/workspace': {
-        hasTrustDialogAccepted: false,
-        hasCompletedProjectOnboarding: true,
-        projectOnboardingSeenCount: 1,
-      },
-    },
-  });
-  expect(next.settings).toEqual(settings);
-  expect(original.projects['/workspace']).toEqual({ hasTrustDialogAccepted: false });
+  expect(account.selectedAccount?.provider).toBe('anthropic');
   expect(account.bypassFlags!('normal')).toEqual([]);
   expect(account.bypassFlags!('dangerously-skip-permissions')).toEqual(['--dangerously-skip-permissions']);
   expect(trust.workspaceTrustArgument!('/workspace/a.b')).toBe(

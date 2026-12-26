@@ -2,14 +2,34 @@ import type { DockerEmployeeProviderView } from './docker-employee-engine.js';
 import type {DockerEmployeeProviderLaunch} from './docker-employee-provider-launch.js';
 import type { Session } from './session.js';
 import type { ProviderLaunchPublication } from './provider-launch-publication.js';
+import type { NativeMuxRegistration, NativeMuxStartupPane } from './owner-auth/native-module.js';
+import type { AttachmentOptions, FrontAttachment, MuxInputTicket } from './rust-front/terminal-attachments.js';
+import type { NewlineSequence } from './config/cli-registry/types.js';
+import type { Effected } from './rust-front/tmux-effects.js';
+import type { PaneLiveness } from './signal-target.js';
+
+/** One observation of the original pane from the terminal owner. */
+export interface ProviderPaneObservation {
+  before: PaneLiveness;
+  after: PaneLiveness;
+  screen: string | null;
+}
 
 /** Local tmux sessions only. Group 1 is the session ID prefix used for recovery. */
 export const SAFE_MUX_NAME_PATTERN = /^reverie-([a-f0-9-]+)$/;
 
+export const REMOTE_SSH_SESSIONS_RETIRED = 'Remote SSH sessions are retired';
+
+/** Name selected for a new registration in the Office tmux server. */
+export function muxNameForSession(sessionId: string): string {
+  return `reverie-${sessionId.slice(0, 8)}`;
+}
+
 /** A selected terminal mutation was refused; this never permits a fallback process. */
 export class MuxMutationRefusedError extends Error {
-  constructor(reason: 'busy' | 'changed') {
+  constructor(reason: 'busy' | 'changed' | 'unconfirmed') {
     super(reason === 'busy' ? 'Another operation owns this terminal. Refresh its status before retrying.'
+      : reason === 'unconfirmed' ? 'The current terminal pane could not be confirmed. Refresh its status before retrying.'
       : 'The original terminal changed. Refresh its status before retrying.');
     this.name = 'MuxMutationRefusedError';
   }
@@ -25,8 +45,6 @@ export class MuxMutationRefusedError extends Error {
 import type { EventEmitter } from 'node:events';
 import type {ResourceWorkerLaunch} from './resource-worker-launch.js';
 import type {
-  ProcessStats,
-  PersistedRespawnConfig,
   NiceConfig,
   ClaudeMode,
   SessionMode,
@@ -47,6 +65,10 @@ import type {
 
 /** Input authority remains distinct from exclusive composer/idle gates. */
 export interface MuxInputOptions {
+  /** One original registered write issued by the Rust attachment owner. */
+  muxReceipt?: MuxInputTicket;
+  /** The guarded composer kept the text and withheld its Enter. */
+  onTypedUnsent?: () => void;
   opencode?: boolean | 'person';
   requireEmptyComposer?: boolean;
   stillIdle?: () => boolean;
@@ -60,7 +82,13 @@ export interface MuxInputOptions {
   settled?: () => boolean;
 }
 
-/** Multiplexer session metadata. */
+/**
+ * Multiplexer session metadata.
+ *
+ * A row saved in mux-sessions.json may also carry `respawnConfig` and `ralphEnabled`
+ * from the retired auto-respawn and Ralph features. Nothing reads or produces them;
+ * a loaded row keeps them and they are written back unchanged.
+ */
 export interface MuxSession {
   /** Reverie session ID */
   sessionId: string;
@@ -84,10 +112,6 @@ export interface MuxSession {
   attached: boolean;
   /** Session display name (tab name) */
   name?: string;
-  /** Persisted respawn controller configuration (restored on server restart) */
-  respawnConfig?: PersistedRespawnConfig;
-  /** Whether Ralph / Todo tracking is enabled */
-  ralphEnabled?: boolean;
   /** Whether the current launch carries the statusLine exporter; set on every create and respawn. */
   statusLine?: StatusLineExporter;
   /**
@@ -109,16 +133,26 @@ export interface MuxSession {
   discovered?: boolean;
 }
 
-/**
- * MuxSession with optional process resource statistics.
- */
-export interface MuxSessionWithStats extends MuxSession {
-  /** Optional resource statistics */
-  stats?: ProcessStats;
+/** Provider configuration projected for one pane launch. */
+export interface ProviderLaunchOptions {
+  model?: string;
+  claudeMode?: ClaudeMode;
+  allowedTools?: string;
+  openCodeConfig?: OpenCodeConfig;
+  codexConfig?: CodexConfig;
+  geminiConfig?: GeminiConfig;
+  antigravityConfig?: AntigravityConfig;
+  piConfig?: PiConfig;
+  grokConfig?: GrokConfig;
+  deepSeekConfig?: DeepSeekConfig;
+  ompConfig?: OmpConfig;
+  /** Claude CLI defaults injected through `--settings`, overridable in the session. */
+  effort?: EffortLevel;
+  advisorModel?: string;
 }
 
 /** Options for creating a new multiplexer session. */
-export interface CreateSessionOptions {
+export interface CreateSessionOptions extends ProviderLaunchOptions {
   /** Actual private first-provider owner; never persisted or accepted over HTTP. */
   dockerContinuationLaunch?:DockerEmployeeProviderLaunch;
   dockerContinuationView?:DockerEmployeeProviderView;
@@ -151,27 +185,12 @@ export interface CreateSessionOptions {
    */
   cliName?: string;
   niceConfig?: NiceConfig;
-  model?: string;
-  claudeMode?: ClaudeMode;
-  allowedTools?: string;
-  openCodeConfig?: OpenCodeConfig;
-  codexConfig?: CodexConfig;
-  geminiConfig?: GeminiConfig;
-  antigravityConfig?: AntigravityConfig;
-  piConfig?: PiConfig;
-  grokConfig?: GrokConfig;
-  deepSeekConfig?: DeepSeekConfig;
-  ompConfig?: OmpConfig;
   /** When restoring after reboot, resume a previous Claude conversation by its session ID */
   resumeSessionId?: string;
   /** Internal ordered candidates, checked only inside the actual launch namespace. */
   claudeResumeCandidates?: readonly string[];
   /** Extra env vars exported before launching the CLI (e.g., CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS). Ephemeral — not written to disk. */
   envOverrides?: Record<string, string>;
-  /** Claude CLI effort level, injected as a `--settings` soft default (overridable via /effort in-session) */
-  effort?: EffortLevel;
-  /** Claude advisor model, merged into the same `--settings` JSON (overridable via /advisor in-session) */
-  advisorModel?: string;
   /** tmux history-limit (scrollback lines) allocated when this session is created. */
   historyLimit?: number;
   /** Remote execution metadata for local tmux sessions wrapping SSH */
@@ -183,7 +202,7 @@ export interface CreateSessionOptions {
 }
 
 /** Options for respawning a dead pane. */
-export interface RespawnPaneOptions {
+export interface RespawnPaneOptions extends ProviderLaunchOptions {
   /** Actual private first-provider owner; never persisted or accepted over HTTP. */
   dockerContinuationLaunch?:DockerEmployeeProviderLaunch;
   dockerContinuationView?:DockerEmployeeProviderView;
@@ -195,8 +214,6 @@ export interface RespawnPaneOptions {
   onProviderDispatch?: () => void;
   /** Actual read-only viewer transport dispatch; never a provider receipt. */
   onViewerDispatch?: () => void;
-  /** Selects a strict remote attach command, preserving ownership metadata. */
-  remoteAttachOnly?: boolean;
   /** Actual original acknowledged writer owner, never supplied by a request DTO. */
   providerLaunch?: ProviderLaunchPublication;
   providerSubject?: Session;
@@ -221,17 +238,6 @@ export interface RespawnPaneOptions {
    */
   cliName?: string;
   niceConfig?: NiceConfig;
-  model?: string;
-  claudeMode?: ClaudeMode;
-  allowedTools?: string;
-  openCodeConfig?: OpenCodeConfig;
-  codexConfig?: CodexConfig;
-  geminiConfig?: GeminiConfig;
-  antigravityConfig?: AntigravityConfig;
-  piConfig?: PiConfig;
-  grokConfig?: GrokConfig;
-  deepSeekConfig?: DeepSeekConfig;
-  ompConfig?: OmpConfig;
   /** Resume a previous Claude conversation when respawning */
   resumeSessionId?: string;
   claudeResumeCandidates?: readonly string[];
@@ -244,10 +250,6 @@ export interface RespawnPaneOptions {
    * for the relaunched CLI; clearing a custom-model selection has to name it.
    */
   unsetEnvKeys?: string[];
-  /** Claude CLI effort level (preserved across respawns, injected via `--settings`) */
-  effort?: EffortLevel;
-  /** Claude advisor model (preserved across respawns, merged into the same `--settings` JSON) */
-  advisorModel?: string;
   /** Original tmux history-limit retained for config parity; respawn cannot resize the existing pane. */
   historyLimit?: number;
   /** Remote execution metadata for local tmux sessions wrapping SSH */
@@ -281,7 +283,7 @@ export interface PaneCaptureOptions {
    * from, read right after it. The frame this pane captures later can have
    * scrolled past some of them, or show only part of a taller screen, so the
    * rows above where the frame's top overlaps them are kept between the
-   * scrollback and the frame (`joinScrollbackAndFrame`).
+   * scrollback and the frame.
    */
   scrollbackOverrideScreen?: string;
   /**
@@ -319,6 +321,11 @@ export interface PaneCaptureOptions {
   capturedAlternateOn?: boolean;
 }
 
+export interface CapturedMuxEnd {
+  current(): boolean;
+  end(admitted: () => boolean): Promise<boolean>;
+}
+
 /**
  * Terminal multiplexer interface.
  *
@@ -328,7 +335,6 @@ export interface PaneCaptureOptions {
  * - `sessionCreated` (session: MuxSession) - New session created
  * - `sessionKilled` (data: { sessionId: string }) - Session terminated
  * - `sessionDied` (data: { sessionId: string }) - Session died unexpectedly
- * - `statsUpdated` (sessions: MuxSessionWithStats[]) - Stats refreshed
  * - `paneExitsUpdated` () - A pane read finished; ask `getPaneExit()` per session
  */
 export interface TerminalMultiplexer extends EventEmitter {
@@ -351,6 +357,8 @@ export interface TerminalMultiplexer extends EventEmitter {
    * Uses a multi-strategy approach (children → process group → mux kill → SIGKILL).
    */
   killSession(sessionId: string): Promise<boolean>;
+  /** Capture the registered row before a stop can wait on its terminal client. */
+  captureSessionEnd?(sessionId: string, original: MuxSession): CapturedMuxEnd;
   /** Optional exact-record cleanup capability. Implementations must recheck admission at every effect boundary. */
   killSessionIfCurrent?(sessionId: string, original: MuxSession, admitted: () => boolean): Promise<boolean>;
 
@@ -365,11 +373,17 @@ export interface TerminalMultiplexer extends EventEmitter {
   /** Get a session by Reverie session ID */
   getSession(sessionId: string): MuxSession | undefined;
 
-  /** Get all sessions with process resource statistics */
-  getSessionsWithStats(): Promise<MuxSessionWithStats[]>;
+  publishLocalProviderHooks?(pane: MuxSession, generation: string, current: () => boolean): Promise<void>;
+  clearLocalProviderHooks?(pane: MuxSession): void;
 
-  /** Get process stats for a single session */
-  getProcessStats(sessionId: string): Promise<ProcessStats | null>;
+  /** Observe the current registration of this exact pane for queued input. */
+  inputRegistration?(sessionId: string, pane: MuxSession): NativeMuxRegistration | undefined;
+  capturePaneRegistration?(
+    sessionId: string, pane: MuxSession, original?: NativeMuxRegistration
+  ): (() => boolean) | undefined;
+  /** Open a client for this exact row through the installed terminal owner. */
+  attachClient?(pane: MuxSession, cols: number, rows: number, truecolor: boolean, display?: AttachmentOptions): Promise<FrontAttachment | undefined>;
+  readonly awaitClaudeStartup?: (recording: number, attempt: number) => Promise<boolean>;
 
   // ========== Input ==========
 
@@ -377,6 +391,7 @@ export interface TerminalMultiplexer extends EventEmitter {
    * Send input to a session via tmux send-keys.
    */
   sendInput(sessionId: string, input: string, options?: MuxInputOptions): Promise<boolean>;
+  sendNewline(sessionId: string, chord: NewlineSequence, admitted: () => boolean): Promise<Effected>;
 
   // ========== Metadata ==========
 
@@ -392,15 +407,6 @@ export interface TerminalMultiplexer extends EventEmitter {
   /** Register an externally-created session for tracking */
   registerSession(session: MuxSession): void;
 
-  /** Update persisted respawn config for a session */
-  updateRespawnConfig(sessionId: string, config: PersistedRespawnConfig | undefined): void;
-
-  /** Clear respawn config when respawn is stopped */
-  clearRespawnConfig(sessionId: string): void;
-
-  /** Update Ralph enabled state for a session */
-  updateRalphEnabled(sessionId: string, enabled: boolean): void;
-
   /** Apply history-limit to live panes where tmux supports it, otherwise to future panes. */
   setHistoryLimit(limit: number): Promise<void>;
 
@@ -411,14 +417,6 @@ export interface TerminalMultiplexer extends EventEmitter {
    * Finds dead sessions and discovers unknown ones.
    */
   reconcileSessions(): Promise<{ alive: string[]; dead: string[]; discovered: string[] }>;
-
-  // ========== Stats Collection ==========
-
-  /** Start periodic process stats collection */
-  startStatsCollection(intervalMs?: number): void;
-
-  /** Stop periodic process stats collection */
-  stopStatsCollection(): void;
 
   // ========== PTY Attachment ==========
 
@@ -432,12 +430,6 @@ export interface TerminalMultiplexer extends EventEmitter {
    */
   getAttachArgs(muxName: string): string[];
 
-  /** Pin a mux window so client attaches do not automatically dictate its size. */
-  setManualWindowSize?(muxName: string): boolean;
-
-  /** Explicitly resize a mux window after Reverie accepts a terminal resize. */
-  resizeWindow?(muxName: string, cols: number, rows: number): boolean;
-
   // ========== Availability ==========
 
   /** Check if the multiplexer binary is available on the system */
@@ -448,10 +440,29 @@ export interface TerminalMultiplexer extends EventEmitter {
 
   /** Check if the pane in a session is dead (command exited but remain-on-exit keeps it alive) */
   isPaneDead(muxName: string): boolean;
+  /** Read short-lived exit evidence bound to the original wait's mux registration. */
+  waitPaneDead?(sessionId: string, muxName: string): boolean;
+  /**
+   * The pane process `pid` and its descendants, each with its start time, as the terminal owner reads them now. It
+   * only reads: a mode switch takes it before a restart to report which processes outlived the old command.
+   */
+  paneTree(pid: number | null | undefined): Promise<import('./rust-front/tmux-effects.js').TreeProcess[]>;
+  /** Which processes of a {@link paneTree} still run as the same process (same pid and start time). */
+  survivors(tree: readonly import('./rust-front/tmux-effects.js').TreeProcess[]): Promise<import('./rust-front/tmux-effects.js').TreeProcess[]>;
   /** Positive exact-pane readback; unreadable must never count as connected. */
   readPaneLiveness?(muxName: string): Promise<import('./signal-target.js').PaneLiveness>;
+  /** Hold the exact terminal owner registration for a later pane read. */
+  captureRegisteredPaneRead?(pane: MuxSession): (() => Promise<PaneLiveness>) | undefined;
+  observeProviderPane?(pane: MuxSession, captureScreen: boolean): Promise<ProviderPaneObservation | undefined>;
+  observeStartupPane?(muxName: string): Promise<NativeMuxStartupPane>;
   /** Current process-local receipt of this manager's own original boxed pane dispatch. */
   dockerViewerPane?(sessionId: string, original: MuxSession): import('./docker-viewer-pane.js').DockerViewerPane | undefined;
+  /** The tmux server's process id and socket path as `PID|PATH`, as the terminal owner reads them now. */
+  viewerServer?(): string | null;
+  /** Detach the console's own client of a Docker viewer row, when it is its terminal's only client. Sends no signal. */
+  detachViewerClient?(row: MuxSession, client: import('./rust-front/tmux-effects.js').ViewerClient): Promise<boolean>;
+  /** Whether tmux was read and lists no client with this process or terminal. */
+  viewerClientGone?(row: MuxSession, client: import('./rust-front/tmux-effects.js').ViewerClient): Promise<boolean>;
 
   /**
    * What the last pane read saw of this session's agent, or `undefined` for
@@ -465,8 +476,8 @@ export interface TerminalMultiplexer extends EventEmitter {
   /**
    * How many authoritative pane reads have agreed on the exit `getPaneExit()`
    * reports, or 0 when it reports none. The exited-agent sweep closes a session
-   * only once this reaches `CLEAN_EXIT_CONFIRMING_READS` (`pane-exit-sweep.ts`),
-   * and a multiplexer without this method never has a session closed by it.
+   * after two confirmations, as required by Rust's `terminal_pane` policy.
+   * A multiplexer without this method never has a session closed by it.
    */
   getPaneExitReadCount?(muxName: string): number;
 
@@ -495,7 +506,7 @@ export interface TerminalMultiplexer extends EventEmitter {
    * Capture the active pane's current tmux buffer with ANSI escape codes preserved.
    * Pass `{ fullHistory: true }` to capture the entire scrollback (COD-47).
    */
-  captureActivePaneBuffer?(muxName: string, opts?: PaneCaptureOptions): Promise<string | null>;
+  captureActivePaneBuffer?(muxName: string, opts?: PaneCaptureOptions, original?: MuxSession): Promise<string | null>;
 
   /**
    * Plain text of the visible frame: no styles, no cursor query, no repaint
@@ -508,4 +519,8 @@ export interface TerminalMultiplexer extends EventEmitter {
   capturePaneText?(muxName: string, paneTarget?: string, options?: { escapes?: boolean }): string | null;
   /** `capturePaneText` without blocking live terminal I/O: the same capture, read for checks that may wait for it. */
   capturePaneTextAsync?(muxName: string, paneTarget?: string, options?: { escapes?: boolean }): Promise<string | null>;
+  /** A screen from the original live pane. Undefined if its registration could not be confirmed. */
+  captureActivityScreen?(pane: MuxSession, escapes?: boolean): Promise<string | null | undefined>;
+  /** Whether the pane still shows a sign-in refusal for this exact registration. */
+  observeSignedOut?(pane: MuxSession): Promise<boolean | null>;
 }

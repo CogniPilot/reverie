@@ -1,3 +1,4 @@
+import { WAKE_LINE } from '../helpers/wake-payload.js';
 /**
  * Spoken chat turns: the dashboard transcribes a recording with the local voice service,
  * posts it to the room as the user's spoken message to the voice member (delivered like
@@ -16,7 +17,6 @@ import type { FastifyInstance } from 'fastify';
 import { createRouteTestHarness } from './_route-test-utils.js';
 import { createMockSession, type MockRouteContext } from '../mocks/index.js';
 import { ChatroomService } from '../../src/chatroom-service.js';
-import { WAKE_LINE } from '../../src/chatroom-delivery.js';
 import type { ChatMessage } from '../../src/chatroom-store.js';
 import { registerVoiceTurnRoutes, voiceServiceUrl } from '../../src/web/routes/voice-turn-routes.js';
 import { STOCK_CLIS } from '../../src/config/cli-registry/stock.js';

@@ -11,11 +11,13 @@ mod schema;
 mod tests;
 mod write;
 
-pub use agent::{AgentReply, AgentRequest};
+pub use agent::{AgentJournalWrite, AgentReply, AgentRequest, JournalWriteKind, ScopedAgentRead};
 pub use draft::validate_draft;
 pub use import::{ImportOutcome, ImportReply, ImportRequest};
 pub use read::ReadRequest;
 pub use write::{Committed, Refused, SaveReply, SaveRequest, VisibleMessage, decode_observation};
+
+pub(crate) const STARTUP_POINTERS: usize = 3;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::Connection;
@@ -37,6 +39,18 @@ impl Journal {
             db: schema::open(path)?,
         })
     }
+
+    fn for_employee_read(path: &Path) -> Result<Self, Error> {
+        match path.symlink_metadata() {
+            Ok(_) => Ok(Self {
+                db: schema::open_read_only(path)?,
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Self::open(Path::new(":memory:"))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -47,6 +61,7 @@ pub enum Error {
     InvalidStoredPayload,
     InvalidObservation,
     InvalidRead(&'static str),
+    AuthorityChanged,
 }
 
 impl fmt::Display for Error {
@@ -58,6 +73,7 @@ impl fmt::Display for Error {
             Self::InvalidStoredPayload => formatter.write_str("Invalid stored journal payload"),
             Self::InvalidObservation => formatter.write_str("Invalid journal chat observation"),
             Self::InvalidRead(message) => formatter.write_str(message),
+            Self::AuthorityChanged => formatter.write_str("The journal write authority changed"),
         }
     }
 }

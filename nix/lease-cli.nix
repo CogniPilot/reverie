@@ -6,7 +6,7 @@ in
 pkgs.runCommand "reverie-lease-0.1.0" {
   meta = {
     description = "Native lease and task workspace commands";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
     mainProgram = "reverie-lease";
   };

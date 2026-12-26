@@ -28,6 +28,7 @@
  */
 
 import { recentMessages } from './chat-window.js';
+import { isDm } from './chatroom-delivery-policy.js';
 import { nativeOffice, type ChatHistoryRequest, type ExactReadKey } from './owner-auth/native-module.js';
 import type { RoomOverride } from './roles.js';
 import fs from 'node:fs/promises';
@@ -214,7 +215,9 @@ export interface ChatRoom {
   messages: ChatMessage[];
 }
 
-export const MAX_MESSAGES_PER_ROOM = 1000;
+export function chatWindowSize(): number {
+  return nativeOffice().officeChatWindowSize();
+}
 
 /** A message as the chat shows it: a tombstone keeps its file references in the store (so the upload sweep leaves the files for a restore) but never shows them. */
 export function shownMessage(m: ChatMessage): ChatMessage {
@@ -290,9 +293,8 @@ interface RosterChanges {
   changed: boolean;
 }
 
-function changeRoster(room: ChatRoom, command: object): { member?: ChatMember; added: boolean; changed: boolean } {
-  const { kind, dm, archivedAt, members } = room;
-  const result = roomCommand<RosterChanges>({ ...command, room: { kind, dm, archivedAt, members } });
+function applyRoster(room: ChatRoom, result: RosterChanges): { member?: ChatMember; added: boolean; changed: boolean } {
+  const { members } = room;
   if (result.created) members.push(result.created);
   for (const [index, patch] of result.patches) applyFields(members[index], patch);
   if (result.keep) room.members = result.keep.map(index => members[index]);
@@ -302,6 +304,26 @@ function changeRoster(room: ChatRoom, command: object): { member?: ChatMember; a
     added: result.created !== undefined,
     changed: result.changed,
   };
+}
+
+function changeRoster(room: ChatRoom, command: object): { member?: ChatMember; added: boolean; changed: boolean } {
+  const { kind, dm, archivedAt, members } = room;
+  return applyRoster(room, roomCommand<RosterChanges>({ ...command, room: { kind, dm, archivedAt, members } }));
+}
+
+/** The former seat retained by a room handoff for history and restore. */
+export interface RetiredSession {
+  sessionId: string;
+  name: string;
+  successorId: string;
+  at: number;
+  owner?: string;
+  rooms: Array<{ roomId: string; roomName: string; member: ChatMember }>;
+}
+
+interface SessionHandoff {
+  rooms: Array<{ id: string; changes: RosterChanges }>;
+  retired: RetiredSession[];
 }
 
 function requiredRosterMember(result: { member?: ChatMember }): ChatMember {
@@ -494,6 +516,19 @@ export class ChatroomStore {
       changeRoster(room, { op: 'replace', member: oldId, successor: newId, now: Date.now() }).changed);
   }
 
+  prepareSessionHandoff(input: {
+    member: string; successor: string; name: string; now: number;
+    rooms: ChatRoom[]; retired: RetiredSession[];
+  }): SessionHandoff | null {
+    const rooms = input.rooms.map(({ id, name, owner, kind, dm, archivedAt, members }) =>
+      ({ id, name, owner, kind, dm, archivedAt, members }));
+    return roomCommand<SessionHandoff | null>({ ...input, op: 'replaceSession', rooms });
+  }
+
+  applySessionHandoff(plan: SessionHandoff): void {
+    for (const { id, changes } of plan.rooms) applyRoster(this.require(id), changes);
+  }
+
   /** Appoint a coordinator, or clear the role with null. */
   setCoordinator(roomId: string, sessionId: string | null, now = Date.now(), pollingLead = false): ChatMember | undefined {
     return changeRoster(this.require(roomId), { op: 'appoint', member: sessionId, now, pollingLead }).member;
@@ -541,15 +576,16 @@ export class ChatroomStore {
     const { message } = result;
     message.text = prepared.text;
     room.messages.push(message);
-    // Past MAX_MESSAGES_PER_ROOM the oldest wait here until the service has archived them (dropArchived).
+    // Past the recent window the oldest wait here until the service has archived them (dropArchived).
     return message;
   }
 
-  /** Each room's messages past MAX_MESSAGES_PER_ROOM, oldest first: what the next save archives, then drops. */
+  /** Each room's messages past the recent window, oldest first, for the next archive save. */
   overflow(): Array<{ room: ChatRoom; messages: ChatMessage[] }> {
     const out: Array<{ room: ChatRoom; messages: ChatMessage[] }> = [];
+    const limit = chatWindowSize();
     for (const room of this.rooms.values()) {
-      const over = room.messages.length - MAX_MESSAGES_PER_ROOM;
+      const over = room.messages.length - limit;
       if (over > 0) out.push({ room, messages: room.messages.slice(0, over) });
     }
     return out;
@@ -656,9 +692,7 @@ export class ChatroomStore {
   }
 }
 
-export function isDm(room: ChatRoom): room is ChatRoom & { kind: 'dm'; dm: string[] } {
-  return room.kind === 'dm' && Array.isArray(room.dm) && room.dm.length >= 2;
-}
+export { isDm } from './chatroom-delivery-policy.js';
 
 /** In a two-person DM, the participant that is not `self` (`user` or a session id). */
 export function dmPeer(room: ChatRoom, self: string): string | undefined {
@@ -667,9 +701,7 @@ export function dmPeer(room: ChatRoom, self: string): string | undefined {
 
 /** Is `@name` in the text (not inside a word or an address like a@b, and not followed by a name character)? Case-insensitive. */
 export function textMentions(text: string | undefined, name: string): boolean {
-  if (!text || !name.trim()) return false;
-  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`(^|[^\\w@])@${escaped}(?![\\w-])`, 'i').test(text);
+  return Boolean(text && nativeOffice().officeChatMentionsName(text, name));
 }
 
 /** Words that name the owner or the whole room: `@user`, `@owner`, `@everyone`, and the owner's own name. */
@@ -710,11 +742,10 @@ export function isPublicRoom(room: ChatRoom): boolean {
 }
 
 export function messageRecipients(room: ChatRoom, message: ChatMessage): string[] {
-  const sender = message.from.kind === 'agent' ? message.from.sessionId : undefined;
-  if (message.from.kind === 'system') return [];
-  const ids =
-    message.to === 'all' ? room.members.map((m) => m.sessionId) : message.to.filter((r) => r !== USER_RECIPIENT);
-  return ids.filter((id) => id !== sender);
+  return nativeOffice().officeChatRecipients(
+    room.members.map(member => member.sessionId), message.to === 'all' ? undefined : message.to,
+    message.from.kind === 'agent' ? message.from.sessionId : undefined, message.from.kind === 'system',
+  );
 }
 
 /**

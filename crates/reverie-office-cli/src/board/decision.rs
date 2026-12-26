@@ -47,7 +47,7 @@ pub(crate) fn run(
     let change = action.change()?;
     let requested = change.command.requested_id();
     let path = path(change.target, change.suffix)?;
-    client.add_origin().map_err(message)?;
+    client.add_browser_origin().map_err(message)?;
     let reply = client
         .request(change.method, &path, Some(&change.command.fields()))
         .map_err(refusal)?;

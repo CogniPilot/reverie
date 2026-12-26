@@ -55,6 +55,7 @@ describe('an agent chooses what wakes it', () => {
       carried.set(id, recordCarried(s as never, () => service));
       ctx.sessions.set(id, s as never);
     }
+    await service.init();
   });
   afterEach(async () => {
     await service.stop();

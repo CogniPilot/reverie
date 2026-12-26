@@ -20,6 +20,7 @@ function fixture(boxId = '7'.repeat(64)) {
   let task: DockerContinuationTask | undefined, raw: Record<string, unknown> | undefined;
   const home = { source: '/synthetic/home', user: '1000:100', dev: '11', ino: '12' },
     row = {
+      version: 2,
       employeeId: oid,
       request: { operationId: oid, sessionId: sid },
       workerImage: { imageId: image, clientManifestDigest: digest },

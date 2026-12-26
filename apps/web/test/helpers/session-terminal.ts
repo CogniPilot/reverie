@@ -1,0 +1,25 @@
+import type { NativePaneActivity, NativeSessionTerminal } from '../../src/owner-auth/native-module.js';
+import type { Session } from '../../src/session.js';
+
+/** Drive native lifecycle transitions while the fixture controls physical I/O. */
+export function sessionTerminal(session: Session): NativeSessionTerminal {
+  return (session as unknown as { terminalState: NativeSessionTerminal }).terminalState;
+}
+
+/** Report a synthetic client exit for a fixture with a registered pane. */
+export function exitInteractiveClient(session: Session, exitCode: number, monotonic: number): void {
+  const terminal = sessionTerminal(session);
+  const claim = terminal.bindClient('interactive');
+  if (!terminal.beginClientExit(claim) ||
+      !terminal.finishClientExit(claim, !!session.docker?.continuation, true, exitCode, monotonic)) {
+    throw new Error('Fixture failed to settle its interactive exit');
+  }
+}
+
+/** Set the turn state for a fixture that drives the terminal and observes input admission. */
+export function setPaneWorking(session: Session, working: boolean, status?: 'busy' | 'idle'): void {
+  const fixture = session as unknown as { _paneActivity: NativePaneActivity; _status: 'busy' | 'idle' };
+  if (working) fixture._paneActivity.noteWorking();
+  else fixture._paneActivity.noteIdle();
+  if (status) fixture._status = status;
+}

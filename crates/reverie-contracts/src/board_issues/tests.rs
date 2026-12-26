@@ -56,3 +56,29 @@ fn invalid_inputs_never_fall_back_to_the_whole_board() {
     assert_eq!(snapshot.exact("bad/id").unwrap_err().status, 400);
     assert!(Snapshot::parse(r#"{"rev":0,"issues":null}"#).is_err());
 }
+
+#[test]
+fn doing_cards_are_the_owned_cards_in_progress_in_board_order() {
+    let snapshot = Snapshot::parse(
+        r#"{"rev":1,"issues":[
+            {"id":"i-1","owner":"e-1","status":"doing","title":"Later","end":20},
+            {"id":"i-2","owner":"e-1","status":"todo","title":"Queued"},
+            {"id":"i-3","status":"doing","title":"Unowned"},
+            {"id":"i-4","owner":"","status":"doing","title":"Nobody's"},
+            {"id":"i-5","owner":"e-2","status":"doing","title":"Open-ended","end":null}
+        ]}"#,
+    )
+    .unwrap();
+    let text = |units: &[u16]| String::from_utf16(units).unwrap();
+    let doing: Vec<_> = snapshot
+        .doing()
+        .map(|card| (text(card.id), text(card.owner), text(card.title), card.end))
+        .collect();
+    assert_eq!(
+        doing,
+        [
+            ("i-1".into(), "e-1".into(), "Later".into(), Some(20.)),
+            ("i-5".into(), "e-2".into(), "Open-ended".into(), None),
+        ]
+    );
+}

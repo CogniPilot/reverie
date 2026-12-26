@@ -21,9 +21,14 @@ import {
   type SupervisorEscalationPorts,
 } from './supervisor-escalation.js';
 import type { EscalationState } from './supervisor-escalation-policy.js';
+import type { CrossAccountCopyDecision } from './cross-account-decision.js';
 
 type OfficeTerminal = SupervisedTerminal &
-  EscalationTerminal & { readonly mode: string; readonly displayModel?: { model: string } };
+  EscalationTerminal & {
+    readonly mode: string;
+    readonly displayModel?: { model: string };
+    captureCrossAccountCopyDecision?(): CrossAccountCopyDecision | undefined;
+  };
 
 export interface OfficeEscalationDeps {
   readonly company: {
@@ -145,9 +150,21 @@ export function officeEscalationPorts(deps: OfficeEscalationDeps): SupervisorEsc
         );
     },
     rebuild: deps.rebuild,
-    input: (sessionId, key) => {
+    input: (sessionId, key, current) => {
       const session = deps.session(sessionId);
-      return typeEscalationKey(session, key, deps.glyph(session?.mode ?? 'claude'));
+      return typeEscalationKey(session, key, deps.glyph(session?.mode ?? 'claude'), () =>
+        current() && deps.session(sessionId) === session
+      );
+    },
+    captureCopyDecision: sessionId => {
+      const session = deps.session(sessionId);
+      const decision = session?.captureCrossAccountCopyDecision?.();
+      if (!decision) return;
+      const current = () => deps.session(sessionId) === session;
+      return {
+        read: () => current() ? decision.read() : undefined,
+        press: (step, granted) => decision.press(step, () => current() && granted()),
+      };
     },
     newId: deps.newId,
     load: deps.load,

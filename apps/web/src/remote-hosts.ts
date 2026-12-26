@@ -174,10 +174,7 @@ function expandIdentityPath(identityFile: string): string {
 }
 
 /**
- * COD-107 — build the ordered, shell-safe ssh CONNECTION tokens shared by both
- * the durable-launch command (`buildRemoteLaunchCommand`) and the tmux
- * prerequisite probe (`buildRemoteTmuxCheckCommand`), so the prereq check and
- * the real launch connect with IDENTICAL options (they can't drift).
+ * Build the ordered, shell-safe SSH connection tokens used by the remote host probes.
  *
  * Returns the leading tokens of an ssh command line (NOT including `-t`, the
  * target, or any remote command). Order:
@@ -247,9 +244,8 @@ export interface RemoteTmuxCheckResult {
 export async function checkRemoteTmuxAvailable(
   host: Pick<RemoteHost, 'username' | 'host' | 'port'> & RemoteSshOptions
 ): Promise<RemoteTmuxCheckResult> {
-  // Under vitest, never open a real ssh connection — mirrors TmuxManager's
-  // no-op-shell-under-VITEST (IS_TEST_MODE). Without this, remote-case
-  // create-path tests hit a real ~10s ssh timeout. The command construction is
+  // Under vitest, skip the live SSH connection in remote-case create tests.
+  // The command construction is
   // covered by buildRemoteTmuxCheckCommand unit tests; only the live probe is
   // short-circuited here.
   if (process.env.VITEST) {
@@ -359,8 +355,7 @@ export async function probeRemoteCliVersion(
  *
  * `has-session` exits 0 when the session exists, non-zero otherwise (and
  * stderr is swallowed). Connection options come from the shared
- * `buildSshConnectionArgs` so this probe reaches exactly the hosts the launch
- * can reach — same port/identity/proxy/jump-host as `buildRemoteLaunchCommand`.
+ * `buildSshConnectionArgs` and preserve the configured port, identity, proxy and jump host.
  */
 export function buildRemoteSessionAliveCommand(
   host: Pick<RemoteHost, 'username' | 'host' | 'port'> & RemoteSshOptions,
@@ -593,12 +588,7 @@ export function toSessionRemote(host: RemoteHost, remoteCase: RemoteCase): Sessi
 }
 
 /**
- * COD-105 — build a NON-owned `SessionRemote` for ATTACHING to a `reverie-*`
- * session already running on a remote host (discovered via
- * `listRemoteReverieSessions`). The resulting session's pane runs
- * `tmux -L reverie attach -t <remoteSessionName>` (see
- * `buildRemoteAttachCommand`), and because we did NOT create the remote session,
- * `owned: false` means closing the tab DETACHES rather than killing it.
+ * Describe a non-owned remote session in the format used by older saved records.
  *
  * `remotePath` is informational here (the attached remote session keeps its own
  * cwd); we record the host's nominal path so display helpers still show

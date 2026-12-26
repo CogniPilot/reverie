@@ -14,7 +14,9 @@ if (start < 0 || end <= start) throw new Error('Actual terminal markup was not f
 const origin = 'https://input-recovery.test';
 const artifacts = process.env.TEST_INPUT_RECOVERY_SCREENSHOT_DIR;
 
-async function fixture(page: Page, startup = false, held = true) {
+async function fixture(page: Page, startup = false, held = true, recovery?: 'held' | 'clear' | 'in-flight') {
+  const operationId = 'a'.repeat(32);
+  let holdState = recovery;
   const requests: Array<{ method: string; path: string }> = [];
   let status: unknown = {
     success: true,
@@ -32,9 +34,9 @@ async function fixture(page: Page, startup = false, held = true) {
         contentType: 'text/html',
         body:
           '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body>' +
-          '<main class="main" style="height:100vh">' +
+          '<div class="app"><main class="main" style="height:100vh">' +
           index.slice(start, end) +
-          '</main></body></html>',
+          '</main></div></body></html>',
       });
     if (request.method() === 'GET' && url.pathname === '/fonts/manrope-variable.woff2')
       return route.fulfill({
@@ -50,16 +52,26 @@ async function fixture(page: Page, startup = false, held = true) {
         contentType: 'application/json',
         body: JSON.stringify({
           success: true,
-          data: { version: 1, kind: 'anonymous', scopeId: 'synthetic-recovery-browser', epoch: 1 },
+          data: { version: 1, kind: recovery ? 'account' : 'anonymous', scopeId: 'synthetic-recovery-browser', epoch: 1 },
         }),
       });
     requests.push({ method: request.method(), path: url.pathname });
+    if (holdState && url.pathname === '/api/sessions/held-session/input-hold') {
+      if (request.method() === 'GET') {
+        return route.fulfill({ json: { success: true, data: { state: holdState, ...(holdState === 'held' ? { operationId } : {}) } } });
+      }
+      if (request.method() === 'POST' && holdState === 'held' && request.postDataJSON()?.operationId === operationId) {
+        holdState = 'clear';
+        return route.fulfill({ json: { success: true, data: { state: 'released', operationId } } });
+      }
+    }
     if (request.method() === 'GET' && url.pathname === '/api/sessions/held-session')
       return route.fulfill({ status: statusCode, contentType: 'application/json', body: JSON.stringify(status) });
     return route.abort();
   });
   await page.goto(origin);
   await page.addStyleTag({ content: read('styles.css') });
+  await page.addStyleTag({ content: read('chat-app.css') });
   await page.addScriptTag({ content: read('constants.js') });
   await page.addScriptTag({ content: read('mobile-handlers.js') });
   await page.addScriptTag({ content: read('app.js') + '\nwindow.__InputRecoveryApp = ReverieApp;' });
@@ -119,6 +131,115 @@ async function fixture(page: Page, startup = false, held = true) {
   };
 }
 
+it.each([
+  { state: 'held', auto: false },
+  { state: 'clear', auto: false },
+  { state: 'held', auto: true },
+  { state: 'clear', auto: true },
+] as const)('recovers a scoped browser hold without resending (Office: $state, automatic: $auto)', async ({ state, auto }) => {
+  const browser = await chromium.launch({
+    headless: true,
+    chromiumSandbox: true,
+    ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+      ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }
+      : {}),
+  });
+  try {
+    const page = await browser.newPage();
+    const f = await fixture(page, false, false, state);
+    f.reply({
+      success: true,
+      data: {
+        id: 'held-session',
+        viewerInputHeld: false,
+        providerDispatchHeld: true,
+        providerInputHeld: false,
+        providerDispatchHoldKind: 'loaded-intent',
+      },
+    });
+    await page.evaluate(async () => {
+      const app = (window as unknown as {
+        app: {
+          _refreshInputJournal(): Promise<void>;
+          _inputJournal: {
+            accept(sid: string, frames: string[]): Promise<{ kind: string }>;
+            hold(sid: string): Promise<void>;
+          };
+        };
+      }).app;
+      const queued = await app._inputJournal.accept('held-session', ['keep the original input as a copy']);
+      if (queued.kind !== 'accepted') throw new Error('Could not queue the browser fixture');
+      await app._inputJournal.hold('held-session');
+      await app._refreshInputJournal();
+    });
+    if (auto) {
+      await page.evaluate(() => (window as unknown as { app: { _redeliverSweep(): void } }).app._redeliverSweep());
+    } else {
+      await page.getByRole('button', { name: 'Recover typing' }).click();
+    }
+    const copy = page.locator('[data-local-editor-draft]');
+    await expect.poll(() => copy.inputValue()).toBe('keep the original input as a copy');
+    expect(await page.locator('#cjkInput').inputValue()).toBe('Preserve this unsent draft');
+    const held = await page.evaluate(() => (window as unknown as {
+      app: { _sessionInputHeld(sid: string): boolean };
+    }).app._sessionInputHeld('held-session'));
+    expect(held).toBe(false);
+    const order = '/api/sessions/held-session/input-hold';
+    expect(f.requests).toEqual([
+      { method: 'GET', path: '/api/sessions/held-session' },
+      { method: 'GET', path: order },
+      ...(state === 'held' ? [{ method: 'POST', path: order }] : []),
+      { method: 'GET', path: order },
+    ]);
+    expect(f.errors).toEqual([]);
+    const reloaded = await fixture(page, false, false, 'clear');
+    await expect.poll(() => copy.inputValue()).toBe('keep the original input as a copy');
+    expect(reloaded.requests).toEqual([]);
+  } finally {
+    await browser.close();
+  }
+});
+
+it('leaves the original input held when the Office still owns an in-flight operation', async () => {
+  const browser = await chromium.launch({
+    headless: true,
+    chromiumSandbox: true,
+    ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+      ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }
+      : {}),
+  });
+  try {
+    const page = await browser.newPage();
+    const f = await fixture(page, false, true, 'in-flight');
+    f.reply({
+      success: true,
+      data: {
+        id: 'held-session', viewerInputHeld: false,
+        providerDispatchHeld: false, providerInputHeld: false, providerDispatchHoldKind: null,
+      },
+    });
+    await page.evaluate(async () => {
+      const { app } = window as unknown as { app: {
+        _inputJournal: { hold(sid: string): Promise<void> };
+        _refreshInputJournal(): Promise<void>;
+        _redeliverSweep(): void;
+      } };
+      await app._inputJournal.hold('held-session');
+      await app._refreshInputJournal();
+      app._redeliverSweep();
+    });
+    await expect.poll(() => f.requests).toEqual([
+      { method: 'GET', path: '/api/sessions/held-session' },
+      { method: 'GET', path: '/api/sessions/held-session/input-hold' },
+    ]);
+    expect(await page.locator('#inputRecoveryBar').isVisible()).toBe(true);
+    expect(await page.locator('#cjkInput').inputValue()).toBe('Preserve this unsent draft');
+    expect(f.errors).toEqual([]);
+  } finally {
+    await browser.close();
+  }
+});
+
 it.each([false, true])('shows a persistent read-only diagnostic with narrow layouts, startup=%s', async (startup) => {
   const browser = await chromium.launch({
     headless: true,
@@ -152,7 +273,7 @@ it.each([false, true])('shows a persistent read-only diagnostic with narrow layo
   }
 });
 
-it('keeps recovery status and focused controls through updates and refused refreshes', async () => {
+it('keeps recovery status and focused controls visible in Debug terminal through refused refreshes', async () => {
   const browser = await chromium.launch({
     headless: true,
     chromiumSandbox: true,
@@ -163,8 +284,10 @@ it('keeps recovery status and focused controls through updates and refused refre
   try {
     const page = await browser.newPage();
     const f = await fixture(page);
+    await page.evaluate(() => { document.documentElement.dataset.reverieView = 'debug'; });
     f.reply({ success: false, error: 'Synthetic disconnected observation' }, 503);
     const refresh = page.getByRole('button', { name: 'Refresh input status' });
+    expect(await refresh.isVisible()).toBe(true);
     await refresh.click();
     await expect.poll(() => page.locator('.input-recovery-status').textContent()).toContain('Could not refresh');
     await page.evaluate(() => {
@@ -172,6 +295,7 @@ it('keeps recovery status and focused controls through updates and refused refre
       app._onSessionUpdated({ session: { id: 'held-session', terminalInputHeld: true } });
     });
     expect(await refresh.evaluate((button) => button === document.activeElement)).toBe(true);
+    expect(await page.locator('#terminalContainer').isVisible()).toBe(true);
     expect(await page.locator('.input-recovery-status').textContent()).toContain('Could not refresh');
     f.reply({ success: true, data: { id: 'another-session', terminalInputHeld: false } });
     await refresh.click();

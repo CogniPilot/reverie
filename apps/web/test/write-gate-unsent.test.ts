@@ -1,4 +1,7 @@
 import Fastify from 'fastify';
+import { sessionTerminal, setPaneWorking } from './helpers/session-terminal.js';
+import { useFakeSubmitTimers, useRealSubmitTimers } from './helpers/submit-verifier-clock.js';
+import { bindCapacityTestClock } from './helpers/capacity-clock.js';
 import fastifyCookie from '@fastify/cookie';
 import { afterEach, expect, it, vi } from 'vitest';
 import { Session } from '../src/session.js';
@@ -15,7 +18,7 @@ const FOOTER = '  gpt-6.1-sol high · /owned/fixture';
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!();
-  vi.useRealTimers();
+  useRealSubmitTimers();
 });
 
 /** A real Session over a mux whose sendInput runs the real typeAndSubmit against a scripted pane. */
@@ -52,12 +55,12 @@ function codexSession(screen: { text: string }, hooks: { onType?: (s: Session) =
 
 it('control: a wake whose turn starts between text and Enter is preserved, reported typed-unsent, and not typed again', async () => {
   const screen = { text: `›\n${FOOTER}` };
-  const { session, mux, keys } = codexSession(screen, { onType: (s) => Object.assign(s, { _isWorking: true, _status: 'busy' }) });
+  const { session, mux, keys } = codexSession(screen, { onType: (s) => setPaneWorking(s, true, 'busy') });
   const app = Fastify({ logger: false });
   await app.register(fastifyCookie);
   const ctx = createMockRouteContext();
   ctx.sessions.set(session.id, session as never);
-  registerSessionRoutes(app, ctx as never, { verifiedOwner: trustedFixtureOwner, remoteWake: { hasWakeTarget: vi.fn(async () => false) } as never });
+  registerSessionRoutes(app, ctx as never, { verifiedOwner: trustedFixtureOwner });
   installResponseEnvelope(app, '');
   installRouteErrorHandler(app);
   await app.ready();
@@ -74,7 +77,7 @@ it('control: a wake whose turn starts between text and Enter is preserved, repor
   expect(screen.text).toContain('› wake'); // preserved, not cleared
 
   // The turn ends; the composer still holds the unsent text, so a second wake types nothing on top of it.
-  Object.assign(session, { _isWorking: false, _status: 'idle' });
+  setPaneWorking(session, false, 'idle');
   const second = await wake(2);
   expect(second.statusCode).toBe(409);
   expect(second.json().data).toEqual({ delivered: false });
@@ -83,14 +86,14 @@ it('control: a wake whose turn starts between text and Enter is preserved, repor
 });
 
 it('control: a capacity "continue" fenced by a plan move keeps later writes off it and is not retried', async () => {
-  vi.useFakeTimers();
+  useFakeSubmitTimers();
+  const restoreCapacityClock = bindCapacityTestClock();
+  cleanups.push(async () => restoreCapacityClock());
   const screen = { text: `› earlier request\n■ Selected model is at capacity. Please try a different model.\n›\n${FOOTER}` };
   let release: (() => void) | undefined;
   const { session, mux, keys } = codexSession(screen, { onSleep: (s) => { release ??= s.pauseCapacityRetry(); } });
-  const retry = (session as unknown as { _capacityRetry: { deps: { delaysMs: number[] }; check(): void } })._capacityRetry;
-  retry.deps.delaysMs = [1, 1, 1];
-  retry.check();
-  await vi.advanceTimersByTimeAsync(1);
+  (session as unknown as { _checkCapacityRetry(): void })._checkCapacityRetry();
+  await vi.advanceTimersByTimeAsync(60_000);
   expect(keys).toEqual(['continue']); // fenced: no Enter while the plan move holds the composer
   expect(screen.text).toContain('› continue'); // preserved
 
@@ -98,13 +101,13 @@ it('control: a capacity "continue" fenced by a plan move keeps later writes off 
   expect(await session.writeViaMux('handoff text\r', { requireEmptyComposer: true })).toBe(false);
   // Releasing the hold looks again, but a composer holding text is no capacity stall: nothing is retried.
   release!();
-  await vi.advanceTimersByTimeAsync(10);
+  await vi.advanceTimersByTimeAsync(120_000);
   expect(keys).toEqual(['continue']);
   expect(mux.sendInput).toHaveBeenCalledOnce();
 });
 
 it('control: the delayed submit check of a gated write presses nothing once that write\'s gate has closed', async () => {
-  vi.useFakeTimers();
+  useFakeSubmitTimers();
   // The pane goes unreadable after Enter, so the inline check cannot tell (unverified) and the session's delayed verifier
   // is armed for the wake; then a turn starts. Its later Enter answers to the same gate and must be withheld.
   const screen = { text: `›\n${FOOTER}` };
@@ -121,14 +124,14 @@ it('control: the delayed submit check of a gated write presses nothing once that
   screen.text = `› wake\n${FOOTER}`; // the first Enter was ignored: the text is still in the composer
   await vi.advanceTimersByTimeAsync(20_000);
   await delivered;
-  Object.assign(session, { _isWorking: true, _status: 'busy' });
+  setPaneWorking(session, true, 'busy');
   const before = enters;
   await vi.advanceTimersByTimeAsync(65_000);
   expect(enters).toBe(before);
 });
 
 it('control: a gated wake\'s delayed Enter waits out a different write that is in flight', async () => {
-  vi.useFakeTimers();
+  useFakeSubmitTimers();
   const screen = { text: `›\n${FOOTER}` };
   let enters = 0;
   const { session, mux } = codexSession(screen);
@@ -143,8 +146,13 @@ it('control: a gated wake\'s delayed Enter waits out a different write that is i
   await vi.advanceTimersByTimeAsync(20_000);
   await delivered;
   // Another write (not the wake) is now in flight: one write in flight, which the wake's own keys were allowed.
-  (session as unknown as { _beginMuxWrite(): number })._beginMuxWrite();
-  const before = enters;
-  await vi.advanceTimersByTimeAsync(65_000);
-  expect(enters).toBe(before);
+  const terminal = sessionTerminal(session);
+  const write = terminal.beginMuxWrite();
+  try {
+    const before = enters;
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(enters).toBe(before);
+  } finally {
+    terminal.finishMuxWrite(write);
+  }
 });

@@ -24,13 +24,8 @@
  */
 
 import { stripAnsi } from './utils/index.js';
-import { detectUsageLimitPause } from './usage-limit-patterns.js';
-import { paneDialogFooter } from './session-activity.js';
-import { composerBody } from './session-submit-verifier.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 import { failedAtOnce, paneTurns } from './pane-turn-outcome.js';
-
-/** Claude model families a per-model limit can name. */
-export const MODEL_FAMILIES = ['fable', 'opus', 'sonnet', 'haiku'] as const;
 
 /** After a limit's stated reset time, wait this long before switching back. */
 export const RESTORE_BUFFER_MS = 2 * 60_000;
@@ -54,7 +49,7 @@ export function modelWords(value: string): string[] {
 /** The family a model id or display name belongs to, when it names one. */
 export function modelFamily(value: string | undefined): string | undefined {
   const first = value ? modelWords(value)[0] : undefined;
-  return (MODEL_FAMILIES as readonly string[]).includes(first ?? '') ? first : undefined;
+  return first ? (nativeOffice().officeProviderModelFamily(first) ?? undefined) : undefined;
 }
 
 /**
@@ -71,9 +66,10 @@ export function modelMatchesDisplay(id: string, display: string | undefined): bo
 
 /** The id a plain display name stands for (`Fable 5.2` -> `claude-fable-5-2`), or undefined. */
 export function modelIdForDisplay(display: string | undefined): string | undefined {
-  const match = /^(fable|opus|sonnet|haiku)\s+(\d+)(?:\.(\d+))?(?:\s*\([^()]*\))?$/i.exec(display?.trim() ?? '');
+  const match = /^([a-z]+)\s+(\d+)(?:\.(\d+))?(?:\s*\([^()]*\))?$/i.exec(display?.trim() ?? '');
   if (!match) return undefined;
-  return ['claude', match[1].toLowerCase(), match[2], ...(match[3] ? [match[3]] : [])].join('-');
+  const family = nativeOffice().officeProviderModelFamily(match[1]);
+  return family ? ['claude', family, match[2], ...(match[3] ? [match[3]] : [])].join('-') : undefined;
 }
 
 /** Non-blank rows of a frame, ANSI removed and right-trimmed. */
@@ -83,12 +79,6 @@ function rows(screen: string): string[] {
     .map((row) => row.trimEnd())
     .filter((row) => row.trim() !== '');
 }
-
-/** A bare limit notice is read only in this many bottom rows (the composer chrome takes about five). */
-const NOTICE_ROWS = 12;
-const MODEL_LIMIT = /\b(?:hit|reached)\s+your\s+(fable|opus|sonnet|haiku)\s+limit\b/gi;
-const LIMIT_MENU = /what do you want to do\?[\s\S]*\bstop and wait for limit to reset\b/i;
-const LIMIT_FOOTER = /\bcontinuing automatically at\b[^\n]*\besc to cancel\b/i;
 
 /** Where a per-model limit shows: the choice menu, the auto-continue footer, or only its notice. */
 export type ModelLimitSurface = 'menu' | 'footer' | 'notice';
@@ -107,11 +97,7 @@ export interface ModelLimitReading {
  * sends to one is Escape (never a digit or Enter, which could choose usage credits).
  */
 export function limitPromptSurface(screen: string | null | undefined): 'menu' | 'footer' | null {
-  if (!screen) return null;
-  const text = rows(screen).slice(-24).join('\n');
-  if (LIMIT_MENU.test(text)) return 'menu';
-  if (LIMIT_FOOTER.test(text)) return 'footer';
-  return null;
+  return screen ? (nativeOffice().officeComposerLimitSurface(screen) ?? null) : null;
 }
 
 /**
@@ -119,24 +105,12 @@ export function limitPromptSurface(screen: string | null | undefined): 'menu' | 
  * (`5-hour limit reached`, `You've hit your limit`) is an account limit and reads null.
  */
 export function readModelLimit(screen: string | null | undefined, now: number): ModelLimitReading | null {
-  if (!screen) return null;
-  const surface = limitPromptSurface(screen) ?? 'notice';
-  // A menu or footer is live wherever its notice sits. A bare notice counts only near the bottom, just
-  // above the composer's chrome: one further up is history the agent has already worked past.
-  const all = rows(screen);
-  const text = (surface === 'notice' ? all.slice(-NOTICE_ROWS) : all).join('\n');
-  MODEL_LIMIT.lastIndex = 0;
-  let family: string | undefined;
-  for (const match of text.matchAll(MODEL_LIMIT)) family = match[1].toLowerCase();
-  if (!family) return null;
-  const reset = detectUsageLimitPause(all.join('\n'), now);
-  return { family, resetAt: reset ? reset.resetAt : null, surface };
+  const limit = screen && nativeOffice().officeProviderModelLimit(screen, now);
+  return limit ? { ...limit, resetAt: limit.resetAt ?? null } : null;
 }
 
 /** Why a slash command may not be typed into this frame now, or null when it may. */
 export type PaneRefusal = 'unreadable' | 'limit-prompt' | 'dialog' | 'working' | 'no-composer' | 'composer-not-empty';
-
-const WORKING_FOOTER = /\besc to interrupt\b/i;
 
 /**
  * Whether a slash command may be typed into this frame. Refuses an unreadable frame, a limit
@@ -146,18 +120,7 @@ const WORKING_FOOTER = /\besc to interrupt\b/i;
  * @param glyph the CLI's composer glyph (`capabilities.workDetect.promptGlyph`)
  */
 export function paneRefusesCommand(screen: string | null | undefined, glyph: string): PaneRefusal | null {
-  if (screen === null || screen === undefined) return 'unreadable';
-  if (limitPromptSurface(screen)) return 'limit-prompt';
-  if (paneDialogFooter(screen)) return 'dialog';
-  if (
-    rows(screen)
-      .slice(-4)
-      .some((row) => WORKING_FOOTER.test(row))
-  )
-    return 'working';
-  const body = composerBody(screen, glyph);
-  if (body === undefined) return 'no-composer';
-  return body === '' ? null : 'composer-not-empty';
+  return nativeOffice().officeComposerIdleRefusal(screen ?? undefined, glyph) ?? null;
 }
 
 /** The model Claude's own reply to `/model` names (`Set model to Opus 5.5 …`), the newest one on screen. */

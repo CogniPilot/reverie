@@ -17,10 +17,10 @@ import { join } from 'node:path';
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StateStore } from '../src/state-store.js';
-import { applyLegacySessionRank } from '../src/tab-layout-legacy-order.js';
-import { normalizeOrMigrateOwnerTabLayout } from '../src/tab-layout-persistence.js';
+import { normalizeOrMigrateOwnerTabLayout, previewTabLayoutOrder, type TabLayoutPublication } from '../src/tab-layout-persistence.js';
 import { TabLayoutService } from '../src/tab-layout-service.js';
 import {
+  applyLegacySessionRank,
   deleteGroup,
   followParent,
   materializeOrphans,
@@ -202,12 +202,12 @@ function createService(
     getSessionOrder: () => [...order],
     commitTabLayoutProjection: (
       updates: Readonly<Record<string, TabLayout>>,
-      project: (latest: readonly string[]) => readonly string[]
+      publication: TabLayoutPublication
     ) => {
-      const projected = [...project([...order])];
+      const projected = previewTabLayoutOrder(order, publication);
       Object.assign(layouts, structuredClone(updates));
-      order.splice(0, order.length, ...projected);
-      return { layouts: structuredClone(updates), sessionOrder: [...order] };
+      order.splice(0, order.length, ...projected.sessionOrder);
+      return { layouts: structuredClone(updates), ...projected };
     },
   };
   const service = new TabLayoutService({

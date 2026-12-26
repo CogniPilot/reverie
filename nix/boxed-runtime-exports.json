@@ -25,7 +25,6 @@
     "backendNativeCli",
     "browserJobRuntime",
     "browserRuntime",
-    "capabilitiesAddon",
     "chatModelicaLsp",
     "chatPythonLsp",
     "cleanupObservations",

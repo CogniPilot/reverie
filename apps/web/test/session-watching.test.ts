@@ -13,6 +13,7 @@
  */
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { Session } from '../src/session.js';
+import { restorePaneIdleTestClock, usePaneIdleTestClock } from './helpers/pane-idle-clock.js';
 import { getCli } from '../src/config/cli-registry/index.js';
 import { compileVersionRegex } from '../src/config/cli-registry/patterns.js';
 import {
@@ -20,9 +21,11 @@ import {
   WATCHING_TAIL_LINES,
   MAX_WATCHING_LABEL_CHARS,
   IDLE_SILENCE_MS,
-} from '../src/session-activity.js';
+} from './helpers/session-activity-reference.js';
 
 /** The registry's own patterns, which are what every consumer runs. */
+afterEach(restorePaneIdleTestClock);
+
 const CLAUDE_WATCHING = compileVersionRegex(getCli('claude')!.capabilities.workDetect!.watchingLine!)!;
 const CODEX_WATCHING = compileVersionRegex(getCli('codex')!.capabilities.workDetect!.watchingLine!)!;
 const CODEX_TAIL = getCli('codex')!.capabilities.workDetect!.watchingLines!;
@@ -287,7 +290,7 @@ describe('Session.watching', () => {
   });
 
   it('carries what the pane reported once the turn ends', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     const session = withFakePane(WITH_MONITOR);
     expect(session.watching).toBeNull();
 
@@ -298,7 +301,7 @@ describe('Session.watching', () => {
   });
 
   it('lets the badge go when the background work is over', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     const screen = { text: WITH_MONITOR };
     const session = withFakePane(() => screen.text);
 
@@ -314,7 +317,7 @@ describe('Session.watching', () => {
     // Measured on codex: a background terminal finishing repaints the row away and the
     // session is idle before and after, so no other event fires. Without this one the
     // server drops the label and every open page goes on drawing the badge.
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     const screen = { text: WITH_MONITOR };
     const session = withFakePane(() => screen.text);
     const changes: (string | null)[] = [];
@@ -333,7 +336,7 @@ describe('Session.watching', () => {
   });
 
   it('says nothing while the answer stays the same', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     const session = withFakePane(WITH_MONITOR);
     const changes: (string | null)[] = [];
     session.on('watchingChanged', () => changes.push(session.watching));
@@ -345,7 +348,7 @@ describe('Session.watching', () => {
   });
 
   it('drops its answer when the screen cannot be read, and says so', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     const screen: { text: string | null } = { text: WITH_MONITOR };
     const session = withFakePane(() => screen.text as string);
     const changes: (string | null)[] = [];
@@ -364,7 +367,7 @@ describe('Session.watching', () => {
   });
 
   it('reads Codex own row, three up from the bottom of its screen', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     const session = withFakePane(CODEX_WITH_TERMINAL, 'codex');
     runAndSettle(session, CODEX_COMPOSER_REPAINT);
     expect(session.status).toBe('idle');
@@ -372,7 +375,7 @@ describe('Session.watching', () => {
   });
 
   it('reports nothing for a CLI whose screen nobody has characterised', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     expect(getCli('grok')?.capabilities.workDetect).toBeUndefined();
     const session = withFakePane(WITH_MONITOR, 'grok');
     runAndSettle(session);
@@ -380,7 +383,7 @@ describe('Session.watching', () => {
   });
 
   it('never reads another CLI screen', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     // Each pattern is anchored on chrome its own CLI draws, so neither can fire on the
     // other's pane. A shared fallback would have both reading a screen nobody measured.
     const codexOnClaudeScreen = withFakePane(WITH_MONITOR, 'codex');
@@ -393,7 +396,7 @@ describe('Session.watching', () => {
   });
 
   it('rides along on the payload every session surface reads', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     const session = withFakePane(WITH_SHELL);
     runAndSettle(session);
 

@@ -45,7 +45,10 @@ impl Command {
 
     /// Re-evaluate these same rules around the asynchronous audit.
     pub fn authorize(&self, observations: &str) -> Result<()> {
-        let caller = IssueAccess::parse(observations)?;
+        self.admit(&IssueAccess::parse(observations)?)
+    }
+
+    pub(super) fn admit(&self, caller: &IssueAccess) -> Result<()> {
         if caller.can_manage() {
             return Ok(());
         }

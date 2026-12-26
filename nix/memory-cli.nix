@@ -6,7 +6,7 @@ in
 pkgs.runCommand "reverie-memory-cli-0.1.0" {
   meta = {
     description = "Native explicitly scoped memory and authenticated journal bridge candidate";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
   };
 } ''

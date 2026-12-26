@@ -14,7 +14,6 @@
 
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { MAX_CONCURRENT_SESSIONS } from './map-limits.js';
 
 /**
  * Whether multi-user mode is active. Read from the environment each call so it is
@@ -49,15 +48,4 @@ export function userCasesDir(username: string): string {
 export function maxUsers(): number {
   const n = Number(process.env.REVERIE_MAX_USERS);
   return Number.isInteger(n) && n > 0 ? n : 25;
-}
-
-/**
- * Per-user concurrent-session cap (the fairness lever). Defaults to half the
- * global cap; overridable via `REVERIE_MAX_SESSIONS_PER_USER`. The global cap
- * (MAX_CONCURRENT_SESSIONS) still applies on top and is shared across users.
- */
-export function maxSessionsPerUser(): number {
-  const n = Number(process.env.REVERIE_MAX_SESSIONS_PER_USER);
-  if (Number.isInteger(n) && n > 0) return n;
-  return Math.max(1, Math.floor(MAX_CONCURRENT_SESSIONS / 2));
 }

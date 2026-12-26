@@ -18,7 +18,7 @@ import { applyWorkspaceHooks } from '../hooks-config.js';
 import { SseEvent } from '../web/sse-events.js';
 import { CronJobSchema } from '../web/schemas.js';
 import { getErrorMessage, createErrorResponse, ApiErrorCode } from '../types/api.js';
-import { MAX_CONCURRENT_SESSIONS, MAX_CRON_JOBS, MAX_CRON_RUN_HISTORY } from '../config/map-limits.js';
+import { MAX_CRON_JOBS, MAX_CRON_RUN_HISTORY } from '../config/map-limits.js';
 import { canUsernameRunPrivilegedCommands, resolveClaudeModeForUsername } from '../user-store.js';
 import { sessionCapacityState, isWorkingDirAllowedForUsername } from '../web/route-helpers.js';
 import { CRON_PASTE_ENTER_DELAY_MS, CRON_READY_MAX_ATTEMPTS, CRON_READY_SETTLE_MS } from '../config/server-timing.js';
@@ -535,7 +535,7 @@ export class CronService {
     const cap = sessionCapacityState(this.deps.sessions, job.owner);
     const earlier = job.scheduleType !== 'once' && job.autoClosePreviousSession !== false
       ? this.listRuns(job.id).filter((r) => r.sessionId && this.deps.sessions.has(r.sessionId)).length : 0;
-    const full = cap.atGlobalCap ? `Maximum concurrent sessions (${MAX_CONCURRENT_SESSIONS}) reached` : cap.atUserCap ? "Owner's per-user session limit reached" : '';
+    const full = cap.atGlobalCap ? `Maximum concurrent sessions (${cap.globalLimit}) reached` : cap.atUserCap ? "Owner's per-user session limit reached" : '';
     checks.push(!full ? { label: 'Session limit', ok: true }
       : earlier ? { label: 'Session limit', ok: true, detail: `${full}; Run once first closes ${earlier} earlier session${earlier === 1 ? '' : 's'} of this routine` }
       : { label: 'Session limit', ok: false, detail: full });
@@ -837,7 +837,7 @@ export class CronService {
     // Respect the global cap AND the owner's per-user cap (multi-user).
     const cap = sessionCapacityState(this.deps.sessions, job.owner);
     if (cap.atGlobalCap) {
-      return this.failRun(job, run, `Maximum concurrent sessions (${MAX_CONCURRENT_SESSIONS}) reached`);
+      return this.failRun(job, run, `Maximum concurrent sessions (${cap.globalLimit}) reached`);
     }
     if (cap.atUserCap) {
       return this.failRun(job, run, `Owner's per-user session limit reached`);
@@ -915,7 +915,7 @@ export class CronService {
         piConfig,
         owner: job.owner,
       });
-      await this.deps.addSession(session);
+      await this.deps.addSession(session, undefined, undefined, undefined, 'owner');
       this.assertRecoveryCertain(job);
       this.store.incrementSessionsCreated();
       this.assertRecoveryCertain(job);

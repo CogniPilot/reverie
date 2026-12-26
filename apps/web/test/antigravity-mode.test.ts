@@ -108,7 +108,7 @@ describe('Antigravity spawn command', () => {
 });
 
 describe('Antigravity mode gates', () => {
-  it('is an external CLI mode (readiness/ralph/respawn gating)', () => {
+  it('is an external CLI mode (readiness gating)', () => {
     expect(isExternalCliMode('antigravity')).toBe(true);
   });
 

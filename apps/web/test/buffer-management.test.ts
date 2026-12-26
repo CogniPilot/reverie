@@ -6,6 +6,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 
 describe('Buffer Management', () => {
   describe('Terminal Buffer Limits', () => {
@@ -172,55 +173,38 @@ describe('Buffer Management', () => {
     });
   });
 
-  describe('Line Buffer Limits', () => {
-    const MAX_LINE_BUFFER = 64 * 1024; // 64KB
-
-    class LineBuffer {
-      private buffer = '';
-      private maxSize: number;
-
-      constructor(maxSize = MAX_LINE_BUFFER) {
-        this.maxSize = maxSize;
-      }
-
-      process(data: string): string[] {
-        this.buffer += data;
-
-        // Limit buffer size
-        if (this.buffer.length > this.maxSize) {
-          this.buffer = this.buffer.slice(-this.maxSize);
-        }
-
-        const lines: string[] = [];
-        let idx;
-        while ((idx = this.buffer.indexOf('\n')) !== -1) {
-          lines.push(this.buffer.slice(0, idx));
-          this.buffer = this.buffer.slice(idx + 1);
-        }
-        return lines;
-      }
-
-      get remaining(): string {
-        return this.buffer;
-      }
-    }
-
-    it('should process complete lines', () => {
-      const buffer = new LineBuffer();
-      const lines = buffer.process('line1\nline2\n');
-      expect(lines).toEqual(['line1', 'line2']);
+  describe('Native prompt line buffering', () => {
+    it('assembles lines across chunks and flushes the final text as UTF-16', async () => {
+      const buffer = new (nativeOffice().OfficeSessionOutput)();
+      const first = buffer.pushPrompt('part\uD800');
+      expect(first.lines).toEqual([]);
+      const deadline = first.deadline!;
+      const second = buffer.pushPrompt('tail\r\nline2\nlast');
+      expect(second.lines).toEqual(['part\uD800tail\r', 'line2']);
+      expect(second.deadline).toBeFalsy();
+      const flushed = await new Promise((resolve) => deadline.listen(() => resolve(buffer.flushPrompt(deadline.id))));
+      expect(flushed).toBe('last');
+      expect(buffer.flushPrompt(deadline.id)).toBeFalsy();
     });
 
-    it('should buffer incomplete lines', () => {
-      const buffer = new LineBuffer();
-      buffer.process('incomplete');
-      expect(buffer.remaining).toBe('incomplete');
+    it('retains the full raw text when the batch exceeds the parsing limit', () => {
+      const buffer = new (nativeOffice().OfficeSessionOutput)();
+      const oldDeadline = buffer.pushPrompt('start').deadline!;
+      const long = 'x'.repeat(64 * 1024);
+      const batch = buffer.pushPrompt(long);
+      expect(batch.lines).toEqual([]);
+      expect(batch.overflow).toBe(`start${long}\n`);
+      expect(buffer.flushPrompt(oldDeadline.id)).toBeFalsy();
+      expect(buffer.finishPrompt()).toBeFalsy();
     });
 
-    it('should limit buffer size', () => {
-      const buffer = new LineBuffer(100);
-      buffer.process('x'.repeat(200));
-      expect(buffer.remaining.length).toBe(100);
+    it('retains an unterminated final line before the exit result is read', () => {
+      const buffer = new (nativeOffice().OfficeSessionOutput)();
+      const oldDeadline = buffer.pushPrompt('final text').deadline!;
+      expect(buffer.finishPrompt()).toBe('final text');
+      const next = buffer.pushPrompt('next run').deadline!;
+      expect(buffer.flushPrompt(oldDeadline.id)).toBeFalsy();
+      expect(buffer.flushPrompt(next.id)).toBe('next run');
     });
   });
 

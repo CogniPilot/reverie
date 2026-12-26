@@ -1,9 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
-  DockerPlanInitialReceipt,
-  DockerPlanLiveReceipt,
   dockerPlanDestinationEnvironment,
   dockerPlanGeneration,
+  readDockerPlanReceipt,
 } from '../src/docker-plan-install-data.js';
 const operationId = '11111111-1111-4111-8111-111111111111',
   containerId = 'a'.repeat(64),
@@ -85,10 +84,10 @@ describe('fixed plan generation contract', () => {
   });
   it('keeps input context separate from physical inode observations and prevents live receipts from becoming install ACKs', () => {
     const initial = receipt();
-    expect(DockerPlanInitialReceipt.parse(initial).contextInputDigest).not.toBe(initial.contextDigest);
-    expect(() => DockerPlanInitialReceipt.parse({ ...initial, accountId: undefined })).toThrow();
-    expect(() => DockerPlanInitialReceipt.parse({ ...initial, observedAuthDigest: '9'.repeat(64) })).toThrow();
-    expect(() => DockerPlanInitialReceipt.parse({ ...initial, observedContextDigest: '8'.repeat(64) })).toThrow();
+    expect(readDockerPlanReceipt(JSON.stringify(initial), false).contextInputDigest).not.toBe(initial.contextDigest);
+    expect(() => readDockerPlanReceipt(JSON.stringify({ ...initial, accountId: undefined }), false)).toThrow();
+    expect(() => readDockerPlanReceipt(JSON.stringify({ ...initial, observedAuthDigest: '9'.repeat(64) }), false)).toThrow();
+    expect(() => readDockerPlanReceipt(JSON.stringify({ ...initial, observedContextDigest: '8'.repeat(64) }), false)).toThrow();
     const live = {
       ...initial,
       purpose: 'reverie-plan-live-observation-v1',
@@ -96,9 +95,9 @@ describe('fixed plan generation contract', () => {
       observedAuthDigest: '9'.repeat(64),
       observedContextDigest: '8'.repeat(64),
     };
-    expect(DockerPlanLiveReceipt.parse(live).installedAuthDigest).toBe(initial.installedAuthDigest);
-    expect(() => DockerPlanInitialReceipt.parse(live)).toThrow();
-    expect(() => DockerPlanLiveReceipt.parse(initial)).toThrow();
-    expect(() => DockerPlanInitialReceipt.parse({ ...initial, secret: 'never accepted' })).toThrow();
+    expect(readDockerPlanReceipt(JSON.stringify(live), true).installedAuthDigest).toBe(initial.installedAuthDigest);
+    expect(() => readDockerPlanReceipt(JSON.stringify(live), false)).toThrow();
+    expect(() => readDockerPlanReceipt(JSON.stringify(initial), true)).toThrow();
+    expect(() => readDockerPlanReceipt(JSON.stringify({ ...initial, secret: 'never accepted' }), false)).toThrow();
   });
 });

@@ -318,10 +318,12 @@ fn a_log_stream_keeps_standard_output_only_and_survives_a_cut_frame() {
         stream.extend_from_slice(&u32::try_from(text.len()).unwrap().to_be_bytes());
         stream.extend_from_slice(text.as_bytes());
     }
-    assert_eq!(standard_output(&stream), "{\"ok\":true}\n");
+    assert_eq!(log_output(&stream, LogChannel::Output), "{\"ok\":true}\n");
+    assert_eq!(log_output(&stream, LogChannel::Error), "warning\n");
     stream.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 99, b'x']);
-    assert_eq!(standard_output(&stream), "{\"ok\":true}\nx");
-    assert_eq!(standard_output(&[1, 0, 0]), "");
+    assert_eq!(log_output(&stream, LogChannel::Output), "{\"ok\":true}\nx");
+    assert_eq!(log_output(&stream, LogChannel::Error), "warning\n");
+    assert_eq!(log_output(&[1, 0, 0], LogChannel::Output), "");
 }
 /// An Engine archive of one path: `entries` are (name, type, content).
 fn archive(entries: &[(&str, tar::EntryType, &[u8])]) -> Vec<u8> {

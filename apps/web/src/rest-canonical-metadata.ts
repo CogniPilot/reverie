@@ -2,7 +2,7 @@
 import type { CompanyService } from './company-service.js';
 import type { GoalState } from './company-types.js';
 import type { CompanyStore } from './company-store.js';
-import type { SessionManager } from './session-manager.js';
+import type { Session } from './session.js';
 import type { RecoveryAuthoritySources, RecoveryMetadata } from './recovery-authority.js';
 
 export interface RestEmployeeMetadata {
@@ -36,7 +36,14 @@ export const restMetadataId = (value: unknown): value is string =>
 export const restMetadataSessionId = (value: unknown): value is string =>
   typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\s\S])/.test(value);
 
-/** Scalar projection over the actual registry, shared by SessionManager and WebServer. */
+/** The live session registry as the canonical readers see it. The web server owns the only one. */
+export interface SessionRegistryReader {
+  getSession(id: string): Session | undefined;
+  /** In-memory identity scalars only. Never toState/output/pane/process/health or a FROZEN assertion. */
+  restSessionMetadata(id: string): RestSessionMetadata | undefined;
+}
+
+/** Scalar projection over the actual registry. */
 export function restSessionMetadataFromRegistry(
   registry: ReadonlyMap<string, { readonly id: string; readonly owner?: string }>,
   id: string
@@ -52,7 +59,7 @@ export function restSessionMetadataFromRegistry(
 interface RestMetadataSources {
   /** Same CompanyService.store used by ordinary writes, not an alternate state/status store. */
   readonly company: Pick<CompanyService, 'store'>;
-  readonly sessions: Pick<SessionManager, 'restSessionMetadata'>;
+  readonly sessions: Pick<SessionRegistryReader, 'restSessionMetadata'>;
   /** Existing custody assertion contract; missing or asynchronous proof refuses before reading. */
   readonly custody: { assertPrivateCustody(file: string): void };
 }

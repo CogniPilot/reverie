@@ -87,7 +87,20 @@ struct State {
     readers: VecDeque<u64>,
     channel_write: Option<ChannelWrite>,
     service_ready: bool,
+    /// Until the main listener binds: what the paired Office needs. Then the Office itself.
+    paired_inputs: Option<PairedInputs>,
+    #[cfg(target_os = "linux")]
+    paired: Option<std::sync::Arc<crate::office_http::paired::Paired>>,
+    /// The host the console asked the main listener to bind, which its host rule names.
+    main_host: Option<String>,
+    /// One relay per main-listener connection, each ending with its client or the console.
+    relays: JoinSet<()>,
 }
+/// What the paired front needs to answer claimed routes in Rust.
+#[cfg(target_os = "linux")]
+pub(crate) type PairedInputs = crate::office_http::paired::Inputs;
+#[cfg(not(target_os = "linux"))]
+pub(crate) type PairedInputs = std::convert::Infallible;
 impl State {
     fn new(generation: NonZeroU64, maximum: usize, bytes: usize) -> io::Result<Self> {
         Ok(Self {
@@ -110,6 +123,11 @@ impl State {
             readers: VecDeque::new(),
             channel_write: None,
             service_ready: false,
+            paired_inputs: None,
+            #[cfg(target_os = "linux")]
+            paired: None,
+            main_host: None,
+            relays: JoinSet::new(),
         })
     }
     async fn receive(&mut self, frame: Frame) -> io::Result<()> {
@@ -241,6 +259,9 @@ impl State {
             return Err(fault("duplicate bind"));
         }
         let files = self.tls_files.clone();
+        if listener == Listener::Main {
+            self.main_host = Some(host.clone());
+        }
         self.binding[index(listener)] = true;
         self.binds.spawn(async move {
             let result = bind_socket(host, port, tls, files).await;
@@ -261,7 +282,9 @@ impl State {
                         "TLS parser workspace unavailable",
                     );
                 }
-                let port = socket.local_addr()?.port();
+                let address = socket.local_addr()?;
+                let port = address.port();
+                self.start_paired(listener, address, tls.is_some());
                 self.epoch = self
                     .epoch
                     .checked_add(1)
@@ -279,6 +302,41 @@ impl State {
             }
             Err(error) => self.bind_failed(listener, errno(&error), &error.to_string()),
         }
+    }
+    /// The main listener is bound: from now on its connections are answered through the paired
+    /// Office. Built once per generation; a rebind keeps the same Office.
+    #[cfg(target_os = "linux")]
+    fn start_paired(&mut self, listener: Listener, address: std::net::SocketAddr, tls: bool) {
+        if listener != Listener::Main || self.paired.is_some() {
+            return;
+        }
+        if let Some(inputs) = self.paired_inputs.take() {
+            let host = self.main_host.as_deref().unwrap_or_default();
+            self.paired = Some(crate::office_http::paired::Paired::start(
+                inputs, address, host, tls,
+            ));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn start_paired(&mut self, _: Listener, _: std::net::SocketAddr, _: bool) {}
+    /// A main-listener connection is served by the paired Office, which passes the console a
+    /// private stream in its place. Every other connection reaches the console as accepted.
+    fn relayed(
+        &mut self,
+        listener: Listener,
+        socket: Transport,
+        peer: std::net::IpAddr,
+    ) -> Transport {
+        #[cfg(target_os = "linux")]
+        if listener == Listener::Main
+            && let Some(paired) = &self.paired
+        {
+            let (console, relay) = paired.serve(socket, peer);
+            self.relays.spawn(relay);
+            return Box::new(console);
+        }
+        let _ = (listener, peer);
+        socket
     }
     fn bind_failed(&mut self, listener: Listener, errno: &str, message: &str) -> io::Result<()> {
         let mut message = message.to_string();
@@ -338,7 +396,10 @@ impl State {
         socket: TcpStream,
         events: &mpsc::Sender<NetworkEvent>,
     ) -> io::Result<()> {
-        if self.clients.len() + self.handshakes.len() >= self.maximum {
+        while self.relays.try_join_next().is_some() {}
+        if self.clients.len() + self.handshakes.len() >= self.maximum
+            || self.relays.len() >= self.maximum
+        {
             // Includes graceful transports whose final bytes are still draining.
             drop(socket);
             let _ = reverie_diagnostics::stderr(b"reverie-front: connection limit reached\n");
@@ -408,6 +469,7 @@ impl State {
         }
         let id = self.table.open_next().map_err(|e| fault(e.code()))?;
         self.outbox.control(id, open).map_err(io::Error::other)?;
+        let socket = self.relayed(listener, socket, peer.ip());
         self.clients
             .insert(id, Client::start(id, socket, events.clone()));
         self.owner_streams.open(id);
@@ -662,6 +724,13 @@ impl State {
         Ok(())
     }
     async fn close(mut self) {
+        self.relays.abort_all();
+        while self.relays.join_next().await.is_some() {}
+        // The console is gone: nobody can finish a plan sign-in this Office still holds open.
+        #[cfg(target_os = "linux")]
+        if let Some(paired) = self.paired.take() {
+            paired.stop().await;
+        }
         self.handshakes.close().await;
         self.listeners = [None, None];
         self.binds.abort_all();
@@ -753,8 +822,10 @@ pub(crate) async fn run_supervised(
     loss: watch::Receiver<bool>,
     tls_files: Option<TlsFiles>,
     owner_streams: OwnerStreams,
+    paired: Option<PairedInputs>,
 ) -> io::Result<SessionEnd> {
     let mut state = State::new(generation, MAX_CONNECTIONS, DIRECTION_BYTES)?;
+    state.paired_inputs = paired;
     state.tls_files = tls_files;
     state.owner_streams = owner_streams;
     run_owned(channel, state, signals, Some(loss)).await

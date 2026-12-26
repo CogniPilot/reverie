@@ -5,9 +5,9 @@
  *
  * Session._pinOmpRespawnId() resolves-and-pins the newest on-disk omp
  * conversation as a side effect on `this._ompConfig`. That is correct ONLY
- * immediately before an ACTUAL respawn (a confirmed-dead pane, or a genuine
- * remote reattach) — never while merely building options that might not
- * lead to one. It used to run eagerly inside `_buildRespawnPaneOptions()`,
+ * immediately before a confirmed dead-pane respawn or an in-place restart.
+ * Building options alone leaves the saved conversation untouched. Pinning
+ * used to run eagerly inside `_buildRespawnPaneOptions()`,
  * which startInteractive() calls unconditionally (including for a genuinely
  * brand-new session, and for a boot-recovery reattach to a pane that turns
  * out to still be alive): a fresh "Run OMP" click in a working directory
@@ -22,10 +22,13 @@
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { muxNameForSession } from '../src/mux-interface.js';
 import { Session } from '../src/session.js';
 import { TmuxManager } from '../src/tmux-manager.js';
 import type { MuxSession, SessionRemote } from '../src/types.js';
+import { fakeTerminalOwner } from './helpers/fake-terminal-owner.js';
+import { fakeTmuxEffects } from './helpers/fake-tmux-effects.js';
 
 describe('OMP: fresh session vs. reattach must not share resumeSessionId resolution', () => {
   const workingDir = join(homedir(), 'reverie-cases', 'resume-test');
@@ -66,37 +69,48 @@ describe('OMP: fresh session vs. reattach must not share resumeSessionId resolut
   });
 
   it('a plain reattach to an existing mux session (pane still alive) does NOT pin', async () => {
-    // Regression for the sibling-aliasing bug: pinning must never be a side
-    // effect of merely building respawn options for a pane that might still
-    // be alive (isPaneDead is unconditionally false under IS_TEST_MODE,
-    // which is what a real "just reattaching, nothing died" boot recovery
-    // looks like from Session's perspective).
     seedOmpSessionFile('sibling-conversation-id');
 
+    const id = 'd29bfe5e-93ba-45ea-ae95-38823e320c11';
     const muxSession: MuxSession = {
-      sessionId: 'placeholder',
-      muxName: 'reverie-deadbeef',
-      pid: 1,
+      sessionId: id,
+      muxName: muxNameForSession(id),
+      pid: 4242,
       createdAt: Date.now(),
       workingDir,
       mode: 'omp',
       attached: false,
     };
+    const { transport } = fakeTmuxEffects((effect) => {
+      if (typeof effect === 'object' && 'startupPane' in effect && effect.startupPane.name === muxSession.muxName) {
+        return { startupPane: 'live' };
+      }
+    });
+    const mux = new TmuxManager(fakeTerminalOwner({ effects: transport }));
+    mux.registerSession(muxSession);
+    const create = vi.spyOn(mux, 'createSession');
+    const respawn = vi.spyOn(mux, 'respawnPane');
 
     const session = new Session({
+      id,
       workingDir,
       mode: 'omp',
-      mux: new TmuxManager(),
+      mux,
       useMux: true,
       muxSession,
     });
     sessions.push(session);
 
-    await session.startInteractive();
-    const state = session.toState();
-
-    expect(state.ompConfig?.resumeSessionId).toBeUndefined();
-    expect(session.claudeSessionId).toBe(session.id);
+    try {
+      await session.startInteractive();
+      expect(mux.getSession(id)).toBe(muxSession);
+      expect(create).not.toHaveBeenCalled();
+      expect(respawn).not.toHaveBeenCalled();
+      expect(session.toState().ompConfig?.resumeSessionId).toBeUndefined();
+      expect(session.claudeSessionId).toBe(id);
+    } finally {
+      mux.destroy();
+    }
   });
 
   it('_pinOmpRespawnId() resolves and pins the real id once a respawn is confirmed', () => {
@@ -167,7 +181,7 @@ describe('OMP: fresh session vs. reattach must not share resumeSessionId resolut
 
     const state = session.toState();
     expect(state.ompConfig?.resumeSessionId).toBeUndefined();
-    expect(state.ompConfig?.continueSession).toBe(true);
+    expect(state.ompConfig?.continueSession).toBeUndefined();
     expect(session.claudeSessionId).toBe(session.id);
   });
 

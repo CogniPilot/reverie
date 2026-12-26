@@ -1,21 +1,21 @@
 import { trustedFixtureOwner } from './helpers/trusted-owner-fixture.js';
 /**
- * Experts API: templates seeded from a seed directory, owner-only template and settings changes,
- * credential refusal, delegate-gated hiring with caps, notice-or-rollback, audit lines, and
- * retirement that keeps the employee and its data, delegate launch limits, template room checks and
- * the per-hire budget stop (fake time, fake plans). All data here is synthetic.
+ * Experts hiring API over the Rust-owned `experts.json`: the store adapter (fresh reads, replacement
+ * of exactly the state read, the unconfirmed-write fence), delegate-gated hiring with caps,
+ * notice-or-rollback, audit lines, retirement that keeps the employee and its data, delegate launch
+ * limits, hire requests and the per-hire budget stop (fake time, fake plans). The Office answers the
+ * template, settings and hiring-permission routes; its own tests cover them. All data here is synthetic.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, stat, writeFile, mkdir } from 'node:fs/promises';
-import { connect } from 'node:net';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { CompanyStore } from '../src/company-store.js';
-import * as companyFiles from '../src/company-store.js';
 import { CompanyService } from '../src/company-service.js';
 import { ChatroomStore } from '../src/chatroom-store.js';
-import { DAY_MS, ExpertStore, ExpertHireSchema, HireReservationSchema, LegacyExpertStateSchema, ExpertStartupSchema, sessionCreateBody, type SessionLaunch, type ExpertState } from '../src/experts.js';
+import { DAY_MS, ExpertStore, expertHireUsage, sessionCreateBody, type SessionLaunch, type ExpertSettings, type ExpertState, type ExpertTemplate } from '../src/experts.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import {
   registerExpertRoutes,
   type ExpertAuditEntry,
@@ -164,10 +164,33 @@ describe('experts api', () => {
     await app.ready();
   };
 
-  const req = (method: 'GET' | 'PUT' | 'POST' | 'DELETE' | 'PATCH', url: string, payload?: unknown, agent?: string) =>
+  const req = (method: 'GET' | 'POST', url: string, payload?: unknown, agent?: string) =>
     app.inject({ method, url, payload: payload as never, headers: agent === undefined ? {} : { [HEADER]: agent } });
   const state = async () => JSON.parse(await readFile(file, 'utf8'));
-  const setSettings = (settings: Record<string, unknown>) => req('PUT', '/api/experts-settings', settings);
+  /** The owner's settings, as the Office's settings route stores them: the given fields, the rest at their defaults. */
+  const setSettings = (settings: Record<string, unknown>) =>
+    expertStore.update((state) => { state.settings = settings as unknown as ExpertSettings; });
+  /** A template, as the Office's template route stores it. */
+  const putTemplate = (id: string, body: Record<string, unknown>) =>
+    expertStore.update((state) => {
+      const { id: _id, ...fields } = body;
+      const at = state.templates.findIndex((template) => template.id === id);
+      const createdAt = at < 0 ? clock : state.templates[at].createdAt;
+      const template = { ...fields, id, createdAt, updatedAt: clock } as unknown as ExpertTemplate;
+      if (at < 0) state.templates.push(template);
+      else state.templates[at] = template;
+    });
+  const activeHires = () => expertHireUsage(expertStore.snapshot(), clock).active;
+  /** The store's next replacement runs, reaches the disk, and is then reported as unconfirmed. */
+  const unconfirmedAfter = (phase: string) => {
+    const native = nativeOffice();
+    const replace = native.officeExpertsReplace.bind(native);
+    return vi.spyOn(native, 'officeExpertsReplace').mockImplementation((root, seed, now, expected, next) => {
+      const outcome = replace(root, seed, now, expected, next);
+      if (!JSON.parse(next).hires.some((hire: { startup: { phase: string } }) => hire.startup.phase === phase)) return outcome;
+      return { replaced: false, problem: { status: 503, message: 'Synthetic unconfirmed write', uncertain: true } };
+    });
+  };
   const hire = (id: string, agent?: string, extra: Record<string, unknown> = {}) =>
     req(
       'POST',
@@ -183,6 +206,7 @@ describe('experts api', () => {
     await writeFile(join(seedDir, 'alpha.json'), JSON.stringify(alpha));
     await writeFile(join(seedDir, 'beta.json'), JSON.stringify(beta));
     await writeFile(join(seedDir, 'broken.json'), '{ not json');
+    await mkdir(join(dir, 'data'), { mode: 0o700 });
     file = join(dir, 'data', 'experts.json');
     sessions = new Map([
       [DELEGATE, { id: DELEGATE, name: 'Delegate', mode: 'claude' }],
@@ -242,112 +266,73 @@ describe('experts api', () => {
   });
 
   it('seeds from the seed directory on first read, skipping invalid files, and writes 0600', async () => {
-    const res = await req('GET', '/api/experts');
-    expect(res.statusCode).toBe(200);
-    const ids = res.json().data.experts.map((e: { id: string }) => e.id);
+    const ids = expertStore.snapshot().templates.map((template) => template.id);
     expect(ids).toEqual(['alpha', 'beta']);
     expect((await stat(file)).mode & 0o777).toBe(0o600);
-    const one = await req('GET', '/api/experts/beta');
-    expect(one.json().data.expert).toMatchObject({ name: 'Beta', kind: 'implementer', expertise: ['testing'] });
-    expect((await req('GET', '/api/experts/nobody')).statusCode).toBe(404);
+    expect(expertStore.snapshot().templates[1]).toMatchObject({ name: 'Beta', kind: 'implementer', expertise: ['testing'], rooms: [] });
+    expect((await state()).templates.map((template: { id: string }) => template.id)).toEqual(ids);
   });
 
-  it('starts empty without a seed directory and reads as any caller', async () => {
+  it('starts empty without a seed directory, with the default settings', async () => {
     await app.close();
     await build({ seed: false });
-    const res = await req('GET', '/api/experts', undefined, 'garbage');
-    expect(res.statusCode).toBe(200);
-    expect(res.json().data.experts).toEqual([]);
+    const empty = expertStore.snapshot();
+    expect(empty.templates).toEqual([]);
+    expect(empty.settings).toMatchObject({ hireDelegates: [], hireEmployeeDelegates: [], maxHiresPerDay: 2, maxActive: 5 });
   });
 
-  it('returns the whole settings object, so a PUT can write back a read-modify-write copy', async () => {
-    const before = (await req('GET', '/api/experts')).json().data.settings;
-    expect(before).toMatchObject({
-      maxHiresPerDay: expect.any(Number),
-      maxActive: expect.any(Number),
-      hireDelegates: expect.any(Array),
+  it('reads the file again for every decision, so a change the Office made is never undone', async () => {
+    // The Office writes the same file under the same lock; here another store stands in for it.
+    const office = new ExpertStore(file, seedDir, () => clock);
+    await office.update((state) => { state.settings.maxActive = 9; });
+    expect(expertStore.snapshot().settings.maxActive).toBe(9);
+    await expertStore.update((state) => { state.settings.maxHiresPerDay = 7; });
+    expect((await state()).settings).toMatchObject({ maxActive: 9, maxHiresPerDay: 7 });
+    // A change made between this store's read and its write is kept: the write is repeated on the new state.
+    const native = nativeOffice();
+    const replace = native.officeExpertsReplace.bind(native);
+    let raced = false;
+    const spy = vi.spyOn(native, 'officeExpertsReplace').mockImplementation((root, seed, now, expected, next) => {
+      if (!raced) {
+        raced = true;
+        const theirs = JSON.parse(expected);
+        theirs.settings.hireDelegates = [OTHER_AGENT];
+        expect(replace(root, seed, now, expected, JSON.stringify(theirs)).replaced).toBe(true);
+      }
+      return replace(root, seed, now, expected, next);
     });
-    const put = await req('PUT', '/api/experts-settings', { ...before, maxActive: before.maxActive + 1 });
-    expect(put.statusCode).toBe(200);
-    expect((await req('GET', '/api/experts')).json().data.settings).toEqual({
-      ...before,
-      maxActive: before.maxActive + 1,
-    });
-  });
-
-  it('changes one current employee hiring grant atomically and refuses stale sessions or agent callers', async () => {
-    await setSettings({ hireDelegates: [OTHER_AGENT], maxActive: 7 });
-    const employee = await company.hire({
-      name: 'Grant target',
-      icon: 'G',
-      position: 'Builder',
-      expertise: ['building'],
-      sessionId: DELEGATE,
-      researchEnabled: false,
-    });
-    const url = `/api/company/employees/${employee.id}/hiring-permission`;
-    expect((await req('GET', url)).json().data).toEqual({
-      employeeId: employee.id,
-      sessionId: DELEGATE,
-      enabled: false,
-      source: 'none',
-    });
-    const body = { expectedSessionId: DELEGATE, expected: false, enabled: true };
-    expect((await req('PUT', url, body, OTHER_AGENT)).statusCode).toBe(403);
-    expect((await req('PUT', url, { ...body, expectedSessionId: OTHER_AGENT })).statusCode).toBe(409);
-    expect((await req('PUT', url, body)).statusCode).toBe(200);
-    expect((await req('PUT', url, body)).statusCode).toBe(409);
-    const saved = (await req('GET', '/api/experts')).json().data.settings;
-    expect(saved.hireDelegates).toEqual([OTHER_AGENT]);
-    expect(saved.hireEmployeeDelegates).toEqual([employee.id]);
-    expect(saved.maxActive).toBe(7);
-  });
-
-  it('changes hiring limits without replacing concurrent individual permissions and refuses stale caps', async () => {
-    const before = (await req('GET', '/api/experts')).json().data.settings;
-    await setSettings({ ...before, hireDelegates: [DELEGATE] });
-    const body = {
-      expected: { maxHiresPerDay: before.maxHiresPerDay, maxActive: before.maxActive },
-      limits: { maxHiresPerDay: 4, maxActive: 8 },
-    };
-    expect((await req('PATCH', '/api/experts-settings/hiring-limits', body, DELEGATE)).statusCode).toBe(403);
-    expect((await req('PATCH', '/api/experts-settings/hiring-limits', body)).statusCode).toBe(200);
-    expect((await req('PATCH', '/api/experts-settings/hiring-limits', body)).statusCode).toBe(409);
-    expect((await req('GET', '/api/experts')).json().data.settings).toMatchObject({
-      hireDelegates: [DELEGATE],
-      maxActive: 8,
-      maxHiresPerDay: 4,
-    });
-  });
-
-  it('keeps an employee grant safe through a rebind during its actual file write', async () => {
-    await setSettings({ hireDelegates: [DELEGATE, 'unrelated-legacy'], delegateWorkingRoot: dir, maxActive: 7 });
-    await req('PUT', '/api/experts/alpha', { ...alpha, rooms: [sideRoom] });
-    const employee = await company.hire({ name: 'Mover', icon: 'M', position: 'Builder', expertise: ['building'], sessionId: DELEGATE, researchEnabled: false });
-    const url = `/api/company/employees/${employee.id}/hiring-permission`;
-    expect((await req('GET', url)).json().data.source).toBe('legacy-session');
-    const write = companyFiles.writeCompanyStateFile;
-    let moved = false;
-    const spy = vi.spyOn(companyFiles, 'writeCompanyStateFile').mockImplementation(async (path, bytes, validate) => {
-      if (path === file && !moved) { moved = true; await company.rebind(employee.id, undefined, OTHER_AGENT); }
-      return write(path, bytes, validate);
-    });
-    const response = await req('PUT', url, { expectedSessionId: DELEGATE, expected: true, enabled: true });
+    let runs = 0;
+    await expertStore.update((state) => { runs += 1; state.settings.maxActive += 1; });
     spy.mockRestore();
-    expect(response.statusCode).toBe(409);
-    expect(sessions.has(DELEGATE)).toBe(true);
-    expect((await state()).settings).toMatchObject({ hireDelegates: ['unrelated-legacy'], hireEmployeeDelegates: [employee.id] });
-    expect((await req('GET', url)).json().data).toMatchObject({ sessionId: OTHER_AGENT, enabled: true, source: 'employee' });
+    expect(runs).toBe(2);
+    expect((await state()).settings).toMatchObject({ maxActive: 10, maxHiresPerDay: 7, hireDelegates: [OTHER_AGENT] });
+  });
+
+  it('reports a damaged file and never overwrites it', async () => {
+    await expertStore.load();
+    await writeFile(file, '{ not json');
+    await expect(expertStore.load()).rejects.toMatchObject({ status: 503 });
+    expect(() => expertStore.snapshot()).toThrow('experts.json is damaged');
+    await expect(expertStore.update((state) => { state.settings.maxActive = 1; })).rejects.toMatchObject({ status: 503 });
+    expect((await hire('alpha')).statusCode).toBe(503);
+    expect(await readFile(file, 'utf8')).toBe('{ not json');
+    expect(expertStore.storageUncertain).toBe(false);
+  });
+
+  it('an employee hiring grant follows the employee to its current session', async () => {
+    await putTemplate('alpha', { ...alpha, rooms: [sideRoom] });
+    const employee = await company.hire({ name: 'Mover', icon: 'M', position: 'Builder', expertise: ['building'], sessionId: DELEGATE, researchEnabled: false });
+    await setSettings({ hireDelegates: ['unrelated-legacy'], hireEmployeeDelegates: [employee.id], delegateWorkingRoot: dir, maxActive: 7 });
+    await company.rebind(employee.id, undefined, OTHER_AGENT);
     expect((await hire('alpha', DELEGATE)).statusCode).toBe(403);
     expect((await hire('alpha', OTHER_AGENT)).statusCode).toBe(200);
   });
 
   it('rechecks a queued retirement after the authorized employee moves, before stopping anyone', async () => {
-    await setSettings({ maxActive: 7, delegateWorkingRoot: dir });
-    await req('PUT', '/api/experts/alpha', { ...alpha, rooms: [sideRoom] });
-    await req('PUT', '/api/experts/beta', { ...beta, rooms: [sideRoom] });
+    await putTemplate('alpha', { ...alpha, rooms: [sideRoom] });
+    await putTemplate('beta', { ...beta, rooms: [sideRoom] });
     const employee = await company.hire({ name: 'Mover', icon: 'M', position: 'Builder', expertise: ['building'], sessionId: DELEGATE, researchEnabled: false });
-    await req('PUT', `/api/company/employees/${employee.id}/hiring-permission`, { expectedSessionId: DELEGATE, expected: false, enabled: true });
+    await setSettings({ maxActive: 7, delegateWorkingRoot: dir, hireEmployeeDelegates: [employee.id] });
     const target = (await hire('alpha')).json().data.hire;
     let release!: () => void;
     const entered = new Promise<void>((resolve) => { planReadEntered = resolve; });
@@ -364,98 +349,10 @@ describe('experts api', () => {
     expect((await state()).hires.find((row: any) => row.id === target.id).status).toBe('active');
   });
 
-  it('lets the owner create, update and delete a template, with an audit line each', async () => {
-    const created = await req('PUT', '/api/experts/gamma', { ...beta, name: 'Gamma' });
-    expect(created.statusCode).toBe(200);
-    const first = created.json().data.expert;
-    clock += 1000;
-    const updated = await req('PUT', '/api/experts/gamma', { ...beta, name: 'Gamma', role: 'Lead test writer' });
-    expect(updated.json().data.expert).toMatchObject({
-      role: 'Lead test writer',
-      createdAt: first.createdAt,
-      updatedAt: clock,
-    });
-    expect((await state()).templates.find((t: { id: string }) => t.id === 'gamma').role).toBe('Lead test writer');
-    const removed = await req('DELETE', '/api/experts/gamma');
-    expect(removed.statusCode).toBe(200);
-    expect((await state()).templates.some((t: { id: string }) => t.id === 'gamma')).toBe(false);
-    expect(audits.map((a) => [a.action, a.target])).toEqual([
-      ['expert_template_set', 'gamma'],
-      ['expert_template_set', 'gamma'],
-      ['expert_template_delete', 'gamma'],
-    ]);
-    expect(JSON.stringify(audits)).not.toContain('Writes small');
-    expect((await req('DELETE', '/api/experts/gamma')).statusCode).toBe(404);
-  });
-
-  it.each([
-    ['a real-looking session id', DELEGATE],
-    ['garbage', 'garbage'],
-    ['an empty value', ''],
-  ])('refuses template and settings changes from an agent header (%s) and changes nothing', async (_label, value) => {
-    await setSettings({ hireDelegates: [DELEGATE], noticeRoomId: noticeRoom });
-    const before = await readFile(file, 'utf8');
-    const auditCount = audits.length;
-    const put = await req('PUT', '/api/experts/alpha', { ...alpha, role: 'Changed' }, value);
-    const create = await req('PUT', '/api/experts/delta', { ...beta, name: 'Delta' }, value);
-    const del = await req('DELETE', '/api/experts/beta', undefined, value);
-    const settings = await req('PUT', '/api/experts-settings', { hireDelegates: [OTHER_AGENT], maxActive: 50 }, value);
-    for (const res of [put, create, del, settings]) {
-      expect(res.statusCode).toBe(403);
-      expect(res.json()).toMatchObject({ success: false, errorCode: 'FORBIDDEN' });
-    }
-    expect(await readFile(file, 'utf8')).toBe(before);
-    expect(audits).toHaveLength(auditCount);
-  });
-
-  it('refuses a curl-style empty agent header sent over a real socket', async () => {
-    await req('GET', '/api/experts');
-    const before = await readFile(file, 'utf8');
-    const address = await app.listen({ host: '127.0.0.1', port: 0 });
-    const { port } = new URL(address);
-    const body = JSON.stringify({ ...alpha, role: 'Changed' });
-    const raw = await new Promise<string>((resolve, reject) => {
-      const socket = connect(Number(port), '127.0.0.1');
-      let out = '';
-      socket.on('data', (d) => (out += d.toString()));
-      socket.on('end', () => resolve(out));
-      socket.on('error', reject);
-      socket.write(
-        `PUT /api/experts/alpha HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\n` +
-          `X-Reverie-Parent-Session:\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`
-      );
-    });
-    expect(raw.split('\r\n')[0]).toContain('403');
-    expect(await readFile(file, 'utf8')).toBe(before);
-  });
-
-  it('refuses credential-looking text, unknown keys and runtime-assigned fields', async () => {
-    await req('GET', '/api/experts');
-    const before = await readFile(file, 'utf8');
-    const cases = [
-      { ...alpha, persona: 'Use key sk-' + 'x'.repeat(30) },
-      { ...alpha, persona: 'token ghp_' + 'A1'.repeat(15) },
-      { ...alpha, persona: ['-----BEGIN', 'PRIVATE KEY-----'].join(' ') },
-      { ...alpha, expertise: ['Q'.repeat(20) + '_' + 'z9'.repeat(12)] },
-      { ...alpha, data_dir: '../memory' },
-      { ...alpha, initial_self: { consciousness: 'x', directives: [] } },
-      { ...alpha, persona: 'p'.repeat(4001) },
-      { ...alpha, defaults: { mode: 'no-such-cli' } },
-      { ...alpha, defaults: { mode: 'claude', apiKey: 'value' } },
-    ];
-    for (const body of cases) {
-      const res = await req('PUT', '/api/experts/alpha', body);
-      expect(res.statusCode).toBe(400);
-      expect(JSON.stringify(res.json())).not.toContain('xxxxxxxxxx');
-    }
-    expect(await readFile(file, 'utf8')).toBe(before);
-    expect(audits).toHaveLength(0);
-  });
-
   describe('hiring', () => {
     beforeEach(async () => {
       await setSettings({ hireDelegates: [DELEGATE], noticeRoomId: noticeRoom, delegateWorkingRoot: dir });
-      await req('PUT', '/api/experts/alpha', { ...alpha, rooms: [sideRoom] });
+      await putTemplate('alpha', { ...alpha, rooms: [sideRoom] });
       audits.length = 0;
     });
 
@@ -614,9 +511,8 @@ describe('experts api', () => {
       expect(company.view().employees).toEqual([expect.objectContaining({ id: retained.employeeId, sessionId: retained.sessionId, sessionGeneration: 1 })]);
       expect((await state()).hires).toEqual([expect.objectContaining({ id: retained.hireId, status: 'active', startup: { phase: 'recovery-required', sessionGeneration: 1 } })]);
       expect(stopped).toEqual([]);
-      const data = (await req('GET', '/api/experts')).json().data;
-      expect(data.limits.active).toBe(1);
-      expect(data.hires[0].sessionLive).toBe(true); // session existence is separate from launch/readiness proof
+      expect(activeHires()).toBe(1);
+      expect(sessions.has(retained.sessionId)).toBe(true); // session existence is separate from launch/readiness proof
     });
 
     it('preserves the exact newly-created session employee after the actual post-commit bind callback throws', async () => {
@@ -678,13 +574,8 @@ describe('experts api', () => {
       expect(company.view().employees).toHaveLength(1);
     });
 
-    it('fences a rejected post-rename issued write, preserves its disk row, and never dispatches or overwrites it', async () => {
-      const write = companyFiles.writeCompanyStateFile;
-      const spy = vi.spyOn(companyFiles, 'writeCompanyStateFile').mockImplementation(async (path, bytes, validate) => {
-        await write(path, bytes, validate);
-        if (path === file && JSON.parse(bytes).hires.some((hire: any) => hire.startup.phase === 'issued'))
-          throw new Error('Synthetic directory fsync failure after rename');
-      });
+    it('fences an unconfirmed issued write, preserves its disk row, and never dispatches or overwrites it', async () => {
+      const spy = unconfirmedAfter('issued');
       const response = await hire('alpha');
       spy.mockRestore();
       expect(response.statusCode).toBe(503);
@@ -692,43 +583,38 @@ describe('experts api', () => {
       expect(stopped).toEqual([]);
       const before = await readFile(file, 'utf8');
       expect(JSON.parse(before).hires[0].startup.phase).toBe('issued');
-      expect((await req('GET', '/api/experts')).json().data.storageUncertain).toBe(true);
+      expect(expertStore.storageUncertain).toBe(true);
       expect((await hire('alpha')).statusCode).toBe(503);
       expect(launches).toHaveLength(1);
       expect(await readFile(file, 'utf8')).toBe(before);
       await app.close();
       await build({ seed: false });
-      expect((await req('GET', '/api/experts')).json().data.hires[0].startup.phase).toBe('issued');
+      expect(expertStore.snapshot().hires[0].startup.phase).toBe('issued');
       expect(activated).toEqual([]); // reloading is inspection, never startup replay
     });
 
-    it('retains a live launch when its launch-returned result write is rejected after rename', async () => {
-      const write = companyFiles.writeCompanyStateFile;
-      const spy = vi.spyOn(companyFiles, 'writeCompanyStateFile').mockImplementation(async (path, bytes, validate) => {
-        await write(path, bytes, validate);
-        if (path === file && JSON.parse(bytes).hires.some((hire: any) => hire.startup.phase === 'launch-returned'))
-          throw new Error('Synthetic result fsync failure');
-      });
+    it('retains a live launch when its launch-returned result write is unconfirmed', async () => {
+      const spy = unconfirmedAfter('launch-returned');
       const response = await hire('alpha');
       spy.mockRestore();
       expect(response.statusCode).toBe(503);
       expect(activated).toEqual(['hired-1']);
       expect(stopped).toEqual([]);
       expect(company.view().employees[0].id).toBe(response.json().recovery.employeeId);
-      expect(expertStore.snapshot().hires[0].startup.phase).toBe('issued');
       expect((await state()).hires[0].startup.phase).toBe('launch-returned');
       expect(expertStore.storageUncertain).toBe(true);
     });
 
-    it('refuses a revoked delegate at the actual issued-file commit boundary before launch', async () => {
+    it('refuses a delegate revoked since admission when the issued state is published, before launch', async () => {
       const delegate = await company.hire({ name: 'Delegate', icon: 'D', position: 'Reviewer', expertise: ['Testing'], sessionId: DELEGATE, researchEnabled: false });
       const settings = expertStore.snapshot().settings;
       await setSettings({ ...settings, hireDelegates: [], hireEmployeeDelegates: [delegate.id] });
-      const write = companyFiles.writeCompanyStateFile;
-      const spy = vi.spyOn(companyFiles, 'writeCompanyStateFile').mockImplementation(async (path, bytes, validate) => {
-        if (path === file && JSON.parse(bytes).hires.some((hire: any) => hire.startup.phase === 'issued'))
+      const update = expertStore.update.bind(expertStore);
+      const spy = vi.spyOn(expertStore, 'update').mockImplementation(async (mutate, validate) => {
+        // The employee moves after the prepared row is on disk and before the issued one is published.
+        if (expertStore.snapshot().hires.some((hire) => hire.startup.phase === 'prepared'))
           await company.rebind(delegate.id, undefined, OTHER_AGENT);
-        return write(path, bytes, validate);
+        return update(mutate, validate);
       });
       const response = await hire('alpha', DELEGATE);
       spy.mockRestore();
@@ -759,20 +645,16 @@ describe('experts api', () => {
       expect(expertStore.storageUncertain).toBe(false);
     });
 
-    it('keeps the writer usable after exact authority refusal before the canonical rename', async () => {
+    it('keeps the writer usable after an authority refusal at publication, and writes nothing', async () => {
       const before = await readFile(file, 'utf8');
       const maxActive = expertStore.snapshot().settings.maxActive;
-      let admitted = true;
       const revoked = new Error('Synthetic permission revoked');
-      const write = companyFiles.writeCompanyStateFile;
-      const spy = vi.spyOn(companyFiles, 'writeCompanyStateFile').mockImplementation(async (path, bytes, validate) => {
-        if (path === file) admitted = false;
-        return write(path, bytes, validate);
-      });
+      // Authority is checked before the change and again once it is made, with nothing in between and the write.
+      let checks = 0;
       await expect(expertStore.update(state => { state.settings.maxActive += 1; }, () => {
-        if (!admitted) throw revoked;
+        if (++checks === 2) throw revoked;
       })).rejects.toBe(revoked);
-      spy.mockRestore();
+      expect(checks).toBe(2);
       expect(await readFile(file, 'utf8')).toBe(before);
       expect(expertStore.snapshot().settings.maxActive).toBe(maxActive);
       expect(expertStore.storageUncertain).toBe(false);
@@ -780,63 +662,58 @@ describe('experts api', () => {
       expect((await state()).settings.maxActive).toBe(maxActive + 1);
     });
 
-    it('does not mistake a lookalike refusal payload for the private unpublished receipt', async () => {
-      const lookalike = { proof: new Error('Expert publication authority refused'), cause: new Error('Fake revocation') };
-      const spy = vi.spyOn(companyFiles, 'writeCompanyStateFile').mockRejectedValueOnce(lookalike);
-      await expect(expertStore.update(state => { state.settings.maxActive += 1; })).rejects.toBe(lookalike);
+    it('fences every later write once one write is unconfirmed, and not for a refused one', async () => {
+      const native = nativeOffice();
+      const refusal = { replaced: false, problem: { status: 500, message: 'Synthetic refusal', uncertain: false } };
+      const spy = vi.spyOn(native, 'officeExpertsReplace').mockReturnValueOnce(refusal);
+      await expect(expertStore.update(state => { state.settings.maxActive += 1; })).rejects.toThrow('Synthetic refusal');
+      expect(expertStore.storageUncertain).toBe(false);
+      spy.mockReturnValueOnce({ replaced: false, problem: { ...refusal.problem, status: 503, uncertain: true } });
+      await expect(expertStore.update(state => { state.settings.maxActive += 1; })).rejects.toMatchObject({ status: 503 });
       spy.mockRestore();
       expect(expertStore.storageUncertain).toBe(true);
       await expect(expertStore.update(() => {})).rejects.toThrow('unconfirmed write');
     });
 
-    it('migrates legacy hire records without inventing launch receipts and fences the actual legacy schema', async () => {
+    it('reads legacy hire records without inventing launch receipts', async () => {
       await hire('alpha');
       const current = await state();
       expect(current.version).toBe(2);
-      expect(LegacyExpertStateSchema.safeParse(current).success).toBe(false);
       const legacy = { ...current, version: 1, hires: current.hires.map(({ startup: _startup, notice: _notice, audit: _audit, ...hire }: any) => hire) };
-      expect(LegacyExpertStateSchema.safeParse(legacy).success).toBe(true);
       await app.close();
       await writeFile(file, JSON.stringify(legacy));
       await build({ seed: false });
-      const loaded = (await req('GET', '/api/experts')).json().data.hires[0];
+      const loaded = expertStore.snapshot().hires[0];
       expect(loaded.employeeId).toBe(current.hires[0].employeeId);
       expect(loaded.startup).toEqual({ phase: 'legacy' });
       expect((await state()).version).toBe(1); // migration is read-only until a confirmed store write
-      await expertStore.update(() => {});
+      await expertStore.update((state) => { state.settings.maxActive += 1; });
       expect((await state()).version).toBe(2);
     });
 
     it('rejects malformed startup states, reverse transitions, binding changes, and removal of retained history', async () => {
-      expect(ExpertStartupSchema.safeParse({ phase: 'launch-returned', sessionGeneration: 1, online: true }).success).toBe(false);
-      expect(ExpertStartupSchema.safeParse({ phase: 'issued' }).success).toBe(false);
       await hire('alpha');
       const before = await readFile(file, 'utf8');
+      await expect(expertStore.update(state => { state.hires[0].startup = { phase: 'launch-returned', sessionGeneration: 1, online: true } as never; })).rejects.toThrow('The experts change was refused');
+      await expect(expertStore.update(state => { state.hires[0].startup = { phase: 'issued' } as never; })).rejects.toThrow('The experts change was refused');
       await expect(expertStore.update(state => { state.hires[0].startup = { phase: 'prepared', sessionGeneration: 1 }; })).rejects.toThrow('Invalid retained');
       await expect(expertStore.update(state => { state.hires[0].sessionId = OTHER_AGENT; })).rejects.toThrow('Invalid retained');
       await expect(expertStore.update(state => { state.hires[0].startup = { phase: 'launch-returned', sessionGeneration: 2 }; })).rejects.toThrow('Invalid retained');
       await expect(expertStore.update(state => { state.hires = []; })).rejects.toThrow('history cannot be removed');
       expect(await readFile(file, 'utf8')).toBe(before);
-      expect(expertStore.storageUncertain).toBe(false); // validation refusal happened before the writer
+      expect(expertStore.storageUncertain).toBe(false); // a refused change is never an unconfirmed one
     });
 
-    it('requires non-empty EID and SID on every non-legacy startup while preserving legacy decoding', async () => {
+    it('requires non-empty EID and SID on every non-legacy startup', async () => {
       await hire('alpha');
       const row = expertStore.snapshot().hires[0];
-      for (const phase of ['prepared', 'issued', 'launch-returned', 'recovery-required', 'not-issued']) {
-        for (const field of ['employeeId', 'sessionId']) {
-          for (const value of [undefined, '', '   ']) {
-            const candidate = { ...row, [field]: value, startup: { phase, sessionGeneration: 1 } };
-            expect(ExpertHireSchema.safeParse(candidate).success, `${phase}/${field}/${String(value)}`).toBe(false);
-          }
-        }
-      }
-      expect(ExpertHireSchema.safeParse({ ...row, employeeId: '', sessionId: '', startup: { phase: 'legacy' } }).success).toBe(true);
       const before = await readFile(file, 'utf8');
       for (const field of ['employeeId', 'sessionId'] as const) {
-        await expect(expertStore.update(state => {
-          state.hires.push({ ...row, id: 'invalid-prepared-row', [field]: '', startup: { phase: 'prepared', sessionGeneration: 1 } });
-        })).rejects.toThrow('non-empty identity');
+        for (const value of [undefined, '', '   ']) {
+          await expect(expertStore.update(state => {
+            state.hires.push({ ...row, id: 'invalid-prepared-row', [field]: value, startup: { phase: 'prepared', sessionGeneration: 1 } } as never);
+          }), `${field}/${String(value)}`).rejects.toThrow('The experts change was refused');
+        }
       }
       expect(await readFile(file, 'utf8')).toBe(before);
       expect(expertStore.storageUncertain).toBe(false);
@@ -885,26 +762,6 @@ describe('experts api', () => {
       );
     });
 
-    it('marks each active hire with whether its session still exists', async () => {
-      const kept = (await hire('alpha')).json().data.sessionId;
-      const gone = (await hire('alpha')).json().data.sessionId;
-      sessions.delete(gone); // the session was removed outside the experts routes
-      const hires = (await req('GET', '/api/experts')).json().data.hires;
-      expect(hires.find((h: { sessionId: string }) => h.sessionId === kept)).toMatchObject({
-        status: 'active',
-        sessionLive: true,
-      });
-      expect(hires.find((h: { sessionId: string }) => h.sessionId === gone)).toMatchObject({
-        status: 'active',
-        sessionLive: false,
-      });
-      await req('POST', '/api/experts/alpha/retire', { sessionId: kept, reason: 'Work is finished' });
-      expect(
-        (await req('GET', '/api/experts')).json().data.hires.find((h: { sessionId: string }) => h.sessionId === kept)
-          .sessionLive
-      ).toBeUndefined();
-    });
-
     it.each([false, true])('retiring a moved employee never stops an original session reused by another identity (%s)', async reused => {
       const {sessionId, employeeId} = (await hire('alpha')).json().data;
       await company.rebind(employeeId, undefined, OTHER_AGENT);
@@ -935,35 +792,6 @@ describe('experts api', () => {
       expect([403, 404, 409]).toContain(response.statusCode);
       expect(stopped).toEqual([]);
       expect(expertStore.snapshot().hires.find(hire => hire.employeeId === employeeId)?.status).toBe('active');
-    });
-
-    it('omits foreign owner hire diagnostics from both list routes while preserving global quota accounting', async () => {
-      const hired = (await hire('alpha')).json().data;
-      const imported = await state();
-      imported.hires[0].owner = 'foreign-owner';
-      imported.hires[0].startup = { phase: 'recovery-required', sessionGeneration: 1 };
-      await app.close();
-      await writeFile(file, JSON.stringify(imported));
-      await build({ seed: false });
-      const hasSession = vi.spyOn(sessions, 'has');
-      const listed = await req('GET', '/api/experts');
-      const template = await req('GET', '/api/experts/alpha');
-      expect(listed.json().data.hires).toEqual([]);
-      expect(template.json().data.hires).toEqual([]);
-      expect(listed.json().data.limits.active).toBe(1); // instance-wide capacity remains conservative
-      for (const response of [listed, template]) {
-        expect(response.body).not.toContain(hired.employeeId);
-        expect(response.body).not.toContain(hired.sessionId);
-        expect(response.body).not.toContain(hired.hire.id);
-        expect(response.body).not.toContain('recovery-required');
-      }
-      expect(hasSession).not.toHaveBeenCalledWith(hired.sessionId);
-      hasSession.mockRestore();
-    });
-
-    it('refuses to delete a template with an active hire', async () => {
-      await hire('alpha');
-      expect((await req('DELETE', '/api/experts/alpha')).statusCode).toBe(409);
     });
 
     it.each([
@@ -1005,16 +833,6 @@ describe('experts api', () => {
       expect(ok.statusCode).toBe(200);
       expect(ok.json().data.hire.budgetStop).toEqual({ planId: 'plan-a', weeklyPercent: 80 });
     });
-  });
-
-  it('refuses to save a template whose rooms do not all exist', async () => {
-    await req('GET', '/api/experts');
-    const before = await readFile(file, 'utf8');
-    const res = await req('PUT', '/api/experts/alpha', { ...alpha, rooms: [sideRoom, 'no-such-room'] });
-    expect(res.statusCode).toBe(400);
-    expect(res.json().error).toContain('no-such-room');
-    expect(await readFile(file, 'utf8')).toBe(before);
-    expect((await req('PUT', '/api/experts/alpha', { ...alpha, rooms: [sideRoom] })).statusCode).toBe(200);
   });
 
   describe('budget stop', () => {
@@ -1067,7 +885,7 @@ describe('experts api', () => {
 
     beforeEach(async () => {
       await setSettings({ hireDelegates: [DELEGATE], noticeRoomId: noticeRoom, delegateWorkingRoot: dir });
-      await req('PUT', '/api/experts/alpha', { ...alpha, rooms: [sideRoom] });
+      await putTemplate('alpha', { ...alpha, rooms: [sideRoom] });
     });
 
     it('validates the budget stop at hire', async () => {
@@ -1289,7 +1107,7 @@ describe('experts api', () => {
         delegateWorkingRoot: dir,
         maxHiresPerDay: 3,
       });
-      await req('PUT', '/api/experts/alpha', { ...alpha, rooms: [sideRoom] });
+      await putTemplate('alpha', { ...alpha, rooms: [sideRoom] });
     });
 
     it('a delegate asks for a full hire; nothing is created until the owner approves', async () => {
@@ -1390,7 +1208,7 @@ describe('experts api', () => {
       expect(reservation).toEqual({ phase: 'creation-issued', at: clock });
       expect(sessions.has('hired-1')).toBe(afterEffect); // only the synthetic IO fixture knows whether this call took effect
       expect(company.view().employees).toEqual([]);
-      expect((await req('GET', '/api/experts')).json().data.limits.active).toBe(1);
+      expect(activeHires()).toBe(1);
       await app.close();
       await build({ seed: false });
       expect((await decide(requestId, 'approve')).statusCode).toBe(409);
@@ -1400,8 +1218,9 @@ describe('experts api', () => {
       expect(launches).toHaveLength(1);
       expect(activated).toEqual([]);
       expect(stopped).toEqual([]);
-      expect(HireReservationSchema.safeParse({ ...reservation, sessionId: 'invented' }).success).toBe(false);
-      expect(HireReservationSchema.safeParse({ phase: 'session-bound', at: clock }).success).toBe(false);
+      await expect(expertStore.update(state => { state.hireRequests[0].reservation = { ...reservation, sessionId: 'invented' }; })).rejects.toThrow();
+      await expect(expertStore.update(state => { state.hireRequests[0].reservation = { phase: 'session-bound', at: clock } as never; })).rejects.toThrow();
+      expect(await readFile(file, 'utf8')).toBe(before);
     });
 
     it('retains the exact session reservation across restart when canonical creation has an unclassified outcome', async () => {
@@ -1412,7 +1231,7 @@ describe('experts api', () => {
       expect(response.statusCode).toBe(503);
       expect(response.json().recovery).toEqual({ kind: 'hire-retained', sessionId: 'hired-1' });
       expect((await state()).hireRequests[0]).toMatchObject({ status: 'approving', reservation: { phase: 'session-bound', sessionId: 'hired-1', at: clock } });
-      expect((await req('GET', '/api/experts')).json().data.limits.active).toBe(1);
+      expect(activeHires()).toBe(1);
       await app.close();
       await build({ seed: false });
       expect((await decide(requestId, 'approve')).statusCode).toBe(409);
@@ -1479,7 +1298,6 @@ describe('experts api', () => {
         state => { state.hires[0].by = `agent:${DELEGATE}`; },
         state => { delete state.hireRequests[0].reservation; },
       ];
-      const writer = vi.spyOn(companyFiles, 'writeCompanyStateFile');
       for (const mismatch of mutations) {
         await expect(expertStore.update(state => {
           const request = state.hireRequests[0];
@@ -1493,8 +1311,6 @@ describe('experts api', () => {
           mismatch(state);
         })).rejects.toThrow(/new hire approval link|cannot be cleared or replayed/);
       }
-      expect(writer).not.toHaveBeenCalled();
-      writer.mockRestore();
       expect(await readFile(file, 'utf8')).toBe(before);
       expect(activated).toEqual([]);
       expect(stopped).toEqual([]);
@@ -1518,7 +1334,7 @@ describe('experts api', () => {
     it('refuses a request whose template changed since, an unknown reporting line, or a name already taken', async () => {
       const changed = (await ask(DELEGATE)).json().data.request.id;
       clock += 1000;
-      await req('PUT', '/api/experts/alpha', { ...alpha, rooms: [sideRoom], role: 'Different role' });
+      await putTemplate('alpha', { ...alpha, rooms: [sideRoom], role: 'Different role' });
       const refused = await decide(changed, 'approve');
       expect(refused.statusCode).toBe(409);
       expect(refused.json().error).toContain('template changed');
@@ -1566,10 +1382,7 @@ describe('experts api', () => {
       const approving = decide(during, 'approve');
       await new Promise((r) => setTimeout(r, 20));
       clock += 1000;
-      expect(
-        (await req('PUT', '/api/experts/alpha', { ...alpha, rooms: [sideRoom], defaults: { mode: 'codex' } }))
-          .statusCode
-      ).toBe(200);
+      await putTemplate('alpha', { ...alpha, rooms: [sideRoom], defaults: { mode: 'codex' } });
       release();
       plansGate = undefined;
       const refused = await approving;
@@ -1579,16 +1392,7 @@ describe('experts api', () => {
       expect((await state()).hireRequests.find((r: { id: string }) => r.id === during).status).toBe('pending');
       // (2): the template changes without its timestamp moving, so only its content tells.
       const same = (await ask(DELEGATE)).json().data.request.id;
-      expect(
-        (
-          await req('PUT', '/api/experts/alpha', {
-            ...alpha,
-            rooms: [sideRoom],
-            defaults: { mode: 'claude' },
-            role: 'Edited in the same ms',
-          })
-        ).statusCode
-      ).toBe(200);
+      await putTemplate('alpha', { ...alpha, rooms: [sideRoom], defaults: { mode: 'claude' }, role: 'Edited in the same ms' });
       expect((await decide(same, 'approve')).statusCode).toBe(409);
       expect(launches).toEqual([]);
       // A request made against the current template still hires it.

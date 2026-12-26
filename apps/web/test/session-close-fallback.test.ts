@@ -94,7 +94,6 @@ function makeApp(active: string | null, order = [A, B]): TestApp {
   app.selectSession = vi.fn();
   app.showWelcome = vi.fn();
   app.renderSessionTabs = vi.fn();
-  app.renderRalphStatePanel = vi.fn();
   app.renderProjectInsightsPanel = vi.fn();
   app.stopSystemStatsPolling = vi.fn();
   app.showToast = vi.fn();

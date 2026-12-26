@@ -19,6 +19,7 @@ import type { SessionPort } from '../ports/session-port.js';
 import type { EventPort } from '../ports/event-port.js';
 import { SseEvent } from '../sse-events.js';
 import type { Session } from '../../session.js';
+import { ownerStopPending } from '../../owner-stop-journal.js';
 import { ApiErrorCode, createErrorResponse } from '../../types.js';
 import { findSessionOrFail, parseBody } from '../route-helpers.js';
 import {
@@ -33,9 +34,12 @@ const Body = z.object({ observation: z.enum(PROVIDER_HOLD_CLAIMS as [string, ...
 function holdView(session: Session, result?: ProviderHoldReconciliation) {
   return {
     sessionId: session.id,
+    statusSource: 'live',
     launchHeld: session.providerDispatchHeld,
     holdKind: session.providerDispatchHoldKind ?? null,
     inputHeld: session.providerInputHeld,
+    ownerStopPending: ownerStopPending(session.id),
+    terminalInputHeld: session.terminalInputHeld,
     presence: session.providerPresence ?? null,
     lastReconciliation: result ?? session.providerHoldLastReconciliation ?? null,
     reconcile: { method: 'POST', path: providerHoldPath(session.id), observations: PROVIDER_HOLD_CLAIMS },

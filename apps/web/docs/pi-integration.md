@@ -235,5 +235,5 @@ command override instead.
 - **Cron jobs mis-detect readiness.** The cron readiness poll looks for `❯` or a
   token count, neither of which pi prints, so a pi cron job burns its poll budget
   and then sends the prompt anyway. It works; it is just slower to start.
-- **Ralph, respawn heuristics, token/CLI-info parsing and the `❯` readiness probe
+- **Token/CLI-info parsing and the `❯` readiness probe
   are off** for pi, as for every external CLI.

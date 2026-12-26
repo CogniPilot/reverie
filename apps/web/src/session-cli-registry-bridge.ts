@@ -19,8 +19,6 @@
 
 import type { CliEntry } from './config/cli-registry/types.js';
 import { renderLaunch, type EngineValues, type ParamValues } from './config/cli-registry/argv.js';
-import { matchesPattern } from './config/cli-registry/patterns.js';
-import { buildAdvisorSettings, buildEffortCliArgs, sanitizeCliSessionName } from './session-cli-builder.js';
 import { compareVersions } from './utils/dependency-checker.js';
 import { getClaudeCliVersion } from './utils/claude-cli-resolver.js';
 import { launcherDefaultTarget } from './utils/cli-launcher.js';
@@ -39,7 +37,7 @@ import type {
   PiConfig,
 } from './types/session.js';
 
-import {workerHookSettings} from './worker-client-callback.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 export interface SpawnBridgeOptions {
   /** Internal fixed capsule settings; never part of persisted provider recipes. */
   boxedWorkerHooks?:boolean;
@@ -62,8 +60,9 @@ export interface SpawnBridgeOptions {
   ompConfig?: OmpConfig;
   resumeSessionId?: string;
   claudeResumeCandidates?: readonly string[];
+  freshClaudeConversation?: string;
   effort?: EffortLevel;
-  /** Claude advisor model; rides the same `--settings` JSON as ultracode (see buildAdvisorSettings). */
+  /** Claude advisor model; rides the same `--settings` JSON as ultracode. */
   advisorModel?: string;
   sessionName?: string;
   claudeCliVersion?: string | null;
@@ -100,28 +99,10 @@ export function legacyConfigForMode(
   return legacyConfigFor(entry, options as unknown as SpawnBridgeOptions);
 }
 
-/**
- * Build `ParamValues` for every declared `token`/`bool`/`enum` param by reading it out of the
- * legacy config object through `legacyConfigAliases` (falling back to the param's own name).
- * `engine`-sourced params are skipped — those come from `EngineValues`, never legacy config.
- */
-function buildParamsFromLegacyConfig(entry: CliEntry, rawConfig: Record<string, unknown> | undefined): ParamValues {
-  const params: ParamValues = {};
-  if (!rawConfig) return params;
-  const aliases = entry.launch.legacyConfigAliases ?? {};
-  for (const [paramName, spec] of Object.entries(entry.launch.params)) {
-    if (spec.type === 'engine') continue;
-    const legacyKey = aliases[paramName] ?? paramName;
-    const value = rawConfig[legacyKey];
-    if (value === undefined) continue;
-    // Anything that is not already a string or boolean is DROPPED rather than coerced: the
-    // wire shape is Zod-validated upstream, so a surprise here means something is wrong,
-    // and `String({})` would happily produce a token nobody intended.
-    if (typeof value === 'string' || typeof value === 'boolean') {
-      params[paramName] = value;
-    }
-  }
-  return params;
+function serializeScalarSettings(rawConfig: Record<string, unknown> | undefined): string {
+  return JSON.stringify(Object.fromEntries(Object.entries(rawConfig ?? {}).filter(
+    ([, value]) => typeof value === 'string' || typeof value === 'boolean',
+  )));
 }
 
 /**
@@ -142,20 +123,11 @@ export function configSetenvValues(
   entry: CliEntry,
   rawConfig: Record<string, unknown> | undefined
 ): Record<string, string> {
-  const out: Record<string, string> = {};
   const mappings = entry.env.configSetenv;
-  if (!mappings || !rawConfig) return out;
-  const aliases = entry.launch.legacyConfigAliases ?? {};
-  for (const { name, fromParam } of mappings) {
-    const spec = entry.launch.params[fromParam];
-    if (!spec) continue; // schema-validated at load; belt and braces
-    const raw = rawConfig[aliases[fromParam] ?? fromParam];
-    if (typeof raw !== 'string') continue;
-    if (spec.type === 'enum' && !spec.values.includes(raw)) continue;
-    if (spec.type === 'token' && !matchesPattern(spec.pattern, raw)) continue;
-    out[name] = raw;
-  }
-  return out;
+  if (!mappings || !rawConfig) return {};
+  return JSON.parse(nativeOffice().officeCliConfigEnvironment(
+    JSON.stringify(entry.launch), serializeScalarSettings(rawConfig), JSON.stringify(mappings),
+  ));
 }
 
 /**
@@ -181,54 +153,32 @@ function resolveGatesPassed(entry: CliEntry, resolveVersion: () => string | null
  * back to the local login-shell resolution" — shell has no CLI to template.
  */
 export function buildSpawnCommandFromRegistry(entry: CliEntry, options: SpawnBridgeOptions): string | undefined {
+  if (options.freshClaudeConversation !== undefined &&
+      startupAccountProfileForEntry(entry)?.name !== 'anthropic-local-account-v1')
+    throw Error('Fresh Claude launch requires the shipped launch protocol');
   if (entry.kind === 'shell' || entry.launch.variants.length === 0) return undefined;
 
-  const params = buildParamsFromLegacyConfig(entry, legacyConfigFor(entry, options));
+  const office = nativeOffice();
+  const params: ParamValues = JSON.parse(office.officeCliLegacyParameters(
+    JSON.stringify(entry.launch), serializeScalarSettings(legacyConfigFor(entry, options)),
+  ));
+  const preferences = office.officeClaudePreferences(
+    options.effort, options.advisorModel, options.statusLineCommand, options.boxedWorkerHooks === true,
+  );
 
   const engineValues: EngineValues = {
     sessionId: options.sessionId,
     claudeResumeCandidates: options.claudeResumeCandidates,
-    // Allowlist-sanitized (Unicode letters/digits + ` . _ : -`, 64 chars), matching
-    // buildNameCliArgs exactly — sanitizeCliSessionName is the injection guard for this
-    // value, NOT the `quote: 'double'` escaping on the --name arg (which only makes an
-    // unsafe value inert, it does not launder one into something meaningful).
-    sessionName: sanitizeCliSessionName(options.sessionName),
+    freshClaudeConversation: options.freshClaudeConversation,
+    sessionName: options.sessionName ? office.officeSanitizeCliSessionName(options.sessionName) ?? undefined : undefined,
+    effortLevel: preferences.effortLevel ?? undefined,
+    effortSettingsJson: preferences.settingsJson ?? undefined,
   };
 
   // Only a launcher CLI has one, and resolving it means a filesystem scan of the launcher's
   // profile tree, so skip the lookup entirely for the eight entries that declare no profile.
   if (entry.discovery.launcherProfile !== undefined) {
     engineValues.launcherDefaultTarget = launcherDefaultTarget(entry) ?? undefined;
-  }
-
-  // Mirrors buildEffortCliArgs exactly: ultracode carries a fixed settings blob, every other
-  // level rides a plain `--effort <level>` flag. Reusing the canonical builder here (rather
-  // than re-deriving the ultracode special case) keeps the EFFORT_LEVELS allowlist and the
-  // settings-JSON shape single-sourced in session-cli-builder.ts.
-  const [effortFlag, effortValue] = buildEffortCliArgs(options.effort);
-  if (effortFlag === '--effort') {
-    engineValues.effortLevel = effortValue;
-  }
-
-  // Fold the advisor model and the ephemeral plan-usage statusLine exporter (see
-  // resolveStatusLineCliCommand in hooks-config.ts) into the SAME `--settings` JSON object as
-  // ultracode/ effort, since Claude Code accepts only one `--settings` flag per invocation:
-  // rendering them as independent params would let the last one silently win. Claude-only in
-  // practice: only claude's launch template renders this engine value, so another CLI's
-  // session carrying an advisorModel launches exactly as before.
-  // Key order (ultracode, advisorModel, statusLine) keeps a launch without an advisor
-  // byte-identical to one from before the advisor existed.
-  const advisorSettings = buildAdvisorSettings(options.advisorModel);
-  if ((effortFlag === '--settings' && effortValue) || advisorSettings.advisorModel || options.statusLineCommand || options.boxedWorkerHooks) {
-    const settingsObj: Record<string, unknown> = {
-      ...(effortFlag === '--settings' && effortValue ? JSON.parse(effortValue) : {}),
-      ...advisorSettings,
-    };
-    if (options.statusLineCommand) {
-      settingsObj.statusLine = { type: 'command', command: options.statusLineCommand };
-    }
-    if(options.boxedWorkerHooks)Object.assign(settingsObj,workerHookSettings());
-    engineValues.effortSettingsJson = JSON.stringify(settingsObj);
   }
 
   // Preserves buildSpawnCommand's original fallback exactly: an EXPLICIT `undefined` probes

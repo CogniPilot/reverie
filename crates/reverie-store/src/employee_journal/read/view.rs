@@ -1,7 +1,7 @@
 //! Journal API response assembly. Stored text is JSON-encoded without replacing UTF-16 surrogates.
 mod briefing;
 
-use super::{Attempt, Entry, Error, OUTCOMES_SHOWN, OutcomeRow, PAGE, Read};
+use super::{Attempt, Entry, Error, OUTCOMES_SHOWN, OutcomeRow, PAGE, Read, ReceiptRecord};
 use crate::employee_journal::{citation, draft, payload, timestamp};
 use reverie_contracts::js_json::{self, Object, Value};
 use serde::Serialize;
@@ -531,7 +531,7 @@ impl OpenPromise {
 }
 
 impl<'a> ReceiptEntry<'a> {
-    fn new(row: &'a Entry, turn: &'a str) -> Result<Self, Error> {
+    fn new(row: &'a ReceiptRecord, turn: &'a str) -> Result<Self, Error> {
         Ok(Self {
             entry_id: row.id,
             turn_id: turn,

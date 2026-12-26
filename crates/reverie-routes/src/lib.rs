@@ -9,7 +9,5 @@ mod owner_service;
 pub mod plan_fallback;
 #[cfg(target_os = "linux")]
 pub mod plan_limits;
-#[cfg(target_os = "linux")]
-pub mod plan_usage_history;
 pub mod settings;
 pub mod subscription_profiles;

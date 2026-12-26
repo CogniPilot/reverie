@@ -160,16 +160,8 @@ pub struct Attendance {
 /// Resolve the caller and attendee identities from one roster document.
 pub fn attendance(root: &Path, scope: &str, room: &str) -> Result<Option<Attendance>> {
     let people = read_people(root)?;
-    let owner = if scope == "owner" {
-        true
-    } else {
-        let Some(caller) = find(&people, scope)?.map(|index| &people[index]) else {
-            return Ok(None);
-        };
-        if !allowed(caller, room) {
-            return Ok(None);
-        }
-        caller.role == Role::Owner
+    let Some(owner) = room_role(&people, scope, room)? else {
+        return Ok(None);
     };
     let mut attendees = Vec::new();
     if let Some(account) = super::read(root, "owner")? {
@@ -193,6 +185,20 @@ pub fn attendance(root: &Path, scope: &str, room: &str) -> Result<Option<Attenda
         owner,
         people: attendees,
     }))
+}
+
+pub fn can_access_room(root: &Path, scope: &str, room: &str) -> Result<bool> {
+    Ok(room_role(&read_people(root)?, scope, room)?.is_some())
+}
+
+fn room_role(people: &[Person], scope: &str, room: &str) -> Result<Option<bool>> {
+    if scope == "owner" {
+        return Ok(Some(true));
+    }
+    Ok(find(people, scope)?
+        .map(|at| &people[at])
+        .filter(|person| allowed(person, room))
+        .map(|person| person.role == Role::Owner))
 }
 
 fn allowed(person: &Person, room: &str) -> bool {

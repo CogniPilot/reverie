@@ -13,19 +13,45 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Session } from '../src/session.js';
+import { restorePaneIdleTestClock, usePaneIdleTestClock } from './helpers/pane-idle-clock.js';
 import { getCli } from '../src/config/cli-registry/index.js';
 import { compileVersionRegex, countCaptureGroups } from '../src/config/cli-registry/patterns.js';
 import { CliEntrySchema } from '../src/config/cli-registry/schema.js';
-import {
-  MAX_DISPLAY_MODEL_CHARS,
-  launchModelFor,
-  readScreenModel,
-  resolveDisplayModel,
-  restoredReportedModel,
-  sanitizeModelName,
-} from '../src/session-display-model.js';
-import { IDLE_SILENCE_MS } from '../src/session-activity.js';
+import { launchModelFor, type ReportedModelSource } from '../src/session-display-model.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
+import { MAX_DISPLAY_MODEL_CHARS, readScreenModel } from './helpers/session-screen-model-reference.js';
+import { IDLE_SILENCE_MS } from './helpers/session-activity-reference.js';
 import { CODEX_REASONING_EFFORTS } from '../src/types/session.js';
+
+afterEach(restorePaneIdleTestClock);
+
+const modelRuntime = () => new (nativeOffice().OfficeSessionRuntime)('claude', true);
+
+function sanitizeModelName(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  return modelRuntime().displayModel(raw)?.model;
+}
+
+function resolveDisplayModel(input: {
+  customModelId?: string;
+  reported?: { model: string; source: ReportedModelSource } | null;
+  configModel?: string | null;
+  launchModel?: string;
+}) {
+  const runtime = modelRuntime();
+  if (input.reported) runtime.noteModelReport(input.reported.source, input.reported.model);
+  runtime.observeDisplayConfig(runtime.beginDisplayConfig(), input.configModel ?? undefined);
+  return runtime.displayModel(input.customModelId, input.launchModel) ?? undefined;
+}
+
+function restoredReportedModel(saved: unknown) {
+  if (!saved || typeof saved !== 'object') return undefined;
+  const { source, model } = saved as { source?: unknown; model?: unknown };
+  if (typeof source !== 'string' || typeof model !== 'string') return undefined;
+  const runtime = modelRuntime();
+  runtime.noteModelReport(source, model);
+  return runtime.displayModel() ?? undefined;
+}
 
 const detectOf = (mode: string) => getCli(mode)!.capabilities.modelDetect!;
 const DSH = compileVersionRegex(detectOf('deepseek').screenLine)!;
@@ -419,7 +445,7 @@ describe("opencode's composer agent row", () => {
   });
 
   it('publishes the model through a session once the idle check reads the pane', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     try {
       const mux = { isAvailable: () => true, capturePaneText: () => OC_HOME } as unknown as NonNullable<
         ConstructorParameters<typeof Session>[0]
@@ -459,10 +485,24 @@ describe('sanitizeModelName', () => {
 
   it(`caps the name at ${MAX_DISPLAY_MODEL_CHARS} characters`, () => {
     expect(sanitizeModelName('m'.repeat(500))).toHaveLength(MAX_DISPLAY_MODEL_CHARS);
+    const prefix = 'm'.repeat(MAX_DISPLAY_MODEL_CHARS - 1);
+    expect(sanitizeModelName(prefix + '😀')).toBe(prefix);
   });
 });
 
 describe('resolveDisplayModel', () => {
+  it('ignores obsolete configuration results after a newer read or mode selection', () => {
+    const runtime = modelRuntime();
+    const old = runtime.beginDisplayConfig();
+    const recent = runtime.beginDisplayConfig();
+    expect(runtime.observeDisplayConfig(old, 'stale')).toBe(false);
+    expect(runtime.observeDisplayConfig(recent, 'current')).toBe(true);
+    expect(runtime.displayModel()).toEqual({ model: 'current', source: 'config' });
+    const previousMode = runtime.beginDisplayConfig();
+    runtime.select('codex', true);
+    expect(runtime.observeDisplayConfig(previousMode, 'from-previous-mode')).toBe(false);
+  });
+
   const reported = { model: 'Sonnet 4.6', source: 'statusline' as const };
 
   it('the custom endpoint wins, then the newest report, then the launch model', () => {
@@ -530,7 +570,6 @@ describe('a session', () => {
   type Internals = {
     _handleTerminalOutput(data: string): void;
     _detectInteractiveActivity(data: string): void;
-    _customModel?: { endpointId: string; modelId: string; envKeys: string[] };
   };
 
   function withFakePane(mode: string, screen: () => string | null, extra: Record<string, unknown> = {}): Session {
@@ -559,7 +598,7 @@ describe('a session', () => {
   }
 
   it('publishes the model its footer names, and follows the footer when it changes', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     let screen = DSH_LIVE;
     const session = withFakePane('deepseek', () => screen);
     const changed = vi.fn();
@@ -579,7 +618,7 @@ describe('a session', () => {
   });
 
   it('publishes the model a pi footer names once the pane settles', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     const session = withFakePane('pi', () => PI_LIVE);
     expect(session.toState().displayModel).toBeUndefined();
     // pi's composer rule is the glyph that arms the confirmation, whose probe reads the footer.
@@ -588,7 +627,7 @@ describe('a session', () => {
   });
 
   it("a footer field equal to the session's folder is not its model; the official ids are", () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     let screen = dshPane(' th-config');
     const session = withFakePane('deepseek', () => screen, { workingDir: '/w/th-config' });
     settle(session, '❯');
@@ -602,7 +641,7 @@ describe('a session', () => {
   });
 
   it('keeps the last model when the footer cannot be read', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     let screen: string | null = CODEX_LIVE;
     const session = withFakePane('codex', () => screen);
     settle(session, '›');
@@ -615,7 +654,7 @@ describe('a session', () => {
   });
 
   it('a CLI without a footer pattern never reads one (a claude pane says nothing)', () => {
-    vi.useFakeTimers();
+    usePaneIdleTestClock();
     const session = withFakePane('claude', () => '❯ \n  Haiku 4.5  in:0 out:0\n');
     settle(session, '❯');
     expect(session.toState().displayModel).toBeUndefined();
@@ -628,9 +667,9 @@ describe('a session', () => {
     expect(session.toState().displayModel).toEqual({ model: 'Haiku 4.5', source: 'statusline' });
     expect(session.noteReportedModel('statusline', 'Haiku 4.5')).toBe(false);
     expect(session.noteReportedModel('statusline', '')).toBe(false);
-    (session as unknown as Internals)._customModel = { endpointId: 'e', modelId: 'qwen3.8-27b', envKeys: [] };
+    session.setCustomModel({ endpointId: 'e', modelId: 'qwen3.8-27b', envKeys: [] });
     expect(session.toState().displayModel).toEqual({ model: 'qwen3.8-27b', source: 'custom-endpoint' });
-    (session as unknown as Internals)._customModel = undefined;
+    session.setCustomModel(undefined);
     expect(session.toState().displayModel?.model).toBe('Haiku 4.5');
   });
 
