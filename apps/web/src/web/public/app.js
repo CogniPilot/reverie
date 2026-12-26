@@ -4328,28 +4328,41 @@ class ReverieApp {
     this._renderUnqueuedInput?.();
   }
 
+  async _readInputRecoverySession(id) {
+    const response = await fetch(`/api/sessions/${encodeURIComponent(id)}`, {
+      cache: 'no-store', signal: AbortSignal.timeout(10000),
+    });
+    const payload = await response.json();
+    const session = payload?.data;
+    if (!response.ok || payload?.success !== true || session?.id !== id ||
+        ['terminalInputHeld', 'viewerInputHeld', 'providerDispatchHeld', 'providerInputHeld'].some(
+          (field) => Object.hasOwn(session, field) && typeof session[field] !== 'boolean'))
+      throw new Error('Session status could not be verified.');
+    const gate = this._providerInputRecovery(session);
+    if (!gate.valid && (Object.hasOwn(session, 'providerInputHeld') || Object.hasOwn(session, 'providerDispatchHoldKind')))
+      throw new Error('Session status could not be verified.');
+    return { session, gate };
+  }
+
   async _refreshInputRecovery(id, button, status) {
     if (button.disabled) return;
+    const journal = this._inputJournal;
     const wasFocused = document.activeElement === button;
     const observed = this.sessions?.get?.(id);
     button.disabled = true;
     status.textContent = 'Checking status…';
     try {
-      const response = await fetch(`/api/sessions/${encodeURIComponent(id)}`, { signal: AbortSignal.timeout(10000) });
-      const payload = await response.json();
-      if (!response.ok || payload?.success !== true || payload.data?.id !== id)
-        throw new Error('Session status could not be verified');
-      const session = payload.data;
-      if (['terminalInputHeld', 'providerDispatchHeld', 'providerInputHeld'].some((field) => session[field] !== undefined && typeof session[field] !== 'boolean'))
-        throw new Error('Session status could not be verified');
-      const gate = this._providerInputRecovery(session);
-      const hasNewFields = Object.hasOwn(session, 'providerInputHeld') || Object.hasOwn(session, 'providerDispatchHoldKind');
-      if (hasNewFields && !gate.valid) throw new Error('Session status could not be verified');
+      const { session, gate } = await this._readInputRecoverySession(id);
+      // A superseded reply must not write a new durable browser hold either.
+      if (journal !== this._inputJournal || this.sessions?.get?.(id) !== observed) {
+        status.textContent = 'Session status changed during the check. Using the latest update.';
+        return;
+      }
       // A read never clears local uncertainty or replays queued text. Only a
       // complete provider gate may replace ephemeral metadata, and a newer SSE
       // object outranks this request's earlier observation.
       this._observeInputRecovery(session);
-      if (gate.valid && observed && this.sessions?.get?.(id) === observed) {
+      if (gate.valid && observed) {
         this.sessions.set(id, {...observed,
           providerDispatchHeld: session.providerDispatchHeld,
           providerInputHeld: session.providerInputHeld,
@@ -4380,19 +4393,25 @@ class ReverieApp {
     const hold = payload?.data;
     if (!response.ok || payload?.success !== true ||
         !['held', 'in-flight', 'clear', 'released'].includes(hold?.state) ||
-        (['held', 'released'].includes(hold.state) && !/^[a-f0-9]{32}$/.test(hold.operationId))) {
+        (hold.state === 'clear' && hold.operationId != null) ||
+        (['held', 'released'].includes(hold.state) &&
+          (typeof hold.operationId !== 'string' || !/^[a-f0-9]{32}$/.test(hold.operationId)))) {
       throw new Error('The Office could not verify input recovery.');
     }
     return hold;
   }
 
+  _canCheckTypingRecovery(id, journal) {
+    return !!id && !!journal && journal.descriptor.kind !== 'anonymous' && this.activeSessionId === id &&
+      this._inputJournal === journal && !this._inputStorageUnavailable && !this._inputGlobalHold &&
+      !this._inputReloadRequired?.has(id) && !this._inputFlights?.has(id) && !this._inputDrainTasks?.has(id);
+  }
+
   _tryAutomaticTypingRecovery() {
     const id = this.activeSessionId;
     const journal = this._inputJournal;
-    if (document.visibilityState !== 'visible' || !id || !journal || journal.descriptor.kind === 'anonymous' ||
-        !this._inputRecoveryHolds?.has(id) || this._inputRecovering?.has(id) || this._inputStorageUnavailable ||
-        this._inputGlobalHold || this._inputReloadRequired?.has(id) ||
-        this._inputFlights?.has(id) || this._inputDrainTasks?.has(id)) return;
+    if (document.visibilityState !== 'visible' || !this._canCheckTypingRecovery(id, journal) ||
+        !this._inputRecoveryHolds?.has(id) || this._inputRecovering?.has(id)) return;
     const now = Date.now();
     const last = this._automaticTypingRecovery;
     if (last?.id === id && last.journal === journal && now - last.at < INPUT_RECOVERY_RETRY_MS) return;
@@ -4405,9 +4424,7 @@ class ReverieApp {
     this._inputRecovering ||= new Set();
     if (button?.disabled || this._inputRecovering.has(id) || !journal) return;
     const checkCurrent = () => {
-      if (this.activeSessionId !== id || this._inputJournal !== journal || this._inputStorageUnavailable ||
-          this._inputGlobalHold || this._inputReloadRequired?.has(id) ||
-          this._inputFlights?.has(id) || this._inputDrainTasks?.has(id)) {
+      if (!this._canCheckTypingRecovery(id, journal)) {
         throw new Error('The original browser input is still being checked or the terminal changed.');
       }
     };
@@ -4420,19 +4437,21 @@ class ReverieApp {
       if (!(await this._persistReliableNow())) throw new Error('Browser input storage could not be verified.');
       checkCurrent();
       if (!(await journal.canRecover(id))) throw new Error('Earlier browser input still needs to settle.');
+      checkCurrent();
       const observed = this.sessions?.get?.(id);
-      const response = await fetch(`/api/sessions/${encodeURIComponent(id)}`, {
-        cache: 'no-store', signal: AbortSignal.timeout(10000),
-      });
-      const payload = await response.json();
-      const session = payload?.data;
-      const gate = this._providerInputRecovery(session);
-      if (!response.ok || payload?.success !== true || session?.id !== id || !gate.valid || gate.held ||
-          session.terminalInputHeld === true || session.viewerInputHeld === true) {
+      const checkSession = () => {
+        checkCurrent();
+        const current = this.sessions?.get?.(id);
+        if (current !== observed && (!current || current.terminalInputHeld === true ||
+            current.viewerInputHeld === true || this._providerInputRecovery(current).held))
+          throw new Error('The Office is still holding this terminal. Check input status again.');
+      };
+      const { session, gate } = await this._readInputRecoverySession(id);
+      if (!gate.valid || gate.held || session.terminalInputHeld === true || session.viewerInputHeld !== false) {
         throw new Error('The Office is still holding this terminal. Try again after it reconnects.');
       }
       const hold = await this._readTerminalInputHold(id);
-      checkCurrent();
+      checkSession();
       if (hold.state === 'held') {
         const result = await this._readTerminalInputHold(id, {
           method: 'POST',
@@ -4447,12 +4466,9 @@ class ReverieApp {
       if ((await this._readTerminalInputHold(id)).state !== 'clear')
         throw new Error('The Office still has an input operation to settle.');
       await this._verifyInputIdentity();
-      checkCurrent();
-      const current = this.sessions?.get?.(id);
-      if (current && current !== observed && (current.terminalInputHeld === true ||
-          current.viewerInputHeld === true || this._providerInputRecovery(current).held))
-        throw new Error('The Office is still holding this terminal. Check input status again.');
+      checkSession();
       await journal.retireHeldInput(id);
+      if (this._inputJournal !== journal) return;
       if (observed && this.sessions?.get?.(id) === observed) {
         this.sessions.set(id, {
           ...observed,
@@ -4464,9 +4480,12 @@ class ReverieApp {
           providerPresence: session.providerPresence,
         });
       }
-      this._inputStartupRecoveryHolds?.delete(id);
       await this._refreshInputJournal();
-      this.showToast?.('Typing recovered. Earlier input will not be sent again.', 'success');
+      checkSession();
+      if (!this._inputRecoveryHolds?.has(id)) {
+        this._inputStartupRecoveryHolds?.delete(id);
+        this.showToast?.('Typing recovered. Earlier input will not be sent again.', 'success');
+      }
     } catch (error) {
       if (status) status.textContent = error instanceof Error ? error.message : 'Input recovery is still required.';
     } finally {
@@ -5200,10 +5219,8 @@ class ReverieApp {
     // tab:layoutChanged sent while this client was disconnected is never replayed.
     void wave.run(() => this._loadTabLayout());
 
-    // Store global stats for aggregate tracking
-    if (data.globalStats) {
-      this.globalStats = data.globalStats;
-    }
+    // A new snapshot may revoke access to the previous account's totals.
+    this.globalStats = data.globalStats ?? null;
 
     this.totalCost = data.sessions.reduce((sum, s) => sum + (s.totalCost || 0), 0);
     this.totalCost += data.scheduledRuns.reduce((sum, r) => sum + (r.totalCost || 0), 0);

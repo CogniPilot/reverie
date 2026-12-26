@@ -15,6 +15,8 @@ type App = InputApp & {
   _onSessionUpdated(data: { session: Dto }): void;
   _sessionInputHeld(id: string): boolean;
   _refreshInputRecovery(id: string, button: object, status: object): Promise<void>;
+  _recoverTerminalTyping(id: string, button?: object, status?: object): Promise<void>;
+  _holdInputRecovery(id: string): void;
 };
 const sid = 'session-1';
 const loaded = (input: boolean): Dto => ({
@@ -83,6 +85,65 @@ it('refresh updates only full current provider metadata without replay or unrela
   expect(drain).not.toHaveBeenCalled();
   expect(requests).toEqual(['/api/sessions/' + sid]);
 });
+it('a late refresh cannot re-latch a cleared terminal hold after a newer SSE', async () => {
+  let finish!: (value: Response) => void;
+  const app = await page(() => new Promise((resolve) => { finish = resolve; }));
+  update(app, loaded(true));
+  const ui = controls();
+  const refresh = app._refreshInputRecovery(sid, ui.button, ui.status);
+  update(app, loaded(false));
+  finish(Response.json({ success: true, data: { ...loaded(true), terminalInputHeld: true } }));
+  await refresh;
+  expect(app._sessionInputHeld(sid)).toBe(false);
+  expect((await app._inputJournal.snapshot()).holds).toEqual([]);
+});
+
+it.each([{ viewerInputHeld: 'false' }, { viewerInputHeld: false, terminalInputHeld: 1 }])(
+  'refuses to retire input after malformed terminal status %#', async (fields) => {
+    const app = await page(async (url) => Response.json({
+      success: true, data: url.endsWith('/input-hold') ? { state: 'clear' } : { ...loaded(false), ...fields },
+    }));
+    update(app, loaded(false));
+    app._holdInputRecovery(sid);
+    await app._recoverTerminalTyping(sid);
+    expect(app._sessionInputHeld(sid)).toBe(true);
+    expect((await app._inputJournal.snapshot()).holds).toHaveLength(1);
+  }
+);
+
+it.each([{ state: 'held', operationId: ['a'.repeat(32)] }, { state: 'clear', operationId: 'a'.repeat(32) }])(
+  'refuses contradictory or malformed operation evidence %#', async (hold) => {
+    const methods: string[] = [];
+    const app = await page(async (url, options) => {
+      methods.push(options?.method ?? 'GET');
+      const data = url.endsWith('/input-hold') ? hold : { ...loaded(false), viewerInputHeld: false };
+      return Response.json({ success: true, data });
+    });
+    update(app, loaded(false));
+    app._holdInputRecovery(sid);
+    await app._recoverTerminalTyping(sid);
+    expect(methods).toEqual(['GET', 'GET']);
+    expect((await app._inputJournal.snapshot()).holds).toHaveLength(1);
+  }
+);
+
+it('does not release an earlier operation when a newer provider hold arrives during lookup', async () => {
+  const methods: string[] = [];
+  const app = await page(async (url, options) => {
+    methods.push(options?.method ?? 'GET');
+    if (!url.endsWith('/input-hold')) {
+      return Response.json({ success: true, data: { ...loaded(false), viewerInputHeld: false } });
+    }
+    update(app, loaded(true));
+    return Response.json({ success: true, data: { state: 'held', operationId: 'a'.repeat(32) } });
+  });
+  update(app, loaded(false));
+  app._holdInputRecovery(sid);
+  await app._recoverTerminalTyping(sid);
+  expect(methods).toEqual(['GET', 'GET']);
+  expect((await app._inputJournal.snapshot()).holds).toHaveLength(1);
+});
+
 it('an older HTTP response cannot overwrite newer SSE provider metadata', async () => {
   let finish!: (value: Response) => void;
   const app = await page(
