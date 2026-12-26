@@ -33,6 +33,7 @@ const officeCli = process.env.NIX_REVERIE_TEST_OWNER_STORE;
 type App = {
   eventSource: EventSource;
   connectSSE(): void;
+  showToast(message: string, type: 'error', options: { duration: number }): void;
   _updateSseSubscription(sessionId: string | null): Promise<void>;
 };
 
@@ -456,6 +457,22 @@ it('shows a known subscription authentication refusal without navigating or spen
     await office.close();
   }
 });
+async function holdToastBelowWarning(page: Page, bannerBottom: number) {
+  // Hold the notification open so its ordinary timeout cannot hide an overlap.
+  const message = 'The channel directory is unavailable. Retry the read.';
+  await page.evaluate((text) => {
+    (window as unknown as { app: App }).app.showToast(text, 'error', { duration: 0 });
+  }, message);
+  const toast = page.locator('.toast.show').filter({ hasText: message });
+  await toast.waitFor();
+  const top = await page.locator('.toast-container').evaluate((element) => element.getBoundingClientRect().top);
+  expect(top).toBeGreaterThanOrEqual(bannerBottom);
+  return async () => {
+    await toast.getByRole('button', { name: 'Dismiss' }).click();
+    await toast.waitFor({ state: 'detached' });
+  };
+}
+
 async function visible(page: Page) {
   const banner = page.getByRole('alert').filter({ hasText: 'App state saving is blocked' });
   await expect(banner.isVisible()).resolves.toBe(true);
@@ -591,6 +608,9 @@ it('keeps an actual publication warning visible in phone and desktop chat/Compan
         .locator('#statePublicationBanner')
         .evaluate((element) => element.getBoundingClientRect().bottom);
       expect(contentTop).toBeGreaterThanOrEqual(bannerBottom - 1);
+      const dismiss = await holdToastBelowWarning(page, bannerBottom);
+      await visible(page);
+      await dismiss();
       const contentBottom = await page
         .locator('.ca-root')
         .evaluate((element) => element.getBoundingClientRect().bottom);
@@ -888,6 +908,7 @@ it('keeps the genuine Config publication failure visible above Terminal settings
         closeBox = await close.boundingBox();
       expect(warningBox).not.toBeNull();
       expect(closeBox).not.toBeNull();
+      const dismiss = await holdToastBelowWarning(page, warningBox!.y + warningBox!.height);
       if (artifacts) {
         await mkdir(artifacts, { recursive: true });
         await page.screenshot({
@@ -903,6 +924,7 @@ it('keeps the genuine Config publication failure visible above Terminal settings
       ).toBe(true);
       expect(await page.locator('#appSettingsDisplayName').inputValue()).toBe('Unsaved independent settings draft');
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+      await dismiss();
       await close.click();
     }
     await office.assertNoRunningIntent();

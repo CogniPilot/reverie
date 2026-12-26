@@ -14423,6 +14423,16 @@ body:has(#statePublicationBanner:not([hidden])) .ca-root {
   height: max(0px, calc(var(--ca-vh, 100dvh) - var(--state-publication-warning-height, 0px)));
 }
 
+/* Keep notifications below the warning and away from right-aligned close buttons. */
+body:has(#statePublicationBanner:not([hidden])) .toast-container {
+  top: calc(var(--state-publication-warning-height, 0px) + var(--header-height) + 1rem);
+  left: 0.5rem;
+  align-items: center;
+}
+body:has(#statePublicationBanner:not([hidden])) .toast {
+  transform: none;
+}
+
 /* Terminal settings is a fixed legacy sheet, outside native dialog layout. */
 body:has(#statePublicationBanner:not([hidden])) #appSettingsModal {
   top: var(--state-publication-warning-height, 0px);
