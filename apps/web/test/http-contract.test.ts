@@ -166,6 +166,27 @@ describe('Stable HTTP contract (live server)', () => {
     }
   });
 
+  it('keeps the Office available and retries the next snapshot after a damaged usage projection', async () => {
+    const internals = server as unknown as { store: StateStore; cachedLightState: unknown };
+    const stats = vi.spyOn(internals.store, 'getAggregateStats').mockImplementationOnce(() => {
+      throw new Error('invalid saved usage counters');
+    });
+    try {
+      internals.cachedLightState = null;
+      const unavailable = await fetch(`${base}/api/status`);
+      expect(unavailable.status).toBe(200);
+      const { data } = await unavailable.json();
+      expect(data.sessions).toBeInstanceOf(Array);
+      expect(data).not.toHaveProperty('globalStats');
+      internals.cachedLightState = null;
+      const recovered = await fetch(`${base}/api/status`);
+      expect((await recovered.json()).data.globalStats).toHaveProperty('totalInputTokens');
+    } finally {
+      stats.mockRestore();
+      internals.cachedLightState = null;
+    }
+  });
+
   it('filters status order for regular users while admins and single-user mode retain the global projection', () => {
     type StatusInternals = {
       sessions: Map<string, Session>;
@@ -193,6 +214,7 @@ describe('Stable HTTP contract (live server)', () => {
       const alice = { username: 'alice', role: 'user' as const };
       const visible = internals.getLightState(alice);
       expect(visible.sessionOrder).toEqual(['a1', 'a2']);
+      expect(visible).not.toHaveProperty('globalStats');
       expect((visible.sessions as Session[]).map(({ id }) => id)).toEqual(['a1', 'a2']);
       internals.sessions.get('a1')!.owner = 'bob';
       const afterTransfer = internals.getLightState(alice);

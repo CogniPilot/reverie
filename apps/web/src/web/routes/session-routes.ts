@@ -4012,6 +4012,19 @@ export function registerSessionRoutes(
     return { sessions: results.slice(0, 50) };
   });
 
+  // A merged row can contain values from both records. Attribute it only if
+  // every contributing record agrees on its identity and owner.
+  function unifiedOwners(saved = ctx.store.getState().sessions) {
+    const owners = new Map<string, string | undefined>();
+    const include = (id: string, owner: string | undefined) => {
+      if (owners.has(id) && owners.get(id) !== owner) owners.set(id, undefined);
+      else owners.set(id, owner);
+    };
+    for (const [id, row] of Object.entries(saved)) include(row.id, id === row.id ? row.owner : undefined);
+    for (const [id, session] of ctx.sessions) include(session.id, id === session.id ? session.owner : undefined);
+    return owners;
+  }
+
   /**
    * Gather the four read-only views the unified list is merged from, plus mux
    * stats. This is the expensive half (the lifecycle log and a scan of every
@@ -4019,13 +4032,9 @@ export function registerSessionRoutes(
    * past-session search index rebuilds itself from the very same inputs, off
    * the request path, see session-history-index.ts.
    */
-  async function gatherUnifiedInputs(): Promise<{
-    live: LiveSessionInput[];
-    persisted: PersistedSessionInput[];
-    lifecycle: LifecycleInput[];
-    history: HistoryInput[];
-    mux: MuxStatInput[];
-  }> {
+  async function gatherUnifiedInputs() {
+    const saved = ctx.store.getState().sessions;
+    const owners = unifiedOwners(saved);
     // Live (in-memory) sessions.
     const live: LiveSessionInput[] = [...ctx.sessions.values()].map((s) => {
       const st = s.toState();
@@ -4055,7 +4064,7 @@ export function registerSessionRoutes(
     // originator fallback below cannot rescue that one, because a RESUMED rollout
     // keeps the original session_meta (see findActiveCodexFile) and so still
     // names whichever pane first created the thread.
-    const persisted: PersistedSessionInput[] = Object.values(ctx.store.getState().sessions).map((p) => ({
+    const persisted: PersistedSessionInput[] = Object.values(saved).map((p) => ({
       id: p.id,
       name: p.name,
       mode: p.mode,
@@ -4171,7 +4180,13 @@ export function registerSessionRoutes(
       // Mux stats are optional.
     }
 
-    return { live, persisted, lifecycle, history, mux };
+    // The scans above yield to other requests. Never attribute an older
+    // snapshot to a user who acquired this ID during a scan.
+    const current = unifiedOwners();
+    for (const [id, owner] of owners) {
+      if (current.get(id) !== owner) owners.set(id, undefined);
+    }
+    return { sources: { live, persisted, lifecycle, history, mux }, owners };
   }
 
   /**
@@ -4180,12 +4195,7 @@ export function registerSessionRoutes(
    * built from an unscoped merge, `harvestSources()` in search-routes re-applies
    * the ownership check on read.
    */
-  function publishHistorySessionIndex(merged: UnifiedSessionItem[]): void {
-    const ownerById = new Map<string, string | undefined>();
-    const stored = ctx.store.getState().sessions as Record<string, { id: string; owner?: string }>;
-    for (const p of Object.values(stored)) ownerById.set(p.id, p.owner);
-    // Live wins: a session's owner on disk can lag the running one.
-    for (const s of ctx.sessions.values()) ownerById.set(s.id, s.owner);
+  function publishHistorySessionIndex(merged: UnifiedSessionItem[], ownerById: Map<string, string | undefined>): void {
     const liveIds = new Set(ctx.sessions.keys());
     setHistorySessionIndex(buildHistorySessionIndexItems(merged, ownerById, liveIds));
   }
@@ -4194,7 +4204,8 @@ export function registerSessionRoutes(
   // snapshot goes stale, so a search never pays for the scan itself.
   setHistoryIndexRefresher(async () => {
     if (ctx.testMode) return;
-    publishHistorySessionIndex(mergeUnifiedSessions(await gatherUnifiedInputs()));
+    const { sources, owners } = await gatherUnifiedInputs();
+    publishHistorySessionIndex(mergeUnifiedSessions(sources), owners);
   });
 
   // Unified, read-only session list: merges live + persisted + lifecycle +
@@ -4207,48 +4218,24 @@ export function registerSessionRoutes(
       return { sessions: [], total: 0 };
     }
 
-    const { live, persisted, lifecycle, history, mux } = await gatherUnifiedInputs();
-
-    // Multi-user: a non-admin only sees their own sessions; host-wide transcript
-    // history (not tied to an owned session) is admin-only.
-    let sLive = live;
-    let sPersisted = persisted;
-    let sLifecycle = lifecycle;
-    let sHistory = history;
-    let scoped = false;
-    const uUser = getAuthUser(req);
-    if (isMultiUserMode() && uUser.role !== 'admin') {
-      scoped = true;
-      const ownedLive = new Set(
-        [...ctx.sessions.values()].filter((s) => canAccessOwned(uUser, s.owner)).map((s) => s.id)
-      );
-      const stored = ctx.store.getState().sessions as Record<string, { id: string; owner?: string }>;
-      const ownedPersisted = new Set(
-        Object.values(stored)
-          .filter((p) => canAccessOwned(uUser, p.owner))
-          .map((p) => p.id)
-      );
-      const isOwned = (id: string) => ownedLive.has(id) || ownedPersisted.has(id);
-      sLive = live.filter((l) => isOwned(l.id));
-      sPersisted = persisted.filter((p) => isOwned(p.id));
-      sLifecycle = lifecycle.filter((e) => isOwned(e.sessionId));
-      sHistory = [];
-    }
-
-    const merged = mergeUnifiedSessions({
-      live: sLive,
-      persisted: sPersisted,
-      lifecycle: sLifecycle,
-      history: sHistory,
-      mux,
-    });
+    const { sources, owners } = await gatherUnifiedInputs();
+    const user = getAuthUser(req);
+    const scoped = isMultiUserMode() && user.role !== 'admin';
+    const owned = (id: string) => canAccessOwned(user, owners.get(id));
+    const merged = mergeUnifiedSessions(scoped ? {
+      live: sources.live.filter((row) => owned(row.id)),
+      persisted: sources.persisted.filter((row) => owned(row.id)),
+      lifecycle: sources.lifecycle.filter((row) => owned(row.sessionId)),
+      history: [],
+      mux: sources.mux.filter((row) => owned(row.sessionId)),
+    } : sources);
 
     // Refresh the search index off the back of this request, the home screen
     // fetches this endpoint whenever it opens, which is the same screen the
     // search box lives on, so the snapshot is warm before anyone types. A scoped
     // merge is a per-user subset and would corrupt the shared snapshot, so that
     // path re-merges unscoped instead (multi-user is opt-in and rarely hit).
-    publishHistorySessionIndex(scoped ? mergeUnifiedSessions({ live, persisted, lifecycle, history, mux }) : merged);
+    publishHistorySessionIndex(scoped ? mergeUnifiedSessions(sources) : merged, owners);
 
     const offset = query.offset !== undefined ? parseInt(query.offset, 10) : undefined;
     const limit = query.limit !== undefined ? parseInt(query.limit, 10) : undefined;

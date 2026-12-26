@@ -219,6 +219,30 @@ describe('system-routes', () => {
     });
   });
 
+  it.each(['/api/stats', '/api/token-stats'])('restricts machine-wide totals on %s to admins', async (url) => {
+    vi.stubEnv('REVERIE_MULTIUSER', '1');
+    const ordinary = await createRouteTestHarness((app, ctx) => registerSystemRoutes(app, ctx, trustedFixtureOwner), {
+      authUser: { username: 'ordinary', role: 'user' },
+    });
+    try {
+      const res = await ordinary.app.inject({ method: 'GET', url });
+      expect(res.statusCode).toBe(403);
+      expect(ordinary.ctx.store.getAggregateStats).not.toHaveBeenCalled();
+    } finally {
+      await ordinary.app.close();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('includes session IDs that coincide with inherited object properties', async () => {
+    const current = harness.ctx.sessions.values().next().value!;
+    harness.ctx.sessions.set('__proto__', current);
+    const response = await harness.app.inject({ method: 'GET', url: '/api/stats' });
+    expect(response.statusCode).toBe(200);
+    const [tokens] = vi.mocked(harness.ctx.store.getAggregateStats).mock.calls[0]!;
+    expect(Object.hasOwn(tokens, '__proto__')).toBe(true);
+  });
+
   // ========== GET /api/stats ==========
 
   describe('GET /api/stats', () => {
@@ -263,11 +287,7 @@ describe('system-routes', () => {
       harness.ctx._session.status = 'working';
       harness.ctx.store.getDailyStats.mockReturnValue([
         {
-          // LOCAL date (not toISOString/UTC): away-digest's dayOverlapsRange parses
-          // the date as local midnight, so a UTC date near the local-midnight boundary
-          // (e.g. running at 01:xx CEST = prior-day UTC) would fall outside the 1h
-          // window and make this assertion TZ/hour-flaky.
-          date: new Date().toLocaleDateString('en-CA'),
+          date: new Date().toISOString().slice(0, 10),
           inputTokens: 100,
           outputTokens: 200,
           estimatedCost: 0.02,
@@ -704,6 +724,27 @@ describe('system-routes', () => {
   // ========== GET /api/session-lifecycle ==========
 
   describe('GET /api/session-lifecycle', () => {
+    it('limits multi-user history to entries for currently owned sessions', async () => {
+      vi.stubEnv('REVERIE_MULTIUSER', '1');
+      const ordinary = await createRouteTestHarness((app, ctx) => registerSystemRoutes(app, ctx, trustedFixtureOwner), {
+        authUser: { username: 'ordinary', role: 'user' },
+      });
+      try {
+        ordinary.ctx._session.owner = 'ordinary';
+        const own = { sessionId: ordinary.ctx._sessionId, event: 'exit', ts: 123 };
+        mockedGetLifecycleLog.mockReturnValue({
+          query: vi.fn(async () => [own, { ...own, sessionId: 'unattributed' }]),
+        } as never);
+        const read = () => ordinary.app.inject({ method: 'GET', url: '/api/session-lifecycle' });
+        expect((await read()).json().entries).toEqual([own]);
+        ordinary.ctx._session.owner = 'another';
+        expect((await read()).json().entries).toEqual([]);
+      } finally {
+        await ordinary.app.close();
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('returns lifecycle entries', async () => {
       const mockEntries = [{ event: 'session_created', sessionId: 'test-1', timestamp: Date.now() }];
       mockedGetLifecycleLog.mockReturnValue({

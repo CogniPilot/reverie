@@ -343,7 +343,8 @@ function aggregateTokenStats(
 }
 
 function dayOverlapsRange(date: string, range: AwayDigestRange): boolean {
-  const dayStart = new Date(`${date}T00:00:00`).getTime();
+  // Stored usage days are always UTC, even when the requested range is local.
+  const dayStart = Date.parse(`${date}T00:00:00Z`);
   const dayEnd = dayStart + DAY_MS - 1;
   return dayStart <= range.until && dayEnd >= range.since;
 }

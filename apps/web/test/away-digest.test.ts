@@ -109,6 +109,18 @@ describe('away digest', () => {
     });
   });
 
+  it('matches recorded UTC days across local midnight', () => {
+    const now = Date.UTC(2026, 5, 7, 1, 30);
+    const digest = buildAwayDigest({
+      range: resolveAwayDigestRange({ range: '1h', now }),
+      lifecycleEntries: [], runSummaries: [], sessions: [], subagents: [], now,
+      dailyTokenStats: ['2026-06-06', '2026-06-07'].map((date, index) => ({
+        date, inputTokens: index + 1, outputTokens: 0, estimatedCost: 0, sessions: 1,
+      })),
+    });
+    expect(digest.totals.inputTokens).toBe(2);
+  });
+
   it('excludes entries outside the selected range', () => {
     const digest = buildAwayDigest({
       range: resolveAwayDigestRange({ range: '1h', now: NOW }),

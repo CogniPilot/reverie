@@ -82,6 +82,28 @@ beforeEach(() => {
   delete document.documentElement.dataset.headerStats;
 });
 
+it('uses the same seven UTC dates for the usage summary and chart at midnight', () => {
+  const app = makeApp();
+  app.formatTokens = String;
+  document.body.innerHTML = ['statsSummary', 'statsChart', 'statsChartDays', 'statsTable']
+    .map((id) => `<div id="${id}"></div>`).join('');
+  const original = window.Date;
+  try {
+    window.Date = class extends Date {
+      constructor(value = Date.UTC(2026, 5, 7)) { super(value); }
+    };
+    const daily = Array.from({ length: 8 }, (_, i) => ({
+      date: new Date(Date.UTC(2026, 5, 7 - i)).toISOString().slice(0, 10),
+      inputTokens: 1, outputTokens: 0, estimatedCost: 0.1, sessions: 1,
+    }));
+    app.renderTokenStats({ daily, totals: { totalInputTokens: 8, totalOutputTokens: 0 } });
+    expect([...document.querySelectorAll('.stat-card-value')].map((el) => el.textContent)).toEqual(['1', '7', '8']);
+    expect(document.querySelector('#statsChartDays span:last-child')?.textContent).toBe('Sun');
+  } finally {
+    window.Date = original;
+  }
+});
+
 describe('resolveHeaderStatsStyle', () => {
   it("defaults to 'compact' and honours only the three known styles", () => {
     const app = makeApp();

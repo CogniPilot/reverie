@@ -269,6 +269,15 @@ export async function isWorkingDirAllowedForUsername(
   return isWorkingDirAllowed({ username, role: user?.role ?? 'user' }, workingDir);
 }
 
+/** Read only usage fields. Every session ID, including an Object prototype name, is data. */
+export function collectActiveTokens(sessions: SessionPort['sessions']) {
+  const result: Record<string, Pick<Session, 'inputTokens' | 'outputTokens' | 'totalCost'>> = Object.create(null);
+  for (const [id, { inputTokens, outputTokens, totalCost }] of sessions) {
+    result[id] = { inputTokens, outputTokens, totalCost };
+  }
+  return result;
+}
+
 /** Whether the caller is an admin (or single-user mode, where the sole user is admin). */
 export function isAdmin(req: FastifyRequest): boolean {
   return !isMultiUserMode() || getAuthUser(req).role === 'admin';

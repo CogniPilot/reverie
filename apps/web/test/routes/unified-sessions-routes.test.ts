@@ -52,9 +52,12 @@ interface LocalHarness {
   ctx: MockRouteContext;
 }
 
-async function createEnvelopeHarness(ctx: MockRouteContext): Promise<LocalHarness> {
+async function createEnvelopeHarness(ctx: MockRouteContext, username?: string): Promise<LocalHarness> {
   const app = Fastify({ logger: false });
   await app.register(fastifyCookie);
+  if (username) app.addHook('onRequest', async (req) => {
+    req.authUser = { username, role: 'user' };
+  });
   registerSessionRoutes(app, ctx as never, { ...({}), verifiedOwner: trustedFixtureOwner });
 
   app.addHook('preSerialization', (req, reply, payload: unknown, done) => {
@@ -104,6 +107,23 @@ describe('GET /api/sessions/unified', () => {
     expect(body.success).toBe(true);
     expect(Array.isArray(body.data.sessions)).toBe(true);
     expect(typeof body.data.total).toBe('number');
+  });
+
+  it('does not let a stale saved owner read a different live session with the same ID', async () => {
+    vi.stubEnv('REVERIE_MULTIUSER', '1');
+    try {
+      const ctx = makeLiveCtx();
+      ctx._session.owner = 'current';
+      const row = { id: ctx._sessionId, owner: 'original', name: 'saved' };
+      Object.assign(ctx.store, { getState: () => ({ sessions: { [row.id]: row } }) });
+      harness = await createEnvelopeHarness(ctx, 'original');
+      const read = () => harness.app.inject({ method: 'GET', url: '/api/sessions/unified' });
+      expect((await read()).json().data.sessions).toEqual([]);
+      ctx._session.owner = 'original';
+      expect((await read()).json().data.sessions).toMatchObject([{ sessionId: row.id }]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('surfaces seeded live sessions when testMode is off', async () => {

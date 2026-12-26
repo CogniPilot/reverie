@@ -260,7 +260,7 @@ import { sessionCapacityState, type SessionCapacityScope } from '../session-capa
 import { MAX_PASTE_IMAGE_BYTES } from '../config/buffer-limits.js';
 import { resolveTerminalHistoryConfig } from '../config/terminal-history.js';
 import { SseEvent } from './sse-events.js';
-import { MAX_ROUTE_PARAM_LENGTH, ownerFor, patchOfficeSettings, resolveParentSessionId } from './route-helpers.js';
+import { collectActiveTokens, MAX_ROUTE_PARAM_LENGTH, ownerFor, patchOfficeSettings, resolveParentSessionId } from './route-helpers.js';
 import { getLatestPlanUsage, setLatestCodexPlanUsage, setLatestAccountPlanUsage } from './plan-usage-latest.js';
 import { SubscriptionUsageReader } from '../subscription-usage.js';
 import { readSubscriptionProfiles } from '../subscription-profiles.js';
@@ -4420,13 +4420,15 @@ export class WebServer extends EventEmitter {
       return this.cachedLightState.data;
     }
 
-    const activeSessionTokens: Record<string, { inputTokens?: number; outputTokens?: number; totalCost?: number }> = {};
-    for (const [sessionId, session] of this.sessions) {
-      activeSessionTokens[sessionId] = {
-        inputTokens: session.inputTokens,
-        outputTokens: session.outputTokens,
-        totalCost: session.totalCost,
-      };
+    // A damaged legacy counter must not prevent status, SSE or terminal
+    // attachment. Keep the saved record intact and omit this optional view.
+    let globalStats;
+    try {
+      globalStats = this.store.getAggregateStats(collectActiveTokens(this.sessions));
+    } catch {
+      if (!this.cachedLightState || this.cachedLightState.data.globalStats !== undefined) {
+        console.warn('[WebServer] Usage totals are unavailable. Saved counters were left unchanged.');
+      }
     }
 
     const result = {
@@ -4434,7 +4436,7 @@ export class WebServer extends EventEmitter {
       buildId: this.frontendBuildId,
       sessionOrder: this.store.getSessionOrder(),
       scheduledRuns: Array.from(this.scheduledRuns.values()),
-      globalStats: this.store.getAggregateStats(activeSessionTokens),
+      globalStats,
       subagents: subagentWatcher.getRecentSubagents(15), // 15 min to avoid stale agents
       workflowRuns: workflowRunWatcher.getAllRunSummaries(), // ultracode run summaries (no agents[]) for the LEFT list
       timestamp: now,

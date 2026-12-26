@@ -17,11 +17,11 @@ import { randomBytes } from 'node:crypto';
 import { dataPath } from '../../config/instance.js';
 import { readConfiguredGpu } from '../../host-gpu.js';
 import { getDiskStats } from '../../disk-stats.js';
-import { ApiErrorCode, createErrorResponse, getErrorMessage, type NiceConfig } from '../../types.js';
+import { ApiErrorCode, createErrorResponse, getErrorMessage, type AuthUser, type LifecycleEntry, type NiceConfig } from '../../types.js';
 import { isUnauthenticatedNetworkAcknowledged } from '../network-auth-policy.js';
 import { isMultiUserMode } from '../../config/multiuser.js';
 import { findUser, canUsernameRunPrivilegedCommands, userAuthenticationFingerprint } from '../../user-store.js';
-import { getAuthUser, requireAdmin, canAccessOwned } from '../route-helpers.js';
+import { collectActiveTokens, getAuthUser, requireAdmin, canAccessOwned } from '../route-helpers.js';
 import {
   ConfigUpdateSchema,
   SettingsUpdateSchema,
@@ -737,6 +737,11 @@ export function registerSystemRoutes(
 
   app.post('/api/cleanup-state', async () => ({ cleanedSessions: await ctx.cleanupStaleSessions() }));
 
+  // The log has no owner field. Only a current session can attribute it.
+  function visibleLifecycle(entries: LifecycleEntry[], user: AuthUser): LifecycleEntry[] {
+    return entries.filter((entry) => canAccessOwned(user, ctx.sessions.get(entry.sessionId)?.owner));
+  }
+
   app.get('/api/session-lifecycle', async (req) => {
     const query = req.query as {
       sessionId?: string;
@@ -751,36 +756,25 @@ export function registerSystemRoutes(
       since: query.since ? Number(query.since) : undefined,
       limit: query.limit ? Math.min(Number(query.limit), 1000) : 200,
     });
-    return { entries };
+    return { entries: visibleLifecycle(entries, getAuthUser(req)) };
   });
 
   // ========== Stats ==========
 
-  function collectActiveTokens(): Record<string, { inputTokens?: number; outputTokens?: number; totalCost?: number }> {
-    const tokens: Record<string, { inputTokens?: number; outputTokens?: number; totalCost?: number }> = {};
-    for (const [sessionId, session] of ctx.sessions) {
-      tokens[sessionId] = {
-        inputTokens: session.inputTokens,
-        outputTokens: session.outputTokens,
-        totalCost: session.totalCost,
-      };
-    }
-    return tokens;
-  }
-
-  app.get('/api/stats', async () => {
-    const activeSessionTokens = collectActiveTokens();
+  // Like light-state, these totals include all owners and retired sessions.
+  app.get('/api/stats', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
     return {
-      stats: ctx.store.getAggregateStats(activeSessionTokens),
+      stats: ctx.store.getAggregateStats(collectActiveTokens(ctx.sessions)),
       raw: ctx.store.getGlobalStats(),
     };
   });
 
-  app.get('/api/token-stats', async () => {
-    const activeSessionTokens = collectActiveTokens();
+  app.get('/api/token-stats', async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
     return {
-      daily: ctx.store.getDailyStats(30),
-      totals: ctx.store.getAggregateStats(activeSessionTokens),
+      daily: ctx.store.getDailyStats(),
+      totals: ctx.store.getAggregateStats(collectActiveTokens(ctx.sessions)),
     };
   });
 
@@ -846,16 +840,14 @@ export function registerSystemRoutes(
     // than leaked), and withhold the machine-wide daily token totals entirely (they can't
     // be per-user attributed, same as globalStats in #29). Admins/single-user keep all
     // (canAccessOwned allow-all, role check false → byte-identical).
-    const scopedLifecycle = lifecycleEntries.filter((e) =>
-      canAccessOwned(user, ctx.sessions.get(e.sessionId ?? '')?.owner)
-    );
+    const scopedLifecycle = visibleLifecycle(lifecycleEntries, user);
     const nonAdminScoped = isMultiUserMode() && user.role !== 'admin';
     const digest = buildAwayDigest({
       range,
       lifecycleEntries: scopedLifecycle,
       runSummaries,
       sessions,
-      dailyTokenStats: nonAdminScoped ? [] : ctx.store.getDailyStats(30),
+      dailyTokenStats: nonAdminScoped ? [] : ctx.store.getDailyStats(),
       subagents,
       now: range.until,
     });

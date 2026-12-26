@@ -1065,17 +1065,23 @@ Object.assign(ReverieApp.prototype, {
   renderTokenStats(data) {
     const { daily, totals } = data;
 
-    // Calculate period totals
-    const today = new Date().toISOString().split('T')[0];
-    const todayData = daily.find(d => d.date === today) || { inputTokens: 0, outputTokens: 0, estimatedCost: 0 };
-
-    // Last 7 days totals (for summary card)
-    const sevenDaysAgo = new Date();
-    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
-    const last7Days = daily.filter(d => new Date(d.date) >= sevenDaysAgo);
-    const weekInput = last7Days.reduce((sum, d) => sum + d.inputTokens, 0);
-    const weekOutput = last7Days.reduce((sum, d) => sum + d.outputTokens, 0);
-    const weekCost = this.estimateCost(weekInput, weekOutput);
+    // Use one UTC calendar for the stored rows, summary and chart, including
+    // at midnight and across daylight saving transitions.
+    const today = new Date().toISOString().slice(0, 10);
+    const byDate = new Map(daily.map(row => [row.date, row]));
+    const chartData = Array.from({ length: 7 }, (_, index) => {
+      const date = new Date(today + 'T00:00:00Z');
+      date.setUTCDate(date.getUTCDate() - (6 - index));
+      const row = byDate.get(date.toISOString().slice(0, 10));
+      return {
+        dayName: date.toLocaleDateString('en-US', { weekday: 'short', timeZone: 'UTC' }),
+        tokens: row ? row.inputTokens + row.outputTokens : 0,
+        cost: row?.estimatedCost ?? 0,
+      };
+    });
+    const todayData = chartData[6];
+    const weekTokens = chartData.reduce((sum, day) => sum + day.tokens, 0);
+    const weekCost = chartData.reduce((sum, day) => sum + day.cost, 0);
 
     // Lifetime totals (from aggregate stats)
     const lifetimeInput = totals.totalInputTokens;
@@ -1087,12 +1093,12 @@ Object.assign(ReverieApp.prototype, {
     summaryEl.innerHTML = `
       <div class="stat-card">
         <span class="stat-card-label">Today</span>
-        <span class="stat-card-value">${this.formatTokens(todayData.inputTokens + todayData.outputTokens)}</span>
-        <span class="stat-card-cost">~$${todayData.estimatedCost.toFixed(2)}</span>
+        <span class="stat-card-value">${this.formatTokens(todayData.tokens)}</span>
+        <span class="stat-card-cost">~$${todayData.cost.toFixed(2)}</span>
       </div>
       <div class="stat-card">
         <span class="stat-card-label">7 Days</span>
-        <span class="stat-card-value">${this.formatTokens(weekInput + weekOutput)}</span>
+        <span class="stat-card-value">${this.formatTokens(weekTokens)}</span>
         <span class="stat-card-cost">~$${weekCost.toFixed(2)}</span>
       </div>
       <div class="stat-card">
@@ -1105,21 +1111,6 @@ Object.assign(ReverieApp.prototype, {
     // Render bar chart (last 7 days)
     const chartEl = document.getElementById('statsChart');
     const daysEl = document.getElementById('statsChartDays');
-
-    // Get last 7 days (fill gaps with empty data)
-    const chartData = [];
-    for (let i = 6; i >= 0; i--) {
-      const date = new Date();
-      date.setDate(date.getDate() - i);
-      const dateStr = date.toISOString().split('T')[0];
-      const dayData = daily.find(d => d.date === dateStr);
-      chartData.push({
-        date: dateStr,
-        dayName: date.toLocaleDateString('en-US', { weekday: 'short' }),
-        tokens: dayData ? dayData.inputTokens + dayData.outputTokens : 0,
-        cost: dayData ? dayData.estimatedCost : 0,
-      });
-    }
 
     // Find max for scaling
     const maxTokens = Math.max(...chartData.map(d => d.tokens), 1);
@@ -1147,8 +1138,8 @@ Object.assign(ReverieApp.prototype, {
           <span>Cost</span>
         </div>
         ${tableData.map(d => {
-          const dateObj = new Date(d.date + 'T00:00:00');
-          const dateStr = dateObj.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+          const dateObj = new Date(d.date + 'T00:00:00Z');
+          const dateStr = dateObj.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
           return `
             <div class="stats-table-row">
               <span class="cell cell-date">${dateStr}</span>
