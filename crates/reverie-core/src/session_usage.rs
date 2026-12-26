@@ -120,15 +120,20 @@ impl SessionUsage {
     }
 
     pub fn observe_result_cost(&mut self, cost: f64) {
-        if cost.is_finite() && cost != 0.0 {
+        if cost.is_finite() && cost > 0.0 {
             self.totals.total_cost = cost;
         }
     }
 
     pub fn finish_prompt(&mut self, cost: Option<f64>) -> f64 {
-        let cost = cost.filter(|cost| cost.is_finite()).unwrap_or(0.0);
-        self.totals.total_cost += cost;
-        cost
+        let Some(cost) = cost else { return 0.0 };
+        let next = self.totals.total_cost + cost;
+        if next.is_finite() && next >= 0.0 {
+            self.totals.total_cost = next;
+            cost
+        } else {
+            0.0
+        }
     }
 
     /// Observe the first displayed count, using the existing split for an estimated delta.
@@ -234,6 +239,18 @@ mod tests {
             .validate_components()
             .is_ok()
         );
+    }
+
+    #[test]
+    fn invalid_observations_cannot_poison_the_live_cost() {
+        let mut usage = SessionUsage::default();
+        usage.observe_result_cost(1.0);
+        usage.observe_result_cost(-1.0);
+        assert_eq!(usage.finish_prompt(Some(-2.0)), 0.0);
+        assert_eq!(usage.totals().total_cost, 1.0);
+        usage.observe_result_cost(f64::MAX);
+        assert_eq!(usage.finish_prompt(Some(f64::MAX)), 0.0);
+        assert_eq!(usage.totals().total_cost, f64::MAX);
     }
 
     #[test]

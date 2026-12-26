@@ -107,11 +107,7 @@ fn parse(text: &str) -> LayoutResult<Value> {
     js_json::parse(text, 128).map_err(|_| "Invalid saved tab layout or session order".into())
 }
 
-pub(super) fn wire(value: &Value) -> String {
-    let mut result = String::new();
-    js_json::stringify(value, &mut result);
-    result
-}
+pub(super) use super::super::wire;
 
 #[cfg(test)]
 mod tests {

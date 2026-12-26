@@ -2,6 +2,7 @@
 mod publication;
 mod records;
 pub mod tab_layout;
+pub mod usage;
 
 pub use publication::{MainStatePublication, SaveRetry};
 pub use records::{
@@ -19,6 +20,12 @@ use reverie_contracts::{
 use std::{fs::File, path::Path, time::Duration};
 
 pub(crate) const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+fn wire(value: &Value) -> String {
+    let mut result = String::new();
+    js_json::stringify(value, &mut result);
+    result
+}
 
 pub(crate) fn read(root: &Path) -> Result<Option<Vec<u8>>> {
     let main = document("state.json", "state.json.lock", ".state-", MAX_BYTES);

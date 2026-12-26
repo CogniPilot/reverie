@@ -139,7 +139,9 @@ export function createMockRouteContext(options?: MockRouteOptions, nativeSession
       setSessionOrder: vi.fn((order: string[]) => {
         sessionOrder = order;
       }),
-      getAggregateStats: vi.fn(() => ({ totalInputTokens: 0, totalOutputTokens: 0, totalCost: 0 })),
+      getAggregateStats: vi.fn<StateStore['getAggregateStats']>(() => ({
+        totalInputTokens: 0, totalOutputTokens: 0, totalCost: 0, totalSessionsCreated: 0, activeSessionsCount: 0,
+      })),
       getGlobalStats: vi.fn(() => ({ sessionsCreated: 0 })),
       getDailyStats: vi.fn(() => []),
     },

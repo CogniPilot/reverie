@@ -692,6 +692,62 @@ describe('StateStore', () => {
     });
   });
 
+  describe('usage history integrity', () => {
+    it('never shrinks a saved session count on the first report after restart', () => {
+      const first = new StateStore(testFilePath);
+      first.recordDailyUsage(3, 2, 'a');
+      first.recordDailyUsage(4, 1, 'b');
+      first.saveNow();
+      const second = new StateStore(testFilePath);
+      second.recordDailyUsage(1, 2, 'a');
+      expect(second.getDailyStats()[0]).toMatchObject({ inputTokens: 8, outputTokens: 5, sessions: 2 });
+      second.saveNow();
+    });
+
+    it('forgets observed session identities on reset', () => {
+      const store = new StateStore(testFilePath);
+      store.recordDailyUsage(1, 1, 'other');
+      store.reset();
+      store.recordDailyUsage(2, 3, 'new');
+      expect(store.getDailyStats()[0]?.sessions).toBe(1);
+      store.saveNow();
+    });
+
+    it('rejects non-finite daily updates without creating a row or corrupting saved data', () => {
+      const store = new StateStore(testFilePath);
+      store.recordDailyUsage(NaN, 2);
+      expect(store.getState().tokenStats).toBeUndefined();
+      store.recordDailyUsage(4, 6, 'session');
+      const before = JSON.stringify(store.getTokenStats());
+      store.recordDailyUsage(2, -Infinity, 'other');
+      store.recordDailyUsage(3, NaN, 'other');
+      store.saveNow();
+      expect(JSON.stringify(new StateStore(testFilePath).getTokenStats())).toBe(before);
+    });
+
+    it('prevents mutation of stored values through global, daily and AppState views', () => {
+      const store = new StateStore(testFilePath);
+      store.recordDailyUsage(5, 4, 'a');
+      store.getDailyStats()[0]!.inputTokens = 123;
+      store.getTokenStats().daily.length = 0;
+      store.getGlobalStats().totalCost = 50;
+      store.getState().globalStats!.totalInputTokens = 32;
+      store.saveNow();
+      const restored = new StateStore(testFilePath);
+      expect(restored.getDailyStats()[0]).toMatchObject({ inputTokens: 5, outputTokens: 4, sessions: 1 });
+      expect(restored.getGlobalStats()).toMatchObject({ totalCost: 0, totalInputTokens: 0 });
+    });
+
+    it('rejects overflow without committing any part of a retired session', () => {
+      const store = new StateStore(testFilePath);
+      store.addToGlobalStats(2, 3, Number.MAX_VALUE);
+      const before = JSON.stringify(store.getGlobalStats());
+      store.addToGlobalStats(7, 8, Number.MAX_VALUE);
+      store.saveNow();
+      expect(JSON.stringify(new StateStore(testFilePath).getGlobalStats())).toBe(before);
+    });
+  });
+
   describe('assembleStateJson', () => {
     it('should produce output identical to JSON.stringify(state)', () => {
       const store = new StateStore(testFilePath);

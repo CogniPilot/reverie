@@ -118,6 +118,7 @@ pub mod terminal_response;
 pub mod terminal_submit;
 pub mod token_maintenance;
 pub mod unified_sessions;
+pub mod usage_history;
 pub mod viewer_repairs;
 pub mod worker_client;
 pub mod worker_credential;

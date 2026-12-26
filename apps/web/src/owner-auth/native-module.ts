@@ -12,7 +12,7 @@ import type { FullAccessCheck } from '../full-access-default.js';
 import type { NativePendingDeliveries } from '../chatroom-pending-delivery.js';
 import type { ActiveBashTool, BackgroundTask, BackgroundTaskStats } from '../types/tools.js';
 import type { RebootAdmission, RebootEvidence, RebootObservations, RebootRestoreRejection } from '../reboot-restore.js';
-import type { NativeSavedSessions, NativeTabLayouts } from '../state-store.js';
+import type { NativeSavedSessions, NativeTabLayouts, NativeUsageHistory } from '../state-store.js';
 import type { NativeRebootPlan } from '../web/reboot-restore-registry.js';
 import type { NativeLiveSessions } from '../rust-front/live-session-map.js';
 import type { NativeEffectDriver, NativeEffectTurn } from '../rust-front/session-effects.js';
@@ -2452,7 +2452,7 @@ interface OfficeModule {
   officePublicAttachmentRow(row: string): string;
   OfficeSessionClock: new (now: number, restoredActivity?: number) => NativeSessionClock;
   OfficeSessionUsage: new () => NativeSessionUsage;
-  officeCheckRetiredSessionUsage(inputTokens: number, outputTokens: number, totalCost: number): string | null | undefined;
+  OfficeUsageHistory: new (global: string, history?: string) => NativeUsageHistory;
   OfficeSessionEnvironment: new () => NativeSessionEnvironment;
   officeParseBrowserTerminalFrame(message: string):
     | { kind: 'input'; data: string; clientId?: string; seq?: number; useMux?: boolean }
@@ -3222,7 +3222,7 @@ export function nativeOffice(): OfficeModule {
     'officeRunOwnerRestart',
     'OfficeSubmittedPromptTracker', 'officeDeriveSessionTitle',
     'officeMergeUnifiedSessions', 'officeFilterUnifiedSessions', 'officeProjectHistoryIndex', 'OfficeHistoryIndex',
-    'OfficeSessionClock', 'OfficeSessionUsage', 'officeCheckRetiredSessionUsage',
+    'OfficeSessionClock', 'OfficeSessionUsage', 'OfficeUsageHistory',
     'OfficeSessionTerminal', 'OfficeEmployeeRecoveryDispatch', 'OfficeSessionEnvironment', 'OfficeTerminalConnections', 'OfficeSessionWaits', 'officeTerminalControlPolicy', 'OfficeTerminalBuffer', 'OfficeMuxRegistry',
     'officeExternalAttachmentId', 'officePublicAttachmentRow',
     'OfficeSessionOutput',

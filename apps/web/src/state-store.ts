@@ -152,6 +152,21 @@ interface StoppedProviderWrite {
   snapshot: import('./types.js').SessionState | undefined;
 }
 
+type ActiveUsage = Partial<Pick<Session, 'inputTokens' | 'outputTokens' | 'totalCost'>>;
+
+export interface NativeUsageHistory {
+  readonly historyDays: number;
+  global(): string;
+  history(): string | null | undefined;
+  initializedHistory(now: number): string;
+  retire(input: number, output: number, cost: number, now: number): string | null | undefined;
+  created(now: number): string | null | undefined;
+  aggregate(active: ActiveUsage[]): Pick<GlobalStats, 'totalInputTokens' | 'totalOutputTokens' | 'totalCost' | 'totalSessionsCreated'> & {
+    activeSessionsCount: number;
+  };
+  record(input: number, output: number, now: number, id?: string): { updated: boolean; warning?: string };
+}
+
 export interface NativeTabLayouts {
   order(): string | null | undefined;
   tabs(): string | null | undefined;
@@ -215,6 +230,7 @@ function storedView<T>(wire: string | null | undefined): T | undefined {
 
 export class StateStore {
   private tabRecords!: NativeTabLayouts;
+  private usage!: NativeUsageHistory;
   #stoppedProviderWrites = new WeakMap<EmployeeRecoveryAttempt, StoppedProviderWrite>();
   #stoppedProviderRetirements = new WeakMap<
     Session,
@@ -639,8 +655,20 @@ export class StateStore {
     const records = new (nativeOffice().OfficeTabLayouts)(
       JSON.stringify(state.sessionOrder), JSON.stringify(state.tabLayouts),
     );
-    this.tabRecords = records;
+    const usage = new (nativeOffice().OfficeUsageHistory)(
+      JSON.stringify(state.globalStats ?? createInitialGlobalStats()), JSON.stringify(state.tokenStats ?? undefined),
+    );
     Object.defineProperties(state, {
+      globalStats: {
+        configurable: false,
+        enumerable: true,
+        get: () => JSON.parse(usage.global()) as GlobalStats,
+      },
+      tokenStats: {
+        configurable: false,
+        enumerable: true,
+        get: () => storedView<TokenStats>(usage.history()),
+      },
       sessions: {
         configurable: true,
         enumerable: true,
@@ -659,6 +687,8 @@ export class StateStore {
         set: (value: AppState['tabLayouts']) => records.replaceTabs(JSON.stringify(value)),
       },
     });
+    this.usage = usage;
+    this.tabRecords = records;
     this.savedSessions = sessions;
     return state;
   }
@@ -1511,186 +1541,40 @@ export class StateStore {
     this.saveNow(); // Immediate save for reset operations
   }
 
-  // ========== Global Stats Methods ==========
-
-  /** Returns global stats, creating initial stats if needed. */
+  // Usage views are detached. Only native transitions change the counters.
   getGlobalStats(): GlobalStats {
-    if (!this.state.globalStats) {
-      this.state.globalStats = createInitialGlobalStats();
-    }
-    return this.state.globalStats;
+    return this.state.globalStats!;
   }
 
-  /**
-   * Adds tokens and cost to global stats.
-   * Call when a session is deleted to preserve its usage in lifetime stats.
-   */
+  private saveUsage(warning: string | null | undefined): void {
+    if (warning) console.warn(`[StateStore] Rejected global stats: ${warning}`);
+    else this.save();
+  }
+
   addToGlobalStats(inputTokens: number, outputTokens: number, cost: number): void {
-    const warning = nativeOffice().officeCheckRetiredSessionUsage(inputTokens, outputTokens, cost);
-    if (warning) {
-      console.warn(`[StateStore] Rejected global stats: ${warning}`);
-      return;
-    }
-
-    const stats = this.getGlobalStats();
-    stats.totalInputTokens += inputTokens;
-    stats.totalOutputTokens += outputTokens;
-    stats.totalCost += cost;
-    stats.lastUpdatedAt = Date.now();
-    this.save();
+    this.saveUsage(this.usage.retire(inputTokens, outputTokens, cost, Date.now()));
   }
 
-  /** Increments the total sessions created counter. */
   incrementSessionsCreated(): void {
-    const stats = this.getGlobalStats();
-    stats.totalSessionsCreated += 1;
-    stats.lastUpdatedAt = Date.now();
-    this.save();
+    this.saveUsage(this.usage.created(Date.now()));
   }
 
-  /**
-   * Returns aggregate stats combining global (deleted sessions) + active sessions.
-   * @param activeSessions Map of active session states
-   */
-  getAggregateStats(
-    activeSessions: Record<string, { inputTokens?: number; outputTokens?: number; totalCost?: number }>
-  ): {
-    totalInputTokens: number;
-    totalOutputTokens: number;
-    totalCost: number;
-    totalSessionsCreated: number;
-    activeSessionsCount: number;
-  } {
-    const global = this.getGlobalStats();
-    let activeInput = 0;
-    let activeOutput = 0;
-    let activeCost = 0;
-    let activeCount = 0;
-
-    for (const session of Object.values(activeSessions)) {
-      activeInput += session.inputTokens ?? 0;
-      activeOutput += session.outputTokens ?? 0;
-      activeCost += session.totalCost ?? 0;
-      activeCount++;
-    }
-
-    return {
-      totalInputTokens: global.totalInputTokens + activeInput,
-      totalOutputTokens: global.totalOutputTokens + activeOutput,
-      totalCost: global.totalCost + activeCost,
-      totalSessionsCreated: global.totalSessionsCreated,
-      activeSessionsCount: activeCount,
-    };
+  getAggregateStats(activeSessions: Record<string, ActiveUsage>) {
+    return this.usage.aggregate(Object.values(activeSessions));
   }
 
-  // ========== Token Stats Methods (Daily Tracking) ==========
-
-  /** Maximum days to keep in daily history */
-  private static readonly MAX_DAILY_HISTORY = 30;
-
-  /**
-   * Get or initialize token stats from state.
-   */
   getTokenStats(): TokenStats {
-    if (!this.state.tokenStats) {
-      this.state.tokenStats = {
-        daily: [],
-        lastUpdated: Date.now(),
-      };
-    }
-    return this.state.tokenStats;
+    return JSON.parse(this.usage.initializedHistory(Date.now())) as TokenStats;
   }
 
-  /**
-   * Get today's date string in YYYY-MM-DD format.
-   */
-  private getTodayDateString(): string {
-    const now = new Date();
-    return now.toISOString().split('T')[0];
-  }
-
-  /**
-   * Calculate estimated cost from tokens using Claude Opus pricing.
-   * Input: $15/M tokens, Output: $75/M tokens
-   */
-  private calculateEstimatedCost(inputTokens: number, outputTokens: number): number {
-    const inputCost = (inputTokens / 1000000) * 15;
-    const outputCost = (outputTokens / 1000000) * 75;
-    return inputCost + outputCost;
-  }
-
-  // Track unique sessions per day for accurate session count
-  private dailySessionIds: Set<string> = new Set();
-  private dailySessionDate: string = '';
-
-  /**
-   * Record token usage for today.
-   * Accumulates tokens to today's entry, creating it if needed.
-   * @param inputTokens Input tokens to add
-   * @param outputTokens Output tokens to add
-   * @param sessionId Optional session ID for unique session counting
-   */
   recordDailyUsage(inputTokens: number, outputTokens: number, sessionId?: string): void {
-    if (inputTokens <= 0 && outputTokens <= 0) return;
-
-    // Sanity check: reject absurdly large values (max 1M tokens per recording)
-    // Claude's context window is ~200k, so 1M per recording is already very generous
-    const MAX_TOKENS_PER_RECORDING = 1_000_000;
-    if (inputTokens > MAX_TOKENS_PER_RECORDING || outputTokens > MAX_TOKENS_PER_RECORDING) {
-      console.warn(`[StateStore] Rejected absurd token values: input=${inputTokens}, output=${outputTokens}`);
-      return;
-    }
-
-    const stats = this.getTokenStats();
-    const today = this.getTodayDateString();
-
-    // Reset daily session tracking on date change
-    if (this.dailySessionDate !== today) {
-      this.dailySessionIds.clear();
-      this.dailySessionDate = today;
-    }
-
-    // Find or create today's entry
-    let todayEntry = stats.daily.find((e) => e.date === today);
-    if (!todayEntry) {
-      todayEntry = {
-        date: today,
-        inputTokens: 0,
-        outputTokens: 0,
-        estimatedCost: 0,
-        sessions: 0,
-      };
-      stats.daily.unshift(todayEntry); // Add to front (most recent first)
-    }
-
-    // Accumulate tokens
-    todayEntry.inputTokens += inputTokens;
-    todayEntry.outputTokens += outputTokens;
-    todayEntry.estimatedCost = this.calculateEstimatedCost(todayEntry.inputTokens, todayEntry.outputTokens);
-
-    // Only increment session count for unique sessions
-    if (sessionId && !this.dailySessionIds.has(sessionId)) {
-      this.dailySessionIds.add(sessionId);
-      todayEntry.sessions = this.dailySessionIds.size;
-    }
-
-    // Prune old entries (keep last 30 days)
-    if (stats.daily.length > StateStore.MAX_DAILY_HISTORY) {
-      stats.daily = stats.daily.slice(0, StateStore.MAX_DAILY_HISTORY);
-    }
-
-    stats.lastUpdated = Date.now();
-    this.save();
+    const result = this.usage.record(inputTokens, outputTokens, Date.now(), sessionId);
+    if (result.warning) console.warn(`[StateStore] Rejected daily usage: ${result.warning}`);
+    if (result.updated) this.save();
   }
 
-  /**
-   * Get daily stats for display.
-   * @param days Number of days to return (default: 30)
-   * @returns Array of daily entries, most recent first
-   */
-  getDailyStats(days: number = 30): TokenUsageEntry[] {
-    const stats = this.getTokenStats();
-    return stats.daily.slice(0, days);
+  getDailyStats(days: number = this.usage.historyDays): TokenUsageEntry[] {
+    return this.getTokenStats().daily.slice(0, days);
   }
 
   /** Flushes the pending save. Call before shutdown. */

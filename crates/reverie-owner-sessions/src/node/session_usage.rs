@@ -108,23 +108,6 @@ impl OfficeSessionUsage {
     }
 }
 
-#[napi]
-pub fn office_check_retired_session_usage(
-    input_tokens: f64,
-    output_tokens: f64,
-    total_cost: f64,
-) -> Option<String> {
-    let totals = Totals {
-        input_tokens,
-        output_tokens,
-        total_cost,
-    };
-    totals
-        .validate_components()
-        .err()
-        .map(|error| describe_restore_error(totals, error))
-}
-
 pub(super) fn describe_restore_error(totals: Totals, error: RestoreError) -> String {
     let Totals {
         input_tokens,
