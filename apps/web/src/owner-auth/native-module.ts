@@ -958,15 +958,25 @@ export interface NativeSessionClock {
   recordOutput(now: number): void;
 }
 
+export interface NativeUsageUpdate {
+  updated: boolean;
+  warning?: string | null;
+}
+
+export interface NativeUsageSource {
+  readonly _sessionUsageSource: unique symbol;
+}
+
 export interface NativeSessionUsage {
+  source(): NativeUsageSource;
   readonly totals: { inputTokens: number; outputTokens: number; totalCost: number };
   readonly totalTokens: number;
-  takeDailyDelta(): { inputTokens: number; outputTokens: number } | null;
+  pendingDailyDelta(): { inputTokens: number; outputTokens: number } | null;
   clearTokens(): void;
   observeTranscript(input?: number, output?: number): void;
   observeResultCost(cost: number): void;
   finishPrompt(cost?: number): number;
-  observeStatus(text: string): { updated: boolean; warning?: string };
+  observeStatus(text: string): NativeUsageUpdate;
 }
 
 interface NativeTerminalClientObservation {

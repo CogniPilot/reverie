@@ -10,6 +10,111 @@ fn delta(input_tokens: f64, output_tokens: f64) -> TokenCounts {
 }
 
 #[test]
+fn sampling_follows_the_current_live_slot_without_double_counting_or_skipping_valid_readings() {
+    use reverie_core::live_sessions::{LiveSessions, RegisteredUsage};
+    let mut usage = UsageHistory::read(INITIAL, None).unwrap();
+    let mut live = LiveSessions::default();
+    let first = RegisteredUsage::default();
+    let next = RegisteredUsage::default();
+    let invalid = RegisteredUsage::default();
+    let slot = live.register(vec![1], false, first.clone()).unwrap();
+    first.borrow_mut().observe_transcript(Some(2.0), Some(1.0));
+    // A repeated registration is still the original tab.
+    assert_eq!(live.register(vec![1], false, next.clone()), Some(slot));
+    assert_eq!(usage.record_live(&live, 1), (true, None));
+    assert_eq!(usage.record_live(&live, 2), (false, None));
+    first.borrow_mut().observe_transcript(Some(50.0), None);
+    assert_eq!(live.register(vec![1], true, next.clone()), Some(slot));
+    next.borrow_mut().observe_transcript(Some(3.0), Some(4.0));
+    for _ in 0..11 {
+        invalid
+            .borrow_mut()
+            .observe_transcript(Some(100_000.0), None);
+    }
+    live.register(vec![2], false, invalid.clone()).unwrap();
+    assert_eq!(
+        usage.record_live(&live, 3),
+        (true, Some(UsageError::InvalidReading))
+    );
+    assert!(invalid.borrow().daily_delta().is_some());
+    assert_eq!(first.borrow().daily_delta(), Some(delta(50.0, 0.0)));
+    assert!(
+        usage
+            .history()
+            .unwrap()
+            .contains(r#""inputTokens":5,"outputTokens":5"#)
+    );
+    assert_eq!(live.remove(&[1]), Some(slot));
+    next.borrow_mut().observe_transcript(Some(80.0), None);
+    assert_eq!(
+        usage.record_live(&live, 4),
+        (false, Some(UsageError::InvalidReading))
+    );
+    assert_eq!(next.borrow().daily_delta(), Some(delta(80.0, 0.0)));
+}
+
+#[test]
+fn retirement_counts_the_whole_session_and_only_the_unrecorded_day_delta() {
+    let mut usage = UsageHistory::read(INITIAL, None).unwrap();
+    let mut session = SessionUsage::default();
+    assert_eq!(
+        usage.retire_session(&mut session, &[1], 0),
+        (Ok(false), Ok(false))
+    );
+    assert_eq!(usage.history(), None);
+    session.observe_transcript(Some(17.0), Some(3.0));
+    session.seed_daily_baseline();
+    session.observe_transcript(Some(10.0), Some(5.0));
+    assert_eq!(usage.record_session(&mut session, &[1], 0), Ok(true));
+    session.observe_transcript(Some(2.0), Some(4.0));
+    session.observe_result_cost(2.5);
+    assert_eq!(
+        usage.retire_session(&mut session, &[1], 1),
+        (Ok(true), Ok(true))
+    );
+    let (totals, _) = usage.aggregate(std::iter::empty()).unwrap();
+    assert_eq!(
+        totals,
+        Totals {
+            input_tokens: 29.0,
+            output_tokens: 12.0,
+            total_cost: 2.5
+        }
+    );
+    assert!(
+        usage
+            .history()
+            .unwrap()
+            .contains(r#""inputTokens":12,"outputTokens":9"#)
+    );
+    assert_eq!(session.daily_delta(), None);
+}
+
+#[test]
+fn an_invalid_aggregate_preserves_the_other_record_and_reports_the_refusal() {
+    let mut session = SessionUsage::default();
+    session.observe_transcript(Some(10.0), Some(2.0));
+    let mut bad_day = UsageHistory::read(INITIAL, Some("{}")).unwrap();
+    assert_eq!(
+        bad_day.record_session(&mut session, &[1], 0),
+        Err(UsageError::InvalidHistory)
+    );
+    assert_eq!(
+        bad_day.retire_session(&mut session, &[1], 1),
+        (Ok(true), Err(UsageError::InvalidHistory))
+    );
+    assert_eq!(session.daily_delta(), Some(delta(10.0, 2.0)));
+    assert_eq!(bad_day.history().as_deref(), Some("{}"));
+    let mut bad_global = UsageHistory::read("{}", None).unwrap();
+    assert_eq!(
+        bad_global.retire_session(&mut session, &[1], 2),
+        (Err(UsageError::InvalidHistory), Ok(true))
+    );
+    assert_eq!(session.daily_delta(), None);
+    assert_eq!(bad_global.global(), "{}");
+}
+
+#[test]
 fn utc_days_trim_in_order_without_carrying_contributors_over_midnight() {
     let mut usage = UsageHistory::read(INITIAL, None).unwrap();
     assert_eq!(usage.history(), None);

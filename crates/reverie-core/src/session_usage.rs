@@ -95,18 +95,23 @@ impl SessionUsage {
         self.recorded = self.totals.into();
     }
 
-    /// Reserve the current unrecorded delta for the synchronous daily accumulator.
-    pub fn take_daily_delta(&mut self) -> Option<TokenCounts> {
+    /// Inspect an unrecorded delta without advancing the baseline on a rejected save.
+    pub fn daily_delta(&self) -> Option<TokenCounts> {
         let current: TokenCounts = self.totals.into();
         let delta = TokenCounts {
             input_tokens: current.input_tokens - self.recorded.input_tokens,
             output_tokens: current.output_tokens - self.recorded.output_tokens,
         };
         if delta.input_tokens > 0.0 || delta.output_tokens > 0.0 {
-            self.recorded = current;
             return Some(delta);
         }
         None
+    }
+
+    pub fn take_daily_delta(&mut self) -> Option<TokenCounts> {
+        let delta = self.daily_delta()?;
+        self.seed_daily_baseline();
+        Some(delta)
     }
 
     pub fn clear_tokens(&mut self) {

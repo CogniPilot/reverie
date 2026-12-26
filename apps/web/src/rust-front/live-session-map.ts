@@ -1,7 +1,7 @@
 /** Map-compatible access to native live session registrations. */
-import { nativeOffice } from '../owner-auth/native-module.js';
+import { nativeOffice, type NativeUsageSource, type NativeUsageUpdate } from '../owner-auth/native-module.js';
 import type { Session } from '../session.js';
-import type { NativeSavedPaneRestore, NativeSavedSessions } from '../state-store.js';
+import type { NativeSavedPaneRestore, NativeSavedSessions, NativeUsageHistory } from '../state-store.js';
 import { runSessionEffects, type NativeEffectDriver, type NativeEffectTurn, type SessionEffects } from './session-effects.js';
 import {
   observeOwnerCapacity, SessionCapacityError,
@@ -57,10 +57,24 @@ type SessionRebuildEffect = 'register' | 'prepare' | 'listen' | 'start' | 'resto
   | 'persist' | 'install-hooks' | 'seed-preamble' | 'announce';
 type PaneAdoptionEffect = 'restore-saved' | 'publish' | 'listen' | 'attach' | 'record-recovery';
 type SessionRemovalEffect = 'stop-guarded' | 'clear-displacement' | 'stop-subagents' | 'stop-session'
-  | 'detach-observers' | 'remove-session-files' | 'retire' | 'remove-slot' | 'record-usage'
+  | 'detach-observers' | 'remove-session-files' | 'retire' | 'remove-slot'
   | 'resolve-waits';
 type CleanupLifecycleEffect = 'prepare-cleanup' | 'clear-running-intent' | 'remove-with-layout' | 'announce-removal';
-type PartialSessionCleanupEffect = 'stop-guarded' | 'retire' | 'remove-slot';
+type PartialSessionCleanupEffect = 'stop-guarded' | 'save-snapshot' | 'remove-slot';
+
+interface UsageSubscription {
+  readonly _usageSubscription: unique symbol;
+}
+
+interface UsageTick {
+  readonly _usageTick: unique symbol;
+}
+
+interface SessionRetirement {
+  changed: boolean;
+  globalWarning?: string | null;
+  dailyWarning?: string | null;
+}
 
 export interface NativeLiveSessions {
   readonly size: number;
@@ -70,7 +84,10 @@ export interface NativeLiveSessions {
   publishRegisteredSnapshot(
     registration: NativeSessionRegistration, saved: NativeSavedSessions, snapshot: SessionSnapshot,
   ): boolean;
-  register(id: string, replacing: boolean): number;
+  register(id: string, replacing: boolean, usage: NativeUsageSource): number;
+  startUsageSampling(listener: (tick: UsageTick) => void): UsageSubscription;
+  stopUsageSampling(subscription: UsageSubscription): void;
+  recordUsageSample(tick: UsageTick, history: NativeUsageHistory, now: number): NativeUsageUpdate | null | undefined;
   remove(id: string): number | null | undefined;
   claimVacancy(id: string): NativeSessionVacancy | null | undefined;
   rebuildCurrent(vacancy: NativeSessionVacancy, ownerCurrent: boolean, offerCurrent: boolean): boolean;
@@ -80,8 +97,8 @@ export interface NativeLiveSessions {
   ): boolean;
   vacancyCurrent(vacancy: NativeSessionVacancy): boolean;
   vacancyPublished(vacancy: NativeSessionVacancy): boolean;
-  publishVacancy(vacancy: NativeSessionVacancy): number | null | undefined;
-  publishNew(vacancy: NativeSessionVacancy, owner?: OwnerCapacityObservation):
+  publishVacancy(vacancy: NativeSessionVacancy, usage: NativeUsageSource): number | null | undefined;
+  publishNew(vacancy: NativeSessionVacancy, owner: OwnerCapacityObservation | undefined, usage: NativeUsageSource):
     { slot?: number; refusal?: SessionCapacityState };
   releaseVacancy(vacancy: NativeSessionVacancy): boolean;
   claimPaneAdoption(saved: NativeSavedSessions, plan: NativeSavedPaneRestore): NativePaneAdoption | null | undefined;
@@ -92,7 +109,7 @@ export interface NativeLiveSessions {
     adoption: NativePaneAdoption, saved: NativeSavedSessions,
     turn: NativeEffectTurn<PaneAdoptionEffect>, paneCurrent: boolean, mayPublish: boolean,
   ): boolean;
-  publishPaneAdoption(adoption: NativePaneAdoption, saved: NativeSavedSessions, admitted: boolean): number | null | undefined;
+  publishPaneAdoption(adoption: NativePaneAdoption, saved: NativeSavedSessions, admitted: boolean, usage: NativeUsageSource): number | null | undefined;
   releasePaneAdoption(adoption: NativePaneAdoption): boolean;
   beginListenerSetup(id: string): { id: number; claim?: NativeSessionListeners } | null | undefined;
   authorizeListenerInstall(listeners: NativeSessionListeners): boolean;
@@ -114,10 +131,10 @@ export interface NativeLiveSessions {
   reservePartialCleanupDriver(claim: NativeSessionCleanup, saved: boolean):
     NativeEffectDriver<PartialSessionCleanupEffect> | null | undefined;
   reserveRemovalDriver(claim: NativeSessionCleanup): NativeEffectDriver<SessionRemovalEffect> | null | undefined;
-  authorizeRemovalTurn(claim: NativeSessionCleanup, turn: NativeEffectTurn<SessionRemovalEffect>): boolean;
+  authorizeRemovalTurn(claim: NativeSessionCleanup, turn: NativeEffectTurn<SessionRemovalEffect | PartialSessionCleanupEffect>): boolean;
   publishCleanup(claim: NativeSessionCleanup): { removedSlot?: number | null } | null | undefined;
-  publishRetiringCleanup(claim: NativeSessionCleanup, saved: NativeSavedSessions):
-    { removedSlot?: number | null; savedChanged: boolean } | null | undefined;
+  publishRetiringCleanup(claim: NativeSessionCleanup, saved: NativeSavedSessions, history: NativeUsageHistory, now: number):
+    (SessionRetirement & { removedSlot?: number | null }) | null | undefined;
   retireDetached(id: string, observed: string, saved: NativeSavedSessions): DetachedSessionRetirement;
   publishCleanupSnapshot(claim: NativeSessionCleanup, saved: NativeSavedSessions, snapshot: SessionSnapshot, stopped: boolean):
     { removedSlot?: number | null } | null | undefined;
@@ -141,7 +158,7 @@ export interface LiveSessionCleanup {
     Promise<boolean>;
   runRemoval(assertCurrent: () => void, effects: SessionEffects<SessionRemovalEffect>): Promise<boolean>;
   publish(): boolean;
-  retire(saved: NativeSavedSessions): boolean | undefined;
+  retire(saved: NativeSavedSessions, history: NativeUsageHistory): SessionRetirement | undefined;
   publishSnapshot(saved: NativeSavedSessions, snapshot: SessionSnapshot, stopped: boolean): boolean;
   release(): boolean;
 }
@@ -220,9 +237,21 @@ export class LiveSessionMap implements Map<string, Session> {
     return this.get(id) === session ? this.records.captureRegistration(id) : undefined;
   }
 
+  startUsageSampling(history: () => NativeUsageHistory, save: (update: NativeUsageUpdate) => void): () => void {
+    const subscription = this.records.startUsageSampling(tick => {
+      try {
+        const update = this.records.recordUsageSample(tick, history(), Date.now());
+        if (update) save(update);
+      } catch (error) {
+        console.error('[sessions] Failed to record daily usage', error);
+      }
+    });
+    return () => this.records.stopUsageSampling(subscription);
+  }
+
   set(id: string, session: Session): this {
     const previous = this.get(id);
-    this.projections.set(this.records.register(id, previous !== undefined && previous !== session), session);
+    this.projections.set(this.records.register(id, previous !== undefined && previous !== session, session.usageSource), session);
     return this;
   }
 
@@ -241,8 +270,8 @@ export class LiveSessionMap implements Map<string, Session> {
       publish: (session, capacity) => {
         if (session.id !== id) return false;
         const publication = capacity
-          ? this.records.publishNew(vacancy, observeOwnerCapacity(this, capacity === 'owner' ? session.owner : undefined))
-          : { slot: this.records.publishVacancy(vacancy) };
+          ? this.records.publishNew(vacancy, observeOwnerCapacity(this, capacity === 'owner' ? session.owner : undefined), session.usageSource)
+          : { slot: this.records.publishVacancy(vacancy, session.usageSource) };
         if ('refusal' in publication && publication.refusal) throw new SessionCapacityError(publication.refusal);
         const slot = publication.slot;
         if (slot == null) return false;
@@ -267,7 +296,7 @@ export class LiveSessionMap implements Map<string, Session> {
         }, effects),
       publish: (session: Session, admitted: boolean) => {
         if (session.id !== id) return false;
-        const slot = this.records.publishPaneAdoption(adoption, saved(), admitted);
+        const slot = this.records.publishPaneAdoption(adoption, saved(), admitted, session.usageSource);
         if (slot == null) return false;
         this.projections.set(slot, session);
         return true;
@@ -367,11 +396,11 @@ export class LiveSessionMap implements Map<string, Session> {
         if (publication.removedSlot != null) this.projections.delete(publication.removedSlot);
         return true;
       },
-      retire: (saved) => {
-        const publication = this.records.publishRetiringCleanup(claim, saved);
+      retire: (saved, history) => {
+        const publication = this.records.publishRetiringCleanup(claim, saved, history, Date.now());
         if (!publication) return undefined;
         if (publication.removedSlot != null) this.projections.delete(publication.removedSlot);
-        return publication.savedChanged;
+        return publication;
       },
       publishSnapshot: (saved, snapshot, stopped) => {
         const publication = this.records.publishCleanupSnapshot(claim, saved, snapshot, stopped);

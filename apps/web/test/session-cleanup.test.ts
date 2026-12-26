@@ -13,11 +13,12 @@ const CASES_DIR = join(homedir(), 'reverie-cases');
 const restoreClaude = installFixtureClaude();
 afterAll(restoreClaude);
 
+// Load the module with the fixture on PATH before timing server startup.
+// The real front still installs its lanes before we construct the server.
+const { WebServer: CleanupServer } = await import('../src/web/server.js');
+
 function startCleanupServer(): Promise<WebServer> {
-  return createBehindFront(async () => {
-    const { WebServer } = await import('../src/web/server.js');
-    return new WebServer(0, false, true);
-  });
+  return createBehindFront(() => new CleanupServer(0, false, true));
 }
 
 /**
@@ -55,8 +56,8 @@ describe('Session Cleanup', () => {
         await ownerFetch(`${baseUrl}/api/sessions/${sessionId}`, { method: 'DELETE' });
       } catch { /* The fixture server's stop below also tears down its sessions. */ }
     }
-    await server.stop();
-    rmSync(testWorkingDir, { recursive: true, force: true });
+    await server?.stop();
+    if (testWorkingDir) rmSync(testWorkingDir, { recursive: true, force: true });
   }, 60000);
 
   describe('Session Deletion', () => {
@@ -195,7 +196,7 @@ describe('Resource Management', () => {
     for (const caseName of createdCases) {
       safeRmHomeTree(join(CASES_DIR, caseName));
     }
-    await server.stop();
+    await server?.stop();
   }, 60000);
 
   it('should handle rapid session creation and deletion', async () => {

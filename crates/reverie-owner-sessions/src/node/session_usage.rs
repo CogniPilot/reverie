@@ -1,7 +1,8 @@
 //! Node transport for the live terminal's usage counters.
 use napi_derive::napi;
-use reverie_core::session_usage::{RestoreError, SessionUsage, StatusWarning, TokenCounts, Totals};
-use std::{cell::RefCell, rc::Rc};
+use reverie_core::live_sessions::RegisteredUsage;
+use reverie_core::session_usage::{RestoreError, StatusWarning, TokenCounts, Totals};
+use std::rc::Rc;
 
 #[napi(object)]
 pub struct OfficeUsageTotals {
@@ -43,10 +44,22 @@ impl From<TokenCounts> for OfficeDailyUsage {
 
 #[napi]
 #[derive(Default)]
-pub struct OfficeSessionUsage(Rc<RefCell<SessionUsage>>);
+pub struct OfficeSessionUsage(RegisteredUsage);
+
+/// Opaque registration input. A projection without live telemetry starts at zero.
+#[napi]
+pub struct OfficeUsageSource(RegisteredUsage);
+
+impl OfficeUsageSource {
+    pub(super) fn counters(source: Option<&Self>) -> RegisteredUsage {
+        source
+            .map(|source| Rc::clone(&source.0))
+            .unwrap_or_default()
+    }
+}
 
 impl OfficeSessionUsage {
-    pub(super) fn shared(&self) -> Rc<RefCell<SessionUsage>> {
+    pub(super) fn shared(&self) -> RegisteredUsage {
         Rc::clone(&self.0)
     }
 }
@@ -56,6 +69,11 @@ impl OfficeSessionUsage {
     #[napi(constructor)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[napi]
+    pub fn source(&self) -> OfficeUsageSource {
+        OfficeUsageSource(self.shared())
     }
 
     #[napi(getter)]
@@ -69,8 +87,8 @@ impl OfficeSessionUsage {
     }
 
     #[napi]
-    pub fn take_daily_delta(&self) -> Option<OfficeDailyUsage> {
-        self.0.borrow_mut().take_daily_delta().map(Into::into)
+    pub fn pending_daily_delta(&self) -> Option<OfficeDailyUsage> {
+        self.0.borrow().daily_delta().map(Into::into)
     }
 
     #[napi]

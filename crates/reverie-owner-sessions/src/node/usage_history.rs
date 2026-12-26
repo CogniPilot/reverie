@@ -2,7 +2,10 @@
 use super::session_usage::{OfficeUsageUpdate, describe_restore_error};
 use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
-use reverie_core::session_usage::{TokenCounts, Totals};
+use reverie_core::{
+    live_sessions::LiveSessions,
+    session_usage::{SessionUsage, TokenCounts, Totals},
+};
 use reverie_store::main_state::usage::{HISTORY_DAYS, UsageError, UsageHistory};
 
 #[napi(object, object_to_js = false)]
@@ -42,6 +45,33 @@ fn warning(error: UsageError) -> String {
 
 #[napi]
 pub struct OfficeUsageHistory(UsageHistory);
+
+fn usage_update(result: Result<bool, UsageError>) -> OfficeUsageUpdate {
+    OfficeUsageUpdate {
+        updated: matches!(result, Ok(true)),
+        warning: result.err().map(warning),
+    }
+}
+
+impl OfficeUsageHistory {
+    pub(super) fn retire_session(
+        &mut self,
+        id: &[u16],
+        session: &mut SessionUsage,
+        now: i64,
+    ) -> (OfficeUsageUpdate, OfficeUsageUpdate) {
+        let (global, daily) = self.0.retire_session(session, id, now);
+        (usage_update(global), usage_update(daily))
+    }
+
+    pub(super) fn record_live(&mut self, live: &LiveSessions, now: i64) -> OfficeUsageUpdate {
+        let (updated, refused) = self.0.record_live(live, now);
+        OfficeUsageUpdate {
+            updated,
+            warning: refused.map(warning),
+        }
+    }
+}
 
 #[napi]
 impl OfficeUsageHistory {
@@ -124,10 +154,6 @@ impl OfficeUsageHistory {
             input_tokens,
             output_tokens,
         };
-        let result = self.0.record(delta, id.as_deref(), now);
-        OfficeUsageUpdate {
-            updated: matches!(result, Ok(true)),
-            warning: result.err().map(warning),
-        }
+        usage_update(self.0.record(delta, id.as_deref(), now))
     }
 }

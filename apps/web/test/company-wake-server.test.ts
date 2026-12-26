@@ -3,7 +3,7 @@ import { WebServer } from '../src/web/server.js';
 import { LiveSessionMap, type LiveSessionCleanup } from '../src/rust-front/live-session-map.js';
 import { SseEvent } from '../src/web/sse-events.js';
 import { Session } from '../src/session.js';
-import type { StateStore } from '../src/state-store.js';
+import { StateStore } from '../src/state-store.js';
 import type { TabLayoutService } from '../src/tab-layout-service.js';
 import type { FastifyInstance } from 'fastify';
 
@@ -194,6 +194,75 @@ describe('candidate cleanup retains its original asynchronous subject', () => {
       else expect(retired).toBeNull();
     } finally {
       server.store.removeSession(original.id);
+      server.sessions.clear();
+      await server.app.close();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('rejects a duplicate sampler and ignores disposal of a previous subscription', async () => {
+    const server = new WebServer(0, false, true, '127.0.0.1') as unknown as CleanupServer;
+    const start = () => server.store.startUsageSampling(server.sessions);
+    const first = start();
+    let next: (() => void) | undefined;
+    try {
+      expect(start).toThrow(/already active/);
+      first();
+      next = start();
+      first();
+      expect(start).toThrow(/already active/);
+    } finally {
+      first();
+      next?.();
+      await server.app.close();
+    }
+  });
+
+  it.each(['replacement', 'lost reply'])('accounts for the retired session at publication despite %s', async (failure) => {
+    const server = new WebServer(0, false, true, '127.0.0.1') as unknown as CleanupServer;
+    const original = new Session({ id: 'usage-at-retirement', workingDir: '/synthetic', mode: 'claude' });
+    const successor = new Session({ id: original.id, workingDir: '/successor', mode: 'claude' });
+    const observe = (session: Session, tokens: number) =>
+      (session as unknown as { parseTokensFromStatusLine(text: string): void }).parseTokensFromStatusLine(tokens + ' tokens');
+    server.companyService = { setDesiredRunning: vi.fn(async () => { observe(original, 200); }) };
+    server.sessions.set(original.id, original);
+    observe(original, 100);
+    observe(successor, 500);
+    // Neither the cleanup caller nor a replacement projection supplies usage at deletion.
+    vi.spyOn(original, 'usageSource', 'get').mockReturnValue(successor.usageSource);
+    const store = server.store;
+    store.setSession(original.id, original.toState());
+    const before = store.getGlobalStats();
+    const daily = store.getDailyStats().find(row => row.date === new Date().toISOString().slice(0, 10));
+    const publish = store.publishSessionRetirement.bind(store);
+    let published = false;
+    vi.spyOn(store, 'publishSessionRetirement').mockImplementationOnce(claim => {
+      published = publish(claim);
+      if (failure === 'lost reply') throw new Error('lost retirement reply');
+      server.sessions.set(original.id, successor);
+      return published;
+    });
+    try {
+      await expect(server.cleanupSession(original.id, true, 'spawn_failed', { session: original, owner: undefined }))
+        .rejects.toThrow(failure === 'lost reply' ? /lost retirement reply/ : /original session changed/);
+      expect(published).toBe(true);
+      expect(server.sessions.get(original.id)).toBe(failure === 'replacement' ? successor : undefined);
+      await store.saveNowAsync();
+      for (const snapshot of [store, new StateStore()]) {
+        expect(snapshot.getSession(original.id)).toBeNull();
+        expect(snapshot.getGlobalStats()).toMatchObject({
+          totalInputTokens: before.totalInputTokens + 120,
+          totalOutputTokens: before.totalOutputTokens + 80,
+        });
+        expect(snapshot.getDailyStats()[0]).toMatchObject({
+          inputTokens: (daily?.inputTokens ?? 0) + 120,
+          outputTokens: (daily?.outputTokens ?? 0) + 80,
+        });
+      }
+      expect(original.pendingDailyUsage ?? null).toBeNull();
+      expect(successor.pendingDailyUsage).toEqual({ inputTokens: 300, outputTokens: 200 });
+    } finally {
+      store.removeSession(original.id);
       server.sessions.clear();
       await server.app.close();
       vi.restoreAllMocks();

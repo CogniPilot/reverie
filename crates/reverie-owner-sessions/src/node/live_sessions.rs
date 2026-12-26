@@ -3,6 +3,7 @@ mod pane_adoption;
 mod rebuild;
 mod removal;
 mod transcripts;
+mod usage;
 
 pub use pane_adoption::{
     OfficeAdoptionEffect, OfficePaneAdoption, OfficePaneAdoptionDriver, OfficePaneAdoptionTurn,
@@ -10,8 +11,12 @@ pub use pane_adoption::{
 pub use rebuild::{OfficeRebuildDriver, OfficeRebuildTurn};
 pub use removal::{OfficeRemovalDriver, OfficeRemovalTurn};
 pub use transcripts::OfficeTranscriptUpdate;
+pub use usage::{OfficeUsageSubscription, OfficeUsageTick};
 
-use super::main_state::OfficeStateSessions;
+use super::{
+    main_state::OfficeStateSessions, session_usage::OfficeUsageSource,
+    usage_history::OfficeUsageHistory,
+};
 use napi::{
     Error, Result,
     bindgen_prelude::{ClassInstance, Utf16String},
@@ -27,7 +32,7 @@ use reverie_store::main_state::SessionRetirement;
 
 #[napi]
 #[derive(Default)]
-pub struct OfficeLiveSessions(LiveSessions, transcripts::Watches);
+pub struct OfficeLiveSessions(LiveSessions, transcripts::Watches, Option<usage::Sampler>);
 
 #[napi(object, object_from_js = false)]
 pub struct OfficeLiveSlot {
@@ -102,7 +107,7 @@ pub enum OfficeRemovalEffect {
     RemoveSessionFiles,
     Retire,
     RemoveSlot,
-    RecordUsage,
+    SaveSnapshot,
     ResolveWaits,
     Complete,
 }
@@ -122,7 +127,7 @@ impl From<RemovalEffect> for OfficeRemovalEffect {
             RemovalEffect::RemoveSessionFiles => Self::RemoveSessionFiles,
             RemovalEffect::Retire => Self::Retire,
             RemovalEffect::RemoveSlot => Self::RemoveSlot,
-            RemovalEffect::RecordUsage => Self::RecordUsage,
+            RemovalEffect::SaveSnapshot => Self::SaveSnapshot,
             RemovalEffect::ResolveWaits => Self::ResolveWaits,
             RemovalEffect::Complete => Self::Complete,
         }
@@ -191,7 +196,9 @@ pub struct OfficeSessionCleanupPublication {
 #[napi(object, object_from_js = false)]
 pub struct OfficeSessionRetirementPublication {
     pub removed_slot: Option<u32>,
-    pub saved_changed: bool,
+    pub changed: bool,
+    pub global_warning: Option<String>,
+    pub daily_warning: Option<String>,
 }
 
 #[napi(object)]
@@ -245,10 +252,15 @@ impl OfficeLiveSessions {
     }
 
     #[napi]
-    pub fn register(&mut self, id: Utf16String, replacing: bool) -> Result<u32> {
+    pub fn register(
+        &mut self,
+        id: Utf16String,
+        replacing: bool,
+        usage: Option<&OfficeUsageSource>,
+    ) -> Result<u32> {
         let slot = self
             .0
-            .register(id.to_vec(), replacing)
+            .register(id.to_vec(), replacing, OfficeUsageSource::counters(usage))
             .ok_or_else(|| Error::from_reason("Live session registration is unavailable"))?;
         if replacing {
             self.1.stop(&id);
@@ -292,8 +304,13 @@ impl OfficeLiveSessions {
     }
 
     #[napi]
-    pub fn publish_vacancy(&mut self, vacancy: &OfficeSessionVacancy) -> Option<u32> {
-        self.0.publish_vacancy(&vacancy.0)
+    pub fn publish_vacancy(
+        &mut self,
+        vacancy: &OfficeSessionVacancy,
+        usage: Option<&OfficeUsageSource>,
+    ) -> Option<u32> {
+        self.0
+            .publish_vacancy(&vacancy.0, OfficeUsageSource::counters(usage))
     }
 
     #[napi]
@@ -301,8 +318,13 @@ impl OfficeLiveSessions {
         &mut self,
         vacancy: &OfficeSessionVacancy,
         owner: Option<OfficeOwnerCapacity>,
+        usage: Option<&OfficeUsageSource>,
     ) -> OfficeNewSessionPublication {
-        match self.0.publish_new(&vacancy.0, owner.map(Into::into)) {
+        match self.0.publish_new(
+            &vacancy.0,
+            owner.map(Into::into),
+            OfficeUsageSource::counters(usage),
+        ) {
             Ok(slot) => OfficeNewSessionPublication {
                 slot,
                 refusal: None,
@@ -429,17 +451,25 @@ impl OfficeLiveSessions {
         &mut self,
         cleanup: &OfficeSessionCleanup,
         mut saved: ClassInstance<'_, OfficeStateSessions>,
+        mut history: ClassInstance<'_, OfficeUsageHistory>,
+        now: i64,
     ) -> Result<Option<OfficeSessionRetirementPublication>> {
-        let published = self
-            .0
-            .publish_saved_cleanup(&cleanup.claim, |id| saved.retire_record(id))?;
+        let published = self.0.publish_saved_cleanup(&cleanup.claim, |id, usage| {
+            let retirement = saved.retire_record(id)?;
+            let (global, daily) = history.retire_session(id, usage, now);
+            Ok::<_, Error>((retirement, global, daily))
+        })?;
         self.1.retain_current(&self.0);
-        Ok(published.map(
-            |(publication, retirement)| OfficeSessionRetirementPublication {
+        Ok(published.map(|(publication, (retirement, global, daily))| {
+            OfficeSessionRetirementPublication {
                 removed_slot: publication.removed_slot,
-                saved_changed: !matches!(retirement, SessionRetirement::Absent),
-            },
-        ))
+                changed: !matches!(retirement, SessionRetirement::Absent)
+                    || global.updated
+                    || daily.updated,
+                global_warning: global.warning,
+                daily_warning: daily.warning,
+            }
+        }))
     }
 
     /// Retire an authorized detached row while its identity has no live holder.
@@ -465,7 +495,7 @@ impl OfficeLiveSessions {
         snapshot: OfficeSessionSnapshot,
         stopped: bool,
     ) -> Result<Option<OfficeSessionCleanupPublication>> {
-        let published = self.0.publish_saved_cleanup(&cleanup.claim, |id| {
+        let published = self.0.publish_cleanup_snapshot(&cleanup.claim, |id| {
             saved.save_snapshot(id, snapshot, stopped)
         })?;
         self.1.retain_current(&self.0);

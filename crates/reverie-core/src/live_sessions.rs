@@ -9,12 +9,14 @@ pub use listeners::{ListenerSetup, SessionListeners};
 pub use pane_adoption::{AdoptionEffect, PaneAdoption};
 pub use removal::RemovalEffect;
 
-use crate::runtime_flights::RuntimeFlights;
+use crate::{runtime_flights::RuntimeFlights, session_usage::SessionUsage};
 use capacity::{OwnerCapacity, SessionCapacity};
 use effects::{Driver, Turn};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap},
     ops::Bound::{Excluded, Unbounded},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -31,8 +33,13 @@ pub struct LiveSessions {
     listeners: listeners::Registrations,
 }
 
+/// The original live counters stay with their slot across every effect.
+/// Only the Office thread can observe or settle them.
+pub type RegisteredUsage = Rc<RefCell<SessionUsage>>;
+
 struct Registered {
     slot: u32,
+    usage: RegisteredUsage,
     proof: Arc<()>,
 }
 
@@ -118,10 +125,11 @@ impl LiveSessions {
     }
 
     /// The console reports whether the new projection is a distinct Session object.
-    pub fn register(&mut self, id: Id, replacing: bool) -> Option<u32> {
+    pub fn register(&mut self, id: Id, replacing: bool, usage: RegisteredUsage) -> Option<u32> {
         if let Some(row) = self.indices.get_mut(&id) {
             let slot = row.slot;
             if replacing {
+                row.usage = usage;
                 row.proof = Arc::new(());
                 self.revoke_vacancy(&id);
                 self.supersede_cleanup(&id);
@@ -132,16 +140,17 @@ impl LiveSessions {
         let slot = self.sequence.checked_add(1)?;
         self.revoke_vacancy(&id);
         self.supersede_cleanup(&id);
-        self.insert_slot(id, slot);
+        self.insert_slot(id, slot, usage);
         Some(slot)
     }
 
-    fn insert_slot(&mut self, id: Id, slot: u32) {
+    fn insert_slot(&mut self, id: Id, slot: u32, usage: RegisteredUsage) {
         self.sequence = slot;
         self.indices.insert(
             id.clone(),
             Registered {
                 slot,
+                usage,
                 proof: Arc::new(()),
             },
         );
@@ -175,13 +184,17 @@ impl LiveSessions {
             && self.vacancies.detail(&vacancy.id) == Some(&phase)
     }
 
-    pub fn publish_vacancy(&mut self, vacancy: &SessionVacancy) -> Option<u32> {
+    pub fn publish_vacancy(
+        &mut self,
+        vacancy: &SessionVacancy,
+        usage: RegisteredUsage,
+    ) -> Option<u32> {
         if !self.vacancy_current(vacancy) {
             return None;
         }
         let slot = self.sequence.checked_add(1)?;
         *self.vacancies.detail_mut(&vacancy.id)? = VacancyPhase::Published;
-        self.insert_slot(vacancy.id.clone(), slot);
+        self.insert_slot(vacancy.id.clone(), slot, usage);
         Some(slot)
     }
 
@@ -191,6 +204,7 @@ impl LiveSessions {
         &mut self,
         vacancy: &SessionVacancy,
         owner: Option<OwnerCapacity>,
+        usage: RegisteredUsage,
     ) -> Result<Option<u32>, SessionCapacity> {
         if !self.vacancy_current(vacancy) {
             return Ok(None);
@@ -200,7 +214,7 @@ impl LiveSessions {
         if capacity.full() {
             return Err(capacity);
         }
-        Ok(self.publish_vacancy(vacancy))
+        Ok(self.publish_vacancy(vacancy, usage))
     }
 
     pub fn release_vacancy(&mut self, vacancy: &SessionVacancy) -> bool {
@@ -415,21 +429,27 @@ impl LiveSessions {
         }
     }
 
-    fn allows_cleanup_publication(&self, claim: &SessionCleanup, saved: bool) -> bool {
+    fn allows_cleanup_publication(
+        &self,
+        claim: &SessionCleanup,
+        publication: RemovalEffect,
+    ) -> bool {
         self.cleanup_phase(claim) == Some(&CleanupPhase::Pending)
             && self.cleanup.detail(&claim.id).is_some_and(|cleanup| {
                 cleanup.removal_admitted()
                     && cleanup
                         .removal
                         .as_ref()
-                        .is_none_or(|removal| removal.allows_publication(saved))
+                        .map_or(publication == RemovalEffect::RemoveSlot, |removal| {
+                            removal.allows_publication(publication)
+                        })
             })
     }
 
     /// Remove the original slot exactly once. The claim still guards publication
     /// of its layout and notification until the caller releases it.
     pub fn publish_cleanup(&mut self, claim: &SessionCleanup) -> Option<SessionCleanupPublication> {
-        if !self.allows_cleanup_publication(claim, false) {
+        if !self.allows_cleanup_publication(claim, RemovalEffect::RemoveSlot) {
             return None;
         }
         self.remove_claimed_slot(claim)
@@ -442,20 +462,54 @@ impl LiveSessions {
         })
     }
 
+    /// Visit only current registrations in their observable order. A slot
+    /// already being settled is left for that write or the next sample.
+    pub fn visit_usage(&self, mut visit: impl FnMut(&[u16], &mut SessionUsage)) {
+        for id in self.entries.values() {
+            if let Ok(mut usage) = self.indices[id].usage.try_borrow_mut() {
+                visit(id, &mut usage);
+            }
+        }
+    }
+
     /// Update the original saved row in the same synchronous transition as its
     /// live registration. A failed write leaves the live slot available.
     pub fn publish_saved_cleanup<T, E>(
         &mut self,
         claim: &SessionCleanup,
+        write: impl FnOnce(&[u16], &mut SessionUsage) -> Result<T, E>,
+    ) -> Result<Option<(SessionCleanupPublication, T)>, E> {
+        self.publish_saved(claim, RemovalEffect::Retire, write)
+    }
+
+    /// Rollback may save the current row without retiring its lifetime usage.
+    pub fn publish_cleanup_snapshot<T, E>(
+        &mut self,
+        claim: &SessionCleanup,
         write: impl FnOnce(&[u16]) -> Result<T, E>,
     ) -> Result<Option<(SessionCleanupPublication, T)>, E> {
-        if !self.allows_cleanup_publication(claim, true)
-            || !self.cleanup_killing(&claim.id)
-            || self.get(&claim.id).is_none()
+        self.publish_saved(claim, RemovalEffect::SaveSnapshot, |id, _| write(id))
+    }
+
+    fn publish_saved<T, E>(
+        &mut self,
+        claim: &SessionCleanup,
+        publication: RemovalEffect,
+        write: impl FnOnce(&[u16], &mut SessionUsage) -> Result<T, E>,
+    ) -> Result<Option<(SessionCleanupPublication, T)>, E> {
+        if !self.allows_cleanup_publication(claim, publication) || !self.cleanup_killing(&claim.id)
         {
             return Ok(None);
         }
-        let saved = write(&claim.id)?;
+        let Some(mut usage) = self
+            .indices
+            .get(&claim.id)
+            .and_then(|row| row.usage.try_borrow_mut().ok())
+        else {
+            return Ok(None);
+        };
+        let saved = write(&claim.id, &mut usage)?;
+        drop(usage);
         Ok(self
             .remove_claimed_slot(claim)
             .map(|publication| (publication, saved)))

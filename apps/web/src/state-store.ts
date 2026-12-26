@@ -52,7 +52,7 @@ import {
   requireDockerAbsentSessionRetirement,
 } from './docker-absent-reprovision-proof.js';
 import { DockerEmployeeContinuationError } from './docker-employee-continuation.js';
-import { nativeOffice, type NativeMainStatePublication, type ProviderWriterCheck } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeMainStatePublication, type NativeUsageUpdate, type ProviderWriterCheck } from './owner-auth/native-module.js';
 import { publishStateFile, saveStateFile, StateFileWriteError } from './state-file-publication.js';
 /** A local denial was written inside an office container. It may be cleared
  * only together with a saved boxed view of a container proven absent: that
@@ -164,7 +164,7 @@ export interface NativeUsageHistory {
   aggregate(active: ActiveUsage[]): Pick<GlobalStats, 'totalInputTokens' | 'totalOutputTokens' | 'totalCost' | 'totalSessionsCreated'> & {
     activeSessionsCount: number;
   };
-  record(input: number, output: number, now: number, id?: string): { updated: boolean; warning?: string };
+  record(input: number, output: number, now: number, id?: string): NativeUsageUpdate;
 }
 
 export interface NativeTabLayouts {
@@ -1363,9 +1363,12 @@ export class StateStore {
   /** Commit saved retirement together with the original live registry removal. */
   publishSessionRetirement(cleanup: import('./rust-front/live-session-map.js').LiveSessionCleanup): boolean {
     this.assertMainPublication();
-    const savedChanged = cleanup.retire(this.savedSessions);
-    if (savedChanged) this.save();
-    return savedChanged !== undefined;
+    const result = cleanup.retire(this.savedSessions, this.usage);
+    if (!result) return false;
+    if (result.changed) this.save();
+    if (result.globalWarning) console.warn(`[StateStore] Rejected global stats: ${result.globalWarning}`);
+    if (result.dailyWarning) console.warn(`[StateStore] Rejected daily usage: ${result.dailyWarning}`);
+    return true;
   }
 
   /** Publish the saved snapshot and remove the original live registration together. */
@@ -1567,10 +1570,20 @@ export class StateStore {
     return JSON.parse(this.usage.initializedHistory(Date.now())) as TokenStats;
   }
 
+  startUsageSampling(live: LiveSessionMap): () => void {
+    return live.startUsageSampling(() => {
+      this.assertMainPublication();
+      return this.usage;
+    }, update => this.saveDailyUsage(update));
+  }
+
   recordDailyUsage(inputTokens: number, outputTokens: number, sessionId?: string): void {
-    const result = this.usage.record(inputTokens, outputTokens, Date.now(), sessionId);
-    if (result.warning) console.warn(`[StateStore] Rejected daily usage: ${result.warning}`);
+    this.saveDailyUsage(this.usage.record(inputTokens, outputTokens, Date.now(), sessionId));
+  }
+
+  private saveDailyUsage(result: NativeUsageUpdate): void {
     if (result.updated) this.save();
+    if (result.warning) console.warn(`[StateStore] Rejected daily usage: ${result.warning}`);
   }
 
   getDailyStats(days: number = this.usage.historyDays): TokenUsageEntry[] {

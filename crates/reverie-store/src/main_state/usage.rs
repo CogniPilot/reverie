@@ -3,7 +3,7 @@
 use super::wire;
 use chrono::DateTime;
 use reverie_contracts::js_json::{self, Object, Value};
-use reverie_core::session_usage::{RestoreError, TokenCounts, Totals};
+use reverie_core::session_usage::{RestoreError, SessionUsage, TokenCounts, Totals};
 use std::collections::HashSet;
 
 pub const HISTORY_DAYS: usize = 30;
@@ -113,6 +113,60 @@ impl UsageHistory {
         row.set("totalCost", Value::Number(sum.total_cost));
         row.set("lastUpdatedAt", Value::Number(now as f64));
         Ok(())
+    }
+
+    /// The observed session and the accumulator are both held for the entire
+    /// publication. A rejected reading leaves the live daily baseline intact.
+    pub fn record_session(
+        &mut self,
+        session: &mut SessionUsage,
+        id: &[u16],
+        now: i64,
+    ) -> Result<bool> {
+        let Some(delta) = session.daily_delta() else {
+            return Ok(false);
+        };
+        let updated = self.record(delta, Some(id), now)?;
+        if updated {
+            session.seed_daily_baseline();
+        }
+        Ok(updated)
+    }
+
+    /// Use a single UTC instant for the entire registry. An invalid reading
+    /// must not suppress valid sessions in the same sample.
+    pub fn record_live(
+        &mut self,
+        live: &reverie_core::live_sessions::LiveSessions,
+        now: i64,
+    ) -> (bool, Option<UsageError>) {
+        let mut updated = false;
+        let mut refused = None;
+        live.visit_usage(|id, session| match self.record_session(session, id, now) {
+            Ok(changed) => updated |= changed,
+            Err(error) => {
+                refused.get_or_insert(error);
+            }
+        });
+        (updated, refused)
+    }
+
+    /// Settle the final live counters inside the original registration's retirement.
+    /// A malformed legacy aggregate must not block deletion or suppress the other
+    /// independent statistic. Report both decisions to the caller.
+    pub fn retire_session(
+        &mut self,
+        session: &mut SessionUsage,
+        id: &[u16],
+        now: i64,
+    ) -> (Result<bool>, Result<bool>) {
+        let totals = session.totals();
+        if totals == Totals::default() {
+            return (Ok(false), Ok(false));
+        }
+        let lifetime = self.retire(totals, now).map(|()| true);
+        let daily = self.record_session(session, id, now);
+        (lifetime, daily)
     }
 
     pub fn created(&mut self, now: i64) -> Result<()> {

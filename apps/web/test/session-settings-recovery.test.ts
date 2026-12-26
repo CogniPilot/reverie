@@ -52,7 +52,7 @@ describe('restoreMuxSessions() hands back every persisted user setting', () => {
         inputTokens: 9, outputTokens: 4, autoResumeEnabled: true,
       });
       expect(session.autoResumeAt).toBeNull();
-      expect(session.takeDailyUsage() ?? null).toBeNull();
+      expect(session.pendingDailyUsage ?? null).toBeNull();
       expect(() => restore.afterSpawn()).toThrow('completion is not available');
     } finally {
       await session.stop();
@@ -92,7 +92,7 @@ describe('restoreMuxSessions() hands back every persisted user setting', () => {
     restore.afterSpawn();
     const state = session.toState();
     expect(state).toMatchObject({ inputTokens: 20, outputTokens: 4, totalCost: 0.5 });
-    expect(session.takeDailyUsage() ?? null).toBeNull();
+    expect(session.pendingDailyUsage ?? null).toBeNull();
     expect(Object.keys(state).filter(key => ['totalCost', 'inputTokens', 'outputTokens'].includes(key)))
       .toEqual(['totalCost', 'inputTokens', 'outputTokens']);
   });

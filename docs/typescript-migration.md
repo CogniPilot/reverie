@@ -1281,7 +1281,18 @@ rechecks its authority before ending the tmux session.
 Session deletion sequences transport stop, observer cleanup, and saved-row
 retirement under the original Rust cleanup claim. A guarded candidate stops
 before any shared observer cleanup. Detach preserves its saved row and files.
-Waiters and retired usage are settled after the native removal is published.
+Each registration holds its own live usage counters. Rust retires the saved
+row, settles the lifetime totals and remaining daily delta, and removes the
+original registration in one synchronous operation. Waiters are resolved
+after publication. A failed-launch rollback can only publish its requested
+snapshot or remove its slot. It cannot retire the saved row or settle lifetime
+totals.
+
+The Rust registry schedules a sample every five minutes and records the
+current registrations against one UTC instant. A rejected daily update
+preserves the unrecorded delta. A stale or repeated timer notification cannot
+advance the counters. The console supplies the current store, schedules its
+usual main-state save on change and disposes the subscription on shutdown.
 
 The native restore plan applies saved history, usage, and presentation as one
 completion before exposing a restored automation event. A fresh launch

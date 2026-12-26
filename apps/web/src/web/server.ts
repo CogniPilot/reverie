@@ -483,7 +483,6 @@ import {
   SESSION_LIMIT_WAIT_MS,
   ITERATION_PAUSE_MS,
   STATS_COLLECTION_INTERVAL_MS,
-  INACTIVITY_TIMEOUT_MS,
   CRON_TICK_INTERVAL,
 } from '../config/server-timing.js';
 
@@ -3514,7 +3513,6 @@ export class WebServer extends EventEmitter {
       'remove-slot': () => {
         if (!claim.publish()) throw new Error('Session cleanup required: registration changed before removal');
       },
-      'record-usage': () => this.recordRetiredSessionUsage(requireSession()),
       'resolve-waits'() {
         sessionWaits.endSession(sessionId);
         approvalInbox.resolveForSession(sessionId, 'session_ended');
@@ -3559,15 +3557,6 @@ export class WebServer extends EventEmitter {
     }
     void removeAgentSessionPreamble(session.id);
     removeConfigDir(customModelConfigDir(session.id));
-  }
-
-  private recordRetiredSessionUsage(session: Session): void {
-    if (!(session.inputTokens > 0 || session.outputTokens > 0 || session.totalCost > 0)) return;
-    this.store.addToGlobalStats(session.inputTokens, session.outputTokens, session.totalCost);
-    this.recordDailySessionUsage(session);
-    console.log(
-      `[Server] Added to global stats: ${session.inputTokens + session.outputTokens} tokens, $${session.totalCost.toFixed(4)} from session ${session.id}`
-    );
   }
 
   private async renderIndexHtml(soloSessionId?: string): Promise<string> {
@@ -4778,21 +4767,6 @@ export class WebServer extends EventEmitter {
     this.sse.cleanupDeadClients();
   }
 
-  /**
-   * Records token usage for long-running sessions periodically.
-   * Called every 5 minutes to capture usage in daily stats without waiting for session deletion.
-   */
-  private recordPeriodicTokenUsage(): void {
-    for (const session of this.sessions.values()) {
-      this.recordDailySessionUsage(session);
-    }
-  }
-
-  private recordDailySessionUsage(session: Session): void {
-    const delta = session.takeDailyUsage();
-    if (delta) this.store.recordDailyUsage(delta.inputTokens, delta.outputTokens, session.id);
-  }
-
   private async refreshSubscriptionPlanUsage(): Promise<void> {
     if (this.subscriptionRefreshInFlight) return;
     this.subscriptionRefreshInFlight = true;
@@ -5231,14 +5205,7 @@ export class WebServer extends EventEmitter {
       { description: 'SSE heartbeat + dead client cleanup' }
     );
 
-    // Start token recording timer (every 5 minutes for long-running sessions)
-    this.cleanup.setInterval(
-      () => {
-        this.recordPeriodicTokenUsage();
-      },
-      INACTIVITY_TIMEOUT_MS,
-      { description: 'periodic token recording' }
-    );
+    this.cleanup.registerCleanup('interval', this.store.startUsageSampling(this.sessions), 'periodic token recording');
 
     // Start subagent watcher for Claude Code background agent visibility (if enabled)
     if (await this.isSubagentTrackingEnabled()) {
@@ -5552,7 +5519,7 @@ export class WebServer extends EventEmitter {
                 originalStop.require();
                 await originalStop.stop();
               },
-              retire: () => detach(this.store.publishCleanupSnapshot(claim, session, snapshot === 'stopped')),
+              'save-snapshot': () => detach(this.store.publishCleanupSnapshot(claim, session, snapshot === 'stopped')),
               'remove-slot': () => detach(claim.publish()),
             },
           );

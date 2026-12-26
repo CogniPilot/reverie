@@ -15,7 +15,7 @@ pub enum RemovalEffect {
     RemoveSessionFiles,
     Retire,
     RemoveSlot,
-    RecordUsage,
+    SaveSnapshot,
     ResolveWaits,
     Complete,
 }
@@ -81,7 +81,7 @@ impl Removal {
             if !guarded {
                 effects.push(RemoveSessionFiles);
             }
-            effects.extend([Retire, RecordUsage]);
+            effects.push(Retire);
         } else {
             effects.push(RemoveSlot);
         }
@@ -91,7 +91,7 @@ impl Removal {
 
     pub(super) fn partial(saved: bool) -> Self {
         use RemovalEffect::*;
-        let publication = if saved { Retire } else { RemoveSlot };
+        let publication = if saved { SaveSnapshot } else { RemoveSlot };
         Self::from_effects(vec![StopGuarded, publication, Complete])
     }
 
@@ -111,7 +111,7 @@ impl Removal {
         let Some(effect) = self.effects.next() else {
             return false;
         };
-        let needs_publication = matches!(effect, RecordUsage | ResolveWaits | Complete);
+        let needs_publication = matches!(effect, ResolveWaits | Complete);
         if self.effects.authorize(turn, needs_publication == published) {
             self.current = Some(effect);
             return true;
@@ -122,12 +122,7 @@ impl Removal {
         false
     }
 
-    pub(super) fn allows_publication(&self, saved: bool) -> bool {
-        self.current
-            == Some(if saved {
-                RemovalEffect::Retire
-            } else {
-                RemovalEffect::RemoveSlot
-            })
+    pub(super) fn allows_publication(&self, publication: RemovalEffect) -> bool {
+        self.current == Some(publication)
     }
 }

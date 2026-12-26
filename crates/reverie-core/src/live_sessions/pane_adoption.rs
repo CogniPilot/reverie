@@ -1,6 +1,6 @@
 //! Restore a surviving pane through one original live-session vacancy.
 use super::{
-    LiveSessions, SessionVacancy,
+    LiveSessions, RegisteredUsage, SessionVacancy,
     effects::{Driver, Sequence, Turn},
 };
 
@@ -86,13 +86,18 @@ impl PaneAdoption {
         }
     }
 
-    pub fn publish(&self, sessions: &mut LiveSessions, admitted: bool) -> Option<u32> {
+    pub fn publish(
+        &self,
+        sessions: &mut LiveSessions,
+        admitted: bool,
+        usage: RegisteredUsage,
+    ) -> Option<u32> {
         if self.effects.next() != Some(AdoptionEffect::Listen)
             || !self.unregistered(sessions, admitted)
         {
             return None;
         }
-        sessions.publish_vacancy(&self.vacancy)
+        sessions.publish_vacancy(&self.vacancy, usage)
     }
 
     pub fn release(&self, sessions: &mut LiveSessions) -> bool {
@@ -121,15 +126,27 @@ mod tests {
         let adoption = &mut PaneAdoption::claim(&mut sessions, vec![1], true).unwrap();
 
         assert!(PaneAdoption::claim(&mut sessions, vec![1], true).is_none());
-        assert!(adoption.publish(&mut sessions, true).is_none());
+        assert!(
+            adoption
+                .publish(&mut sessions, true, Default::default())
+                .is_none()
+        );
         assert_eq!(
             adoption.next_effect(&sessions, true, true),
             Some(RestoreSaved)
         );
         assert!(adoption.unregistered(&sessions, true));
         assert_eq!(adoption.next_effect(&sessions, true, true), Some(Publish));
-        assert!(adoption.publish(&mut sessions, false).is_none());
-        assert!(adoption.publish(&mut sessions, true).is_some());
+        assert!(
+            adoption
+                .publish(&mut sessions, false, Default::default())
+                .is_none()
+        );
+        assert!(
+            adoption
+                .publish(&mut sessions, true, Default::default())
+                .is_some()
+        );
         assert!(!adoption.unregistered(&sessions, true));
         for effect in [Listen, Attach, RecordRecovery, Complete] {
             assert_eq!(adoption.next_effect(&sessions, true, false), Some(effect));
@@ -146,7 +163,11 @@ mod tests {
             Some(RestoreSaved)
         );
         assert_eq!(adoption.next_effect(&sessions, true, false), None);
-        assert!(adoption.publish(&mut sessions, true).is_none());
+        assert!(
+            adoption
+                .publish(&mut sessions, true, Default::default())
+                .is_none()
+        );
         assert!(adoption.release(&mut sessions));
         assert!(sessions.claim_vacancy(vec![1]).is_some());
     }
@@ -156,9 +177,14 @@ mod tests {
         let mut sessions = LiveSessions::default();
         let adoption = &mut PaneAdoption::claim(&mut sessions, vec![1], false).unwrap();
         assert_eq!(adoption.next_effect(&sessions, true, true), Some(Publish));
-        let slot = adoption.publish(&mut sessions, true).unwrap();
+        let slot = adoption
+            .publish(&mut sessions, true, Default::default())
+            .unwrap();
         assert_eq!(adoption.next_effect(&sessions, true, false), Some(Listen));
-        assert_eq!(sessions.register(vec![1], true), Some(slot));
+        assert_eq!(
+            sessions.register(vec![1], true, Default::default()),
+            Some(slot)
+        );
         assert!(!adoption.registered(&sessions, true));
         assert_eq!(adoption.next_effect(&sessions, true, false), None);
         assert!(!adoption.release(&mut sessions));
@@ -174,7 +200,11 @@ mod tests {
         let publish = turns.next().unwrap();
         assert_eq!(publish.effect(), Publish);
         assert!(adoption.authorize(&publish, &sessions, true, true));
-        assert!(adoption.publish(&mut sessions, true).is_some());
+        assert!(
+            adoption
+                .publish(&mut sessions, true, Default::default())
+                .is_some()
+        );
 
         let listen = turns.next().unwrap();
         assert!(adoption.authorize(&listen, &sessions, true, false));

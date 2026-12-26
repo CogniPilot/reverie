@@ -2361,8 +2361,13 @@ export class Session extends EventEmitter {
     return this.#usage.totals.outputTokens;
   }
 
-  takeDailyUsage() {
-    return this.#usage.takeDailyDelta();
+  /** Keep the live counters private while native accounting follows this session through stop. */
+  get usageSource() {
+    return this.#usage.source();
+  }
+
+  get pendingDailyUsage() {
+    return this.#usage.pendingDailyDelta();
   }
 
   prepareStateRestore(saved: SessionState, target: NativeRestoreTarget): ReturnType<typeof sessionRestoreEffects> {
