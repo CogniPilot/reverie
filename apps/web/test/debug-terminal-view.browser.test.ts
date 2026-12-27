@@ -164,16 +164,20 @@ describe('minimal agent terminal in Chromium', () => {
       return performance.now() - start;
     };
     let beforeDiagnostics: number;
+    let navigationToEcho: number;
     try {
+      const navigation = performance.now();
       await page.goto('http://reverie.test/', { waitUntil: 'domcontentloaded', timeout: 5000 });
       await expect.poll(() => requested, { timeout: 5000 }).toBe(true);
       expect(await page.evaluate(() => typeof window.ReverieTimings)).toBe('undefined');
       beforeDiagnostics = await typeThroughEcho('before', 'before');
+      navigationToEcho = performance.now() - navigation;
     } finally {
       release();
     }
     await page.waitForFunction(() => Boolean(window.ReverieTimings));
     await checkTimings('terminal-startup', {
+      navigationToEcho: [navigationToEcho],
       typingDuringStall: [beforeDiagnostics],
       typingAfterLoad: [await typeThroughEcho('after', 'beforeafter')],
     });

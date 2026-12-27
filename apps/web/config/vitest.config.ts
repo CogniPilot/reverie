@@ -24,7 +24,7 @@ export default defineConfig({
     environment: 'node',
     include: selection.include,
     exclude: selection.exclude,
-    setupFiles: ['./test/setup.ts'],
+    setupFiles: ['./test/setup-terminal.ts'],
     // Run test files sequentially to respect mux session limits
     // Individual tests within files still run in parallel where safe
     fileParallelism: false,

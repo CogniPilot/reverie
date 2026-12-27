@@ -30,7 +30,7 @@ export default defineConfig({
     environment: 'node',
     include: selection.include,
     exclude: selection.exclude,
-    setupFiles: ['./test/setup.ts'],
+    setupFiles: ['./test/setup-terminal.ts'],
     fileParallelism: false,
     // Cold application imports plus sandboxed Chromium startup exceed Vitest's
     // 10 s default on shared runners; keep setup bounded like each browser case.

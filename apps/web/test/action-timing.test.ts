@@ -68,7 +68,21 @@ it('fails a single slow action even if the median and P95 pass', async () => {
   vi.stubEnv('TEST_ACTION_TIMING_DIR', undefined);
   try {
     await expect(checkTimings('chat-desktop', {})).rejects.toThrow('Empty timing report');
-    await expect(checkTimings('chat-desktop', { example: values })).rejects.toThrow('exceeded 1000 ms');
+    await expect(checkTimings('terminal-startup', {
+      navigationToEcho: [130], typingDuringStall: values, typingAfterLoad: [30],
+    })).rejects.toThrow('exceeded 1000 ms');
+    await expect(checkTimings('terminal-startup', {
+      navigationToEcho: [130], typingAfterLoad: [30],
+    })).rejects.toThrow('typingDuringStall');
+    const terminal = {
+      keyToFrame: [1, 2, 3, 4, 5, 6], storageAcceptance: [1, 2, 3, 4, 5, 6],
+      dispatchWait: [1, 2, 3, 4, 5, 6], settlement: [1, 2, 3, 4, 5, 6],
+      controlKeyThroughSettlement: [5, 6], keyThroughSettlement: [1, 2, 3, 4],
+    };
+    await expect(checkTimings('terminal-http', { ...terminal, settlement: [1] })).rejects.toThrow('settlement');
+    await expect(checkTimings('terminal-http', {
+      ...terminal, arbitraryLabel: [3],
+    })).rejects.toThrow('Unexpected action');
   } finally {
     vi.unstubAllEnvs();
   }

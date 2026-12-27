@@ -30,6 +30,7 @@ progress. An agent working outside Reverie can stay there indefinitely.
 | Require explicit selection and scoped authority to attach to or manage existing work | Session owner | Discovery, viewing and management are different permissions |
 | Leave external processes, accounts, files, configuration, hooks and provider choices untouched without that authority | Runtime adapters | Trying Reverie must be safe |
 | Distinguish disconnecting a viewer from stopping, restarting or replacing a process | Session and viewer owners | Closing a tab must never kill a job |
+| Reject ambiguous stop requests and preserve the saved session on repeated detach | Session API | A retry must never expand the original request |
 | Reconnect to the original live pane, checking current access and binding before effects | Terminal owner | A reused name or ID cannot identify a process |
 | On uncertain delivery, reconcile the original receipt automatically and preserve output and drafts | Input owner | Replaying Enter can duplicate expensive work |
 | Scope any input hold to the affected operation and terminal, explain it and restore typing when safe | Input owner and GUI | Other work should continue |
@@ -68,14 +69,19 @@ delivery blocks rollout. Record timing misses and investigate regressions.
 | Upgrade and roll back with a long-running job and an unrelated external agent | The original job continues and the external agent's state stays unchanged |
 | Repeat typing and switching with busy agents and high output | Report visible feedback, confirmed delivery and completion against the same baseline |
 
-The [worker-browser CI job](../.github/workflows/image.yml) runs serial Chromium
+The [browser-feedback job](../.github/workflows/image.yml) runs the static chat
+and minimal terminal checks on web changes without waiting for an Office image.
+Its `browser-feedback` artifact contains the three reports.
+The full `worker-browser` release check runs serial Chromium
 checks for desktop and phone-width chat, WebSocket terminal input and HTTP
 fallback against synthetic sessions. The WebSocket check replaces the socket
 mid-edit and times reconnect through the next visible key and its receipt.
-A local echo test verifies that typing
-works while the optional diagnostics download is stalled and after it loads.
-A missing report, invalid duration or any
-sample over one second fails the gate. Download `worker-browser-acceptance`
+A minimal terminal test times navigation through the first visible local echo
+while the optional diagnostics download is stalled. It also measures typing
+before and after that download completes. Full Office startup is a separate check.
+Each scenario has [required actions and minimum sample counts](../apps/web/test/helpers/action-timings.ts).
+Missing reports, incomplete samples, unexpected labels, invalid durations and
+any sample over one second fail the gate. Download `worker-browser-acceptance`
 and inspect `action-timings/` for raw durations and per-action summaries.
 
 Existing coverage includes `apps/web/test/browser-input-delivery.browser.test.ts`,

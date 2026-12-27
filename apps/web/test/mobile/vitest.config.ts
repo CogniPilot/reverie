@@ -13,7 +13,7 @@ export default defineConfig({
     environment: 'node',
     include: selection.include,
     exclude: selection.exclude,
-    setupFiles: ['./test/setup.ts'],
+    setupFiles: ['./test/setup-terminal.ts'],
     fileParallelism: false,
     testTimeout: 60_000,
     teardownTimeout: 60_000,

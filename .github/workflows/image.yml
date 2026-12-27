@@ -398,6 +398,43 @@ jobs:
           path: acceptance/plan-office/
           if-no-files-found: error
 
+  # Static UI feedback should reach a pull request even when the next push
+  # supersedes a cold image build. The full gate also exercises native input.
+  browser-feedback:
+    needs: changes
+    if: needs.changes.outputs.coverage == 'true' && github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31
+      - name: Prepare sandboxed Chromium and the locked web assets
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          nix build .#browserRuntime --out-link "$RUNNER_TEMP/browser-runtime" --print-build-logs
+          nix develop --command npm ci --prefix apps/web --ignore-scripts
+          nix develop --command node apps/web/scripts/prepare-test-vendor.mjs
+      - name: Measure desktop and phone chat and minimal terminal startup
+        run: |
+          set -euo pipefail
+          export PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="$RUNNER_TEMP/browser-runtime/bin/chromium"
+          export TEST_ACTION_TIMING_DIR="$RUNNER_TEMP/action-timings"
+          mkdir "$TEST_ACTION_TIMING_DIR"
+          nix develop --command node apps/web/node_modules/vitest/vitest.mjs run --maxWorkers=1 \
+            --config apps/web/config/vitest.feedback.config.ts
+          for scenario in chat-desktop chat-phone terminal-startup; do
+            test -s "$TEST_ACTION_TIMING_DIR/$scenario.json"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: browser-feedback
+          path: ${{ runner.temp }}/action-timings/
+          if-no-files-found: error
+
   worker-browser:
     needs: image
     runs-on: ubuntu-24.04
@@ -478,7 +515,8 @@ jobs:
             worker_pool::birth_compatibility::tests::actual_factory_pinned_current_decoder_consumes_produced_retained_birth_without_engine_or_publication \
             -- --exact --ignored --nocapture \
             2>&1 | tee acceptance/controller-birth-check.log
-      - name: Build the sandboxed browser and exercise synthetic office controls
+      - name: Prepare the sandboxed browser and native clients
+        id: browser-setup
         run: |
           set -euo pipefail
           nix build .#browserRuntime --out-link "$RUNNER_TEMP/browser-runtime" --print-build-logs
@@ -487,7 +525,34 @@ jobs:
           nix develop --command npm ci --prefix apps/web --ignore-scripts
           nix develop --command node apps/web/scripts/fix-node-pty.mjs
           nix develop --command node apps/web/scripts/prepare-test-vendor.mjs
-          export REVERIE_BROWSER_EXECUTABLE="$RUNNER_TEMP/browser-runtime/bin/chromium"
+          echo "$owner_store/bin" >> "$GITHUB_PATH"
+          echo "owner_store=$owner_store" >> "$GITHUB_OUTPUT"
+          echo "REVERIE_BROWSER_EXECUTABLE=$RUNNER_TEMP/browser-runtime/bin/chromium" >> "$GITHUB_ENV"
+      - name: Enforce the one-second budget for core chat and terminal actions
+        env:
+          NIX_REVERIE_TEST_OWNER_STORE: ${{ steps.browser-setup.outputs.owner_store }}/bin/reverie-backend
+        run: |
+          set -euo pipefail
+          # Run the interactive latency budget serially without coverage instrumentation.
+          # Keep individual durations even when a single action fails the budget.
+          (
+            unset TEST_BROWSER_COVERAGE_DIR
+            export TEST_ACTION_TIMING_DIR="$PWD/acceptance/action-timings"
+            mkdir "$TEST_ACTION_TIMING_DIR"
+            export PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="$REVERIE_BROWSER_EXECUTABLE"
+            nix develop --command node apps/web/node_modules/vitest/vitest.mjs run --maxWorkers=1 \
+              --config apps/web/config/vitest.browser.config.ts \
+              apps/web/test/debug-terminal-view.browser.test.ts \
+              apps/web/test/browser-input-delivery.browser.test.ts \
+              -t 'core action timings'
+            for scenario in chat-desktop chat-phone terminal-ws terminal-http terminal-startup; do
+              test -s "$TEST_ACTION_TIMING_DIR/$scenario.json"
+            done
+          ) 2>&1 | tee acceptance/action-timings.log
+      - name: Exercise synthetic Office controls and collect browser coverage
+        if: ${{ !cancelled() && steps.browser-setup.outcome == 'success' }}
+        run: |
+          set -euo pipefail
           export REVERIE_BROWSER_ARTIFACTS="$PWD/acceptance/browser"
           export TEST_BROWSER_COVERAGE_DIR="$REVERIE_BROWSER_ARTIFACTS/raw-coverage"
           df -h /
@@ -535,23 +600,8 @@ jobs:
             nix develop --command node --import tsx scripts/report-browser-coverage.ts \
               "$TEST_BROWSER_COVERAGE_DIR" "$TEST_BROWSER_COVERAGE_DIR/validated-summary.json"
           ) 2>&1 | tee acceptance/browser-coverage.log
-          # Run the interactive latency budget serially without coverage instrumentation.
-          # Keep individual durations even when a single action fails the budget.
-          (
-            unset TEST_BROWSER_COVERAGE_DIR
-            export NIX_REVERIE_TEST_OWNER_STORE="$owner_store/bin/reverie-backend"
-            export TEST_ACTION_TIMING_DIR="$PWD/acceptance/action-timings"
-            mkdir "$TEST_ACTION_TIMING_DIR"
-            export PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="$REVERIE_BROWSER_EXECUTABLE"
-            nix develop --command node apps/web/node_modules/vitest/vitest.mjs run \
-              --config apps/web/config/vitest.browser.config.ts --maxWorkers=1 \
-              apps/web/test/debug-terminal-view.browser.test.ts \
-              apps/web/test/browser-input-delivery.browser.test.ts \
-              -t 'core action timings'
-            for scenario in chat-desktop chat-phone terminal-ws terminal-http terminal-startup; do
-              test -s "$TEST_ACTION_TIMING_DIR/$scenario.json"
-            done
-          ) 2>&1 | tee acceptance/action-timings.log
+      - name: Record successful worker and browser acceptance
+        run: |
           printf 'Worker and browser acceptance completed for %s\n' "$(cat "$RUNNER_TEMP/tested-image-id")" > acceptance/PASS.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()

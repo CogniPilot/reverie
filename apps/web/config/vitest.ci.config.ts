@@ -35,7 +35,7 @@ export default defineConfig({
     environment: 'node',
     include: selection.include,
     exclude: selection.exclude,
-    setupFiles: ['./test/setup.ts'],
+    setupFiles: ['./test/setup-terminal.ts'],
     fileParallelism: fileWorkers > 1,
     maxWorkers: fileWorkers,
     coverage: { ...webCoverage, reporter: [...webCoverage.reporter] },

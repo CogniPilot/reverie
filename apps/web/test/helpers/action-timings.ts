@@ -4,7 +4,26 @@ import { join } from 'node:path';
 import type { Page } from 'playwright';
 
 const budgetMs = 1000;
-export type TimingCase = 'chat-desktop' | 'chat-phone' | 'terminal-ws' | 'terminal-http' | 'terminal-startup';
+
+// Keep the minimum workload independent of the observed samples. Losing a
+// slow event or removing a step from a browser test must not improve the score.
+const chat = {
+  keyToFrame: 12, editToFrame: 12, clickToFrame: 3, send: 1, sendThroughDisplay: 1,
+  terminalView: 1, returnToChat: 1, switchConversation: 4, switchThroughPaint: 4,
+};
+const terminal = {
+  keyToFrame: 6, storageAcceptance: 6, dispatchWait: 6, settlement: 6, controlKeyThroughSettlement: 2,
+};
+const minimums = {
+  'chat-desktop': chat,
+  'chat-phone': chat,
+  'terminal-ws': {
+    ...terminal, connect: 1, keyThroughEchoAndSettlement: 4, reconnectThroughEchoAndSettlement: 1,
+  },
+  'terminal-http': { ...terminal, keyThroughSettlement: 4 },
+  'terminal-startup': { navigationToEcho: 1, typingDuringStall: 1, typingAfterLoad: 1 },
+};
+export type TimingCase = keyof typeof minimums;
 
 declare global {
   interface Window {
@@ -40,6 +59,13 @@ export function summarize(values: number[]) {
 export async function checkTimings(scenario: TimingCase, measurements: Record<string, number[]>) {
   const entries = Object.entries(measurements);
   if (!entries.length) throw new Error('Empty timing report');
+  const required = minimums[scenario];
+  if (entries.some(([name]) => !Object.hasOwn(required, name))) throw new Error('Unexpected action in timing report');
+  for (const [action, minimum] of Object.entries(required)) {
+    const values = measurements[action];
+    if (!Array.isArray(values) || values.length < minimum)
+      throw new Error(`${scenario} needs at least ${minimum} measurements of ${action}`);
+  }
   const summary = Object.fromEntries(entries.map(([action, values]) => [action, summarize(values)]));
   const report = { scenario, budgetMs, summary, measurements };
   const directory = process.env.TEST_ACTION_TIMING_DIR;

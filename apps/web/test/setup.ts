@@ -164,12 +164,6 @@ delete process.env.REVERIE_TMUX_SOCKET;
 // write into the deployment's real case root instead of their temp HOME.
 delete process.env.REVERIE_CASES_PATH;
 
-// A manager built without a front's terminal lanes takes a fake terminal owner (test/helpers/fake-terminal-owner.ts):
-// no manager in the suite reaches tmux unless its test runs it behind a real front.
-const { useTerminalOwner } = await import('../src/rust-front/terminal-owner.js');
-const { fakeTerminalOwner } = await import('./helpers/fake-terminal-owner.js');
-useTerminalOwner(() => fakeTerminalOwner());
-
 afterEach(() => {
   vi.clearAllMocks();
   vi.useRealTimers();
