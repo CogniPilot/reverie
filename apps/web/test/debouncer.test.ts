@@ -279,33 +279,34 @@ describe('KeyedDebouncer', () => {
     expect(fnB).not.toHaveBeenCalled();
   });
 
-  it('flushAll() cancels all timers and calls flush fn per active key', () => {
+  it('flushAll runs only the latest callback for each active key and cancels its timer', () => {
     const deb = new KeyedDebouncer(100);
-    const scheduled1 = vi.fn();
-    const scheduled2 = vi.fn();
-    const flushFn = vi.fn();
-
-    deb.schedule('a', scheduled1);
-    deb.schedule('b', scheduled2);
-
-    deb.flushAll(flushFn);
-
+    const replaced = vi.fn();
+    const first = vi.fn();
+    const second = vi.fn();
+    deb.schedule('a', replaced);
+    deb.schedule('b', second);
+    deb.schedule('a', first);
+    deb.flushAll();
     expect(deb.size).toBe(0);
-    expect(flushFn).toHaveBeenCalledTimes(2);
-    expect(flushFn).toHaveBeenCalledWith('a');
-    expect(flushFn).toHaveBeenCalledWith('b');
-
+    expect(first).toHaveBeenCalledOnce();
+    expect(second).toHaveBeenCalledOnce();
+    deb.flushAll();
     vi.advanceTimersByTime(100);
-    expect(scheduled1).not.toHaveBeenCalled();
-    expect(scheduled2).not.toHaveBeenCalled();
+    expect(first).toHaveBeenCalledOnce();
+    expect(second).toHaveBeenCalledOnce();
+    expect(replaced).not.toHaveBeenCalled();
   });
 
-  it('flushAll() with no active keys does nothing', () => {
+  it('keeps new work scheduled from a flush callback for the next cycle', () => {
     const deb = new KeyedDebouncer(100);
-    const flushFn = vi.fn();
-
-    deb.flushAll(flushFn);
-    expect(flushFn).not.toHaveBeenCalled();
+    const next = vi.fn();
+    deb.schedule('a', () => deb.schedule('a', next));
+    deb.flushAll();
+    expect(deb.has('a')).toBe(true);
+    expect(next).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(100);
+    expect(next).toHaveBeenCalledOnce();
   });
 
   it('cancelKey() on non-existent key is a no-op', () => {

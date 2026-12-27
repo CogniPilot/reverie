@@ -1,31 +1,15 @@
+import { startInteractiveServer } from './helpers/interactive-server.js';
 import { acknowledgeMuxFixture } from './helpers/acknowledged-mux-fixture.js';
 import { initialLaunchAdmitted } from '../src/initial-launch-admission.js';
 import { TmuxManager } from '../src/tmux-manager.js';
-import { afterAll, afterEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
-import { WebServer } from '../src/web/server.js';
+import type { WebServer } from '../src/web/server.js';
 import { agentSpawn, EXIT, httpRequest, type ApiResponse } from '../src/cli-agent.js';
 import { getCli, registryFilePath, reloadCliRegistry } from '../src/config/cli-registry/registry.js';
 import type { Session } from '../src/session.js';
-
-import { createBehindFront } from './helpers/front.js';
-import { installFixtureClis } from './helpers/fixture-claude.js';
-
-// Discovery is inert under Vitest. Only the private binaries run on the real terminal lanes.
-const fixture = installFixtureClis('claude', 'codex');
-afterAll(fixture.restore);
-vi.mock('../src/utils/cli-resolver.js', async (original) => ({
-  ...(await original<typeof import('../src/utils/cli-resolver.js')>()),
-  isCliAvailable: () => true,
-  resolveCliBinDir: () => fixture.bin,
-  missingCliMessage: () => null,
-}));
-
-function startServer() {
-  return createBehindFront(() => new WebServer(0, false, true));
-}
 
 let server: WebServer | undefined;
 afterEach(async () => {
@@ -44,7 +28,7 @@ it('carries a compatible custom legacy codec from the headless CLI through HTTP 
   });
   reloadCliRegistry();
   expect(getCli('custom-codex')).toBeDefined();
-  server = await startServer();
+  server = await startInteractiveServer();
   const base = `http://127.0.0.1:${server.boundPort}`;
   const workingDir = join(homedir(), 'owned-cli-parent');
   mkdirSync(workingDir, { recursive: true });
@@ -107,7 +91,7 @@ it.each(['interactive', 'shell'] as const)(
       reloadCliRegistry();
     };
     publish();
-    server = await startServer();
+    server = await startInteractiveServer();
     const base = `http://127.0.0.1:${server.boundPort}`;
     const workingDir = join(homedir(), `owned-initial-${action}`);
     mkdirSync(workingDir, { recursive: true });
@@ -150,7 +134,7 @@ it('retains initial admission after an actual Session observes uncertain provide
     reloadCliRegistry();
   };
   publish();
-  server = await startServer();
+  server = await startInteractiveServer();
   const base = `http://127.0.0.1:${server.boundPort}`;
   const workingDir = join(homedir(), 'owned-uncertain-initial');
   mkdirSync(workingDir, { recursive: true });

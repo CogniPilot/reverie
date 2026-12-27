@@ -74,6 +74,63 @@ function fixture() {
 }
 
 describe('company crash recovery selection', () => {
+  it('reports the ordered roots and blocked reporting lines without selecting an ambiguous default', async () => {
+    const f = fixture();
+    const peer = f.employee('also', 'owner');
+    const blocked = f.employee('blocked', 'absent');
+    f.state.employees.push(peer, blocked);
+    expect(companyWakeOrder(f.state)).toEqual({ employees: [peer, f.root], blocked: [blocked] });
+    expect(await new CompanyWake(f.deps).tick()).toEqual({ awakened: [], skipped: [] });
+    expect(f.deps.claim).not.toHaveBeenCalled();
+  });
+
+  it('does not publish an attachment after the binding changes during the terminal read', async () => {
+    const f = fixture();
+    const finish = vi.fn();
+    const recovery = new CompanyWake({
+      ...f.deps,
+      begin: () => ({ current: () => true, finish }),
+      dockerWake: async () => 'attached',
+      terminalEnded: async () => {
+        f.root.sessionGeneration++;
+        return false;
+      },
+    });
+    expect(await recovery.tick()).toEqual({
+      awakened: [],
+      skipped: [{ employeeId: f.root.id, reason: 'start-unconfirmed' }],
+    });
+    expect(f.deps.kickoff).not.toHaveBeenCalled();
+    expect(finish).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a successful wake when only its recovery prompt fails and does not start twice', async () => {
+    const f = fixture();
+    f.deps.kickoff.mockRejectedValueOnce(new Error('unconfirmed'));
+    const recovery = new CompanyWake(f.deps);
+    expect(await recovery.tick()).toEqual({
+      awakened: [f.root.id],
+      skipped: [{ employeeId: f.root.id, reason: 'kickoff-failed' }],
+    });
+    await recovery.tick();
+    expect(f.deps.wake).toHaveBeenCalledOnce();
+    expect(f.deps.kickoff).toHaveBeenCalledOnce();
+  });
+
+  it('releases a rejected wake pass so a queued explicit start can recheck the current binding', async () => {
+    const f = fixture();
+    const recovery = new CompanyWake({
+      ...f.deps,
+      company: vi.fn(f.deps.company).mockImplementationOnce(() => { throw new Error('state unavailable'); }),
+    });
+    const failed = recovery.tick();
+    const queued = recovery.wakeOne(f.root.id, { explicitStart: true });
+    await expect(failed).rejects.toThrow('state unavailable');
+    expect((await queued).awakened).toEqual([f.root.id]);
+    expect(f.deps.wake).toHaveBeenCalledOnce();
+    expect(recovery.passRunning()).toBeUndefined();
+  });
+
   it('leaves the wake budget intact when the saved record belongs to another session', async () => {
     const f = fixture();
     f.saved.set(f.root.sessionId, f.saved.get(f.report.sessionId)!);

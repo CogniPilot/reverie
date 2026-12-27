@@ -58,12 +58,12 @@ describe('scheduled session layout registration', () => {
       source.indexOf('private async stopScheduledRun')
     );
 
-    expect(loop).toContain('await this.registerSessionWithLayout(session);');
-    expect(loop.indexOf('await this.registerSessionWithLayout(session);')).toBeLessThan(
-      loop.indexOf('this.store.incrementSessionsCreated();')
-    );
-    expect(loop.indexOf('await this.registerSessionWithLayout(session);')).toBeLessThan(
-      loop.indexOf('await this.setupSessionListeners(session);')
-    );
+    const registration = loop.indexOf("await this.registerSessionWithLayout(session, undefined, undefined, undefined, 'global');");
+    expect(registration).toBeGreaterThanOrEqual(0);
+    for (const next of [
+      'this.store.incrementSessionsCreated();',
+      'this.persistSessionState(session);',
+      'await this.setupSessionListeners(session);',
+    ]) expect(loop.indexOf(next)).toBeGreaterThan(registration);
   });
 });

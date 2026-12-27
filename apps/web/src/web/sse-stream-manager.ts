@@ -523,15 +523,28 @@ export class SseStreamManager {
     }
   }
 
-  /** Flush a single session's batched terminal data */
-  private flushSessionTerminalBatch(sessionId: string): void {
-    if (this._isStopping) {
-      this.terminalBatches.delete(sessionId);
-      this.terminalBatchSizes.delete(sessionId);
+  /** A failed native read must not escape the timer or fall back to global delivery.
+   * Drop this batch, then resolve the current owner afresh on the next update. */
+  private readSessionBatch(sessionId: string, includeState = false) {
+    if (this._isStopping || this.sseClients.size === 0) return;
+    try {
+      const state = includeState ? this.deps.getSessionStateWithRespawn(sessionId) : undefined;
+      const owner = this.deps.resolveSessionOwner?.(sessionId);
+      return { state, hint: { owner, sessionScoped: true } };
+    } catch {
+      console.warn('[Server] Session routing unavailable. Withholding this event batch.');
       return;
     }
+  }
+
+  /** Flush a single session's batched terminal data */
+  private flushSessionTerminalBatch(sessionId: string): void {
     const chunks = this.terminalBatches.get(sessionId);
+    this.terminalBatches.delete(sessionId);
+    this.terminalBatchSizes.delete(sessionId);
     if (chunks && chunks.length > 0) {
+      const batch = this.readSessionBatch(sessionId);
+      if (!batch) return;
       // Join chunks only at flush time (avoids O(n^2) string concatenation in batchTerminalData)
       const data = chunks.join('');
       // Wrap batched output in DEC 2026 synchronized output markers so xterm.js
@@ -548,20 +561,13 @@ export class SseStreamManager {
       // terminal data is high-frequency and latency-sensitive.
       const padding = this._isTunnelActive ? SSE_PADDING : '';
       const message = `event: session:terminal\ndata: {"id":"${sessionId}","data":${escapedData}}\n\n` + padding;
-      // Raw terminal bytes are the highest-value payload: resolve the session owner
-      // ONCE and withhold the batch from any non-admin who is not the owner (fail
-      // closed if the owner is unknown). No-op for identity-less single-user clients.
-      const owner = this.deps.resolveSessionOwner?.(sessionId);
-      const termHint: SseRoutingHint = { owner, sessionScoped: true };
       for (const [client, filter] of this.sseClients) {
         // Skip clients that have a session filter and aren't subscribed to this session
         if (filter && !filter.has(sessionId)) continue;
-        if (!this.canDeliver(client, termHint)) continue;
+        if (!this.canDeliver(client, batch.hint)) continue;
         this.sendSSEPreformatted(client, message);
       }
     }
-    this.terminalBatches.delete(sessionId);
-    this.terminalBatchSizes.delete(sessionId);
   }
 
   // ========== Task Update Batching ==========
@@ -595,11 +601,8 @@ export class SseStreamManager {
       return;
     }
     for (const [, { sessionId, task }] of this.taskUpdateBatches) {
-      // Multi-user: batched task updates carry session state — route to the owner
-      // only (fail closed if unknown), matching flushSessionTerminalBatch. No-op for
-      // identity-less single-user clients (canDeliver short-circuits on no identity).
-      const owner = this.deps.resolveSessionOwner?.(sessionId);
-      this.broadcast(SseEvent.TaskUpdated, { sessionId, task }, { owner, sessionScoped: true });
+      const batch = this.readSessionBatch(sessionId);
+      if (batch) this.broadcast(SseEvent.TaskUpdated, { sessionId, task }, batch.hint);
     }
     this.taskUpdateBatches.clear();
   }
@@ -636,15 +639,8 @@ export class SseStreamManager {
       return;
     }
     for (const sessionId of this.stateUpdatePending) {
-      // Single expensive serialization per batch interval
-      const state = this.deps.getSessionStateWithRespawn(sessionId);
-      if (state) {
-        // Multi-user: the debounced session:updated blob carries name/workingDir/
-        // tokens/cost — route to the session owner only (fail closed if unknown),
-        // matching flushSessionTerminalBatch. No-op for single-user clients.
-        const owner = this.deps.resolveSessionOwner?.(sessionId);
-        this.broadcast(SseEvent.SessionUpdated, state, { owner, sessionScoped: true });
-      }
+      const batch = this.readSessionBatch(sessionId, true);
+      if (batch?.state) this.broadcast(SseEvent.SessionUpdated, batch.state, batch.hint);
     }
     this.stateUpdatePending.clear();
   }

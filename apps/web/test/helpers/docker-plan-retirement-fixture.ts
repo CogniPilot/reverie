@@ -456,6 +456,8 @@ export async function dockerPlanRetirementFixture(options?: {
   const proof = captureDockerPlanSourceRetirement(record, state, sourceProof, view, old, target, () => {});
   return {
     proof,
+    sourceProof,
+    view,
     old,
     target,
     record,

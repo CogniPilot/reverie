@@ -1,10 +1,10 @@
+import { startInteractiveServer } from './helpers/interactive-server.js';
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
-import { WebServer } from '../src/web/server.js';
+import type { WebServer } from '../src/web/server.js';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { safeRmHomeTree } from './mocks/index.js';
 
-import { startBehindFront } from './helpers/front.js';
 const CASES_DIR = join(homedir(), 'reverie-cases');
 
 /**
@@ -18,8 +18,7 @@ describe('Integration Flows', () => {
   const createdSessions: string[] = [];
 
   beforeAll(async () => {
-    server = new WebServer(0, false, true);
-    await startBehindFront(server);
+    server = await startInteractiveServer();
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 
@@ -281,8 +280,7 @@ describe('SSE Event Flow', () => {
   const createdSessions: string[] = [];
 
   beforeAll(async () => {
-    server = new WebServer(0, false, true);
-    await startBehindFront(server);
+    server = await startInteractiveServer();
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 

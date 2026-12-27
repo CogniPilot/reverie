@@ -14,7 +14,7 @@ import { writeFileSync, mkdirSync, rmSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-import { startBehindFront } from './helpers/front.js';
+import { createBehindFront } from './helpers/front.js';
 let baseUrl: string;
 const BROWSER_TIMEOUT = 30000;
 
@@ -97,8 +97,7 @@ describe('File Link Click Tests', () => {
     testLogFile = join(testDir, 'test.log');
     writeFileSync(testLogFile, '=== Test Log Started ===\n');
 
-    server = new WebServer(0, false, true);
-    await startBehindFront(server);
+    server = await createBehindFront(() => new WebServer(0, false, true));
     baseUrl = `http://localhost:${server.boundPort}`;
     await new Promise((r) => setTimeout(r, 1000));
 

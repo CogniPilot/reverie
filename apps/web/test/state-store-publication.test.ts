@@ -6,6 +6,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { inspect } from 'node:util';
 import { spawnSync } from 'node:child_process';
+import {
+  captureDockerPlanSourceRetirement,
+  dockerPlanSourceRetirementMatches,
+  dockerPlanSourceRetirementSubject,
+  requireDockerPlanSourceRetirement,
+} from '../src/docker-plan-source-retirement.js';
 import { dockerPlanRetirementFixture } from './helpers/docker-plan-retirement-fixture.js';
 import { sessionTerminal } from './helpers/session-terminal.js';
 import { StateStore, StatePublicationUnconfirmedError } from '../src/state-store.js';
@@ -504,6 +510,36 @@ async function retirementBoundary() {
   vi.mocked(f.command.run).mockClear();
   return { ...f, file, store, source, targetState: target };
 }
+it('binds source retirement to the original native proof, matching Docker tuple and exact Session', async () => {
+  const f = await retirementBoundary();
+  const scope = dockerPlanSourceRetirementSubject(f.proof);
+  expect(requireDockerPlanSourceRetirement(f.proof, f.old)).toBe(scope);
+  expect(() => requireDockerPlanSourceRetirement(f.proof, f.target)).toThrow(/original source Session changed/);
+  expect(() => requireDockerPlanSourceRetirement(scope, f.old)).toThrow(/proof required/);
+  expect(() => dockerPlanSourceRetirementSubject(scope)).toThrow(/proof required/);
+  const source = f.docker(true);
+  expect(dockerPlanSourceRetirementMatches(source, scope)).toBe(true);
+  for (const changed of [
+    undefined,
+    f.docker(),
+    { ...source, continuation: undefined },
+    { ...source, image: 'other' },
+    { ...source, continuation: { ...source.continuation!, sessionGeneration: scope.source.sessionGeneration + 1 } },
+    { ...source, continuation: { ...source.continuation!, clientManifestDigest: '0'.repeat(64) } },
+  ]) expect(dockerPlanSourceRetirementMatches(changed, scope)).toBe(false);
+  expect(stateFile.publishStateFile).not.toHaveBeenCalled();
+});
+
+it('requires the completed move and original published destination before capturing source retirement', async () => {
+  const f = await retirementBoundary();
+  const capture = (record: typeof f.record, target = f.target) =>
+    captureDockerPlanSourceRetirement(record, f.state, f.sourceProof, f.view, f.old, target, () => {});
+  expect(() => capture({ ...f.record, newSession: f.old.id })).toThrow(/published original plan completion/);
+  expect(() => capture({ ...f.record, oldSession: f.target.id })).toThrow(/published original plan completion/);
+  expect(() => capture(f.record, f.old)).toThrow(/retirement tuple changed/);
+  expect(stateFile.publishStateFile).not.toHaveBeenCalled();
+});
+
 it('acknowledges a genuinely stopped source and exited local transport without changing target or saved history', async () => {
   const f = await retirementBoundary();
   const child = spawnSync(process.execPath, ['-e', ''], { env: {}, stdio: 'ignore' });

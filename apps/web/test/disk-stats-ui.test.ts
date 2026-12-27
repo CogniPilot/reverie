@@ -16,7 +16,7 @@ it('shows the fullest filesystem beside existing gauges, with capacity and avail
   const h = await setup(); const button = h.document.querySelector('button[data-stat="disk"]')!;
   expect(button.textContent).toBe('DISK95%'); expect(button.classList.contains('is-high')).toBe(true);
   expect(button.title).toContain('highest filesystem usage'); expect(button.title).toContain('Scratch · Temporary files: 95.0 GiB used, 5.0 GiB available, 100.0 GiB capacity');
-  expect([...h.document.querySelectorAll('.ca-stat-label')].map(el => el.textContent)).toEqual(['CPU', 'MEM', 'GPU', 'DISK']);
+  expect([...h.document.querySelectorAll('.ca-stat-label')].map(el => el.textContent)).toEqual(['HOST CPU', 'MEM', 'GPU', 'DISK']);
 });
 it('opens styled filesystem details and closes safely with Close or Escape without changing anything', async () => {
   const h = await setup(); const api = vi.spyOn(h.app, '_chatApi'); api.mockClear();
@@ -35,7 +35,7 @@ it('hides unavailable or nonsensical disk readings without hiding the CPU and me
   const h = await setup();
   for (const value of [undefined, { available: false, filesystems: disks.filesystems }, { available: true, filesystems: [{ labels: ['Invalid'], totalBytes: 0, availableBytes: 10 }] }]) {
     h.shell.stats.disks = value; h.shell.renderStats(); expect(h.document.querySelector('[data-stat="disk"]')).toBeNull();
-    expect(h.document.querySelector('.ca-stat-label')?.textContent).toBe('CPU');
+    expect(h.document.querySelector('.ca-stat-label')?.textContent).toBe('HOST CPU');
   }
 });
 it('uses the existing system-stats polling response without a new disk request', async () => {

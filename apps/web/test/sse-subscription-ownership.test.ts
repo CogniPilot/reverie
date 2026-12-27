@@ -28,6 +28,43 @@ function client() {
 function record(username: string): AuthSessionRecord {
   return { ip: '127.0.0.1', ua: 'synthetic', createdAt: 1, method: 'basic', username };
 }
+it('discards an unroutable batch and resolves ownership again for fresh output', () => {
+  vi.useFakeTimers();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const cleanup = new CleanupManager();
+  const owner = vi.fn(() => 'alice');
+  const manager = new SseStreamManager({ getSessionStateWithRespawn: () => null, resolveSessionOwner: owner }, cleanup);
+  const target = client();
+  const other = client();
+  try {
+    manager.addClient(target.reply, null, false, 'a', { username: 'alice', role: 'user' });
+    manager.addClient(other.reply, null, false, 'b', { username: 'bob', role: 'user' });
+    owner.mockImplementationOnce(() => {
+      throw new Error('private lookup failure');
+    });
+    manager.batchTerminalData('first', 'discarded output');
+    vi.advanceTimersByTime(1000);
+    expect(warn).toHaveBeenCalledOnce();
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('private');
+    manager.batchTerminalData('first', 'fresh output');
+    vi.advanceTimersByTime(1000);
+    expect(owner).toHaveBeenCalledTimes(2);
+    expect(target.frames.join('')).toContain('fresh output');
+    expect(target.frames.join('')).not.toContain('discarded output');
+    expect(other.frames.join('')).not.toContain('output');
+    manager.removeClient(target.reply);
+    manager.removeClient(other.reply);
+    manager.batchTerminalData('first', 'unobserved');
+    vi.advanceTimersByTime(1000);
+    expect(owner).toHaveBeenCalledTimes(2);
+  } finally {
+    manager.stop();
+    cleanup.dispose();
+    warn.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
 it('requires the original private auth record and frozen identity for filter mutation', () => {
   const cleanup = new CleanupManager(),
     manager = new SseStreamManager({ getSessionStateWithRespawn: () => null }, cleanup);

@@ -245,11 +245,17 @@ export class CompanyWake {
           skip('start-unconfirmed');
           continue;
         }
-        if ((woke === true || woke === 'attached') && (await this.endedTerminal(employee.sessionId))) {
-          skip('terminal-ended');
-          continue;
-        }
         if (woke === true || woke === 'attached') {
+          const ended = await this.endedTerminal(employee.sessionId);
+          // A terminal observation may outlive the binding or the wake pass.
+          if (!allowed()) {
+            skip('start-unconfirmed');
+            continue;
+          }
+          if (ended) {
+            skip('terminal-ended');
+            continue;
+          }
           report.awakened.push(employee.id);
           if (!manualId && allowed()) {
             try {

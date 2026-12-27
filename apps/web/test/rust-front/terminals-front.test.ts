@@ -13,6 +13,7 @@ import { Session } from '../../src/session.js';
 import { sessionWaits } from '../../src/web/session-wait-registry.js';
 import type { FrontTerminalRecording } from '../../src/rust-front/terminal-recording.js';
 import type { TerminalMultiplexer } from '../../src/mux-interface.js';
+import { expectMouseModeForLayout } from '../helpers/front-tmux-effects.js';
 import { TerminalLane, terminalReads, terminalState } from '../../src/rust-front/terminals.js';
 import { ownerTransport, TmuxEffects } from '../../src/rust-front/tmux-effects.js';
 import { startBehindFront, throughFront } from '../helpers/front.js';
@@ -685,22 +686,7 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('process statistics 
     expect(await mux.observeProviderPane!(original, false)).toEqual({ before: live, after: live, screen: null });
     expect(await mux.observeProviderPane!({ ...original }, true)).toBeUndefined();
     expect(await effects.captureAsync('reverie-a1', undefined, false)).not.toBeNull();
-    const mouseMode = () => tmux('show-options', '-v', '-t', '=reverie-a1:', 'mouse').trim();
-    const layoutWait = { interval: 100, timeout: 10_000 };
-    // Test mode skips the production start during mux restoration.
-    await lane.mouseModeWatch(500);
-    try {
-      await expect.poll(mouseMode, layoutWait).toBe('off');
-      const splitPane = tmux('split-window', '-d', '-P', '-F', '#{pane_id}', '-t', '=reverie-a1:', 'sleep 600').trim();
-      try {
-        await expect.poll(mouseMode, layoutWait).toBe('on');
-      } finally {
-        tmux('kill-pane', '-t', splitPane);
-      }
-      await expect.poll(mouseMode, layoutWait).toBe('off');
-    } finally {
-      await lane.mouseModeWatch(null);
-    }
+    await expectMouseModeForLayout(lane, tmux, '=reverie-a1:');
     expect(await effects.input('reverie-a1', panes['reverie-a1'] + 1, { kind: 'enter' })).toBe('refused');
   }, 60_000);
 

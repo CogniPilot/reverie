@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { TmuxEffects, type Effect, type EffectTransport } from '../../src/rust-front/tmux-effects.js';
 import { LaneRegistry } from '../../src/rust-front/mux-registry.js';
-import { frontTmuxEffects, type FrontTmuxEffects } from '../helpers/front-tmux-effects.js';
+import { expectMouseModeForLayout, frontTmuxEffects, type FrontTmuxEffects } from '../helpers/front-tmux-effects.js';
 
 /** An owner that holds texts as the Rust one does, answering `answers` in order for everything else. */
 function fakeOwner(answers: unknown[], maxPart = 8) {
@@ -187,7 +187,10 @@ describe.runIf(process.platform === 'linux' && tmuxPresent)('tmux effects of a f
     expect(registry.publishCreated(claim)).toBeUndefined();
     registry.releaseMutation(claim);
     expect(await effects.hideStatus(name)).toBe(true);
-    expect(await effects.mouse(name, true)).toBe(true);
+    // The Rust owner observes pane counts and controls mouse mode on its own lane.
+    const tmux = (...args: string[]) => execFileSync('tmux', ['-L', socket, ...args], { encoding: 'utf8' }).trim();
+    const target = '=' + name + ':';
+    await expectMouseModeForLayout(front.lane, tmux, target);
     const pid = await effects.panePid(name);
     expect(pid).toBe(created?.pid);
     expect(pid).toBeGreaterThan(1);
@@ -200,8 +203,7 @@ describe.runIf(process.platform === 'linux' && tmuxPresent)('tmux effects of a f
       screen = await effects.captureAsync(name, undefined, false);
     }
     expect(screen).toContain('effect-42');
-    const panes = await effects.panes(name);
-    expect(panes?.trim().split('\n')).toHaveLength(1);
+    expect(tmux('list-panes', '-t', target, '-F', '#{pane_pid}')).toBe(String(pid));
     expect(await effects.kill(name)).toBe(true);
     expect(effects.exists(name)).toBe(false);
   });

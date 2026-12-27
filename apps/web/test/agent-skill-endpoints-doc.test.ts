@@ -20,6 +20,7 @@
  * Port: N/A (pure static analysis).
  */
 
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { agentSkillSourceDir } from '../src/agent-skill-source.js';
 import { describe, it, expect } from 'vitest';
 import { readFileSync, readdirSync } from 'node:fs';
@@ -76,6 +77,10 @@ function registeredRoutes(): Set<string> {
       if (!match[2].startsWith('/api/')) continue;
       registered.add(normalize(match[1], match[2]));
     }
+  }
+  // Session settings use app.route with Rust's method and URL for every entry.
+  for (const { method, path } of nativeOffice().officeSessionSettingsHttp().routes) {
+    registered.add(normalize(method, path));
   }
   return registered;
 }
