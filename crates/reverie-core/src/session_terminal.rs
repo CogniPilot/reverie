@@ -34,15 +34,17 @@ use input::{InputAuthority, InputIdentity};
 pub use launch_settle::{LaunchSettle, LaunchSettleOutcome};
 use lifecycle::StopStage;
 pub use lifecycle::{
-    PaneOperation, PaneStop, RestoreTarget, RestoreTransport, StartupClear, TerminalClientKind,
+    PaneOperation, RestoreTarget, RestoreTransport, StartupClear, TerminalClientKind,
     TerminalClientObservation,
 };
+pub(crate) use lifecycle::{PaneStop, StopCapture};
 pub use mux_writes::MuxWrite;
 use pane_reads::ScreenReads;
 pub use pane_reads::{
     PaneEndObservation, PaneInspection, PaneInspectionResult, PaneScreenRead, PaneScreenReadStart,
 };
-pub use stop::{StopClient, StopClientEffect, StopMux, StopMuxEffect, StopMuxOutcome, StopRequest};
+pub use stop::{StopClient, StopClientEffect, StopMuxEffect, StopTarget};
+pub(crate) use stop::{StopMuxOutcome, StopRequest};
 pub use submit_verification::SubmitVerification;
 pub use viewer_probe::{
     VIEWER_POLL_MS, ViewerProbe, ViewerProbeMode, ViewerProbeOutcome, ViewerProbeStep,
@@ -410,17 +412,25 @@ impl SessionTerminal {
         }
     }
 
-    pub fn begin_stop(&mut self, request: StopRequest) -> Option<PaneStop> {
+    pub(crate) fn capture_stop(&self) -> StopCapture {
+        self.lifecycle.capture_stop()
+    }
+
+    pub(crate) fn capture_current(&self, capture: &StopCapture) -> bool {
+        self.lifecycle.capture_current(capture)
+    }
+
+    pub(crate) fn begin_stop(&mut self, request: StopRequest) -> Option<PaneStop> {
         let claim = self.lifecycle.begin_stop(request)?;
         self.mark_stopped();
         Some(claim)
     }
 
-    pub fn stop_current(&self, claim: &PaneStop) -> bool {
+    pub(crate) fn stop_current(&self, claim: &PaneStop) -> bool {
         self.lifecycle.stop_current(claim)
     }
 
-    pub fn take_stop_client(&mut self, claim: &PaneStop) -> Option<StopClientEffect> {
+    pub(crate) fn take_stop_client(&mut self, claim: &PaneStop) -> Option<StopClientEffect> {
         Some(
             self.lifecycle
                 .advance_stop(claim, StopStage::Admitted, StopStage::Client)?
@@ -428,7 +438,7 @@ impl SessionTerminal {
         )
     }
 
-    pub fn settle_stop_client(&mut self, claim: &PaneStop) -> Option<StopMuxEffect> {
+    pub(crate) fn settle_stop_client(&mut self, claim: &PaneStop) -> Option<StopMuxEffect> {
         let plan = self
             .lifecycle
             .advance_stop(claim, StopStage::Client, StopStage::Mux)?;
@@ -436,7 +446,7 @@ impl SessionTerminal {
         Some(plan.mux)
     }
 
-    pub fn settle_stop_mux(
+    pub(crate) fn settle_stop_mux(
         &mut self,
         claim: &PaneStop,
         killed: bool,
@@ -448,7 +458,7 @@ impl SessionTerminal {
         Some(plan.mux.settled(killed, registered))
     }
 
-    pub fn finish_stop(&mut self, claim: &PaneStop) -> bool {
+    pub(crate) fn finish_stop(&mut self, claim: &PaneStop) -> bool {
         self.lifecycle.finish_stop(claim)
     }
 
@@ -635,14 +645,6 @@ mod tests {
         }
     }
 
-    fn stop_request(kill_pane: bool, client: StopClient, mux: StopMux) -> StopRequest {
-        StopRequest {
-            kill_pane,
-            client,
-            mux,
-        }
-    }
-
     #[test]
     fn only_the_current_stop_clears_the_published_console_state() {
         use live_status::Status;
@@ -650,7 +652,10 @@ mod tests {
         let mut pane = terminal(PanePlacement::Local);
         pane.live_status_mut().set_client_pid(Some(42.0));
         pane.live_status_mut().assign_task(vec![0xd800]);
-        let request = stop_request(false, StopClient::Console, StopMux::Captured);
+        let request = StopRequest {
+            client: StopClient::Console,
+            target: StopTarget::Detach,
+        };
         let foreign = terminal(PanePlacement::Local).begin_stop(request).unwrap();
         let stop = pane.begin_stop(request).unwrap();
         assert_eq!(pane.take_stop_client(&foreign), None);
@@ -679,7 +684,10 @@ mod tests {
     #[test]
     fn a_mux_stop_requires_the_current_client_step_and_cannot_settle_twice() {
         let mut pane = terminal(PanePlacement::Worker);
-        let request = stop_request(true, StopClient::Viewer, StopMux::Candidate);
+        let request = StopRequest {
+            client: StopClient::Viewer,
+            target: StopTarget::CandidatePane,
+        };
         let stop = pane.begin_stop(request).unwrap();
         assert_eq!(pane.settle_stop_mux(&stop, true, false), None);
         assert_eq!(
@@ -708,7 +716,7 @@ mod tests {
         );
         assert_eq!(
             pane.settle_stop_mux(&retry, false, false),
-            Some(StopMuxOutcome::CandidateUnconfirmed)
+            Some(StopMuxOutcome::Unconfirmed)
         );
     }
 
@@ -789,7 +797,10 @@ mod tests {
         assert!(successor.lifecycle_in_flight());
         pane.mark_closing(true);
         assert!(pane.begin_lifecycle().is_none());
-        let request = stop_request(true, StopClient::Absent, StopMux::Absent);
+        let request = StopRequest {
+            client: StopClient::Absent,
+            target: StopTarget::Direct,
+        };
         let stop = pane.begin_stop(request).unwrap();
         assert!(pane.stop_current(&stop));
         assert!(pane.begin_stop(request).is_none());

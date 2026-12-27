@@ -920,12 +920,18 @@ export interface NativeViewerProbeRetry {
   wait(): Promise<boolean>;
 }
 
-declare const paneStop: unique symbol;
-export interface NativePaneStop {
-  readonly [paneStop]: true;
-}
+export type NativeStopTarget = 'detach' | 'direct' | 'mux' | 'candidate-direct' | 'candidate-pane' | 'candidate-empty';
+export type NativeStopMuxEffect = 'none' | 'detach' | 'end' | 'end-candidate' | 'verify-empty';
 
-export type NativeStopMuxEffect = 'none' | 'detach' | 'clear' | 'end' | 'end-candidate' | 'verify-empty';
+export interface NativeSessionStop {
+  readonly failure: string;
+  current(terminal: NativeSessionTerminal): boolean;
+  begin(terminal: NativeSessionTerminal, client: 'absent' | 'viewer' | 'console'): void;
+  takeClient(terminal: NativeSessionTerminal): 'none' | 'end-viewer' | 'stop-console' | 'require-console-exit' | 'detach-console';
+  settleClient(terminal: NativeSessionTerminal): NativeStopMuxEffect;
+  settleMux(terminal: NativeSessionTerminal, killed: boolean, registered: boolean): void;
+  finish(terminal: NativeSessionTerminal): boolean;
+}
 
 declare const muxWrite: unique symbol;
 export interface NativeComposerHold { readonly __composerHold: unique symbol }
@@ -992,7 +998,6 @@ export interface NativeSessionIdentity {
   assignParentAgent(id?: string): void;
   addChild(id: string): void;
   removeChild(id: string): void;
-  clearChildren(): void;
 }
 
 export interface NativeSessionUsage {
@@ -1204,14 +1209,6 @@ export interface NativeSessionTerminal {
   markClosing(closing: boolean): void;
   readonly stopped: boolean;
   markStopped(): void;
-  beginStop(killPane: boolean, client: 'absent' | 'viewer' | 'console',
-    mux: 'absent' | 'captured' | 'uncaptured' | 'candidate' | 'candidate-empty'): NativePaneStop | null | undefined;
-  takeStopClient(claim: NativePaneStop): 'none' | 'end-viewer' | 'stop-console' | 'detach-console' | null | undefined;
-  settleStopClient(claim: NativePaneStop): NativeStopMuxEffect | null | undefined;
-  settleStopMux(claim: NativePaneStop, killed: boolean, registered: boolean):
-    'confirmed' | 'candidate-unconfirmed' | 'candidate-remains' | 'unconfirmed' | null | undefined;
-  stopCurrent(claim: NativePaneStop): boolean;
-  finishStop(claim: NativePaneStop): boolean;
   beginLifecycle(): NativePaneOperation | null | undefined;
   finishLifecycle(operation: NativePaneOperation, at: number): boolean;
   lifecycleCurrent(operation: NativePaneOperation): boolean;
@@ -2377,6 +2374,9 @@ interface OfficeModule {
     maxUnits: number,
   ) => NativeTerminalReplay;
   OfficeSessionTab: new (name: string, source?: SessionNameSource) => NativeSessionTab;
+  OfficeSessionStop: new (
+    source: NativeSessionSource, runtime: NativeSessionRuntime, terminal: NativeSessionTerminal, target: NativeStopTarget,
+  ) => NativeSessionStop;
   OfficeSettingsRestore: new (
     saved: string, target: NativeRestoreTarget, tab: NativeSessionTab, source: NativeSessionSource,
     runtime: NativeSessionRuntime, terminal: NativeSessionTerminal, environment: NativeSessionEnvironment
@@ -3258,7 +3258,7 @@ export function nativeOffice(): OfficeModule {
     'officeInspectSubagentFile', 'officeListSubagentFiles',
     'officeScanSubagentProcesses',
     'officeWatchSubagentDirectory',
-    'OfficeSessionTab', 'OfficeSettingsRestore', 'OfficeSessionArtifacts', 'OfficeSessionConversation', 'OfficeSessionRuntime',
+    'OfficeSessionTab', 'OfficeSessionStop', 'OfficeSettingsRestore', 'OfficeSessionArtifacts', 'OfficeSessionConversation', 'OfficeSessionRuntime',
     'officeSessionMode', 'officeDecodeRecoveryRequest', 'officeDecodeRuntimeRequest', 'officeDecodeInteractiveStart',
     'officeRunOwnerRestart',
     'OfficeSubmittedPromptTracker', 'officeDeriveSessionTitle',

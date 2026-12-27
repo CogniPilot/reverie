@@ -53,7 +53,7 @@ import { pastesInsteadOfKeys, typeAndSubmit, writeGateActive, writeGateOpen, wri
 import { EventEmitter } from 'node:events';
 import { parseLivePane, type PaneLiveness } from './signal-target.js';
 import { workerLaunchCommand, WorkerViewerEndpoint, WorkerViewerEndpointCustodyError } from './worker-execution.js';
-import { muxNameForSession, MuxMutationRefusedError, REMOTE_SSH_SESSIONS_RETIRED } from './mux-interface.js';
+import { captureMuxStopIdentity, muxNameForSession, MuxMutationRefusedError, REMOTE_SSH_SESSIONS_RETIRED } from './mux-interface.js';
 
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -1690,16 +1690,13 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
    * descendants of the live pane, the pane's own process group, the session by name and the pane process.
    */
   async killSessionIfCurrent(sessionId: string, original: MuxSession, admitted: () => boolean): Promise<boolean> {
-    const fields = {sessionId: original.sessionId, muxName: original.muxName, pid: original.pid,
-      createdAt: original.createdAt, owner: original.owner, mode: original.mode,
-      remote: original.remote, docker: original.docker, discovered: original.discovered};
-    return this.endSession(sessionId, 'pane', { original, admitted: () => admitted() && original.sessionId === sessionId
-      && Object.entries(fields).every(([key, value]) => original[key as keyof MuxSession] === value) });
+    const current = captureMuxStopIdentity(this, sessionId, original);
+    return this.endSession(sessionId, 'pane', { original, admitted: () => admitted() && current() });
   }
 
   captureSessionEnd(sessionId: string, original: MuxSession): CapturedMuxEnd {
-    const sameRegistration = this.capturePaneRegistration(sessionId, original);
-    if (!sameRegistration) throw new Error('Original mux registration changed before stop');
+    const sameRegistration = captureMuxStopIdentity(this, sessionId, original);
+    if (!sameRegistration()) throw new Error('Original mux registration changed before stop');
     return {
       current: () => !this.sessions.get(sessionId) || sameRegistration(),
       end: (admitted) => this.endSession(sessionId, 'session', {

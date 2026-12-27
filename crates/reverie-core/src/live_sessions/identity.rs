@@ -31,6 +31,10 @@ pub(super) struct Assignment {
 }
 
 impl Assignment {
+    pub(super) fn clear_children(&self) {
+        self.session.children.borrow_mut().clear();
+    }
+
     pub(super) fn current(&self) -> bool {
         Rc::ptr_eq(&self.owner, &self.session.owner.borrow())
     }
@@ -122,10 +126,6 @@ impl SessionIdentity {
 
     pub fn remove_child(&self, id: &[u16]) {
         self.children.borrow_mut().retain(|entry| entry != id);
-    }
-
-    pub fn clear_children(&self) {
-        self.children.borrow_mut().clear();
     }
 }
 

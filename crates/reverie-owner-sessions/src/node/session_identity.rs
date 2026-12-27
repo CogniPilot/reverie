@@ -125,9 +125,4 @@ impl OfficeSessionIdentity {
     pub fn remove_child(&self, id: Utf16String) {
         self.0.remove_child(&id);
     }
-
-    #[napi]
-    pub fn clear_children(&self) {
-        self.0.clear_children();
-    }
 }

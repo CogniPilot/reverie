@@ -18,8 +18,12 @@ pub struct PaneOperation {
 }
 
 /// The sole in-progress teardown of this session object's transports.
-pub struct PaneStop {
+pub(crate) struct PaneStop(StopCapture);
+
+/// Observation alone cannot drive or release an active stop.
+pub(crate) struct StopCapture {
     owner: Arc<()>,
+    transport_generation: Arc<()>,
     sequence: u32,
 }
 
@@ -78,6 +82,8 @@ pub(super) struct Lifecycle {
     sequence: u32,
     started_at: f64,
     client: Option<TerminalClient>,
+    // Survives natural exit, but changes on client installation and stop release.
+    transport_generation: Arc<()>,
     startup_clear: Option<Arc<()>>,
 }
 
@@ -92,6 +98,7 @@ impl Lifecycle {
             self.cancel_startup_clear();
         }
         let identity = Arc::new(());
+        self.transport_generation = Arc::clone(&identity);
         self.client = Some(TerminalClient {
             identity: Arc::clone(&identity),
             kind,
@@ -208,6 +215,20 @@ impl Lifecycle {
         true
     }
 
+    pub(super) fn capture_stop(&self) -> StopCapture {
+        StopCapture {
+            owner: Arc::clone(&self.owner),
+            transport_generation: Arc::clone(&self.transport_generation),
+            sequence: self.sequence,
+        }
+    }
+
+    pub(super) fn capture_current(&self, capture: &StopCapture) -> bool {
+        Arc::ptr_eq(&self.owner, &capture.owner)
+            && Arc::ptr_eq(&self.transport_generation, &capture.transport_generation)
+            && self.sequence == capture.sequence
+    }
+
     pub(super) fn begin_stop(&mut self, request: StopRequest) -> Option<PaneStop> {
         if self.stopping.is_some() {
             return None;
@@ -218,18 +239,19 @@ impl Lifecycle {
             plan: request.into(),
             stage: StopStage::Admitted,
         });
-        Some(PaneStop {
-            owner: Arc::clone(&self.owner),
-            sequence: self.sequence,
-        })
+        Some(PaneStop(self.capture_stop()))
     }
 
     pub(super) fn stop_current(&self, claim: &PaneStop) -> bool {
-        Arc::ptr_eq(&self.owner, &claim.owner)
+        self.capture_current(&claim.0) && self.owns_stop(claim)
+    }
+
+    fn owns_stop(&self, claim: &PaneStop) -> bool {
+        Arc::ptr_eq(&self.owner, &claim.0.owner)
             && self
                 .stopping
                 .as_ref()
-                .is_some_and(|active| active.sequence == claim.sequence)
+                .is_some_and(|active| active.sequence == claim.0.sequence)
     }
 
     pub(super) fn advance_stop(
@@ -250,10 +272,15 @@ impl Lifecycle {
     }
 
     pub(super) fn finish_stop(&mut self, claim: &PaneStop) -> bool {
-        if !self.stop_current(claim) {
+        // Revocation forbids further effects, but the original caller must still
+        // release its slot so recovery can reserve a new stop.
+        if !self.owns_stop(claim) {
             return false;
         }
         self.stopping = None;
+        // A request captured while this stop was pending must not become
+        // eligible for a retry when the slot is released.
+        self.transport_generation = Arc::new(());
         true
     }
 
@@ -318,7 +345,7 @@ impl Lifecycle {
 
 #[cfg(test)]
 mod tests {
-    use super::super::stop::{StopClient, StopMux, StopRequest};
+    use super::super::stop::{StopClient, StopRequest, StopTarget};
     use super::{Lifecycle, RestoreTarget, TerminalClientKind};
 
     #[test]
@@ -383,9 +410,8 @@ mod tests {
     fn a_stop_claim_blocks_overlap_and_cannot_release_a_later_stop() {
         let mut lifecycle = Lifecycle::default();
         let request = StopRequest {
-            kill_pane: true,
             client: StopClient::Absent,
-            mux: StopMux::Absent,
+            target: StopTarget::Direct,
         };
         let original = lifecycle.begin_stop(request).unwrap();
         assert!(lifecycle.stop());

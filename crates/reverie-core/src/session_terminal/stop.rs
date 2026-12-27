@@ -7,20 +7,31 @@ pub enum StopClient {
     Console,
 }
 
+/// A detach cannot signal either process. A candidate cleanup may stop only
+/// its proven original transport and must confirm exit before discarding it.
 #[derive(Clone, Copy)]
-pub enum StopMux {
-    Absent,
-    Captured,
-    Uncaptured,
-    Candidate,
+pub enum StopTarget {
+    Detach,
+    Direct,
+    Mux,
+    CandidateDirect,
+    CandidatePane,
     CandidateEmpty,
 }
 
+impl StopTarget {
+    pub fn is_candidate(self) -> bool {
+        matches!(
+            self,
+            Self::CandidateDirect | Self::CandidatePane | Self::CandidateEmpty
+        )
+    }
+}
+
 #[derive(Clone, Copy)]
-pub struct StopRequest {
-    pub kill_pane: bool,
-    pub client: StopClient,
-    pub mux: StopMux,
+pub(crate) struct StopRequest {
+    pub(crate) client: StopClient,
+    pub(crate) target: StopTarget,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +39,7 @@ pub enum StopClientEffect {
     None,
     EndViewer,
     StopConsole,
+    RequireConsoleExit,
     DetachConsole,
 }
 
@@ -35,16 +47,14 @@ pub enum StopClientEffect {
 pub enum StopMuxEffect {
     None,
     Detach,
-    Clear,
     End,
     EndCandidate,
     VerifyEmpty,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StopMuxOutcome {
+pub(crate) enum StopMuxOutcome {
     Confirmed,
-    CandidateUnconfirmed,
     CandidateRemains,
     Unconfirmed,
 }
@@ -58,25 +68,24 @@ pub(super) struct StopPlan {
 
 impl From<StopRequest> for StopPlan {
     fn from(request: StopRequest) -> Self {
+        let target = request.target;
+        let kill_pane = !matches!(target, StopTarget::Detach);
         let client = match request.client {
             StopClient::Absent => StopClientEffect::None,
             StopClient::Viewer => StopClientEffect::EndViewer,
-            StopClient::Console if request.kill_pane => StopClientEffect::StopConsole,
-            StopClient::Console => StopClientEffect::DetachConsole,
+            StopClient::Console if !kill_pane => StopClientEffect::DetachConsole,
+            StopClient::Console if target.is_candidate() => StopClientEffect::RequireConsoleExit,
+            StopClient::Console => StopClientEffect::StopConsole,
         };
-        let mux = if request.kill_pane {
-            match request.mux {
-                StopMux::Absent => StopMuxEffect::None,
-                StopMux::Captured => StopMuxEffect::End,
-                StopMux::Uncaptured => StopMuxEffect::Clear,
-                StopMux::Candidate => StopMuxEffect::EndCandidate,
-                StopMux::CandidateEmpty => StopMuxEffect::VerifyEmpty,
-            }
-        } else {
-            StopMuxEffect::Detach
+        let mux = match target {
+            StopTarget::Detach => StopMuxEffect::Detach,
+            StopTarget::Direct | StopTarget::CandidateDirect => StopMuxEffect::None,
+            StopTarget::Mux => StopMuxEffect::End,
+            StopTarget::CandidatePane => StopMuxEffect::EndCandidate,
+            StopTarget::CandidateEmpty => StopMuxEffect::VerifyEmpty,
         };
         Self {
-            kill_pane: request.kill_pane,
+            kill_pane,
             client,
             mux,
         }
@@ -86,7 +95,7 @@ impl From<StopRequest> for StopPlan {
 impl StopMuxEffect {
     pub(super) fn settled(self, killed: bool, registered: bool) -> StopMuxOutcome {
         match self {
-            Self::EndCandidate if !killed => StopMuxOutcome::CandidateUnconfirmed,
+            Self::EndCandidate if !killed => StopMuxOutcome::Unconfirmed,
             Self::EndCandidate | Self::VerifyEmpty if registered => {
                 StopMuxOutcome::CandidateRemains
             }

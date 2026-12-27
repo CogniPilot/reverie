@@ -5,6 +5,7 @@ mod identity;
 mod listeners;
 mod pane_adoption;
 mod removal;
+pub mod stop;
 mod uploads;
 
 use identity::Assignment;

@@ -7,7 +7,7 @@ use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
 use reverie_application::office_sessions::attachments::SessionAttachments;
 use reverie_core::session_terminal::{
-    LaunchSettle, MuxWrite, PaneOperation, PanePlacement, PaneStop, RuntimeHealth, SessionTerminal,
+    LaunchSettle, MuxWrite, PaneOperation, PanePlacement, RuntimeHealth, SessionTerminal,
     StartupClear, TerminalClientKind, TerminalClientObservation,
     context::{CompactionReport, ResetCause},
     sizing::{Dimensions, Viewport},
@@ -59,8 +59,8 @@ pub use startup::{
     OfficeSessionStartDecision, OfficeSessionStartKind, OfficeSessionStartObservation,
 };
 pub use stop::{
-    OfficeStopClient, OfficeStopClientEffect, OfficeStopMux, OfficeStopMuxEffect,
-    OfficeStopMuxOutcome,
+    OfficeSessionStop, OfficeStopClient, OfficeStopClientEffect, OfficeStopMuxEffect,
+    OfficeStopTarget,
 };
 pub use submit_verification::OfficeSubmitVerification;
 pub use viewer_probe::{
@@ -99,9 +99,6 @@ pub struct OfficeSessionTerminal {
 pub struct OfficePaneOperation {
     operation: PaneOperation,
 }
-
-#[napi]
-pub struct OfficePaneStop(PaneStop);
 
 #[napi]
 pub struct OfficeTerminalClientObservation(TerminalClientObservation);
@@ -756,16 +753,6 @@ impl OfficeSessionTerminal {
         self.terminal.mark_stopped();
         self.launch_timer = None;
         self.compaction_timer = None;
-    }
-
-    #[napi]
-    pub fn stop_current(&self, claim: &OfficePaneStop) -> bool {
-        self.terminal.stop_current(&claim.0)
-    }
-
-    #[napi]
-    pub fn finish_stop(&mut self, claim: &OfficePaneStop) -> bool {
-        self.terminal.finish_stop(&claim.0)
     }
 
     #[napi(getter)]

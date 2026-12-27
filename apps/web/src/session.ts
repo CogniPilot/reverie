@@ -1,6 +1,6 @@
 import { sameCopyStep, type CrossAccountCopyDecision } from './cross-account-decision.js';
 import { nativeOffice, type ConversationChange, type HookAdmission, type NativeHookDispatch, type NativeManagedPollLease, type NativeCompactionReport, type NativeConsolePty, type NativeInputIdentity, type NativeMuxRestartKind, type NativeMuxStartup, type NativeMuxStartupPane, type NativeMuxStartupRefusal, type NativeMuxWrite, type NativePaneDeadline, type NativePaneOperation, type NativeProviderCheck, type NativeReplayInput, type NativeRuntimeThread, type NativeSessionClock, type NativeSessionIdentity, type NativeSessionContextReset, type NativeSessionConversation, type NativeSessionTab, type NativeSessionTerminal, type NativeTerminalReplay, type NativeTerminalClientKind, type NativeViewerProbe, type NativeWorkspaceStart } from './owner-auth/native-module.js';
-import type { NativePaneStop, NativePromptLine, NativeSessionRuntime, NativeStopMuxEffect, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
+import type { NativeSessionStop, NativeStopTarget, NativePromptLine, NativeSessionRuntime, NativeStopMuxEffect, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
 import type { NativeLaunchSettle, NativeProviderPreparation, NativeProviderPreparationTurn } from './owner-auth/native-module.js';
 import type { NativeSessionStartKind, NativeSessionStartRoute, NativeStoppedHookPublication, PaneInspectionResult, NativeWorkspaceCompletion, NativeWorkspaceCompletionTurn } from './owner-auth/native-module.js';
 import type { CapacityObservation, NativeCapacityRetry, NativeComposerHold } from './owner-auth/native-module.js';
@@ -112,7 +112,7 @@ import { locateClaudeTranscript } from './claude-delivery-evidence.js';
 import { resumeAlias } from './web/resume-guard.js';
 import { probeDockerCliVersion } from './docker-hosts.js';
 import type { CapturedMuxEnd, ProviderLaunchOptions, TerminalMultiplexer, MuxSession } from './mux-interface.js';
-import { muxNameForSession, MuxMutationRefusedError, REMOTE_SSH_SESSIONS_RETIRED } from './mux-interface.js';
+import { captureMuxStopIdentity, muxNameForSession, MuxMutationRefusedError, REMOTE_SSH_SESSIONS_RETIRED } from './mux-interface.js';
 import type { BackgroundTask, BackgroundTaskStats } from './types/tools.js';
 import {
   nativeScreenOptions,
@@ -426,19 +426,20 @@ type SessionClient = pty.IPty | DirectConsolePty | FrontAttachment;
 
 interface CandidateStop {
   transportCurrent: () => boolean;
-  pty: SessionClient | null;
   record: MuxSession | undefined;
 }
 
-interface SessionStopOptions {
+interface StopBinding {
+  plan: NativeSessionStop;
+  mux: TerminalMultiplexer | null;
+  pty: SessionClient | null;
   admitted?: () => boolean;
-  expected?: CandidateStop;
-  transport?: {
-    mux: TerminalMultiplexer | null;
-    pty: SessionClient | null;
-    endMux: CapturedMuxEnd | undefined;
-  };
 }
+
+type SessionStopOptions = StopBinding & (
+  | { expected: CandidateStop; endMux?: never }
+  | { expected?: never; endMux?: CapturedMuxEnd }
+);
 
 function attachedDisplayPolicy(mode: SessionMode): AttachmentPolicy {
   const policy = nativeOffice().officeTerminalControlPolicy(getCli(mode)?.capabilities.altScreen, true);
@@ -6566,13 +6567,11 @@ export class Session extends EventEmitter {
   /** Capture original local transport before an asynchronous candidate cleanup starts. */
   captureCleanupStop(stillCurrent: () => boolean): {require: () => void; stop: () => Promise<void>} {
     const mux = this._mux, record = mux?.getSession(this.id), pty = this.ptyProcess;
-    const owner = this.owner, mode = this.mode, epoch = this.#hooks.epoch;
+    const owner = this.owner, epoch = this.#hooks.epoch;
+    const plan = this.captureStopPlan(!mux ? 'candidate-direct' : record ? 'candidate-pane' : 'candidate-empty');
     const directPty = this.#stopAuthority(pty);
-    const fields = record && {sessionId: record.sessionId, muxName: record.muxName, pid: record.pid,
-      createdAt: record.createdAt, owner: record.owner, remote: record.remote, docker: record.docker};
-    const original = () => stillCurrent() && this.owner === owner && this.mode === mode && this._mux === mux
-      && mux?.getSession(this.id) === record && (!record || (Object.entries(fields!).every(([key, value]) =>
-        record[key as keyof MuxSession] === value)));
+    const paneCurrent = record && mux ? captureMuxStopIdentity(mux, this.id, record) : () => !mux?.getSession(this.id);
+    const original = () => stillCurrent() && this._mux === mux && paneCurrent() && plan.current(this.terminalState);
     // A console wrapper does not prove ownership of the native job behind it.
     // Preserve that attempt for supported native reconciliation; never stop by SID.
     if (!this._providerEffectsAdmitted()
@@ -6590,42 +6589,47 @@ export class Session extends EventEmitter {
         || (directPty && !directPty.current()))
         throw new Error('Candidate cleanup required: original provider generation or transport changed');
     };
-    return {require, stop: () => { require(); return this.stop(true, {
-      admitted: stillCurrent, expected: {transportCurrent: original, pty, record},
-    }); }};
+    return {require, stop: () => {
+      require();
+      return this.stop(true, { plan, mux, pty, admitted: stillCurrent, expected: {transportCurrent: original, record} });
+    }};
+  }
+
+  private captureStopPlan(target: NativeStopTarget): NativeSessionStop {
+    return new (nativeOffice().OfficeSessionStop)(this.#identity.source(), this.#runtime, this.terminalState, target);
+  }
+
+  private captureStopTransport(killMux: boolean, admitted?: () => boolean): SessionStopOptions {
+    const mux = this._mux;
+    const pty = this.ptyProcess;
+    const plan = this.captureStopPlan(!killMux ? 'detach' : mux ? 'mux' : 'direct');
+    const endMux = killMux && mux ? this.captureMuxStop(mux) : undefined;
+    return { plan, mux, pty, endMux, admitted };
   }
 
   /** Bind cleanup to the current transports before the caller awaits other work. */
   captureStop(killMux: boolean, admitted: () => boolean): () => Promise<void> {
-    const mux = this._mux;
-    const pty = this.ptyProcess;
-    const endMux = killMux && mux ? this.captureMuxStop(mux) : undefined;
-    return () => this.stop(killMux, {admitted, transport: {mux, pty, endMux}});
+    const transport = this.captureStopTransport(killMux, admitted);
+    return () => this.stop(killMux, transport);
   }
 
   /** Stop the local session. During Office shutdown, preserve the tmux session for reattachment. */
-  async stop(killMux = true, {admitted, expected, transport}: SessionStopOptions = {}): Promise<void> {
+  async stop(killMux = true, captured?: SessionStopOptions): Promise<void> {
+    const { plan, admitted, mux, pty, endMux, expected } = captured ?? this.captureStopTransport(killMux);
+    const { failure } = plan;
     const originalPty = this.ptyProcess;
-    const mux = this._mux;
-    const failure = expected ? 'Candidate cleanup required' : 'Session stop required';
-    if (admitted && !admitted()) throw new Error(`${failure}: original session changed`);
-    if (expected && (!expected.transportCurrent() || originalPty !== expected.pty))
+    const current = () => (!admitted || admitted()) && this._mux === mux
+      && (this.ptyProcess === originalPty || this.ptyProcess === null) && plan.current(this.terminalState);
+    if (!current()) throw new Error(`${failure}: original session changed`);
+    if ((expected && !expected.transportCurrent()) || ((expected || originalPty) && originalPty !== pty))
       throw new Error(`${failure}: original transport changed`);
-    if (transport && (transport.mux !== mux || (originalPty !== null && originalPty !== transport.pty)))
-      throw new Error(`${failure}: original transport changed`);
-    const endMux = transport ? transport.endMux : killMux && mux && !expected ? this.captureMuxStop(mux) : undefined;
     if (endMux && !endMux.current()) throw new Error(`${failure}: original mux record changed`);
     const client = originalPty instanceof FrontAttachment ? 'viewer' : originalPty ? 'console' : 'absent';
-    const muxTarget = !mux ? 'absent' : expected
-      ? (expected.record ? 'candidate' : 'candidate-empty') : endMux ? 'captured' : 'uncaptured';
-    const claim = this.terminalState.beginStop(killMux, client, muxTarget);
-    if (!claim) throw new Error(`${failure}: a stop is already in progress`);
-    const current = () => this.terminalState.stopCurrent(claim) && this._mux === mux
-      && (this.ptyProcess === originalPty || this.ptyProcess === null) && (!admitted || admitted());
+    plan.begin(this.terminalState, client);
     try {
-      await this.stopClaimed(claim, originalPty, current, endMux, expected);
+      await this.stopClaimed(plan, originalPty, current, endMux, expected);
     } finally {
-      this.terminalState.finishStop(claim);
+      plan.finish(this.terminalState);
     }
   }
 
@@ -6634,10 +6638,8 @@ export class Session extends EventEmitter {
     if (original && this._muxSession && this._muxSession !== original)
       throw new Error('Session stop required: original mux record changed');
     if (original && mux.captureSessionEnd) return mux.captureSessionEnd(this.id, original);
-    const current = () => {
-      const record = mux.getSession(this.id);
-      return !record || record === original;
-    };
+    const same = original && captureMuxStopIdentity(mux, this.id, original);
+    const current = () => !mux.getSession(this.id) || !!same?.();
     return {
       current,
       end: async (admitted) => {
@@ -6648,17 +6650,17 @@ export class Session extends EventEmitter {
   }
 
   private async stopClaimed(
-    claim: NativePaneStop, originalPty: SessionClient | null, current: () => boolean,
+    plan: NativeSessionStop, originalPty: SessionClient | null, current: () => boolean,
     endMux: CapturedMuxEnd | undefined, expected: CandidateStop | undefined
   ): Promise<void> {
     const directPty = this.#stopAuthority(originalPty);
-    const failure = expected ? 'Candidate cleanup required' : 'Session stop required';
+    const { failure } = plan;
     const assertTransport = () => {
       if (!current()) throw new Error(`${failure}: original session changed`);
       // The slot can clear only on confirmation from the captured transport.
       const originalExited = expected && this.ptyProcess === null &&
         (originalPty instanceof FrontAttachment ? originalPty.exitConfirmed : directPty?.exitConfirmed());
-      if (expected && (!expected.transportCurrent() || (this.ptyProcess !== expected.pty && !originalExited)))
+      if (expected && (!expected.transportCurrent() || (this.ptyProcess !== originalPty && !originalExited)))
         throw new Error('Candidate cleanup required: original transport changed');
     };
     assertTransport();
@@ -6687,14 +6689,13 @@ export class Session extends EventEmitter {
     // Remove event listeners from trackers to prevent memory leaks
     this.cleanupTrackerListeners();
 
-    const clientEffect = this.terminalState.takeStopClient(claim);
-    if (!clientEffect) throw new Error(`${failure}: original stop changed`);
+    const clientEffect = plan.takeClient(this.terminalState);
     if (originalPty && clientEffect !== 'none') {
       if (clientEffect === 'end-viewer' && originalPty instanceof FrontAttachment) {
         assertTransport();
         await originalPty.end();
-      } else if (clientEffect === 'stop-console') {
-        await this.#stopConsolePty(originalPty, directPty, assertTransport, !!expected);
+      } else if (clientEffect === 'stop-console' || clientEffect === 'require-console-exit') {
+        await this.#stopConsolePty(originalPty, directPty, assertTransport, clientEffect === 'require-console-exit');
       } else if (clientEffect === 'detach-console') {
         // Server shutdown: the process lives on inside tmux.
         console.log('[Session] Detaching from PTY (server shutdown) — mux session preserved');
@@ -6705,20 +6706,16 @@ export class Session extends EventEmitter {
       assertTransport();
       this.ptyProcess = null;
     }
-    const muxEffect = this.terminalState.settleStopClient(claim);
-    if (!muxEffect) throw new Error(`${failure}: original stop changed`);
-
-    this.#identity.clearChildren();
-
-    await this.applyMuxStop(claim, muxEffect, current, endMux, expected);
+    const muxEffect = plan.settleClient(this.terminalState);
+    await this.applyMuxStop(plan, muxEffect, current, endMux, expected);
   }
 
   private async applyMuxStop(
-    claim: NativePaneStop, effect: NativeStopMuxEffect, current: () => boolean,
+    plan: NativeSessionStop, effect: NativeStopMuxEffect, current: () => boolean,
     endMux: CapturedMuxEnd | undefined, expected: CandidateStop | undefined
   ): Promise<void> {
     const mux = this._mux;
-    const failure = expected ? 'Candidate cleanup required' : 'Session stop required';
+    const { failure } = plan;
     const assertCurrent = () => {
       if (!current()) throw new Error(`${failure}: original session changed`);
     };
@@ -6740,17 +6737,7 @@ export class Session extends EventEmitter {
       registered = Boolean(mux?.getSession(this.id));
     }
 
-    switch (this.terminalState.settleStopMux(claim, killed, registered)) {
-      case 'candidate-unconfirmed':
-      case 'unconfirmed':
-        throw new Error(`${failure}: original mux stop was not confirmed`);
-      case 'candidate-remains':
-        throw new Error('Candidate cleanup required: a mux record remains after the original stop');
-      case 'confirmed':
-        break;
-      default:
-        throw new Error(`${failure}: original stop changed`);
-    }
+    plan.settleMux(this.terminalState, killed, registered);
     if (killed) console.log('[Session] Killed mux session for:', this.id);
     if (effect === 'detach' && this._muxSession) {
       console.log('[Session] Keeping mux session alive:', this._muxSession.muxName);

@@ -321,6 +321,19 @@ export interface PaneCaptureOptions {
   capturedAlternateOn?: boolean;
 }
 
+/** Retain the registration as well as the OS and placement evidence used to stop this pane. */
+export function captureMuxStopIdentity(
+  mux: Pick<TerminalMultiplexer, 'capturePaneRegistration' | 'getSession'>, sessionId: string, original: MuxSession,
+): () => boolean {
+  const registration = mux.capturePaneRegistration?.(sessionId, original);
+  if (mux.capturePaneRegistration && !registration) return () => false;
+  const { muxName, pid, createdAt, owner, mode, remote, docker, discovered } = original;
+  return () => original.sessionId === sessionId && mux.getSession(sessionId) === original
+    && original.muxName === muxName && original.pid === pid && original.createdAt === createdAt
+    && original.owner === owner && original.mode === mode && original.remote === remote
+    && original.docker === docker && original.discovered === discovered && (!registration || registration());
+}
+
 export interface CapturedMuxEnd {
   current(): boolean;
   end(admitted: () => boolean): Promise<boolean>;

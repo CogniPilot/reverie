@@ -845,7 +845,7 @@ it('rechecks wake admission before publishing a read-only reattachment observati
   expect(f.session.providerInputHeld).toBe(true);
 });
 
-it.each(['operation', 'runtime', 'owner', 'binding', 'recipe', 'resources', 'native', 'hooks'] as const)(
+it.each(['operation', 'runtime', 'owner', 'binding', 'recipe', 'live-model', 'resources', 'native', 'hooks'] as const)(
   'refuses READY reader renewal after %s drift without provider, helper or input effects',
   async (kind) => {
     const f = await loadedPlanViewTransition(),
@@ -859,7 +859,18 @@ it.each(['operation', 'runtime', 'owner', 'binding', 'recipe', 'resources', 'nat
       await f.companyFile.update((state) => {
         state.employees[0]!.dockerBinding!.containerId = 'f'.repeat(64);
       });
-    if (kind === 'recipe') expect(Reflect.set(f.session, 'workingDir', '/changed')).toBe(true);
+    if (kind === 'recipe') {
+      expect(Reflect.set(f.session, 'workingDir', '/changed')).toBe(false);
+      expect(f.session.workingDir).toBe('/workspace');
+      await f.companyFile.update((state) => {
+        state.employees[0]!.runtimeRecipe = RuntimeRecipeSchema.parse({ mode: 'claude', workingDir: '/changed', configs: {} });
+      });
+    }
+    if (kind === 'live-model') {
+      const model = { endpointId: 'changed-endpoint', modelId: 'changed-model', envKeys: [] };
+      f.session.setCustomModel(model);
+      expect(f.session.providerRecipeState().__customModel).toEqual(model);
+    }
     if (kind === 'resources') vi.mocked(f.native.resources.read).mockResolvedValue(null);
     if (kind === 'native' || kind === 'hooks') {
       const run = vi.mocked(f.native.command.run).getMockImplementation()!;

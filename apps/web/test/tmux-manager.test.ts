@@ -867,6 +867,29 @@ describe('TmuxManager (unit)', () => {
       } finally {instance.destroy();}
     });
 
+    it.each(['registration', 'mode'])('refuses candidate cleanup after the original mux %s changes', async change => {
+      const instance = new TmuxManager();
+      const record: MuxSession = {sessionId: 'candidate-stop', muxName: 'reverie-abcd5678', pid: 12345,
+        createdAt: Date.now(), workingDir: '/tmp', mode: 'claude', attached: true};
+      instance.registerSession(record);
+      const {session} = await sessionOwner({id: record.sessionId, mode: 'claude', workingDir: '/tmp',
+        useMux: true, mux: instance, muxSession: record});
+      try {
+        const capture = session.captureCleanupStop(() => true);
+        if (change === 'registration') {
+          instance.registerSession({...record});
+          instance.registerSession(record);
+        } else {
+          record.mode = 'shell';
+        }
+        expect(() => capture.require()).toThrow(/original provider generation or transport changed/i);
+        await expect(async () => capture.stop()).rejects.toThrow(/original provider generation or transport changed/i);
+        expect(endPane).not.toHaveBeenCalled();
+        expect(instance.getSession(record.sessionId)).toBe(record);
+        expect(session.status).not.toBe('stopped');
+      } finally {instance.destroy();}
+    });
+
     it('holds one native Session stop until the mux removal settles', async () => {
       const instance = new TmuxManager();
       const record: MuxSession = {sessionId: 'overlapping-stop', muxName: 'reverie-abcd5678', pid: 12345,
