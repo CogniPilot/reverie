@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { Page } from 'playwright';
 
 const budgetMs = 1000;
-export type TimingCase = 'chat-desktop' | 'chat-phone' | 'terminal-ws' | 'terminal-http';
+export type TimingCase = 'chat-desktop' | 'chat-phone' | 'terminal-ws' | 'terminal-http' | 'terminal-startup';
 
 declare global {
   interface Window {

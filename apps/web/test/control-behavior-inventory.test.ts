@@ -71,10 +71,10 @@ function fixture() {
   return { root, manifest, declarations };
 }
 
-it('qualifies a local script only through shared scenarios for all of its inventoried controls', () => {
+it.each(['defer', 'async fetchpriority="low"'])('qualifies a local %s script only through shared scenarios for all of its inventoried controls', attributes => {
   const { root, manifest, declarations } = fixture();
   const page = 'src/web/public/index.html';
-  writeFileSync(join(root, page), '<base href="/"><script defer src="panel.js"></script>');
+  writeFileSync(join(root, page), `<base href="/"><script ${attributes} src="panel.js"></script>`);
   manifest.sources = discoverInventorySources(root);
   const script = page + '::external-script::panel.js';
   const found = scanSources(root, manifest.sources);
@@ -104,6 +104,9 @@ it('leaves ambiguous, indirect, empty, invalid and partially inventoried scripts
     '<base href="/elsewhere/">' + local,
     '<base href="/"><base href="/">' + local,
     local.replace('defer', 'async'),
+    local.replace('defer', 'async fetchpriority="high"'),
+    local.replace('defer', 'async fetchpriority="low" defer'),
+    local + local.replace('defer', 'async fetchpriority="low"'),
     local.replace('panel.js', 'missing.js'),
     local.replace('panel.js', '../panel.js'),
     local.replace('panel.js', 'https://example.invalid/panel.js'),

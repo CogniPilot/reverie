@@ -106,6 +106,17 @@
     "src/web/public/workspace-files.js"
   ],
   "scenarios": {
+    "office.optional-timings": {
+      "test": "test/debug-terminal-view.browser.test.ts",
+      "title": "core action timings for terminal keys while the optional timing script is stalled",
+      "assertions": [
+        "expect(await page.evaluate(() => typeof window.ReverieTimings)).toBe('undefined')",
+        "beforeDiagnostics = await typeThroughEcho('before', 'before')",
+        "await page.waitForFunction(() => Boolean(window.ReverieTimings))",
+        "await typeThroughEcho('after', 'beforeafter')"
+      ],
+      "outcome": "A delayed diagnostics script allows terminal startup. The same xterm accepts keys before and after the script arrives."
+    },
     "office.action-timings": {
       "test": "test/debug-terminal-view.browser.test.ts",
       "title": "reports actual editor interactions and offers a fresh local comparison",
@@ -1435,7 +1446,7 @@
     },
     {
       "declaration": "src/web/public/index.html::external-script::action-timing.js",
-      "scenarios": ["office.action-timings"],
+      "scenarios": ["office.action-timings", "office.optional-timings"],
       "remaining": "Physical phone and loaded Office timing require separate measurements."
     },
     {

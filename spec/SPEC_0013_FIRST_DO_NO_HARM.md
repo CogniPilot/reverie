@@ -70,7 +70,9 @@ delivery blocks rollout. Record timing misses and investigate regressions.
 
 The [worker-browser CI job](../.github/workflows/image.yml) runs serial Chromium
 checks for desktop and phone-width chat, WebSocket terminal input and HTTP
-fallback against synthetic sessions. A missing report, invalid duration or any
+fallback against synthetic sessions. A local echo test verifies that typing
+works while the optional diagnostics download is stalled and after it loads.
+A missing report, invalid duration or any
 sample over one second fails the gate. Download `worker-browser-acceptance`
 and inspect `action-timings/` for raw durations and per-action summaries.
 

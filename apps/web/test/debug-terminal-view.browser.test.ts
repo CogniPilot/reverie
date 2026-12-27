@@ -124,6 +124,61 @@ describe('minimal agent terminal in Chromium', () => {
     return server;
   }
 
+  it('core action timings for terminal keys while the optional timing script is stalled', async () => {
+    page = await browser.newPage();
+    errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    // Use the actual script attributes and startup event. The PTY here only echoes.
+    const tags = read('index.html').match(/<script\b[^>]*\bsrc="(?:vendor\/xterm\.min|action-timing)\.js"[^>]*><\/script>/g);
+    expect(tags).toHaveLength(2);
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    let requested = false;
+    await page.route('http://reverie.test/**', async route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/action-timing.js') {
+        requested = true;
+        await blocked;
+        return route.fulfill({ contentType: 'application/javascript', body: read('action-timing.js') });
+      }
+      if (path === '/vendor/xterm.min.js')
+        return route.fulfill({ contentType: 'application/javascript', body: read('vendor/xterm.min.js') });
+      if (path !== '/') return route.abort();
+      return route.fulfill({ contentType: 'text/html', body: `<!doctype html>
+        <style>${read('vendor/xterm.css')}</style>${tags!.join('\n')}
+        <div id="pane"></div>
+        <script>
+          document.addEventListener('DOMContentLoaded', () => {
+            const term = new Terminal({ cols: 32, rows: 6 });
+            term.open(document.getElementById('pane'));
+            term.onData(data => term.write(data));
+            term.focus();
+          });
+        </script>` });
+    });
+    const typeThroughEcho = async (input: string, expected: string) => {
+      const start = performance.now();
+      await page.keyboard.type(input);
+      await page.waitForFunction(value => document.querySelector('.xterm-rows')?.textContent?.trim() === value,
+        expected, { timeout: 5000 });
+      return performance.now() - start;
+    };
+    let beforeDiagnostics: number;
+    try {
+      await page.goto('http://reverie.test/', { waitUntil: 'domcontentloaded', timeout: 5000 });
+      await expect.poll(() => requested, { timeout: 5000 }).toBe(true);
+      expect(await page.evaluate(() => typeof window.ReverieTimings)).toBe('undefined');
+      beforeDiagnostics = await typeThroughEcho('before', 'before');
+    } finally {
+      release();
+    }
+    await page.waitForFunction(() => Boolean(window.ReverieTimings));
+    await checkTimings('terminal-startup', {
+      typingDuringStall: [beforeDiagnostics],
+      typingAfterLoad: [await typeThroughEcho('after', 'beforeafter')],
+    });
+  });
+
   it.each([390, 1280])('core action timings for chat at %i px', async width => {
     await open(width, '', '', true);
     const input = page.locator('.ca-root .chatroom-input');

@@ -255,9 +255,9 @@ export function scanHtml(file: string, text: string, scripts?: ReadonlyMap<strin
   for (const match of text.replace(/<!--[\s\S]*?-->/g, '').matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
     const src = /\bsrc\s*=\s*["']([^"']+)["']/i.exec(match[1])?.[1];
     if (src) {
-      // Follow only a literal deferred sibling from the reviewed inventory. A different
-      // base URL, inline body, extra attribute or repeated dependency stays unresolved.
-      const literal = /^\s+defer\s+src="([\w-]+\.js)"\s*$/.exec(match[1]);
+      // Follow only literal siblings with the reviewed ordered or optional loading
+      // attributes. Keep other attributes, ambiguous bases and repeats unresolved.
+      const literal = /^\s+(?:defer|async\s+fetchpriority="low")\s+src="[\w-]+\.js"\s*$/.test(match[1]);
       const sibling = file.slice(0, file.lastIndexOf('/') + 1) + src;
       const controls = literal && !match[2].trim() && siblingBase ? scripts?.get(sibling) : undefined;
       const id = `${file}::external-script::${src}`;
