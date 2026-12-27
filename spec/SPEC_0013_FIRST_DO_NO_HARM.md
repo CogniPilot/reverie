@@ -70,7 +70,9 @@ delivery blocks rollout. Record timing misses and investigate regressions.
 
 The [worker-browser CI job](../.github/workflows/image.yml) runs serial Chromium
 checks for desktop and phone-width chat, WebSocket terminal input and HTTP
-fallback against synthetic sessions. A local echo test verifies that typing
+fallback against synthetic sessions. The WebSocket check replaces the socket
+mid-edit and times reconnect through the next visible key and its receipt.
+A local echo test verifies that typing
 works while the optional diagnostics download is stalled and after it loads.
 A missing report, invalid duration or any
 sample over one second fails the gate. Download `worker-browser-acceptance`

@@ -62,6 +62,41 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 beforeEach(() => resetGridHarness());
 
 describe('the state reads of a (re)connect', () => {
+  it('never opens a different terminal on a fresh page with an unresolved link', () => {
+    const p = page();
+    p.app._initGeneration = 0;
+    p.app.activeSessionId = null;
+    p.app._wsSessionId = null;
+    p.app._urlSessionId = 'not-listed';
+    p.app.selectSession = vi.fn();
+    p.app._disconnectWs = vi.fn();
+    p.app.terminal.write = vi.fn();
+    try {
+      p.init();
+      expect(p.app.selectSession).not.toHaveBeenCalled();
+      expect(p.app.terminal.write).toHaveBeenCalledWith(expect.stringContaining('Waiting'));
+      p.init();
+      expect(p.app.selectSession).not.toHaveBeenCalled();
+      expect(p.app._connectWs).not.toHaveBeenCalled();
+    } finally {
+      p.app._retireUrlSession();
+    }
+    // Even after the link expires, an unrelated snapshot cannot choose for the user.
+    p.init();
+    expect(p.app.selectSession).not.toHaveBeenCalled();
+    expect(p.app.activeSessionId).toBeNull();
+  });
+
+  it('keeps the active linked terminal and its socket across another snapshot', () => {
+    const p = page();
+    p.app._debugSessionPin = 's-a';
+    p.app.selectSession = vi.fn();
+    p.init();
+    expect(p.app.activeSessionId).toBe('s-a');
+    expect(p.app.selectSession).not.toHaveBeenCalled();
+    expect(p.app._connectWs).not.toHaveBeenCalled();
+  });
+
   it('run four at a time; the next starts when one ends', async () => {
     const p = page();
     p.init();

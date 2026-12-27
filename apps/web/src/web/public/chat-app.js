@@ -2702,7 +2702,10 @@ class ReverieChatApp {
     html.setAttribute('data-reverie-view', this.view);
     // Only a choice made here is remembered: the view the page opened with (a link, a fallback) is not.
     if (!initial) caWrite('session', 'reverie:view', this.view === 'debug' ? 'debug' : null);
-    if (!initial && this.view === 'chat') caWrite('session', 'reverie:debug-session', null);
+    if (!initial && this.view === 'chat') {
+      this.app._debugSessionPin = undefined;
+      caWrite('session', 'reverie:debug-session', null);
+    }
     this.els.root.hidden = this.view === 'debug';
     // The terminal is on screen only in the debug view: elsewhere its socket and its output stream are let go.
     this.app.setTerminalHidden?.(this.view !== 'debug');
@@ -16704,15 +16707,11 @@ function caInstall(proto) {
       return result;
     },
     _onSessionCreated(data) {
+      const linked = this._urlSessionId === data.id;
       const result = original._onSessionCreated?.call(this, data);
       this._chatApp?.syncSessionPresence?.(data.id);
       this._chatApp?.refreshProfiles?.();
-      if (
-        this._chatApp?.view === 'debug' &&
-        this.activeSessionId !== data.id &&
-        caRead('session', 'reverie:debug-session', '') === data.id
-      )
-        this._restorePinnedDebugSession?.();
+      if (data.id && !linked) this._restorePinnedDebugSession?.({ availableId: data.id });
       return result;
     },
     _onSessionDeleted(data) {
@@ -16725,12 +16724,7 @@ function caInstall(proto) {
       const result = original._onSessionUpdated?.call(this, data);
       this._chatApp?.syncSessionPresence?.((data.session || data).id);
       const id = (data.session || data).id;
-      if (
-        this._chatApp?.view === 'debug' &&
-        this.activeSessionId !== id &&
-        caRead('session', 'reverie:debug-session', '') === id
-      )
-        this._restorePinnedDebugSession?.();
+      if (id) this._restorePinnedDebugSession?.({ availableId: id });
       return result;
     },
     async _sendChatMessage(options) {

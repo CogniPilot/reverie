@@ -119,6 +119,63 @@ function loadApp() {
 }
 
 describe('refreshing an expert debug terminal', () => {
+  it.each([undefined, 'morgan'])('keeps the linked terminal across a second Office snapshot with previous pin %s', previous => {
+    const { make, debugStorage } = loadApp();
+    debugStorage.set('reverie:view', 'debug');
+    if (previous) debugStorage.set('reverie:debug-session', previous);
+    const app = make(['morgan', 'jester']);
+    app._urlSessionId = 'jester';
+    expect(app._selectUrlSession()).toBe(true);
+    expect(debugStorage.get('reverie:debug-session')).toBe('jester');
+    app.activeSessionId = 'jester';
+    app.selectSession.mockClear();
+    expect(app._restorePinnedDebugSession()).toBe(true);
+    expect(app.selectSession).toHaveBeenCalledExactlyOnceWith('jester', { auto: true, leaveTiles: true });
+  });
+  it('never switches a linked terminal to the old pin if the tab storage write fails', () => {
+    const { make, debugStorage } = loadApp();
+    debugStorage.set('reverie:view', 'debug');
+    debugStorage.set('reverie:debug-session', 'morgan');
+    vi.spyOn(debugStorage, 'set').mockImplementation(() => { throw new Error('storage full'); });
+    const app = make(['morgan', 'jester']);
+    app._urlSessionId = 'jester';
+    expect(app._selectUrlSession()).toBe(true);
+    app.selectSession.mockClear();
+    expect(app._restorePinnedDebugSession()).toBe(true);
+    expect(app.selectSession).toHaveBeenCalledExactlyOnceWith('jester', { auto: true, leaveTiles: true });
+  });
+  it('leaves the saved terminal alone until the linked session is listed', () => {
+    const { make, debugStorage } = loadApp();
+    debugStorage.set('reverie:view', 'debug');
+    debugStorage.set('reverie:debug-session', 'morgan');
+    const app = make(['morgan']);
+    app._urlSessionId = 'later';
+    expect(app._selectUrlSession()).toBe(false);
+    expect(app._restorePinnedDebugSession({ availableId: 'morgan' })).toBe(false);
+    expect(app.selectSession).not.toHaveBeenCalled();
+    expect(debugStorage.get('reverie:debug-session')).toBe('morgan');
+    app._onSessionCreated({ id: 'later', name: 'later' });
+    expect(debugStorage.get('reverie:debug-session')).toBe('later');
+  });
+  it('resyncs a reconnect to the same live pin without reopening the terminal', () => {
+    const { make, debugStorage } = loadApp();
+    const app = make(['morgan', 'jester']);
+    app._chatApp = { built: true, view: 'debug' };
+    // An initial legacy view has no pin. A link can arrive before view storage is ready.
+    expect(app._restorePinnedDebugSession()).toBe(false);
+    app._urlSessionId = 'jester';
+    expect(app._selectUrlSession()).toBe(true);
+    expect(debugStorage.size).toBe(0);
+    app.activeSessionId = 'jester';
+    app.selectSession.mockClear();
+    expect(app._restorePinnedDebugSession({ keepTerminal: true })).toBe(false);
+    expect(app.activeSessionId).toBe('jester');
+    expect(app._restorePinnedDebugSession({ availableId: 'morgan' })).toBe(false);
+    expect(app.selectSession).not.toHaveBeenCalled();
+    app.activeSessionId = null;
+    expect(app._restorePinnedDebugSession({ availableId: 'jester' })).toBe(true);
+    expect(app.selectSession).toHaveBeenCalledExactlyOnceWith('jester', { auto: true, leaveTiles: true });
+  });
   it.each([undefined, '', ' ', 'x'.repeat(101), '../morgan', 'morgan?other=true'])('keeps a legacy debug view with invalid pin %s empty instead of choosing another expert', pin => {
     const { make, debugStorage } = loadApp();
     debugStorage.set('reverie:view', 'debug');
@@ -164,7 +221,9 @@ describe('refreshing an expert debug terminal', () => {
     const app = make(['morgan']);
     app.activeSessionId = 'morgan';app._disconnectWs = vi.fn();
     app.terminal = { clear: vi.fn(), write: vi.fn() };
+    app._selectGeneration = 7;
     expect(app._restorePinnedDebugSession()).toBe(true);
+    expect(app._isStaleSelect(7)).toBe(true);
     expect(app.activeSessionId).toBeNull();
     expect(app._disconnectWs).toHaveBeenCalledOnce();
     expect(app.terminal.write).toHaveBeenCalledWith(expect.stringContaining('unavailable'));

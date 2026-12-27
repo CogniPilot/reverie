@@ -305,6 +305,36 @@ it.each([false, true])(
   }
 );
 
+async function connectTimingSocket(p: Page, sid: string, reconnect: boolean) {
+  await p.evaluate(({ id, reconnect }) => {
+    const app = (window as unknown as Scope).app as App & {
+      activeSessionId: string;
+      _ws?: WebSocket;
+      _selectUrlSession(): boolean;
+      _restorePinnedDebugSession(options: { keepTerminal: boolean }): boolean;
+      _connectWs(id: string): void;
+    };
+    const previous = app._ws;
+    if (reconnect) {
+      if (previous?.readyState !== WebSocket.OPEN) throw new Error('Expected a live socket before reconnect');
+      if (app._restorePinnedDebugSession({ keepTerminal: true }) || app.activeSessionId !== id)
+        throw new Error('Reconnect lost the linked terminal');
+    } else {
+      sessionStorage.setItem('reverie:view', 'debug');
+      sessionStorage.setItem('reverie:debug-session', 'previous-terminal');
+      Object.assign(app, { _urlSessionId: id, detachedSessions: new Set() });
+      if (!app._selectUrlSession() || sessionStorage.getItem('reverie:debug-session') !== id)
+        throw new Error('The terminal link did not replace the previous pin');
+    }
+    app._connectWs(id);
+    if (!app._ws || app._ws === previous) throw new Error('Expected a new terminal socket');
+  }, { id: sid, reconnect });
+  await p.waitForFunction(id => {
+    const { app } = window as unknown as { app: { _wsReady: boolean; _wsSessionId: string } };
+    return app._wsReady && app._wsSessionId === id;
+  }, sid, { timeout: 5000 });
+}
+
 it.each(['ws', 'http'] as const)('core action timings for terminal %s', async transport => {
   const sid = 'input-timings-' + transport;
   subject(sid, true);
@@ -329,20 +359,20 @@ it.each(['ws', 'http'] as const)('core action timings for terminal %s', async tr
     const { closure, registration } = terminalInputSource(terminalSource.text);
     await p.addScriptTag({ content: `(function(){${closure}\n${registration}}).call(window.app)` });
     const opened = performance.now();
-    if (transport === 'ws') {
-      await p.evaluate(id => {
-        const { app } = window as unknown as Scope;
-        (app as typeof app & { _connectWs(id: string): void })._connectWs(id);
-      }, sid);
-      await p.waitForFunction(() => (window as unknown as { app: { _wsReady: boolean } }).app._wsReady);
-    }
+    if (transport === 'ws') await connectTimingSocket(p, sid, false);
     const connectMs = performance.now() - opened;
     await p.evaluate(() => window.ReverieTimings.reset());
     const elapsed = [];
     const text = 'abcd';
     const keys = [...text, 'Enter', 'Control+c'];
     const controls = [];
+    const reconnectThroughEchoAndSettlement = [];
     for (const [index, key] of keys.entries()) {
+      // Replace the transport mid-line. Require both the unfinished edit and
+      // the next key on screen, plus its receipt, before stopping the clock.
+      const reconnect = transport === 'ws' && index === 2;
+      const reconnectStart = performance.now();
+      if (reconnect) await connectTimingSocket(p, sid, true);
       const start = performance.now();
       await p.keyboard.press(key);
       await p.waitForFunction(({ sid, index, echo }) => {
@@ -352,6 +382,7 @@ it.each(['ws', 'http'] as const)('core action timings for terminal %s', async tr
         return !echo || document.querySelector('#fixtureTerminal .xterm-rows')?.textContent?.includes(echo);
       }, { sid, index, echo: transport === 'ws' && index < text.length ? text.slice(0, index + 1) : '' }, { timeout: 5000 });
       (index < text.length ? elapsed : controls).push(performance.now() - start);
+      if (reconnect) reconnectThroughEchoAndSettlement.push(performance.now() - reconnectStart);
     }
     expect(errors).toEqual([]);
     expect(writes.get(sid)).toEqual([...text, '\r', '\x03']);
@@ -364,7 +395,7 @@ it.each(['ws', 'http'] as const)('core action timings for terminal %s', async tr
       settlement: await samples(p, 'ack', keys.length),
       controlKeyThroughSettlement: controls,
       ...(transport === 'ws'
-        ? { connect: [connectMs], keyThroughEchoAndSettlement: elapsed }
+        ? { connect: [connectMs], keyThroughEchoAndSettlement: elapsed, reconnectThroughEchoAndSettlement }
         : { keyThroughSettlement: elapsed }),
     });
   } finally {
