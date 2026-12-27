@@ -1871,6 +1871,7 @@ export interface NativeOwnerStops {
   records(): Array<{ sessionId: string; fence: string; notAfter: number }>;
   record(sessionId: string, fence: string, notAfter: number): void;
   clear(sessionId: string, fence: string): boolean;
+  finishConfirmed(sessionId: string, fence: string, retryMs: number): Promise<void> | null | undefined;
   settle(
     sessionId: string,
     fence: string,

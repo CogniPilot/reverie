@@ -267,6 +267,51 @@ describe('verified owner recovery of a wedged laptop agent (stop-agent)',()=>{
   expect(await f.session.writeViaMux('after a refused stop\r',{fromUser:true})).toBe(true);
   expect(keys).toEqual(['after a refused stop\r']);expect(f.recover).not.toHaveBeenCalled();
  });
+ it('returns input without dispatch when the final pane check throws after publication', async () => {
+  const f = await wedged();
+  vi.spyOn(f.session, 'captureOwnerStopPane').mockReturnValue({
+   current: () => { throw new Error('pane registration unavailable'); },
+   wait: vi.fn(),
+  });
+  const response = await f.app.inject({method:'POST',url:f.url,headers,payload:confirm(f)});
+  expect(response.statusCode).toBe(503);
+  expect(f.stop).not.toHaveBeenCalled();
+  expect(f.settle).not.toHaveBeenCalled();
+  expect(ownerStopPending(f.session.id)).toBe(false);
+  const release = f.session.holdInputForRecovery();
+  expect(release).toBeDefined();
+  release?.();
+ });
+ it.each(['refused', 'stopped'] as const)('repairs a failed journal clear after a confirmed %s reply without contacting the laptop again', async outcome => {
+  const f = await wedged(async state => {
+   // A real custody refusal while the broker reply is in flight.
+   chmodSync(record, 0o644);
+   if (outcome === 'refused') return {action:'stop-agent',success:false,dispatched:false,error:'not stopped'};
+   state.mux.isPaneDead.mockReturnValue(true);
+   return {stopped:true};
+  });
+  const directory = join(f.session.workingDir, 'owner-stops');
+  const record = join(directory, f.session.id + '.json');
+  useOwnerStopJournal(directory);
+  cleanups.push(async () => useOwnerStopJournal());
+  const keys: string[] = [];
+  Object.assign(f.mux, {sendInput: vi.fn(async (_id:string, text:string) => { keys.push(text); return true; })});
+  const response = await f.app.inject({method:'POST',url:f.url,headers,payload:confirm(f)});
+  expect(response.statusCode).toBe(409);
+  expect(f.stop).toHaveBeenCalledOnce();
+  expect(ownerStopPending(f.session.id)).toBe(true);
+  expect(await f.session.writeViaMux('held\r', {fromUser:true})).toBe(false);
+  expect(keys).toEqual([]);
+  chmodSync(record, 0o600);
+  await vi.waitFor(() => expect(ownerStopPending(f.session.id)).toBe(false), {timeout:3000});
+  if (outcome === 'refused') {
+   expect(await f.session.writeViaMux('fresh\r', {fromUser:true})).toBe(true);
+   expect(keys).toEqual(['fresh\r']);
+  }
+  expect(f.stop).toHaveBeenCalledOnce();
+  expect(f.settle).not.toHaveBeenCalled();
+  expect(f.recover).not.toHaveBeenCalled();
+ });
  it('does not ask for a stop while a start, restart or attach of the pane is in progress',async()=>{
   const f=await wedged();
   const terminal=sessionTerminal(f.session), operation=terminal.beginLifecycle()!;

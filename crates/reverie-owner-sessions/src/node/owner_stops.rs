@@ -116,16 +116,46 @@ impl OfficeOwnerStops {
         retry_ms: u32,
         observe: FenceObservation,
     ) -> napi::Result<PromiseRaw<'env, ()>> {
+        let settlement = self.settlement(session_id, fence, retry_ms)?;
+        env.spawn_future(settlement.drive(Confirmation::Pending(observe)))
+    }
+
+    /// Only for a known reply or a stop that was never sent. Clear now when
+    /// possible so the same request can recover a dead pane. If the journal
+    /// is unavailable, the original fence stays held and only local I/O retries.
+    #[napi]
+    pub fn finish_confirmed<'env>(
+        &self,
+        env: &'env Env,
+        session_id: String,
+        fence: String,
+        retry_ms: u32,
+    ) -> napi::Result<Option<PromiseRaw<'env, ()>>> {
+        let settlement = self.settlement(session_id, fence, retry_ms)?;
+        if let Step::Finished = settlement.advance(&Confirmation::Confirmed)? {
+            return Ok(None);
+        }
+        env.spawn_future(settlement.drive(Confirmation::Confirmed))
+            .map(Some)
+    }
+}
+
+impl OfficeOwnerStops {
+    fn settlement(
+        &self,
+        session_id: String,
+        fence: String,
+        retry_ms: u32,
+    ) -> napi::Result<Settlement> {
         if !valid_session(&session_id) || !valid_fence(&fence) {
             return Err(napi::Error::from_reason("Invalid owner stop settlement"));
         }
-        let settlement = Settlement {
+        Ok(Settlement {
             journal: Arc::clone(&self.journal),
             session_id,
             fence,
             retry: Duration::from_millis(u64::from(retry_ms.max(1))),
-        };
-        env.spawn_future(settlement.drive(observe))
+        })
     }
 }
 
@@ -136,43 +166,47 @@ struct Settlement {
     retry: Duration,
 }
 
-enum Step {
-    Observe,
+enum Confirmation {
+    Pending(FenceObservation),
+    Confirmed,
+}
+
+enum Step<'a> {
+    Observe(&'a FenceObservation),
     Retry,
     Finished,
 }
 
 impl Settlement {
-    fn advance(&self, confirmed: bool) -> napi::Result<Step> {
+    fn advance<'a>(&self, status: &'a Confirmation) -> napi::Result<Step<'a>> {
         let mut journal = lock(&self.journal)?;
-        match journal.settlement_current(&self.session_id, &self.fence) {
-            Ok(false) => Ok(Step::Finished),
-            Ok(true) if !confirmed => Ok(Step::Observe),
-            Ok(true)
-                if journal
-                    .clear(&self.session_id, &self.fence)
-                    .is_ok_and(|cleared| cleared) =>
-            {
-                Ok(Step::Finished)
+        let current = journal.settlement_current(&self.session_id, &self.fence);
+        match (current, status) {
+            (Ok(false), _) => Ok(Step::Finished),
+            (Err(_), _) => Ok(Step::Retry),
+            (Ok(true), Confirmation::Pending(observe)) => Ok(Step::Observe(observe)),
+            (Ok(true), Confirmation::Confirmed) => {
+                match journal.clear(&self.session_id, &self.fence) {
+                    Ok(true) => Ok(Step::Finished),
+                    _ => Ok(Step::Retry),
+                }
             }
-            _ => Ok(Step::Retry),
         }
     }
 
-    async fn drive(self, observe: FenceObservation) -> napi::Result<()> {
-        let mut confirmed = false;
+    async fn drive(self, mut status: Confirmation) -> napi::Result<()> {
         loop {
-            let wait = match self.advance(confirmed)? {
+            match self.advance(&status)? {
                 Step::Finished => return Ok(()),
-                Step::Observe => {
-                    confirmed = observe_fence(&observe, &self.session_id, &self.fence).await;
-                    !confirmed
+                Step::Observe(observe)
+                    if observe_fence(observe, &self.session_id, &self.fence).await =>
+                {
+                    status = Confirmation::Confirmed;
+                    continue;
                 }
-                Step::Retry => true,
-            };
-            if wait {
-                napi::tokio::time::sleep(self.retry).await;
+                Step::Observe(_) | Step::Retry => {}
             }
+            napi::tokio::time::sleep(self.retry).await;
         }
     }
 }

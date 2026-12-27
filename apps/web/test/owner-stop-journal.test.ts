@@ -1,9 +1,9 @@
 /** The durable record of unsettled owner stops: what holds a session's input across a website restart. */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { clearOwnerStop, ownerStopPending, pendingOwnerStops, recordOwnerStop, useOwnerStopJournal } from '../src/owner-stop-journal.js';
+import { clearOwnerStop, finishConfirmedOwnerStop, ownerStopPending, pendingOwnerStops, recordOwnerStop, useOwnerStopJournal } from '../src/owner-stop-journal.js';
 
 const FENCE = '0123456789abcdef0123456789abcdef';
 let root = '', dir = '';
@@ -30,6 +30,19 @@ describe('owner stop journal', () => {
     useOwnerStopJournal(dir);
     expect(ownerStopPending('session-1')).toBe(false);
     expect(readdirSync(dir)).toEqual(['.owner-stops.lock']);
+  });
+
+  it('ends a confirmed cleanup without touching a new hold that replaced it during an outage', async () => {
+    const replacement = { fence: 'f'.repeat(32), notAfter: 2 };
+    recordOwnerStop('session-1', { fence: FENCE, notAfter: 1 });
+    const file = join(dir, 'session-1.json');
+    chmodSync(file, 0o644);
+    const cleanup = finishConfirmedOwnerStop('session-1', FENCE, 10);
+    expect(ownerStopPending('session-1')).toBe(true);
+    writeFileSync(file, JSON.stringify(replacement));
+    chmodSync(file, 0o600);
+    await cleanup;
+    expect(pendingOwnerStops()).toEqual([['session-1', replacement]]);
   });
 
   it('still holds a session whose record cannot be read, with no fence to settle', () => {

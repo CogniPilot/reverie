@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import type { SessionPort } from '../ports/session-port.js';
 import type { EventPort } from '../ports/event-port.js';
 import { SseEvent } from '../sse-events.js';
-import { clearOwnerStop, ownerStopPending, pendingOwnerStops, recordOwnerStop, settleOwnerStopRecord } from '../../owner-stop-journal.js';
+import { finishConfirmedOwnerStop, ownerStopPending, pendingOwnerStops, recordOwnerStop, settleOwnerStopRecord } from '../../owner-stop-journal.js';
 import {ProviderDispatchUnconfirmedError, type Session} from '../../session.js';
 import { getCli } from '../../config/cli-registry/registry.js';
 import { selectedSubscription } from '../../subscription-profiles.js';
@@ -136,15 +136,23 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
       const notAfter = Date.now() + stopBounds.dispatchMs, fence = randomBytes(16).toString('hex');
       // Written (fsync'd) before the request, so that a website restart keeps holding this agent's input until the stop is
       // settled: every Session for this id refuses input while the record exists, and startup resumes settling it.
-      try { recordOwnerStop(session.id, { fence, notAfter }); }
-      catch {
-        release(); releaseInput();
-        return reply.code(503).send({ success: false, error: 'The stop could not be recorded safely, so nothing was stopped. Try again.' });
-      }
       const releaseClaims = () => { release(); releaseInput(); };
-      const settled = () => { clearOwnerStop(session.id, fence); releaseClaims(); };
+      const settled = () => {
+        void finishConfirmedOwnerStop(session.id, fence, stopBounds.settleRetryMs)
+          .catch(error => console.error('[owner-stop] could not finish a confirmed stop:', error));
+        releaseClaims();
+      };
+      let paneCurrent: boolean;
+      try {
+        recordOwnerStop(session.id, { fence, notAfter });
+        paneCurrent = pane.current();
+      } catch {
+        // Publication can fail after the rename. No broker call was made.
+        settled();
+        return reply.code(503).send({ success: false, error: 'The stop could not be prepared safely, so nothing was stopped. Try again.' });
+      }
       let outcome: NativeOwnerStopReply;
-      if (!pane.current()) { settled(); return reply.code(409).send({success:false,error:'Office permission or employee binding changed'}); }
+      if (!paneCurrent) { settled(); return reply.code(409).send({success:false,error:'Office permission or employee binding changed'}); }
       try {
         const answer = await laptopStop.stop(session.id, notAfter, fence);
         outcome = nativeOffice().officeOwnerStopReply(JSON.stringify(answer) ?? '', session.id, fence);

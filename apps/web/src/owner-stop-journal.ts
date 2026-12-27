@@ -49,6 +49,11 @@ export function recordOwnerStop(sessionId: string, { fence, notAfter }: PendingO
   journal().record(sessionId, fence, notAfter);
 }
 
+/** A definitive outcome permits the journal to retry only this hold's removal. */
+export async function finishConfirmedOwnerStop(sessionId: string, fence: string, retryMs: number): Promise<void> {
+  await journal().finishConfirmed(sessionId, fence, retryMs);
+}
+
 export function clearOwnerStop(sessionId: string, fence: string): boolean {
   try {
     return journal().clear(sessionId, fence);
