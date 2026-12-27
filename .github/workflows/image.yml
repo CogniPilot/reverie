@@ -782,9 +782,15 @@ jobs:
   check:
     if: github.event_name != 'release' && github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    # Ordered gates: Rust/policies 40m + real cgroup 5m + selected package 15m,
-    # with 10m for checkout, Nix setup, boundary checks and namespace preparation.
-    timeout-minutes: 70
+    # A cold runner spent 19 minutes on Clippy and was still building tests
+    # at 40 minutes. Reserve 90 minutes for verification and 30 for setup,
+    # the real cgroup check (5 minutes) and worker packaging (15 minutes).
+    timeout-minutes: 120
+    env:
+      # This job builds a disposable target. Keep assertions and the full test suite.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -803,7 +809,7 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: nix develop --command cargo xtask prepare-ci-userns
       - name: Verify Rust and repository policies through cargo xtask
-        timeout-minutes: 40
+        timeout-minutes: 90
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           CARGO_TARGET_DIR: ${{ runner.temp }}/reverie-rust-target
