@@ -421,6 +421,7 @@
         return Promise.resolve(false);
       }
       const selectedFrames = Array.isArray(opts?.frames) ? [...opts.frames] : undefined;
+      const finishQueue = globalThis.window?.ReverieTimings?.begin('queue');
       const action = async () => {
         if (!sid || typeof input !== 'string' || !input || this._sessionInputHeld(sid) || this._inputGlobalHold)
           return false;
@@ -478,10 +479,12 @@
       const result = (this._inputAcceptTail || Promise.resolve()).then(action).then(
         (accepted) => {
           intake.finish(reservation, accepted);
+          finishQueue?.();
           return accepted;
         },
         (error) => {
           intake.finish(reservation, false);
+          finishQueue?.();
           throw error;
         }
       );
@@ -636,7 +639,9 @@
           if (this._sessionInputHeld(sid) || this._inputGlobalHold || this._inputStorageUnavailable) return;
           const claimed = await this._inputJournal.claim(record);
           if (!claimed) return;
-          const flight = { record: claimed, transport: 'http' };
+          const timings = globalThis.window?.ReverieTimings;
+          timings?.dispatched(claimed.createdAt);
+          const flight = { record: claimed, transport: 'http', finishTiming: timings?.begin('ack') };
           this._inputFlights.set(sid, flight);
           // Authentication may have changed during the durable may-issued commit.
           await this._verifyInputIdentity();
@@ -726,6 +731,7 @@
       if (!flight) return;
       if (this._sessionInputHeld(sid)) phase = 'unconfirmed';
       const next = await this._inputJournal.settle(flight.record, phase);
+      if (!next || phase !== 'pending') flight.finishTiming?.();
       if (!next) {
         this._holdInputRecovery(sid);
         return;

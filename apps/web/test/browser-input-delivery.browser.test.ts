@@ -8,6 +8,8 @@ import cookie from '@fastify/cookie';
 import websocket from '@fastify/websocket';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { checkTimings, samples } from './helpers/action-timings.js';
+import { terminalInputSource } from './helpers/terminal-input-source.js';
 import { Session } from '../src/session.js';
 import { OfficeAuthService } from '../src/owner-auth/office.js';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
@@ -77,6 +79,7 @@ const rawActionDeclaration = `const ${rawDeclarations[0].getText(terminalSource)
 const scripts = [
   'xterm.js',
   'constants.js',
+  'action-timing.js',
   'mobile-handlers.js',
   'keyboard-accessory.js',
   'app.js',
@@ -183,11 +186,14 @@ afterAll(async () => {
   await rm(directory, { recursive: true, force: true });
   vi.unstubAllEnvs();
 });
-function subject(id: string) {
+function subject(id: string, echo = false) {
   const session = new Session({ id, owner: 'owner', mode: 'shell', workingDir: directory, useMux: false });
   const output: string[] = [];
   writes.set(id, output);
-  Object.assign(session, { ptyProcess: { write: (text: string) => output.push(text) } });
+  Object.assign(session, { ptyProcess: { write(text: string) {
+    output.push(text);
+    if (echo) session.emit('terminal', text);
+  } } });
   ctx.sessions.set(id, session as never);
   return session;
 }
@@ -298,6 +304,73 @@ it.each([false, true])(
     }
   }
 );
+
+it.each(['ws', 'http'] as const)('core action timings for terminal %s', async transport => {
+  const sid = 'input-timings-' + transport;
+  subject(sid, true);
+  const c = await context();
+  try {
+    const p = await page(c, sid);
+    const errors: string[] = [];
+    p.on('pageerror', error => errors.push(error.message));
+    await p.addStyleTag({ content: readFileSync(join(publicRoot, 'vendor/xterm.css'), 'utf8') });
+    await p.evaluate(() => {
+      const scope = window as unknown as Scope & {
+        Terminal: new (options: object) => { open(element: HTMLElement): void; focus(): void };
+      };
+      const terminal = new scope.Terminal({ cols: 40, rows: 12 });
+      terminal.open(document.getElementById('fixtureTerminal')!);
+      Object.assign(scope.app, {
+        terminal, pendingWrites: [], _wsTabNonce: crypto.randomUUID(), sendResize() {}, _startMobileResizeRetry() {},
+        _lastKeystrokeTime: 0, _inputFlushTimeout: null,
+      });
+      terminal.focus();
+    });
+    const { closure, registration } = terminalInputSource(terminalSource.text);
+    await p.addScriptTag({ content: `(function(){${closure}\n${registration}}).call(window.app)` });
+    const opened = performance.now();
+    if (transport === 'ws') {
+      await p.evaluate(id => {
+        const { app } = window as unknown as Scope;
+        (app as typeof app & { _connectWs(id: string): void })._connectWs(id);
+      }, sid);
+      await p.waitForFunction(() => (window as unknown as { app: { _wsReady: boolean } }).app._wsReady);
+    }
+    const connectMs = performance.now() - opened;
+    await p.evaluate(() => window.ReverieTimings.reset());
+    const elapsed = [];
+    const text = 'abcd';
+    const keys = [...text, 'Enter', 'Control+c'];
+    const controls = [];
+    for (const [index, key] of keys.entries()) {
+      const start = performance.now();
+      await p.keyboard.press(key);
+      await p.waitForFunction(({ sid, index, echo }) => {
+        const app = (window as unknown as Scope).app;
+        if (app._pendingDeliveries.get(sid)?.length || app._inputFlights.has(sid)) return false;
+        if (window.ReverieTimings.samples('ack').length <= index) return false;
+        return !echo || document.querySelector('#fixtureTerminal .xterm-rows')?.textContent?.includes(echo);
+      }, { sid, index, echo: transport === 'ws' && index < text.length ? text.slice(0, index + 1) : '' }, { timeout: 5000 });
+      (index < text.length ? elapsed : controls).push(performance.now() - start);
+    }
+    expect(errors).toEqual([]);
+    expect(writes.get(sid)).toEqual([...text, '\r', '\x03']);
+    expect(posts.filter(row => row.sid === sid)).toHaveLength(transport === 'http' ? keys.length : 0);
+    expect(await p.evaluate(() => (window as unknown as Scope).app._inputRecoveryHolds.size)).toBe(0);
+    await checkTimings(transport === 'ws' ? 'terminal-ws' : 'terminal-http', {
+      keyToFrame: await samples(p, 'key', keys.length),
+      storageAcceptance: await samples(p, 'queue', keys.length),
+      dispatchWait: await samples(p, 'backlog', keys.length),
+      settlement: await samples(p, 'ack', keys.length),
+      controlKeyThroughSettlement: controls,
+      ...(transport === 'ws'
+        ? { connect: [connectMs], keyThroughEchoAndSettlement: elapsed }
+        : { keyThroughSettlement: elapsed }),
+    });
+  } finally {
+    await c.close();
+  }
+});
 
 it('two actual primary WebSockets use distinct journal issuers and confirmed receipts without HTTP replay', async () => {
   const sid = 'actual-two-websockets';

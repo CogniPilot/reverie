@@ -1,0 +1,68 @@
+/** One-second feedback budget from SPEC_0013. Keep raw durations, never event data. */
+import { appendFile, mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { Page } from 'playwright';
+
+const budgetMs = 1000;
+export type TimingCase = 'chat-desktop' | 'chat-phone' | 'terminal-ws' | 'terminal-http';
+
+declare global {
+  interface Window {
+    ReverieTimings: {
+      reset(): void;
+      samples(name: string): number[];
+      snapshot(): Array<{ name: string }>;
+    };
+  }
+}
+
+export async function samples(page: Page, name: string, minimum: number): Promise<number[]> {
+  await page.waitForFunction(
+    ({ name, minimum }) => window.ReverieTimings.samples(name).length >= minimum,
+    { name, minimum }, { timeout: 5000 }
+  );
+  return page.evaluate(name => window.ReverieTimings.samples(name), name);
+}
+
+export function summarize(values: number[]) {
+  if (!values.length || values.some(value => !Number.isFinite(value) || value < 0))
+    throw new Error('Missing or invalid action duration');
+  const sorted = [...values].sort((a, b) => a - b);
+  return {
+    count: sorted.length,
+    median: sorted[Math.ceil(sorted.length / 2) - 1],
+    p95: sorted[Math.ceil(sorted.length * 0.95) - 1],
+    max: sorted[sorted.length - 1],
+    misses: values.filter(value => value > budgetMs).length,
+  };
+}
+
+export async function checkTimings(scenario: TimingCase, measurements: Record<string, number[]>) {
+  const entries = Object.entries(measurements);
+  if (!entries.length) throw new Error('Empty timing report');
+  const summary = Object.fromEntries(entries.map(([action, values]) => [action, summarize(values)]));
+  const report = { scenario, budgetMs, summary, measurements };
+  const directory = process.env.TEST_ACTION_TIMING_DIR;
+  if (directory) {
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, scenario + '.json'), JSON.stringify(report, null, 2) + '\n');
+    const jobSummary = process.env.GITHUB_STEP_SUMMARY;
+    if (jobSummary) {
+      const lines = [
+        `### Core actions in ${scenario} (ms)`,
+        '',
+        '| Action | Count | Median | P95 | Max | Over 1 s |',
+        '| --- | ---: | ---: | ---: | ---: | ---: |',
+        ...Object.entries(summary).map(([name, row]) =>
+          `| ${name} | ${row.count} | ${row.median.toFixed(1)} | ${row.p95.toFixed(1)} | ${row.max.toFixed(1)} | ${row.misses} |`
+        ),
+      ];
+      await appendFile(jobSummary, lines.join('\n') + '\n\n');
+    }
+  }
+  console.log('Action timings (ms)', scenario, JSON.stringify(summary));
+  const misses = Object.entries(summary).filter(([, result]) => result.misses);
+  if (misses.length) {
+    throw new Error(`${scenario} exceeded ${budgetMs} ms for ${misses.map(([action, result]) => `${action} (${result.max} ms)`).join(', ')}`);
+  }
+}

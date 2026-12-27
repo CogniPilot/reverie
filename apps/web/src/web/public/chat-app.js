@@ -2725,6 +2725,7 @@ class ReverieChatApp {
       this.toast('That agent has no open terminal session', 'error');
       return;
     }
+    this.doc?.defaultView?.ReverieTimings?.view?.('terminalView');
     const target = sessionId || this.app.activeSessionId;
     if (target) caWrite('session', 'reverie:debug-session', target);
     if (this.app._tileGrid?.open) {
@@ -2737,6 +2738,7 @@ class ReverieChatApp {
   }
 
   showChat() {
+    this.doc?.defaultView?.ReverieTimings?.view?.('chatView');
     this.app._chatUnread = 0;
     this.setView('chat');
     this.els.composerInput()?.focus?.();
@@ -2909,7 +2911,8 @@ class ReverieChatApp {
     // One line until the text needs more, then growing up to 40% of the screen.
     const input = this.app._chatEls.input;
     input.rows = 1;
-    input.addEventListener('input', () => this.fitInput());
+    this.nativeComposerSize = this.doc.defaultView?.CSS?.supports?.('field-sizing', 'content') === true;
+    if (!this.nativeComposerSize) input.addEventListener('input', () => this.fitInput());
     this.installMentions();
     this.installReply();
     this.installDeleteSelection();
@@ -6207,6 +6210,9 @@ class ReverieChatApp {
         ? [{ label: 'Retired sessions', run: () => this.openRetiredDialog() }]
         : []),
       { label: 'Custom emotes', run: () => this.app._openEmoteManager?.() },
+      ...(this.doc?.defaultView?.ReverieTimings
+        ? [{ label: 'Action timings', run: () => this.doc.defaultView.ReverieTimings.show(this) }]
+        : []),
       { label: 'Send diagnostics', run: () => this.app.sendChatDiagnostics?.() },
     ];
   }
@@ -8500,6 +8506,7 @@ class ReverieChatApp {
   }
 
   closeMentions() {
+    if (!this.mention && this.els.mention?.hidden) return;
     this.mention = null;
     const list = this.els.mention;
     if (list) list.hidden = true;
@@ -8867,6 +8874,7 @@ class ReverieChatApp {
 
   /** Size the message box to its text (one line to start; the CSS caps it). */
   fitInput() {
+    if (this.nativeComposerSize) return;
     const input = this.app._chatEls?.input;
     if (!input) return;
     input.style.height = 'auto';
@@ -9952,17 +9960,22 @@ class ReverieChatApp {
   }
 
   async selectRoom(id) {
-    this.doc.querySelector('.ca-assignment-dialog')?.close();
-    this.embassy?.close();
-    if (this.orgOpen) this.closeOrg();
-    this.closePage();
-    this.reopenDm(id);
-    this.app._chatCreating = false;
-    this.toggleDrawer(null);
-    this._wsPinned = false;
-    await this.app._loadChatRoom(id);
-    this.renderAll();
-    this.els.composerInput()?.focus?.();
+    const finish = this.doc?.defaultView?.ReverieTimings?.begin('room');
+    try {
+      this.doc.querySelector('.ca-assignment-dialog')?.close();
+      this.embassy?.close();
+      if (this.orgOpen) this.closeOrg();
+      this.closePage();
+      this.reopenDm(id);
+      this.app._chatCreating = false;
+      this.toggleDrawer(null);
+      this._wsPinned = false;
+      await this.app._loadChatRoom(id);
+      this.renderAll();
+      this.els.composerInput()?.focus?.();
+    } finally {
+      finish?.();
+    }
   }
 
   /** `title` replaces the form's heading ("New channel in X"); the room lands in `placement`. */
@@ -11951,6 +11964,7 @@ class ReverieChatApp {
     if (this._wakingEmployees.has(employee.id))
       return this.toast(`A wake is already in progress for ${employee.name}.`, 'info');
     this._wakingEmployees.add(employee.id);
+    const finish = this.doc?.defaultView?.ReverieTimings?.begin('wake');
     const unconfirmed = () =>
       this.toast(`Wake for ${employee.name} could not be confirmed. Check their status before trying again.`, 'error');
     try {
@@ -12002,6 +12016,7 @@ class ReverieChatApp {
       this.toast(`${employee.name} was not woken: ${CA_WAKE_SKIPS[reason] ?? reason}.`, 'error');
     } finally {
       this._wakingEmployees.delete(employee.id);
+      finish?.();
     }
   }
 
@@ -16720,9 +16735,14 @@ function caInstall(proto) {
     },
     async _sendChatMessage(options) {
       if (this._chatApp?.embassy?.selected) return this._chatApp.embassy.publish();
-      const result = await original._sendChatMessage.call(this, options);
-      this._chatApp?.fitInput?.();
-      return result;
+      const finish = this._chatApp?.doc?.defaultView?.ReverieTimings?.begin('send');
+      try {
+        const result = await original._sendChatMessage.call(this, options);
+        this._chatApp?.fitInput?.();
+        return result;
+      } finally {
+        finish?.();
+      }
     },
     _attachChatFiles(files, options) {
       if (this._chatApp?.embassy?.selected) {

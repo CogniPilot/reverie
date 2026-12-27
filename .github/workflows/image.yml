@@ -518,6 +518,7 @@ jobs:
               apps/web/test/session-controls.browser.test.ts \
               apps/web/test/approvals-held-layout.browser.test.ts \
               apps/web/test/terminal-input-recovery.browser.test.ts \
+              apps/web/test/debug-terminal-view.browser.test.ts \
               apps/web/test/state-publication-status.browser.test.ts \
               apps/web/test/employee-resource-controls.browser.test.ts \
               apps/web/test/office-retirement.browser.test.ts \
@@ -534,6 +535,23 @@ jobs:
             nix develop --command node --import tsx scripts/report-browser-coverage.ts \
               "$TEST_BROWSER_COVERAGE_DIR" "$TEST_BROWSER_COVERAGE_DIR/validated-summary.json"
           ) 2>&1 | tee acceptance/browser-coverage.log
+          # Run the interactive latency budget serially without coverage instrumentation.
+          # Keep individual durations even when a single action fails the budget.
+          (
+            unset TEST_BROWSER_COVERAGE_DIR
+            export NIX_REVERIE_TEST_OWNER_STORE="$owner_store/bin/reverie-backend"
+            export TEST_ACTION_TIMING_DIR="$PWD/acceptance/action-timings"
+            mkdir "$TEST_ACTION_TIMING_DIR"
+            export PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="$REVERIE_BROWSER_EXECUTABLE"
+            nix develop --command node apps/web/node_modules/vitest/vitest.mjs run \
+              --config apps/web/config/vitest.browser.config.ts --maxWorkers=1 \
+              apps/web/test/debug-terminal-view.browser.test.ts \
+              apps/web/test/browser-input-delivery.browser.test.ts \
+              -t 'core action timings'
+            for scenario in chat-desktop chat-phone terminal-ws terminal-http; do
+              test -s "$TEST_ACTION_TIMING_DIR/$scenario.json"
+            done
+          ) 2>&1 | tee acceptance/action-timings.log
           printf 'Worker and browser acceptance completed for %s\n' "$(cat "$RUNNER_TEMP/tested-image-id")" > acceptance/PASS.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()

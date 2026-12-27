@@ -11,8 +11,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import vm from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import ts from 'typescript';
-import { frontendDeclarations } from './helpers/frontend-declarations.js';
+import { terminalInputSource } from './helpers/terminal-input-source.js';
 import { browserInputFixture } from './helpers/browser-input-fixture.js';
 import { ZerolagInputAddon } from '../packages/xterm-zerolag-input/src/zerolag-input-addon.js';
 const inputFixtures: ReturnType<typeof browserInputFixture>[] = [];
@@ -441,26 +440,7 @@ describe('mobile IME preview lifecycle', () => {
  * so these cases exercise the shipped routing rather than a copy of it.
  */
 function loadHandleTerminalData(app: App) {
-  const source = ts.createSourceFile('terminal-ui.js', terminalSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-  const owners: ts.MethodDeclaration[] = [];
-  const visit = (node: ts.Node) => {
-    if (ts.isMethodDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === 'initTerminal')
-      owners.push(node);
-    ts.forEachChild(node, visit);
-  };
-  visit(source);
-  if (owners.length !== 1 || !owners[0].body) throw new Error('Expected actual initTerminal lexical owner');
-  const declarations = owners[0].body.statements
-    .filter(ts.isVariableStatement)
-    .map((node) => node.getText(source))
-    .join('\n');
-  const closure = frontendDeclarations(declarations, [
-    'createInputOwner',
-    'inputOwner',
-    'flushInput',
-    'retainRawAction',
-    'handleTerminalData',
-  ]);
+  const { closure } = terminalInputSource(terminalSource);
   const timers: Array<() => void> = [];
   const context = vm.createContext({
     console,

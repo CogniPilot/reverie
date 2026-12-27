@@ -672,6 +672,13 @@ html[data-skin='rose-pine-dawn'] .ca-root {
   outline: none;
   overflow-y: auto;
 }
+/* Keep the existing minimum and scrolling cap without a synchronous height read on every edit. */
+@supports (field-sizing: content) {
+  .ca-root .chatroom-input {
+    height: auto;
+    field-sizing: content;
+  }
+}
 .ca-root .chatroom-composer-row > .ca-plus {
   order: 0;
 }
@@ -3200,6 +3207,49 @@ button.ca-org-node:focus-visible {
 }
 .ca-stat.is-high .ca-stat-bar::after {
   background: var(--red, #e5484d);
+}
+.ca-dialog.ca-timings {
+  width: min(820px, calc(100vw - 32px));
+  max-width: none;
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  box-sizing: border-box;
+  overflow: auto;
+}
+.ca-timings h2 {
+  margin: 0;
+  font-size: 20px;
+}
+.ca-timings-scroll {
+  overflow: auto;
+  margin-bottom: 12px;
+}
+.ca-timings table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.ca-timings :is(th, td) {
+  padding: 7px 8px;
+  text-align: right;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--border);
+}
+.ca-timings th:first-child {
+  text-align: left;
+}
+.ca-timings .is-slow th {
+  color: var(--yellow, #e6b800);
+}
+.ca-timings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 16px;
+}
+.ca-timings-actions button:last-child {
+  margin-left: auto;
 }
 .ca-cpu-dialog {
   margin: auto;

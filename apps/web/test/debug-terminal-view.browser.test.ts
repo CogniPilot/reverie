@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { createServer, member, room } from './helpers/chat-app-harness.mjs';
+import { checkTimings, samples } from './helpers/action-timings.js';
 
 const publicDir = resolve(import.meta.dirname, '../src/web/public');
 const read = (name: string) => readFileSync(resolve(publicDir, name), 'utf8');
@@ -28,11 +29,13 @@ describe('minimal agent terminal in Chromium', () => {
   });
   afterAll(async () => browser?.close());
 
-  async function open(width = 1280, query = '', stored = '') {
+  async function open(width = 1280, query = '', stored = '', secondRoom = false) {
     errors = [];
     page = await browser.newPage({ viewport: { width, height: 844 } });
     page.on('pageerror', (error) => errors.push(error.message));
-    const server = createServer([room('r1', 'General', [member(A, 'alpha'), member(B, 'bravo')])]);
+    const rooms = [room('r1', 'General', [member(A, 'alpha'), member(B, 'bravo')])];
+    if (secondRoom) rooms.push(room('r2', 'Projects', [member(B, 'bravo')]));
+    const server = createServer(rooms);
     await page.route('http://reverie.test/api/**', async (route) => {
       const request = route.request();
       const url = new URL(request.url());
@@ -83,6 +86,7 @@ describe('minimal agent terminal in Chromium', () => {
     );
     await page.addScriptTag({
       content: `
+        ${read('action-timing.js')}
         class ReverieApp {
           constructor() {
             this.sessions = new Map([
@@ -119,6 +123,115 @@ describe('minimal agent terminal in Chromium', () => {
     }
     return server;
   }
+
+  it.each([390, 1280])('core action timings for chat at %i px', async width => {
+    await open(width, '', '', true);
+    const input = page.locator('.ca-root .chatroom-input');
+    await input.waitFor();
+    await page.evaluate(() => window.ReverieTimings.reset());
+    await input.click();
+    const draft = 'Test message';
+    await page.keyboard.type(draft, { delay: 16 });
+    const edits = await samples(page, 'edit', draft.length);
+    expect(await input.inputValue()).toBe(draft);
+    const sendStart = performance.now();
+    await page.locator('.ca-root .chatroom-send').click();
+    const send = await samples(page, 'send', 1);
+    expect(await input.inputValue()).toBe('');
+    await page.getByText(draft, { exact: true }).first().waitFor({ timeout: 5000 });
+    const sendThroughDisplay = performance.now() - sendStart;
+    const navigation = await page.evaluate(async () => {
+      const shell = (window as unknown as { reverieChat: {
+        selectRoom(id: string): Promise<void>;
+        roomId: string;
+      } }).reverieChat;
+      const elapsed = [];
+      for (const id of ['r2', 'r1', 'r2', 'r1']) {
+        const start = performance.now();
+        await shell.selectRoom(id);
+        if (shell.roomId !== id) throw new Error('Conversation switch did not complete');
+        await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        elapsed.push(performance.now() - start);
+      }
+      return elapsed;
+    });
+    await page.evaluate(id => {
+      (window as unknown as { reverieChat: { showDebug(id: string): void } }).reverieChat.showDebug(id);
+    }, A);
+    const terminalView = await samples(page, 'terminalView', 1);
+    expect(await page.getByRole('textbox', { name: 'Terminal', exact: true }).isVisible()).toBe(true);
+    await page.getByRole('button', { name: 'Back to chat', exact: true }).click();
+    const returnToChat = await samples(page, 'chatView', 1);
+    expect(await input.isVisible()).toBe(true);
+    await checkTimings(width < 500 ? 'chat-phone' : 'chat-desktop', {
+      keyToFrame: await samples(page, 'key', draft.length),
+      editToFrame: edits,
+      clickToFrame: await samples(page, 'click', 3),
+      send,
+      sendThroughDisplay: [sendThroughDisplay],
+      terminalView,
+      returnToChat,
+      switchConversation: await samples(page, 'room', navigation.length),
+      switchThroughPaint: navigation,
+    });
+  });
+
+  it('reports actual editor interactions and offers a fresh local comparison', async () => {
+    await open();
+    const input = page.locator('.ca-root .chatroom-input');
+    await input.click();
+    await page.keyboard.type('private draft');
+    await samples(page, 'edit', 1);
+    await page.evaluate(() => {
+      const shell = (window as unknown as { reverieChat: {
+        officeToolEntries(): {label: string; run(): void}[];
+      } }).reverieChat;
+      shell.officeToolEntries().find(row => row.label === 'Action timings')!.run();
+    });
+    const dialog = page.getByRole('dialog', { name: 'Action timings' });
+    const rows = await dialog.innerText();
+    expect(rows).toContain('Key to frame');
+    expect(rows).toContain('Edit to frame');
+    expect(rows).not.toContain('private draft');
+    await dialog.getByRole('button', { name: 'Set baseline' }).click();
+    expect(await page.evaluate(() => sessionStorage.getItem('reverie:action-p95-v1'))).toContain('"edit"');
+    await dialog.getByRole('button', { name: 'Clear baseline' }).click();
+    expect(await page.evaluate(() => sessionStorage.getItem('reverie:action-p95-v1'))).toBeNull();
+    await dialog.getByRole('button', { name: 'Refresh' }).click();
+    await dialog.getByRole('button', { name: 'Close' }).click();
+    expect(await input.inputValue()).toBe('private draft');
+  });
+
+  it.each([375, 1280])('sizes the composer without forced measurements on native sizing browsers at %i px', async width => {
+    await open(width);
+    const dimensions = await page.evaluate(() => {
+      const input = document.querySelector<HTMLTextAreaElement>('.ca-root .chatroom-input')!;
+      const descriptor = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollHeight')!;
+      let reads = 0;
+      Object.defineProperty(input, 'scrollHeight', {
+        configurable: true,
+        get() {
+          reads++;
+          return descriptor.get!.call(this);
+        },
+      });
+      const height = (text: string) => {
+        input.value = text;
+        input.dispatchEvent(new InputEvent('input', { bubbles: true }));
+        return input.getBoundingClientRect().height;
+      };
+      const small = height('a');
+      const tall = height('line\n'.repeat(60));
+      const shrunk = height('b');
+      return { small, tall, shrunk, reads, native: CSS.supports('field-sizing', 'content'), screen: innerHeight };
+    });
+    expect(dimensions.small).toBeGreaterThanOrEqual(32);
+    expect(dimensions.tall).toBeGreaterThan(dimensions.small);
+    expect(dimensions.tall).toBeLessThanOrEqual(Math.ceil(dimensions.screen * 0.4));
+    expect(dimensions.shrunk).toBe(dimensions.small);
+    if (dimensions.native) expect(dimensions.reads).toBe(0);
+    else expect(dimensions.reads).toBeGreaterThan(0);
+  });
 
   it.each([
     [320, 844],

@@ -13,10 +13,9 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import vm from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import ts from 'typescript';
 import {ZerolagInputAddon} from '../packages/xterm-zerolag-input/src/zerolag-input-addon.js';
 import { browserInputFixture, type InputFetch, type RawInputBuffer } from './helpers/browser-input-fixture.js';
-import { frontendDeclarations } from './helpers/frontend-declarations.js';
+import { terminalInputSource } from './helpers/terminal-input-source.js';
 const inputFixtures: ReturnType<typeof browserInputFixture>[] = [];
 afterEach(async () => {for (const fixture of inputFixtures.splice(0)) await fixture.close();});
 
@@ -425,51 +424,13 @@ describe('terminal input wiring', () => {
   /** Extract the shipped lexical closure and its actual onData registration.
    * The fixture supplies xterm's event emitter, not a copy of the input router. */
   function bindOnData(app: object, bar: Bar) {
-    const source = ts.createSourceFile(
-      'terminal-ui.js',
-      terminalSource,
-      ts.ScriptTarget.Latest,
-      true,
-      ts.ScriptKind.JS
-    );
-    const owners: ts.MethodDeclaration[] = [];
-    const visit = (node: ts.Node) => {
-      if (ts.isMethodDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === 'initTerminal')
-        owners.push(node);
-      ts.forEachChild(node, visit);
-    };
-    visit(source);
-    if (owners.length !== 1 || !owners[0].body) throw new Error('Expected actual initTerminal lexical owner');
-    const statements = owners[0].body.statements;
-    const declarations = statements
-      .filter(ts.isVariableStatement)
-      .map((node) => node.getText(source))
-      .join('\n');
-    const closure = frontendDeclarations(declarations, [
-      'createInputOwner',
-      'inputOwner',
-      'flushInput',
-      'retainRawAction',
-      'handleTerminalData',
-    ]);
-    const registrations = statements.filter((statement) => {
-      if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) return false;
-      const callee = statement.expression.expression;
-      return (
-        ts.isPropertyAccessExpression(callee) &&
-        callee.name.text === 'onData' &&
-        ts.isPropertyAccessExpression(callee.expression) &&
-        callee.expression.name.text === 'terminal' &&
-        callee.expression.expression.kind === ts.SyntaxKind.ThisKeyword
-      );
-    });
-    if (registrations.length !== 1) throw new Error('Expected one actual terminal.onData registration');
+    const { closure, registration } = terminalInputSource(terminalSource);
     new Function(
       'KeyboardAccessoryBar',
       'window',
       'document',
       'performance',
-      `${closure}\n${registrations[0].getText(source)}`
+      `${closure}\n${registration}`
     ).call(
       app,
       bar,

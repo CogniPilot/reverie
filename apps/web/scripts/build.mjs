@@ -137,6 +137,7 @@ console.log('\n[build] content-hash cache busting');
     'mobile.css',
     'owner-login-guard.js',
     'constants.js',
+    'action-timing.js',
     'i18n.js',
     'mobile-handlers.js',
     'voice-input.js',

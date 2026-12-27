@@ -13,6 +13,7 @@
     "scripts/postinstall.js",
     "scripts/prepare-test-vendor.mjs",
     "src/web/public/account-ui.js",
+    "src/web/public/action-timing.js",
     "src/web/public/admin-ui.js",
     "src/web/public/api-client.js",
     "src/web/public/app.js",
@@ -105,6 +106,20 @@
     "src/web/public/workspace-files.js"
   ],
   "scenarios": {
+    "office.action-timings": {
+      "test": "test/debug-terminal-view.browser.test.ts",
+      "title": "reports actual editor interactions and offers a fresh local comparison",
+      "assertions": [
+        "expect(rows).toContain('Key to frame')",
+        "expect(rows).not.toContain('private draft')",
+        "await dialog.getByRole('button', { name: 'Set baseline' }).click()",
+        "await dialog.getByRole('button', { name: 'Clear baseline' }).click()",
+        "await dialog.getByRole('button', { name: 'Refresh' }).click()",
+        "await dialog.getByRole('button', { name: 'Close' }).click()",
+        "expect(await input.inputValue()).toBe('private draft')"
+      ],
+      "outcome": "The browser reports local timings, updates the comparison and returns to the unchanged draft."
+    },
     "mux.metadata.original-repair-readback": {
       "test": "test/state-publication-status.browser.test.ts",
       "title": "reconciles a Rust owner mux incident after a lost HTTP reply and ignores an older acknowledgement",
@@ -1398,6 +1413,31 @@
     }
   },
   "mappings": [
+    {
+      "declaration": "src/web/public/action-timing.js::show::refresh::button:Refresh",
+      "scenarios": ["office.action-timings"],
+      "remaining": "Physical phone and loaded Office timing require separate measurements."
+    },
+    {
+      "declaration": "src/web/public/action-timing.js::show::save::button:Set baseline",
+      "scenarios": ["office.action-timings"],
+      "remaining": "Physical phone and loaded Office timing require separate measurements."
+    },
+    {
+      "declaration": "src/web/public/action-timing.js::show::clear::button:Clear baseline",
+      "scenarios": ["office.action-timings"],
+      "remaining": "Physical phone and loaded Office timing require separate measurements."
+    },
+    {
+      "declaration": "src/web/public/action-timing.js::show::close::button:Close",
+      "scenarios": ["office.action-timings"],
+      "remaining": "Physical phone and loaded Office timing require separate measurements."
+    },
+    {
+      "declaration": "src/web/public/index.html::external-script::action-timing.js",
+      "scenarios": ["office.action-timings"],
+      "remaining": "Physical phone and loaded Office timing require separate measurements."
+    },
     {
       "declaration": "src/web/public/board.html::html::summary:activitySummary::1",
       "scenarios": ["board-activity"],
