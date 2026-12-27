@@ -1,4 +1,6 @@
 //! Node bindings for employee wake selection and attempt admission.
+pub mod dispatch;
+
 use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
 use reverie_core::runtime_flights::employee::wake::{self, Employee, Settings};

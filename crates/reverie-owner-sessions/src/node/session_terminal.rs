@@ -57,8 +57,8 @@ pub use mux_startup::{
 };
 pub use office_composer::OfficeSweepVisit;
 pub use pane_reads::{
-    OfficePaneEndObservation, OfficePaneInspection, OfficePaneInspectionResult,
-    OfficePaneScreenJoin, OfficePaneScreenRead, OfficePaneScreenStart,
+    OfficePaneEndObservation, OfficePaneEndResult, OfficePaneInspection,
+    OfficePaneInspectionResult, OfficePaneScreenJoin, OfficePaneScreenRead, OfficePaneScreenStart,
 };
 pub use persistence::{OfficeSessionPersistence, OfficeSessionSnapshotKind};
 pub use provider_checks::OfficeProviderRead;

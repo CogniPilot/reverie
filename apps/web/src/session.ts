@@ -3,7 +3,7 @@ import { sameCopyStep, type CrossAccountCopyDecision } from './cross-account-dec
 import { nativeOffice, type ConversationChange, type HookAdmission, type NativeHookAuthority, type NativeHookDispatch, type NativeManagedPollLease, type NativeCompactionReport, type NativeConsolePty, type NativeInputIdentity, type NativeMuxRestartKind, type NativeMuxStartup, type NativeMuxStartupPane, type NativeMuxStartupRefusal, type NativeMuxWrite, type NativePaneDeadline, type NativePaneOperation, type NativeProviderCheck, type NativeReplayInput, type NativeRuntimeThread, type NativeSessionClock, type NativeSessionIdentity, type NativeSessionContextReset, type NativeSessionConversation, type NativeSessionTab, type NativeSessionTerminal, type NativeTerminalReplay, type NativeTerminalClientKind, type NativeViewerProbe, type NativeWorkspaceStart } from './owner-auth/native-module.js';
 import type { NativeSessionStop, NativePromptLine, NativeSessionRuntime, NativeStopMuxEffect, NativeMuxEndReply, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
 import type { NativeLaunchSettle, NativeProviderPreparation, NativeProviderPreparationTurn } from './owner-auth/native-module.js';
-import type { NativeSessionStartKind, NativeSessionStartRoute, NativeStoppedHookPublication, PaneInspectionResult, NativeWorkspaceCompletion, NativeWorkspaceCompletionTurn } from './owner-auth/native-module.js';
+import type { NativeSessionStartKind, NativeSessionStartRoute, NativeStoppedHookPublication, PaneEndResult, PaneInspectionResult, NativeWorkspaceCompletion, NativeWorkspaceCompletionTurn } from './owner-auth/native-module.js';
 import type { CapacityObservation, NativeCapacityRetry, NativeComposerHold } from './owner-auth/native-module.js';
 import type { MaintenanceMode, NativeAutomationTurn, NativeResumeSchedule } from './owner-auth/native-module.js';
 import { runNativeTurns, runSessionEffects } from './rust-front/session-effects.js';
@@ -173,7 +173,7 @@ import { launchModelFor, type ReportedModelSource } from './session-display-mode
 export type { BackgroundTask } from './types/tools.js';
 export type { ActiveBashTool } from './types.js';
 
-export type WakeTerminalRead = () => 'changed' | 'ended' | 'attached';
+export type WakeTerminalRead = () => PaneEndResult;
 export type ResizeViewportType = 'mobile' | 'tablet' | 'desktop';
 
 // ============================================================================
@@ -3612,12 +3612,8 @@ export class Session extends EventEmitter {
     if (!read || !observation) return undefined;
     const current = () => original.current() && terminal.paneEndObservationCurrent(observation);
     if (!current()) return undefined;
-    const finish = (state: PaneLiveness['state']) => {
-      const valid = current();
-      const ended = terminal.finishPaneEndObservation(observation, valid, state);
-      if (!valid) return 'changed';
-      return ended ? 'ended' : 'attached';
-    };
+    const finish = (state: PaneLiveness['state']) =>
+      terminal.finishPaneEndObservation(observation, original.current(), state);
     return { current, read, observation, finish };
   }
 

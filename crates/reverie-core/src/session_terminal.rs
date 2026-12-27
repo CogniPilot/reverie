@@ -41,7 +41,8 @@ pub(crate) use lifecycle::{PaneStop, StopCapture};
 pub use mux_writes::MuxWrite;
 use pane_reads::ScreenReads;
 pub use pane_reads::{
-    PaneEndObservation, PaneInspection, PaneInspectionResult, PaneScreenRead, PaneScreenReadStart,
+    PaneEndObservation, PaneEndResult, PaneInspection, PaneInspectionResult, PaneScreenRead,
+    PaneScreenReadStart,
 };
 pub(crate) use stop::StopTarget;
 pub use stop::{StopClient, StopClientEffect, StopMuxEffect, StopMuxObservation};
@@ -763,25 +764,34 @@ mod tests {
         assert!(!pane.finish_lifecycle(&first, 999.0));
         assert!(pane.begin_pane_end_observation().is_none());
         assert!(pane.finish_lifecycle(&second, 301.0));
-        assert!(!pane.finish_pane_end_observation(
-            &mut before,
-            true,
-            crate::terminal_pane::Liveness::Dead
-        ));
+        assert_eq!(
+            pane.finish_pane_end_observation(
+                &mut before,
+                true,
+                crate::terminal_pane::Liveness::Dead
+            ),
+            PaneEndResult::Changed
+        );
         let mut before_close = pane.begin_pane_end_observation().unwrap();
         pane.mark_closing(true);
         pane.mark_closing(false);
-        assert!(!pane.finish_pane_end_observation(
-            &mut before_close,
-            true,
-            crate::terminal_pane::Liveness::Dead
-        ));
+        assert_eq!(
+            pane.finish_pane_end_observation(
+                &mut before_close,
+                true,
+                crate::terminal_pane::Liveness::Dead
+            ),
+            PaneEndResult::Changed
+        );
         let mut fresh = pane.begin_pane_end_observation().unwrap();
-        assert!(pane.finish_pane_end_observation(
-            &mut fresh,
-            true,
-            crate::terminal_pane::Liveness::Dead
-        ));
+        assert_eq!(
+            pane.finish_pane_end_observation(
+                &mut fresh,
+                true,
+                crate::terminal_pane::Liveness::Dead
+            ),
+            PaneEndResult::Ended
+        );
     }
 
     #[test]
@@ -844,11 +854,14 @@ mod tests {
         assert_eq!(pane.started_at(), 0.0);
         assert!(!pane.lifecycle_in_flight());
         assert!(pane.begin_lifecycle().is_none());
-        assert!(!pane.finish_pane_end_observation(
-            &mut observation,
-            true,
-            crate::terminal_pane::Liveness::Dead
-        ));
+        assert_eq!(
+            pane.finish_pane_end_observation(
+                &mut observation,
+                true,
+                crate::terminal_pane::Liveness::Dead
+            ),
+            PaneEndResult::Changed
+        );
         assert!(!pane.admits_provider_input(true, None));
         pane.record_client_exit(false, true);
         assert!(!pane.client_lost());

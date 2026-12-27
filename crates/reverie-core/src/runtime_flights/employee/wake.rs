@@ -1,6 +1,8 @@
 //! Automatic employee selection and the durable wake-attempt budget.
 use std::collections::HashMap;
 
+pub mod dispatch;
+
 const RETRY_WINDOW_MS: f64 = 15.0 * 60_000.0;
 const MAX_ATTEMPTS: usize = 3;
 

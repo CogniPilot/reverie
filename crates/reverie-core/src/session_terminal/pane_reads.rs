@@ -63,6 +63,15 @@ pub struct PaneInspection {
 /// A read that can report positively ended only for its original pane.
 pub struct PaneEndObservation(ReadFence);
 
+/// NoExit includes an unreadable command on an unchanged registration.
+/// A Changed result cannot say anything about the new command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneEndResult {
+    Changed,
+    Ended,
+    NoExit,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum PaneInspectionResult {
     Responsive,
@@ -111,8 +120,15 @@ impl SessionTerminal {
         observation: &mut PaneEndObservation,
         transport_current: bool,
         pane: Liveness,
-    ) -> bool {
-        observation.0.settle(self, transport_current) && pane == Liveness::Dead
+    ) -> PaneEndResult {
+        if !observation.0.settle(self, transport_current) {
+            return PaneEndResult::Changed;
+        }
+        if pane == Liveness::Dead {
+            PaneEndResult::Ended
+        } else {
+            PaneEndResult::NoExit
+        }
     }
 }
 
@@ -153,7 +169,10 @@ mod tests {
         let mut terminal = worker();
         let mut inspection = terminal.begin_pane_inspection(41.).unwrap();
         let mut observation = terminal.begin_pane_end_observation().unwrap();
-        assert!(!worker().finish_pane_end_observation(&mut observation, true, Liveness::Dead));
+        assert_eq!(
+            worker().finish_pane_end_observation(&mut observation, true, Liveness::Dead),
+            PaneEndResult::Changed
+        );
         let mut pending = terminal.begin_pane_end_observation().unwrap();
         assert!(terminal.pane_end_observation_current(&pending));
         let operation = terminal.begin_lifecycle().unwrap();
@@ -165,15 +184,30 @@ mod tests {
             terminal.finish_pane_inspection(&mut inspection, true, Liveness::Live(41)),
             PaneInspectionResult::Changed
         );
-        assert!(!terminal.finish_pane_end_observation(&mut pending, true, Liveness::Dead));
+        assert_eq!(
+            terminal.finish_pane_end_observation(&mut pending, true, Liveness::Dead),
+            PaneEndResult::Changed
+        );
 
         let mut ended = terminal.begin_pane_end_observation().unwrap();
-        assert!(!terminal.finish_pane_end_observation(&mut ended, false, Liveness::Dead));
-        assert!(!terminal.finish_pane_end_observation(&mut ended, true, Liveness::Dead));
+        assert_eq!(
+            terminal.finish_pane_end_observation(&mut ended, false, Liveness::Dead),
+            PaneEndResult::Changed
+        );
+        assert_eq!(
+            terminal.finish_pane_end_observation(&mut ended, true, Liveness::Dead),
+            PaneEndResult::Changed
+        );
         let mut unreadable = terminal.begin_pane_end_observation().unwrap();
-        assert!(!terminal.finish_pane_end_observation(&mut unreadable, true, Liveness::Unreadable));
+        assert_eq!(
+            terminal.finish_pane_end_observation(&mut unreadable, true, Liveness::Unreadable),
+            PaneEndResult::NoExit
+        );
         let mut fresh = terminal.begin_pane_end_observation().unwrap();
-        assert!(terminal.finish_pane_end_observation(&mut fresh, true, Liveness::Dead));
+        assert_eq!(
+            terminal.finish_pane_end_observation(&mut fresh, true, Liveness::Dead),
+            PaneEndResult::Ended
+        );
         assert!(!terminal.pane_end_observation_current(&fresh));
     }
 }

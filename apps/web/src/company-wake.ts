@@ -3,7 +3,7 @@ import type { CompanyEmployee, CompanyState } from './company-types.js';
 import type { SessionState } from './types.js';
 import type { WakeTerminalRead } from './session.js';
 import { planRebootRestore, type RebootRestoreEntry } from './reboot-restore.js';
-import { nativeOffice } from './owner-auth/native-module.js';
+import { nativeOffice, type WakeObservation } from './owner-auth/native-module.js';
 
 export type DockerWakeOutcome = 'attached' | 'stopped' | 'unconfirmed';
 
@@ -117,6 +117,12 @@ export class CompanyWake {
     );
   }
 
+  private observe(sessionId: string): WakeObservation {
+    if (this.deps.dockerWake) return 'docker';
+    if (this.deps.nativeHealth) return this.deps.nativeHealth(sessionId);
+    return this.deps.live(sessionId) ? 'local-running' : 'local-stopped';
+  }
+
   private async run(
     manualId: string | undefined,
     explicitStart: boolean,
@@ -168,11 +174,11 @@ export class CompanyWake {
         continue;
       }
       if (!stillCurrent()) { skip('changed-or-stopping'); continue; }
-      const isLive = () => this.deps.dockerWake ? false : this.deps.nativeHealth
-        ? this.deps.nativeHealth(employee.sessionId)==='healthy' : this.deps.live(employee.sessionId);
-      if (!this.deps.dockerWake && this.deps.nativeHealth?.(employee.sessionId)==='unknown') { skip('native-health-unconfirmed'); continue; }
-      if (isLive()) {
-        await this.deps.noteRunning(employee.sessionId);
+      const dispatch = new (nativeOffice().OfficeWakeDispatch)(!manualId);
+      const initial = dispatch.prepare(this.observe(employee.sessionId));
+      if (initial !== 'claim') {
+        if (initial === 'record-running') await this.deps.noteRunning(employee.sessionId);
+        else skip(initial);
         continue;
       }
       if (!baseAllowed()) {
@@ -205,60 +211,47 @@ export class CompanyWake {
       const lease = this.deps.begin(employee.id, employee.sessionId);
       if (!lease) { skip('lifecycle-in-progress'); continue; }
       const allowed = () => lease.current() && baseAllowed();
-      // Before the wake call nothing was started. Once it is called a throw may come after the session started, so its
-      // outcome is unknown: never reported as "did not start", which would invite a second start.
-      let attempted = false;
       try {
-        if (!(await this.deps.claim(employee.id, employee.sessionId, (this.deps.now ?? Date.now)(), !manualId, allowed))) {
-          skip(allowed() ? 'disabled-or-retry-limited' : 'changed-or-stopping');
-          continue;
-        }
-        if (!allowed()) {
-          skip('changed-or-stopping');
-          continue;
-        }
-        if (isLive()) {
+        const granted = await this.deps.claim(
+          employee.id, employee.sessionId, (this.deps.now ?? Date.now)(), !manualId, allowed,
+        );
+        // The claim may have awaited disk I/O. Take a single fresh sample and
+        // let the same native dispatch select the only permitted effect.
+        const currentClaim = allowed();
+        const observed = granted && currentClaim ? this.observe(employee.sessionId) : undefined;
+        const action = dispatch.claimed(currentClaim && allowed(), observed);
+        if (action === 'record-running') {
           await this.deps.noteRunning(employee.sessionId);
           continue;
         }
-        // A claim can await disk I/O. Unknown native facts after that wait are
-        // still a pre-effect refusal; an alive viewer cannot supply the proof.
-        if (!this.deps.dockerWake && this.deps.nativeHealth?.(employee.sessionId)==='unknown') {
-          skip('native-health-unconfirmed');
+        if (action !== 'attach' && action !== 'restore') {
+          skip(action);
           continue;
         }
-        attempted = true;
-        const woke = this.deps.dockerWake
-          ? await this.deps.dockerWake(employee,allowed)
-          : await this.deps.wake(entry!,allowed);
-        if (!allowed()) {
-          skip('start-unconfirmed');
+        const reply = action === 'attach'
+          ? await this.deps.dockerWake!(employee, allowed)
+          : await this.deps.wake(entry!, allowed) ? 'restored' : 'refused';
+        let outcome = dispatch.started(allowed(), reply);
+        if (outcome === 'inspect') {
+          const settle = await this.deps.observeTerminal?.(employee.sessionId);
+          const observation = settle?.() ?? 'changed';
+          outcome = dispatch.inspected(allowed(), observation);
+        }
+        if (outcome !== 'announce' && outcome !== 'prompt') {
+          skip(outcome);
           continue;
         }
-        if (woke === true || woke === 'attached') {
-          const terminal = this.deps.observeTerminal
-            ? (await this.deps.observeTerminal(employee.sessionId))()
-            : 'attached';
-          if (terminal === 'changed' || !allowed()) {
-            skip('start-unconfirmed');
-            continue;
+        report.awakened.push(employee.id);
+        this.deps.resumeDelivery?.(employee.sessionId);
+        if (outcome === 'prompt' && allowed()) {
+          try {
+            await this.deps.kickoff?.(employee, allowed);
+          } catch {
+            skip('kickoff-failed');
           }
-          if (terminal === 'ended') {
-            skip('terminal-ended');
-            continue;
-          }
-          report.awakened.push(employee.id);
-          this.deps.resumeDelivery?.(employee.sessionId);
-          if (!manualId && allowed()) {
-            try {
-              await this.deps.kickoff?.(employee, allowed);
-            } catch {
-              skip('kickoff-failed');
-            }
-          }
-        } else skip(woke === 'stopped' ? 'docker-destination-stopped' : 'wake-failed');
+        }
       } catch {
-        skip(attempted ? 'start-unconfirmed' : 'wake-failed');
+        skip(dispatch.interrupt());
       } finally {
         lease.finish();
       }

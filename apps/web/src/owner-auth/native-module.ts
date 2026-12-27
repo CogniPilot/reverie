@@ -732,6 +732,18 @@ export interface NativeRuntimeRequest extends NativeRecoveryRequest {
   effort?: string;
 }
 
+export type WakeObservation = 'local-running' | 'local-stopped' | 'healthy' | 'dead' | 'unknown' | 'docker';
+type WakeAdmission = 'record-running' | 'native-health-unconfirmed' | 'changed-or-stopping'
+  | 'disabled-or-retry-limited' | 'wake-failed' | 'start-unconfirmed';
+type WakePublication = 'announce' | 'prompt' | 'wake-failed' | 'start-unconfirmed' | 'terminal-ended' | 'docker-destination-stopped';
+interface NativeWakeDispatch {
+  prepare(observed: WakeObservation): 'claim' | WakeAdmission;
+  claimed(current: boolean, observed?: WakeObservation): 'attach' | 'restore' | WakeAdmission;
+  started(current: boolean, reply: 'restored' | 'refused' | 'attached' | 'stopped' | 'unconfirmed'): 'inspect' | WakePublication;
+  inspected(current: boolean, result: PaneEndResult): WakePublication;
+  interrupt(): 'wake-failed' | 'start-unconfirmed';
+}
+
 export interface NativeEmployeeRuntimeClaim {
   readonly __nativeEmployeeRuntimeClaim: unique symbol;
   readonly restart: boolean;
@@ -903,6 +915,7 @@ interface NativePaneEndObservation {
   waitForExit(budgetMs: number, observe: () => Promise<boolean | undefined>): Promise<boolean>;
 }
 
+export type PaneEndResult = 'changed' | 'ended' | 'no-exit';
 export type PaneInspectionResult = 'outer-pane-responsive' | 'pane-observation-unconfirmed' | 'viewer-subject-changed';
 
 export interface NativeViewerProbe {
@@ -1297,7 +1310,7 @@ export interface NativeSessionTerminal {
     pid?: number): PaneInspectionResult;
   beginPaneEndObservation(): NativePaneEndObservation | null | undefined;
   paneEndObservationCurrent(observation: NativePaneEndObservation): boolean;
-  finishPaneEndObservation(observation: NativePaneEndObservation, transportCurrent: boolean, state: string): boolean;
+  finishPaneEndObservation(observation: NativePaneEndObservation, transportCurrent: boolean, state: string): PaneEndResult;
   takeCleanClose(confirmingReads: number, closing: boolean): boolean;
   lastInputSeq(clientId: string): number;
   inputSeqSpent(clientId: string, seq: number): boolean;
@@ -2457,6 +2470,7 @@ interface OfficeModule {
   OfficeCreationAdmission: new (deferred: boolean, owner?: string) => NativeCreationAdmission;
   OfficeLaunchFlights: new () => NativeLaunchFlights;
   OfficeEmployeeRuntimeFlights: new () => NativeEmployeeRuntimeFlights;
+  OfficeWakeDispatch: new (automatic: boolean) => NativeWakeDispatch;
   officeEmployeeWakePlan(
     employees: Array<{ id: string; owner?: string; reportsTo?: string }>,
     settings: Array<{ owner?: string; coordinatorEmployeeId?: string; crashWakeEmployeeId?: string; autoWakeEnabled?: boolean }>,
@@ -3273,7 +3287,7 @@ export function nativeOffice(): OfficeModule {
     'officeBoxedRecoveryAdoption', 'officeProjectBoxedRecoveryAdoption',
     'officeBoxedProviderExitLines', 'officeRedactBoxedProviderOutput',
     'OfficeLiveSessions', 'OfficeRunSummaries', 'officeLightSessionRead', 'OfficeSessionListCache',
-    'OfficeRuntimeFlights', 'OfficeCreationAdmission', 'OfficeLaunchFlights', 'OfficeEmployeeRuntimeFlights', 'officeEmployeeWakePlan', 'officeEmployeeWakeAttempt',
+    'OfficeRuntimeFlights', 'OfficeCreationAdmission', 'OfficeLaunchFlights', 'OfficeEmployeeRuntimeFlights', 'OfficeWakeDispatch', 'officeEmployeeWakePlan', 'officeEmployeeWakeAttempt',
     'officeRestartEligibility', 'OfficeViewerRepairs', 'OfficeStartupViewerRestore',
     'OfficeSubagentSources', 'officeSubagentFile', 'officeDiscoverSubagentDirectories', 'officeReadSubagentTranscript',
     'officeReadClaudeResponse', 'OfficeCodexRollouts',

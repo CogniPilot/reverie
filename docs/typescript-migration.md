@@ -1327,6 +1327,18 @@ supplies current owner intent and applies those effects. A dismissed offer can
 cancel launch. After the pane starts, the original registration and current
 owner intent still govern completion.
 
+Rust selects a wake effect from one observation before the attempt claim and
+one after it. A healthy provider keeps its session. Unknown native health
+prevents launch, and a change between the local, worker and Docker backends
+cancels the claim. A lost reply after dispatch leaves the start unconfirmed.
+
+A Docker attachment must keep its live session, provider and pane registrations
+through publication. Rust distinguishes a confirmed exit from a lost
+registration and from a current pane with no exit evidence. The console
+resumes delivery only after publication and sends the recovery prompt only
+for an automatic wake. The console still gathers the runtime observations,
+checks caller authority and applies the selected effects.
+
 Rust schedules worker viewer repairs by employee and binding. It holds the
 exclusive repair claim, advances automatic retry delays and rotates one
 automatic attempt per sweep. The console supplies current company and provider

@@ -6,7 +6,9 @@ use napi::{
     threadsafe_function::ThreadsafeFunction,
 };
 use napi_derive::napi;
-use reverie_core::session_terminal::{PaneEndObservation, PaneInspection, PaneInspectionResult};
+use reverie_core::session_terminal::{
+    PaneEndObservation, PaneEndResult, PaneInspection, PaneInspectionResult,
+};
 use std::{future::Future, time::Duration};
 use tokio::time::{sleep, timeout};
 
@@ -62,6 +64,23 @@ async fn wait_for_exit<F: Future<Output = Result<Option<bool>>>>(
     })
     .await
     .unwrap_or(Ok(false))
+}
+
+#[napi(string_enum = "kebab-case")]
+pub enum OfficePaneEndResult {
+    Changed,
+    Ended,
+    NoExit,
+}
+
+impl From<OfficePaneEndResult> for PaneEndResult {
+    fn from(result: OfficePaneEndResult) -> Self {
+        match result {
+            OfficePaneEndResult::Changed => Self::Changed,
+            OfficePaneEndResult::Ended => Self::Ended,
+            OfficePaneEndResult::NoExit => Self::NoExit,
+        }
+    }
 }
 
 #[napi(string_enum = "kebab-case")]
@@ -128,12 +147,16 @@ impl OfficeSessionTerminal {
         observation: &mut OfficePaneEndObservation,
         transport_current: bool,
         state: String,
-    ) -> bool {
-        self.terminal.finish_pane_end_observation(
+    ) -> OfficePaneEndResult {
+        match self.terminal.finish_pane_end_observation(
             &mut observation.observation,
             transport_current,
             observed_liveness(&state, None),
-        )
+        ) {
+            PaneEndResult::Changed => OfficePaneEndResult::Changed,
+            PaneEndResult::Ended => OfficePaneEndResult::Ended,
+            PaneEndResult::NoExit => OfficePaneEndResult::NoExit,
+        }
     }
 }
 

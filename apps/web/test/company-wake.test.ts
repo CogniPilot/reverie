@@ -66,6 +66,7 @@ function fixture() {
     live: (id: string) => live.has(id),
     closing: (id: string) => closing.has(id),
     noteRunning: vi.fn(async () => {}),
+    observeTerminal: async () => () => 'no-exit' as const,
     begin: () => ({ current: () => true, finish: () => {} }),
     claim,
     wake,
@@ -95,7 +96,7 @@ describe('company crash recovery selection', () => {
       dockerWake: async () => 'attached',
       observeTerminal: async () => {
         f.root.sessionGeneration++;
-        return () => 'attached';
+        return () => 'no-exit';
       },
     });
     expect(await recovery.tick()).toEqual({
@@ -165,6 +166,53 @@ describe('company crash recovery selection', () => {
       expect(result).toEqual({awakened: [], skipped: [{employeeId: f.root.id, reason: 'native-health-unconfirmed'}]});
     expect(f.deps.claim).not.toHaveBeenCalled(); expect(f.deps.wake).not.toHaveBeenCalled();
   });
+  it.each(['healthy', 'unknown', 'dead'] as const)(
+    'uses one coherent native health sample before the claim and another after it becomes %s', async after => {
+      const f = fixture();
+      const nativeHealth = vi.fn<() => 'dead' | 'healthy' | 'unknown'>(() => 'dead');
+      f.deps.claim.mockImplementationOnce(async () => {
+        nativeHealth.mockReturnValue(after);
+        return true;
+      });
+      const report = await new CompanyWake({ ...f.deps, nativeHealth }).wakeOne(f.root.id);
+      expect(nativeHealth).toHaveBeenCalledTimes(2);
+      expect(f.deps.wake).toHaveBeenCalledTimes(after === 'dead' ? 1 : 0);
+      expect(f.deps.noteRunning).toHaveBeenCalledTimes(after === 'healthy' ? 1 : 0);
+      expect(report).toEqual({
+        awakened: after === 'dead' ? [f.root.id] : [],
+        skipped: after === 'unknown' ? [{ employeeId: f.root.id, reason: 'native-health-unconfirmed' }] : [],
+      });
+    },
+  );
+
+  it('will not fall back to a local restore if the native source disappears while claiming', async () => {
+    const f = fixture();
+    const deps = { ...f.deps, nativeHealth: (() => 'dead') as (() => 'dead') | undefined };
+    f.deps.claim.mockImplementationOnce(async () => {
+      deps.nativeHealth = undefined;
+      return true;
+    });
+    expect(await new CompanyWake(deps).wakeOne(f.root.id)).toEqual({
+      awakened: [], skipped: [{ employeeId: f.root.id, reason: 'changed-or-stopping' }],
+    });
+    expect(f.deps.wake).not.toHaveBeenCalled();
+  });
+
+  it('does not switch to an attachment when the backend changed during a local claim', async () => {
+    const f = fixture();
+    const attach = vi.fn(async () => 'attached' as const);
+    const deps = { ...f.deps, dockerWake: undefined as typeof attach | undefined };
+    f.deps.claim.mockImplementationOnce(async () => {
+      deps.dockerWake = attach;
+      return true;
+    });
+    expect(await new CompanyWake(deps).wakeOne(f.root.id)).toEqual({
+      awakened: [], skipped: [{ employeeId: f.root.id, reason: 'changed-or-stopping' }],
+    });
+    expect(attach).not.toHaveBeenCalled();
+    expect(f.deps.wake).not.toHaveBeenCalled();
+  });
+
   it('native health lost during the claim never reaches the runtime producer', async () => {
     const f = fixture(); let healthy: 'dead' | 'unknown' = 'dead';
     f.deps.claim.mockImplementationOnce(async () => { healthy = 'unknown'; return true; });
@@ -444,6 +492,15 @@ describe('exclusive Docker-bound wake',()=>{
     expect(f.deps.kickoff).not.toHaveBeenCalled();
     expect(f.deps.wake).not.toHaveBeenCalled();
   });
+  it('withholds a Docker attachment when no terminal observer is installed', async () => {
+    const f = fixture();
+    const wake = new CompanyWake({ ...f.deps, dockerWake: async () => 'attached', observeTerminal: undefined });
+    expect(await wake.tick()).toEqual({
+      awakened: [], skipped: [{ employeeId: f.root.id, reason: 'start-unconfirmed' }],
+    });
+    expect(f.deps.kickoff).not.toHaveBeenCalled();
+  });
+
   it('does not read the terminal of an employee the laptop runtime did not attach', async () => {
     const f = fixture();
     const observeTerminal = vi.fn(async () => () => 'ended' as const);
