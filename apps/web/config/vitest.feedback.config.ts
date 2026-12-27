@@ -3,13 +3,17 @@ import { configDefaults, defineConfig } from 'vitest/config';
 import { assertExplicitTestSelection, assertTestTempDirectory } from './test-selection';
 import { tmpdir } from 'node:os';
 
-// Only static UI fixtures. Use the same live-instance refusal and disposable
-// home as every other test. No Office or terminal manager runs in this job.
+// Static UI fixtures and their reviewed control mappings. Use the same
+// live-instance refusal and disposable home as every other test.
 const root = resolve(import.meta.dirname, '..');
 const selection = {
   root,
   suite: 'browser feedback',
-  include: ['test/debug-terminal-view.browser.test.ts', 'test/action-timing.test.ts'],
+  include: [
+    'test/debug-terminal-view.browser.test.ts',
+    'test/action-timing.test.ts',
+    'test/control-behavior-inventory.test.ts',
+  ],
   exclude: configDefaults.exclude,
 };
 assertExplicitTestSelection(selection);

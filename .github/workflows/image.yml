@@ -424,7 +424,7 @@ jobs:
           nix build .#browserRuntime --out-link "$RUNNER_TEMP/browser-runtime" --print-build-logs
           nix develop --command npm ci --prefix apps/web --ignore-scripts
           nix develop --command node apps/web/scripts/prepare-test-vendor.mjs
-      - name: Measure desktop and phone chat and minimal terminal startup
+      - name: Measure desktop and phone chat and minimal terminal startup and verify control mappings
         run: |
           set -euo pipefail
           export PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="$RUNNER_TEMP/browser-runtime/bin/chromium"
@@ -1059,8 +1059,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.coverage == 'true'
     runs-on: ubuntu-24.04
-    # A cold native test client build took 70 minutes before the default suite.
-    timeout-minutes: 120
+    # Run 52163334898 needed 91 minutes before the first web test and was
+    # still running tests when the job expired. Reserve time for coverage
+    # and artifact upload without changing any per-test or action deadline.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

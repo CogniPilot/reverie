@@ -111,11 +111,13 @@
       "title": "core action timings for terminal keys while the optional timing script is stalled",
       "assertions": [
         "expect(await page.evaluate(() => typeof window.ReverieTimings)).toBe('undefined')",
-        "beforeDiagnostics = await typeThroughEcho('before', 'before')",
+        "beforeDiagnostics = await timeThroughEcho(() => page.keyboard.type('before'), 'before')",
+        "pasteDuringStall = await timeThroughEcho(() => pasteFixture(page, ' paste '), 'before paste')",
         "await page.waitForFunction(() => Boolean(window.ReverieTimings))",
-        "await typeThroughEcho('after', 'beforeafter')"
+        "await checkTimings('terminal-startup', {",
+        "typingAfterLoad: [await timeThroughEcho(() => page.keyboard.type('after'), 'before paste after')]"
       ],
-      "outcome": "A delayed diagnostics script allows terminal startup. The same xterm accepts keys before and after the script arrives."
+      "outcome": "The terminal accepts typing and paste while diagnostics are delayed, then continues the same edit when the script loads."
     },
     "office.action-timings": {
       "test": "test/debug-terminal-view.browser.test.ts",
