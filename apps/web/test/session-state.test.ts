@@ -28,13 +28,15 @@ it('keeps live session object identity and Map iteration across registration cha
 
 it('spends a native detach decision once, only on its original registration', async () => {
   const { Session } = await import('../src/session.js');
+  const { nativeOffice } = await import('../src/owner-auth/native-module.js');
+  const saved = new (nativeOffice().OfficeStateSessions)();
   const live = new LiveSessionMap();
   const session = new Session({ id: 'selected', workingDir: '/work', owner: 'original' });
   live.set(session.id, session);
   const choose = () => {
     const decision = live.reviewDeletion({ kind: 'single', id: session.id }, {
       username: 'original', admin: false, multiUser: true, query: '{"killMux":"false"}',
-    });
+    }, saved);
     if (decision.kind !== 'live') throw new Error('Expected a live session');
     return decision.ticket;
   };

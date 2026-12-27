@@ -53,7 +53,7 @@ fn caller() -> SessionAccess {
 
 #[test]
 fn hidden_live_rows_never_fall_through_to_detached_retirement() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     for owner in [None, Some(vec![]), Some(vec![8])] {
         f.session.set_owner(owner);
         let request = DeletionRequest::Delete(f.session.id().to_vec());
@@ -68,10 +68,14 @@ fn hidden_live_rows_never_fall_through_to_detached_retirement() {
         Disposition::Absent
     ));
     let request = DeletionRequest::Delete(vec![2]);
-    let Disposition::Detached { id, access } = f.live.review_deletion(caller(), request) else {
+    let Disposition::Detached(access) = f.live.review_deletion(caller(), request) else {
         panic!("expected a detached lookup");
     };
-    assert_eq!(id, [2]);
+    assert_eq!(access.id(), [2]);
+    assert!(access.unheld(&f.live));
+    assert!(!access.unheld(&LiveSessions::default()));
+    let _vacancy = f.live.claim_vacancy(vec![2]).unwrap();
+    assert!(!access.unheld(&f.live));
     assert!(access.allows(Some(&[7])));
     assert!(!access.allows(None));
     assert!(!access.allows(Some(&[8])));

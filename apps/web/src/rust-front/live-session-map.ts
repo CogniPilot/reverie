@@ -21,11 +21,16 @@ export interface NativeDeletionTicket {
   readonly reason: string;
 }
 export type DeletionIntent = InternalDeletion | NativeDeletionTicket;
+declare const savedDeletion: unique symbol;
+export interface NativeSavedDeletion {
+  readonly [savedDeletion]: true;
+  readonly id: string;
+}
 export type DeletionEndpoint = { kind: 'single'; id: string } | { kind: 'bulk' };
-type DeletionInput = { username: string; admin: boolean; multiUser: boolean; query: string; body?: string };
+export type DeletionInput = { username: string; admin: boolean; multiUser: boolean; query: string; body?: string };
 type SingleReview =
   | { kind: 'invalid' | 'absent' | 'busy' }
-  | { kind: 'detached'; id: string; access: { allows(owner?: string): boolean } }
+  | { kind: 'detached'; ticket: NativeSavedDeletion }
   | { kind: 'live'; ticket: NativeDeletionTicket };
 type BulkReview = { kind: 'invalid' } | { kind: 'bulk'; tickets: NativeDeletionTicket[] };
 type NativeDeletionSelection = { selected: NativeSelectedDeletion; killing: boolean } | null | undefined;
@@ -178,7 +183,7 @@ export interface NativeLiveSessions {
     inspection: NativeUploadInspection
   ): Promise<void>;
   claimCleanup(id: string, killing: boolean): NativeSessionCleanup | null | undefined;
-  reviewDeletion(id: string, input: DeletionInput): SingleReview;
+  reviewSessionDeletion(id: string, input: DeletionInput, saved: NativeSavedSessions): SingleReview;
   reviewBulkDeletion(input: DeletionInput): BulkReview;
   bindDeletion(ticket: NativeDeletionTicket, terminal: NativeSessionTerminal, multiplexed: boolean): NativeDeletionSelection;
   selectDeletion(
@@ -199,7 +204,7 @@ export interface NativeLiveSessions {
   publishCleanup(claim: NativeSessionCleanup): { removedSlot?: number | null } | null | undefined;
   publishRetiringCleanup(claim: NativeSessionCleanup, saved: NativeSavedSessions, history: NativeUsageHistory, now: number):
     (SessionRetirement & { removedSlot?: number | null }) | null | undefined;
-  retireDetached(id: string, observed: string, saved: NativeSavedSessions): DetachedSessionRetirement;
+  retireSavedDeletion(ticket: NativeSavedDeletion, saved: NativeSavedSessions): DetachedSessionRetirement;
   publishCleanupSnapshot(claim: NativeSessionCleanup, saved: NativeSavedSessions, snapshot: SessionSnapshot, stopped: boolean):
     { removedSlot?: number | null } | null | undefined;
   releaseCleanup(claim: NativeSessionCleanup): boolean;
@@ -394,8 +399,8 @@ export class LiveSessionMap implements Map<string, Session> {
     return this.records.protectsSavedRecord(id);
   }
 
-  retireDetached(id: string, observed: string, saved: NativeSavedSessions): DetachedSessionRetirement {
-    return this.records.retireDetached(id, observed, saved);
+  retireDetached(ticket: NativeSavedDeletion, saved: NativeSavedSessions): DetachedSessionRetirement {
+    return this.records.retireSavedDeletion(ticket, saved);
   }
 
   async wireListeners(session: Session, install: (claim: LiveSessionListeners) => Promise<boolean>): Promise<void> {
@@ -435,10 +440,10 @@ export class LiveSessionMap implements Map<string, Session> {
     return this.bindCleanup(this.records.claimCleanup(id, killing));
   }
 
-  reviewDeletion(endpoint: DeletionEndpoint, input: DeletionInput): SingleReview | BulkReview {
+  reviewDeletion(endpoint: DeletionEndpoint, input: DeletionInput, saved: NativeSavedSessions): SingleReview | BulkReview {
     return endpoint.kind === 'bulk'
       ? this.records.reviewBulkDeletion(input)
-      : this.records.reviewDeletion(endpoint.id, input);
+      : this.records.reviewSessionDeletion(endpoint.id, input, saved);
   }
 
   selectDeletion(session: Session, intent: DeletionIntent): (admitted: boolean) => SelectedCleanup | undefined {

@@ -1305,6 +1305,13 @@ Each selection binds the original registration and intent once. A hidden
 live row cannot fall through to saved-row retirement. The console still
 registers both routes and supplies the transport callbacks.
 
+For a saved-only deletion, Rust binds the caller's scope, the live registry
+and the saved row in one single-use selection. Missing and inaccessible rows
+return 404. A replacement, even an identical copy after a reset, returns 409.
+An explicit ID must match the saved key. Older rows may omit the ID. A live
+registration, restore reservation or cleanup claim blocks deletion. Pinned
+records retain their settings and resume data with the session stopped.
+
 Session deletion sequences transport stop, observer cleanup, and saved-row
 retirement under the original Rust cleanup claim. A guarded candidate stops
 before any shared observer cleanup. Detach preserves its saved row and files.

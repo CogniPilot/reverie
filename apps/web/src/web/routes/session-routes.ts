@@ -1750,8 +1750,8 @@ export function registerSessionRoutes(
       case 'busy':
         return changed();
       case 'detached': {
-        const { id, access } = decision;
-        const retired = ctx.retireDetachedSession(id, owner => access.allows(owner));
+        const { id } = decision.ticket;
+        const retired = ctx.retireDetachedSession(decision.ticket);
         if (retired === 'absent') throw sessionNotFoundError(id);
         if (retired === 'held' || retired === 'changed')
           return createErrorResponse(ApiErrorCode.CONFLICT, 'The saved session is being restored or has changed');

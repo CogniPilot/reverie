@@ -5,6 +5,7 @@ use super::{
     SessionTerminal,
 };
 use crate::live_sessions::{Id, SessionAccess};
+use std::sync::Arc;
 
 pub enum DeletionRequest {
     Delete(Id),
@@ -15,9 +16,31 @@ pub enum DeletionRequest {
 pub enum Disposition {
     Absent,
     Busy,
-    Detached { id: Id, access: SessionAccess },
+    Detached(DetachedDeletion),
     Live(ReviewedDeletion),
     Bulk(Vec<ReviewedDeletion>),
+}
+
+/// A saved-only delete inherits the original caller and live registry. The
+/// adapter cannot change its target or substitute an empty registry.
+pub struct DetachedDeletion {
+    id: Id,
+    access: SessionAccess,
+    origin: Arc<()>,
+}
+
+impl DetachedDeletion {
+    pub fn id(&self) -> &[u16] {
+        &self.id
+    }
+
+    pub fn allows(&self, owner: Option<&[u16]>) -> bool {
+        self.access.allows(owner)
+    }
+
+    pub fn unheld(&self, live: &LiveSessions) -> bool {
+        Arc::ptr_eq(&self.origin, &live.origin) && !live.protects_saved_record(&self.id)
+    }
 }
 
 pub struct ReviewedDeletion {
@@ -83,7 +106,11 @@ impl LiveSessions {
             if intent != DeletionIntent::Delete {
                 return Disposition::Absent;
             }
-            return Disposition::Detached { id, access };
+            return Disposition::Detached(DetachedDeletion {
+                id,
+                access,
+                origin: Arc::clone(&self.origin),
+            });
         };
         if !access.allows(row.session.owner().as_deref()) {
             return Disposition::Absent;

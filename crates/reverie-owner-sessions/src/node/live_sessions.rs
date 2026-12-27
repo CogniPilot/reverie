@@ -9,7 +9,7 @@ mod usage;
 
 pub use deletion::{
     OfficeClaimedDeletion, OfficeDeletionInput, OfficeDeletionIntent, OfficeDeletionReview,
-    OfficeDeletionSelection, OfficeDeletionTicket, OfficeDetachedAccess, OfficeSelectedDeletion,
+    OfficeDeletionSelection, OfficeDeletionTicket, OfficeSavedDeletion, OfficeSelectedDeletion,
     office_delete_selected,
 };
 pub use pane_adoption::{
@@ -459,21 +459,6 @@ impl OfficeLiveSessions {
                 daily_warning: daily.warning,
             }
         }))
-    }
-
-    /// Retire an authorized detached row while its identity has no live holder.
-    /// The saved comparison and mutation run synchronously inside this boundary.
-    #[napi]
-    pub fn retire_detached(
-        &self,
-        id: Utf16String,
-        observed: String,
-        mut saved: ClassInstance<'_, OfficeStateSessions>,
-    ) -> Result<&'static str> {
-        if self.0.protects_saved_record(id.as_ref()) {
-            return Ok("held");
-        }
-        saved.retire_observed_record(id.as_ref(), &observed)
     }
 
     #[napi]

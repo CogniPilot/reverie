@@ -931,7 +931,7 @@ describe('session-routes', () => {
       expect(res.statusCode).toBe(200);
       const body = JSON.parse(res.body);
       expect(body.success).toBe(true);
-      expect(harness.ctx.retireDetachedSession).toHaveBeenCalledWith('ghost-session', expect.any(Function));
+      expect(harness.ctx.retireDetachedSession).toHaveBeenCalledWith(expect.objectContaining({ id: 'ghost-session' }));
       expect(harness.ctx.cleanupSession).not.toHaveBeenCalled();
       // Ark0N/Codeman#353 review: the persisted-only branch used to demote/remove
       // with no broadcast, so other open tabs kept showing the retired row until

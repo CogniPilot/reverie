@@ -3399,7 +3399,7 @@ export function nativeOffice(): OfficeModule {
   }
   requireNativeMethods(candidate.OfficeSessionStop, ['settleRegistration']);
   requireNativeMethods(candidate.OfficeLiveSessions, [
-    'settleRebuild', 'finishRebuildDiscard', 'reviewDeletion', 'reviewBulkDeletion', 'bindDeletion',
+    'settleRebuild', 'finishRebuildDiscard', 'reviewSessionDeletion', 'retireSavedDeletion', 'reviewBulkDeletion', 'bindDeletion',
   ]);
   requireNativeMethods(candidate.OfficeRebootPlan, [
     'review', 'settle', 'selected', 'automaticPass', 'nextAutomatic', 'laptopAttachments', 'laptopConnected',

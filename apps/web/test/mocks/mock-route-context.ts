@@ -2,6 +2,7 @@ import type { StateStore } from '../../src/state-store.js';
 import type { Session } from '../../src/session.js';
 import { RunSummaries } from '../../src/run-summary.js';
 import { LiveSessionMap, type LiveSessionVacancy } from '../../src/rust-front/live-session-map.js';
+import { nativeOffice } from '../../src/owner-auth/native-module.js';
 import type { PublishedSession, SessionPort } from '../../src/web/ports/session-port.js';
 import type { Effected } from '../../src/rust-front/tmux-effects.js';
 import {TerminalInputService} from '../../src/web/terminal-input-service.js';
@@ -82,10 +83,11 @@ export function createMockRouteContext(options?: MockRouteOptions, nativeSession
     },
     cleanupSession,
     reviewSessionDeletion: (...args: Parameters<SessionPort['reviewSessionDeletion']>) => {
-      if (nativeSessions) return nativeSessions.reviewDeletion(...args);
+      const saved = new (nativeOffice().OfficeStateSessions)();
+      if (nativeSessions) return nativeSessions.reviewDeletion(...args, saved);
       const registry = new LiveSessionMap();
       for (const [id, session] of sessions) registry.set(id, session as unknown as Session);
-      return registry.reviewDeletion(...args);
+      return registry.reviewDeletion(...args, saved);
     },
     captureSessionDeletion: vi.fn<SessionPort['captureSessionDeletion']>((selected, intent) => {
       const current = captureSessionRegistration(selected as unknown as MockSession);

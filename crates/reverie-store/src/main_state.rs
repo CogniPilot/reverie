@@ -6,8 +6,8 @@ pub mod usage;
 
 pub use publication::{MainStatePublication, SaveRetry};
 pub use records::{
-    SavedBootOffer, SavedCodexThreadRepair, SavedPaneRestore, SessionFragments, SessionRetirement,
-    StaleSession, StaleSessionSweep,
+    DetachedRetirement, SavedBootOffer, SavedCodexThreadRepair, SavedDeletion, SavedPaneRestore,
+    SessionFragments, SessionRetirement, StaleSession, StaleSessionSweep,
 };
 
 use crate::error::{Result, StoreError, StoreFault, need};

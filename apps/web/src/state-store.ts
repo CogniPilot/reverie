@@ -37,7 +37,7 @@ import {
   TokenUsageEntry,
 } from './types.js';
 import { Debouncer } from './utils/index.js';
-import type { DetachedSessionRetirement, LiveSessionMap } from './rust-front/live-session-map.js';
+import type { DeletionEndpoint, DeletionInput, DetachedSessionRetirement, LiveSessionMap, NativeSavedDeletion } from './rust-front/live-session-map.js';
 import { dataPath } from './config/instance.js';
 import type { TabLayout } from './tab-layout.js';
 import type { TabLayoutOrderProjection, TabLayoutPublication } from './tab-layout-persistence.js';
@@ -1347,15 +1347,16 @@ export class StateStore {
     this.save();
   }
 
-  /** A detached delete authorizes the same row that Rust demotes or removes. */
+  /** Select from both native registries before returning control to the route. */
+  reviewSessionDeletion(live: LiveSessionMap, endpoint: DeletionEndpoint, input: DeletionInput): ReturnType<LiveSessionMap['reviewDeletion']> {
+    return live.reviewDeletion(endpoint, input, this.savedSessions);
+  }
+
   retireDetachedSession(
-    live: Pick<LiveSessionMap, 'retireDetached'>, id: string, mayAccess: (owner: string | undefined) => boolean
+    live: Pick<LiveSessionMap, 'retireDetached'>, ticket: NativeSavedDeletion
   ): DetachedSessionRetirement {
-    const observed = this.savedSessions.get(id);
-    const row = storedView<AppState['sessions'][string]>(observed);
-    if (observed == null || !row || !mayAccess(row.owner)) return 'absent';
     this.assertMainPublication();
-    const retired = live.retireDetached(id, observed, this.savedSessions);
+    const retired = live.retireDetached(ticket, this.savedSessions);
     if (retired === 'preserved' || retired === 'removed') this.save();
     return retired;
   }

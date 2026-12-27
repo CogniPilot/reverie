@@ -283,6 +283,14 @@ describe('StateStore', () => {
   });
 
   describe('detached session retirement and pinned cleanup (COD-142)', () => {
+    function select(store: StateStore, live: LiveSessionMap, id: string, username?: string) {
+      const decision = store.reviewSessionDeletion(live, { kind: 'single', id }, {
+        username: username ?? 'fixture', admin: username === undefined, multiUser: true, query: '{}',
+      });
+      if (decision.kind !== 'detached') throw new Error('Expected a saved session lookup');
+      return decision.ticket;
+    }
+
     it('should preserve a pinned session as a stopped record on kill', () => {
       const store = new StateStore(testFilePath);
       const pinnedAt = Date.now();
@@ -294,7 +302,8 @@ describe('StateStore', () => {
         pinnedAt,
       });
 
-      const result = store.retireDetachedSession(new LiveSessionMap(), 'pinned-1', () => true);
+      const live = new LiveSessionMap();
+      const result = store.retireDetachedSession(live, select(store, live, 'pinned-1'));
 
       expect(result).toBe('preserved');
       const preserved = store.getSession('pinned-1');
@@ -311,7 +320,8 @@ describe('StateStore', () => {
       const store = new StateStore(testFilePath);
       store.setSession('plain-1', createMockSessionState('plain-1'));
 
-      const result = store.retireDetachedSession(new LiveSessionMap(), 'plain-1', () => true);
+      const live = new LiveSessionMap();
+      const result = store.retireDetachedSession(live, select(store, live, 'plain-1'));
 
       expect(result).toBe('removed');
       expect(store.getSession('plain-1')).toBeNull();
@@ -320,7 +330,24 @@ describe('StateStore', () => {
     it('should report absent for an unknown session id', () => {
       const store = new StateStore(testFilePath);
 
-      expect(store.retireDetachedSession(new LiveSessionMap(), 'does-not-exist', () => true)).toBe('absent');
+      const live = new LiveSessionMap();
+      expect(store.retireDetachedSession(live, select(store, live, 'does-not-exist'))).toBe('absent');
+    });
+
+    it('spends an unsuccessful selection once and refuses a substitute live registry', () => {
+      const store = new StateStore(testFilePath);
+      const live = new LiveSessionMap();
+      const id = 'original-registry';
+      const row = { ...createMockSessionState(id), owner: 'first' };
+      store.setSession(id, row);
+      const ticket = select(store, live, id, 'first');
+      expect(ticket.id).toBe(id);
+      expect(store.retireDetachedSession(new LiveSessionMap(), ticket)).toBe('held');
+      expect(store.retireDetachedSession(live, ticket)).toBe('changed');
+      expect(store.getSession(id)).toEqual(row);
+      const current = select(store, live, id, 'first');
+      expect(store.retireDetachedSession(live, current)).toBe('removed');
+      expect(store.retireDetachedSession(live, current)).toBe('changed');
     });
 
     it('keeps the saved row while its restore vacancy or live registration exists', () => {
@@ -330,17 +357,19 @@ describe('StateStore', () => {
       const row = createMockSessionState(id);
       const session = { id } as Session;
       store.setSession(id, row);
+      const beforeRestore = select(store, live, id);
+      const beforePublication = select(store, live, id);
       const vacancy = live.claimVacancy(id)!;
 
-      expect(store.retireDetachedSession(live, id, () => true)).toBe('held');
+      expect(store.retireDetachedSession(live, beforeRestore)).toBe('held');
       expect(store.getSession(id)).toEqual(row);
       expect(vacancy.current()).toBe(true);
       expect(vacancy.publish(session)).toBe(true);
       expect(vacancy.release()).toBe(true);
-      expect(store.retireDetachedSession(live, id, () => true)).toBe('held');
+      expect(store.retireDetachedSession(live, beforePublication)).toBe('held');
       expect(live.get(id)).toBe(session);
       expect(live.delete(id)).toBe(true);
-      expect(store.retireDetachedSession(live, id, () => true)).toBe('removed');
+      expect(store.retireDetachedSession(live, select(store, live, id))).toBe('removed');
     });
 
     it('refuses to adopt a surviving pane after resetting the original saved store', async () => {
@@ -372,20 +401,56 @@ describe('StateStore', () => {
       expect(adoption.release()).toBe(true);
     });
 
+    it('leaves a byte-identical replacement after a saved owner changes back', () => {
+      const store = new StateStore(testFilePath);
+      const id = 'renewed-record';
+      const live = new LiveSessionMap();
+      const first = { ...createMockSessionState(id), owner: 'first' };
+      store.setSession(id, first);
+      const ticket = select(store, live, id, 'first');
+      store.setSession(id, { ...first, owner: 'second' });
+      store.setSession(id, first);
+      const result = store.retireDetachedSession(live, ticket);
+      expect(result).toBe('changed');
+      expect(store.getSession(id)).toEqual(first);
+    });
+
+    it('leaves a restored copy untouched when the saved registry resets', () => {
+      const store = new StateStore(testFilePath);
+      const id = 'restored-copy';
+      const live = new LiveSessionMap();
+      const row = createMockSessionState(id);
+      store.setSession(id, row);
+      const ticket = select(store, live, id);
+      store.reset();
+      store.setSession(id, row);
+      expect(store.retireDetachedSession(live, ticket)).toBe('changed');
+      expect(store.getSession(id)).toEqual(row);
+    });
+
+    it('does not retire a saved record whose embedded id disagrees with its key', () => {
+      const store = new StateStore(testFilePath);
+      const id = 'wrong-record';
+      const other = createMockSessionState('different-id');
+      store.setSession(id, other);
+      const live = new LiveSessionMap();
+      const result = store.retireDetachedSession(live, select(store, live, id));
+      expect(result).toBe('changed');
+      expect(store.getSession(id)).toEqual(other);
+    });
+
     it('refuses a replacement saved row after checking the original owner', () => {
       const store = new StateStore(testFilePath);
       const id = 'changed-saved';
       const live = new LiveSessionMap();
       const row = createMockSessionState(id);
       store.setSession(id, { ...row, owner: 'first' });
-      const result = store.retireDetachedSession(live, id, (owner) => {
-        expect(owner).toBe('first');
-        store.setSession(id, { ...row, owner: 'second' });
-        return true;
-      });
+      const ticket = select(store, live, id, 'first');
+      store.setSession(id, { ...row, owner: 'second' });
+      const result = store.retireDetachedSession(live, ticket);
       expect(result).toBe('changed');
       expect(store.getSession(id)?.owner).toBe('second');
-      expect(store.retireDetachedSession(live, id, () => false)).toBe('absent');
+      expect(store.retireDetachedSession(live, select(store, live, id, 'first'))).toBe('absent');
       expect(store.getSession(id)?.owner).toBe('second');
     });
 

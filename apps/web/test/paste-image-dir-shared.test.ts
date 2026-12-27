@@ -18,6 +18,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebServer } from '../src/web/server.js';
 import { Session } from '../src/session.js';
+import type { StateStore } from '../src/state-store.js';
 import { probePathKind } from '../src/utils/bounded-path-probe.js';
 
 import { startBehindFront } from './helpers/front.js';
@@ -128,7 +129,7 @@ describe('deleting a session that shares its working directory', () => {
     const deleted = await create();
     // Persisting a new record is debounced, and a detach cancels the pending
     // write, so wait for the record a long-running session would already have.
-    const store = (server as unknown as { store: { getSession: (id: string) => unknown } }).store;
+    const store = (server as unknown as { store: StateStore }).store;
     await vi.waitFor(() => expect(store.getSession(detached)).toBeTruthy(), { timeout: 10_000 });
     const imageDir = join(workingDir, '.reverie-uploads');
     mkdirSync(imageDir, { recursive: true });
@@ -151,5 +152,14 @@ describe('deleting a session that shares its working directory', () => {
     expect(store.getSession(detached)).toEqual(retained);
     expect((await remove(deleted)).status).toBe(200);
     expect(existsSync(join(imageDir, 'paste-2.png'))).toBe(true);
+    if (!retained) throw new Error('Missing detached session');
+    const alias = 'saved-under-another-key';
+    store.setSession(alias, retained);
+    expect((await remove(alias)).status).toBe(409);
+    expect(store.getSession(alias)).toEqual(retained);
+    expect((await remove(detached)).status).toBe(200);
+    expect(store.getSession(detached)).toBeNull();
+    expect(store.getSession(alias)).toEqual(retained);
+    store.removeSession(alias);
   });
 });

@@ -1,9 +1,11 @@
 //! Own saved session records and compose the next main-state document.
+mod deletion;
 mod pin;
 mod reboot_offer;
 mod reboot_thread;
 mod surviving_pane;
 
+pub use deletion::{DetachedRetirement, SavedDeletion};
 pub use reboot_offer::SavedBootOffer;
 pub use reboot_thread::SavedCodexThreadRepair;
 pub use surviving_pane::SavedPaneRestore;
@@ -151,12 +153,18 @@ impl SessionFragments {
 
     /// Demote or remove the exact row currently owned by the saved registry.
     pub fn retire(&mut self, id: &[u16]) -> Result<SessionRetirement, &'static str> {
-        let Some(record) = self.rows.get_mut(id) else {
+        let Some(record) = self.rows.get(id) else {
             return Ok(SessionRetirement::Absent);
         };
-        if let Some(stopped) = stopped_session_record(read_row(record.get())?) {
+        let row = read_row(record.get())?;
+        self.retire_row(id, row)
+    }
+
+    fn retire_row(&mut self, id: &[u16], row: Object) -> Result<SessionRetirement, &'static str> {
+        if let Some(stopped) = stopped_session_record(row) {
             let mut json = String::new();
             js_json::stringify(&Value::Object(stopped), &mut json);
+            let record = self.rows.get_mut(id).ok_or("The saved session changed")?;
             *record = Arc::from(
                 RawValue::from_string(json).map_err(|_| "Saved session could not be stopped")?,
             );

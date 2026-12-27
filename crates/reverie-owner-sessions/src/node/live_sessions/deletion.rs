@@ -5,7 +5,7 @@ use crate::node::session_terminal::{OfficeSessionStop, OfficeSessionTerminal};
 use napi::{Result, Status, bindgen_prelude::Promise, threadsafe_function::ThreadsafeFunction};
 use napi_derive::napi;
 pub use request::{
-    OfficeDeletionInput, OfficeDeletionReview, OfficeDeletionTicket, OfficeDetachedAccess,
+    OfficeDeletionInput, OfficeDeletionReview, OfficeDeletionTicket, OfficeSavedDeletion,
 };
 use reverie_application::office_sessions::deletion::remove_selected;
 use reverie_core::live_sessions::deletion::{DeletionIntent, SelectedDeletion};

@@ -5,7 +5,7 @@ use crate::session_terminal::SessionTerminal;
 use std::rc::Rc;
 
 mod request;
-pub use request::{DeletionRequest, Disposition, ReviewedDeletion};
+pub use request::{DeletionRequest, DetachedDeletion, Disposition, ReviewedDeletion};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeletionIntent {

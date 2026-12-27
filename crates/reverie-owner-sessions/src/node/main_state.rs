@@ -1,9 +1,10 @@
 //! Session records and the checked main-state writer.
 use napi::bindgen_prelude::{ClassInstance, Utf16String};
 use napi_derive::napi;
+use reverie_core::live_sessions::{LiveSessions, deletion::DetachedDeletion};
 use reverie_store::main_state::{
-    SavedCodexThreadRepair, SavedPaneRestore, SessionFragments, SessionRetirement, StaleSession,
-    StaleSessionSweep, tab_layout,
+    DetachedRetirement, SavedCodexThreadRepair, SavedDeletion, SavedPaneRestore, SessionFragments,
+    SessionRetirement, StaleSession, StaleSessionSweep, tab_layout,
 };
 use serde_json::value::RawValue;
 use std::sync::Arc;
@@ -217,19 +218,25 @@ impl OfficeStateSessions {
         self.0.retire(id).map_err(napi::Error::from_reason)
     }
 
-    pub(super) fn retire_observed_record(
+    pub(super) fn select_detached_record(&self, request: DetachedDeletion) -> SavedDeletion {
+        self.0.select_detached(request)
+    }
+
+    pub(super) fn retire_selected_record(
         &mut self,
-        id: &[u16],
-        observed: &str,
+        live: &LiveSessions,
+        selected: SavedDeletion,
     ) -> napi::Result<&'static str> {
-        if self.0.get(id) != Some(observed) {
-            return Ok("changed");
-        }
-        self.retire_record(id).map(|result| match result {
-            SessionRetirement::Absent => "absent",
-            SessionRetirement::Preserved => "preserved",
-            SessionRetirement::Removed => "removed",
-        })
+        self.0
+            .retire_detached(live, selected)
+            .map_err(napi::Error::from_reason)
+            .map(|result| match result {
+                DetachedRetirement::Absent => "absent",
+                DetachedRetirement::Held => "held",
+                DetachedRetirement::Changed => "changed",
+                DetachedRetirement::Preserved => "preserved",
+                DetachedRetirement::Removed => "removed",
+            })
     }
 
     pub(super) fn save_snapshot(
