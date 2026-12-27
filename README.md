@@ -60,6 +60,9 @@ acceptance checks for moving each workflow to the standalone Rust service.
 The [Rust migration roadmap](docs/typescript-migration.md) breaks that work into
 independently testable pull requests for the service, browser and CLI.
 
+[First, do no harm](spec/SPEC_0013_FIRST_DO_NO_HARM.md) sets the release
+requirements for the web terminal, optional features and continuity of work.
+
 ## Office from a terminal
 
 The Nix launcher dispatches these Office commands to Rust. Run

@@ -1,0 +1,82 @@
+# SPEC_0013: First, do no harm
+
+## Status
+
+ACCEPTED
+
+## Summary
+
+A user who wants only a web terminal must be able to stop there. Opening,
+leaving, updating or disabling Reverie must preserve the work already in
+progress. An agent working outside Reverie can stay there indefinitely.
+
+## Specification
+
+### The minimum useful product
+
+| Rule | Owner/Where | Brief justification |
+| --- | --- | --- |
+| Give an authorized user a direct path to a plain shell and back to each existing terminal | Web GUI and terminal API | A terminal is a primary workspace |
+| Allow typing, Enter, interrupts, paste, copy, scrollback, resize and reconnect on desktop and mobile | Browser and terminal transport | Work continues across devices and networks |
+| Require only authentication, the terminal grant and a reachable runtime for this path | Access and runtime owners | A model, subscription, board or chat room is optional |
+| Keep input and output available when chat, presence, automation, diagnostics or a provider is slow or unavailable | Browser, front and supervisor | An unrelated outage must stay isolated |
+| Keep access checks, user isolation, resource limits and durable input safeguards in force in plain terminal mode | Application services | Simplicity must preserve protection |
+
+### User control and continuity
+
+| Rule | Owner/Where | Brief justification |
+| --- | --- | --- |
+| Offer optional integrations separately, explain effects before enabling them and make them reversible | Product GUI and API | Users can adopt one capability at a time |
+| Require explicit selection and scoped authority to attach to or manage existing work | Session owner | Discovery, viewing and management are different permissions |
+| Leave external processes, accounts, files, configuration, hooks and provider choices untouched without that authority | Runtime adapters | Trying Reverie must be safe |
+| Distinguish disconnecting a viewer from stopping, restarting or replacing a process | Session and viewer owners | Closing a tab must never kill a job |
+| Reconnect to the original live pane, checking current access and binding before effects | Terminal owner | A reused name or ID cannot identify a process |
+| On uncertain delivery, reconcile the original receipt automatically and preserve output and drafts | Input owner | Replaying Enter can duplicate expensive work |
+| Scope any input hold to the affected operation and terminal, explain it and restore typing when safe | Input owner and GUI | Other work should continue |
+| Preserve existing opt-ins and standing recovery choices across upgrades | Migration owner | A release cannot grant itself new authority |
+
+If the original process has exited, say so. Offer a separate, authorized start.
+Automatic recovery follows the existing owner policy in
+[SPEC_0012](SPEC_0012_RESILIENCE_AND_SELF_HEALING.md). A viewer reconnect alone
+never grants permission to start a replacement. Existing data and uncertain
+operations remain governed by [SPEC_0007](SPEC_0007_DATA_COMPATIBILITY.md).
+
+### Responsiveness
+
+| Rule | Owner/Where | Brief justification |
+| --- | --- | --- |
+| Target visible feedback within one second for every action and immediate feedback while typing | GUI and front | The user can tell whether input registered |
+| Show real progress or a pending state for longer operations and measure completion separately | Operation owner and GUI | An acknowledgment cannot stand in for completion |
+| Measure input queueing, delivery, output and display separately under representative load | Terminal and performance tests | Find the cause of stalls |
+| Record sample count, median, P95, maximum and every one-second miss | Performance report | Averages hide disruptive pauses |
+| Pursue 10× reductions against matched workloads and publish both measurements and their scope | Change author | A faster component cannot establish whole-Office speed |
+| Bound collection overhead and exclude typed content, identifiers, credentials and full URLs | Diagnostics owner | Measurement must preserve privacy and responsiveness |
+
+### Release evidence
+
+Changes to this path must pass the relevant cases below on an isolated Office
+before rollout. Follow [SPEC_0003](SPEC_0003_REVIEW_PROCESS.md) for independent
+review and exact artifacts. A regression in continuity, isolation or input
+delivery blocks rollout. Record timing misses and investigate regressions.
+
+| Exercise | Required observation |
+| --- | --- |
+| Start a plain terminal with optional integrations disabled, then delay or fail those services | A user can still type, paste, interrupt, read and resize |
+| Keep a numbered output stream and an unfinished edit open, then close a tab, change networks and reconnect from desktop and phone | The same process and edit survive, and output resumes without duplicate commands |
+| Lose the reply after a command with a counted effect, then reconnect | The effect occurs once, typing recovers when proven safe, and a second terminal stays usable |
+| Change the owner, generation or grant during reconnect | No input, output or recovery effect reaches a replacement or a revoked viewer |
+| Upgrade and roll back with a long-running job and an unrelated external agent | The original job continues and the external agent's state stays unchanged |
+| Repeat typing and switching with busy agents and high output | Report visible feedback, confirmed delivery and completion against the same baseline |
+
+The [worker-browser CI job](../.github/workflows/image.yml) runs serial Chromium
+checks for desktop and phone-width chat, WebSocket terminal input and HTTP
+fallback against synthetic sessions. A missing report, invalid duration or any
+sample over one second fails the gate. Download `worker-browser-acceptance`
+and inspect `action-timings/` for raw durations and per-action summaries.
+
+Existing coverage includes `apps/web/test/browser-input-delivery.browser.test.ts`,
+`browser-input-journal.browser.test.ts`, `debug-terminal-view.browser.test.ts`
+and `laptop-reconnect.test.ts`. These cover parts of the contract. A standalone
+terminal with all optional services unavailable, real network handoff, physical
+phone behavior, loaded latency and upgrade continuity still require release
+evidence. This policy governs contributions. Verify each installed release separately.

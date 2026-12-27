@@ -78,6 +78,9 @@ router in production before subsystems stack on it.
 
 ### 1. Sessions and terminals (first full move)
 
+Apply the [terminal continuity and responsiveness checks](../spec/SPEC_0013_FIRST_DO_NO_HARM.md)
+to the paired Office, the replacement and the rollback rehearsal.
+
 Every other subsystem reads live session and terminal state: chat delivery
 submits to terminals, the Board overview and waiting view show busy and idle,
 the supervisor and plan moves stop and start sessions. It moves first.
