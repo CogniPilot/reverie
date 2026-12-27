@@ -1,8 +1,16 @@
 import { prepareHttpOwner } from './helpers/real-owner-fixture.js';
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { tmpdir } from 'node:os';
+import { ProviderDispatchUnconfirmedError, Session } from '../src/session.js';
 import { WebServer } from '../src/web/server.js';
 
 import { startBehindFront } from './helpers/front.js';
+
+beforeAll(() => {
+  const prompt = vi.spyOn(Session.prototype, 'runPrompt').mockResolvedValue({ result: 'synthetic response', cost: 0 });
+  return () => { prompt.mockRestore(); };
+});
+
 describe('Scheduled Runs API', () => {
   let server: WebServer;
   let baseUrl: string;
@@ -26,6 +34,150 @@ describe('Scheduled Runs API', () => {
     }
     await server.stop();
   });
+
+  function observeIteration() {
+    const loop = server['runScheduledLoop'].bind(server);
+    let pending: Promise<void> | undefined;
+    let selected: string | undefined;
+    server['runScheduledLoop'] = id => {
+      selected = id;
+      pending = loop(id);
+      return pending;
+    };
+    return {
+      async start() {
+        const run = await server['startScheduledRun']('test scheduled dispatch', tmpdir(), 1);
+        expect(selected).toBe(run.id);
+        return run;
+      },
+      async stop() {
+        if (!selected) throw new Error('Missing scheduled run');
+        await server['stopScheduledRun'](selected);
+      },
+      settled() {
+        if (!pending) throw new Error('Scheduled loop did not start');
+        return pending;
+      },
+      restore() { server['runScheduledLoop'] = loop; },
+    };
+  }
+
+  it.each(['registration', 'publication', 'listeners'] as const)('refuses dispatch when stopped during %s', async boundary => {
+    const iteration = observeIteration();
+    const register = server['registerSessionWithLayout'].bind(server);
+    const listen = server['setupSessionListeners'].bind(server);
+    const layouts = server['tabLayouts'];
+    const publish = layouts.sessionCreated.bind(layouts);
+    layouts.sessionCreated = async (...args) => {
+      const layout = await publish(...args);
+      if (boundary === 'publication') await cancel();
+      return layout;
+    };
+    const cancel = vi.fn(iteration.stop);
+    server['registerSessionWithLayout'] = async (...args) => {
+      if (boundary === 'registration') await cancel();
+      return register(...args);
+    };
+    server['setupSessionListeners'] = async session => {
+      await listen(session);
+      if (boundary === 'listeners') await cancel();
+    };
+    const before = [...server['sessions'].keys()];
+    try {
+      const run = await iteration.start();
+      await iteration.settled();
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(Session.prototype.runPrompt).not.toHaveBeenCalled();
+      expect(run).toMatchObject({ status: 'stopped', completedTasks: 0, sessionId: null });
+      expect([...server['sessions'].keys()]).toEqual(before);
+    } finally {
+      iteration.restore();
+      server['registerSessionWithLayout'] = register;
+      server['setupSessionListeners'] = listen;
+      layouts.sessionCreated = publish;
+    }
+  });
+
+  it('counts a completed task when the deadline rules out the next iteration', async () => {
+    const iteration = observeIteration();
+    vi.mocked(Session.prototype.runPrompt).mockImplementationOnce(async function (this: Session) {
+      const active = [...server['scheduledRuns'].values()].find(run => run.sessionId === this.id);
+      if (!active) throw new Error('Missing scheduled run');
+      active.endAt = Date.now() - 1;
+      return { result: 'completed', cost: 4 };
+    });
+    try {
+      const run = await iteration.start();
+      await iteration.settled();
+      expect(run).toMatchObject({ status: 'completed', completedTasks: 1, totalCost: 4, sessionId: null });
+      expect(Session.prototype.runPrompt).toHaveBeenCalledOnce();
+    } finally { iteration.restore(); }
+  });
+
+  it('revokes dispatch immediately and joins one cleanup on concurrent stops', async () => {
+    const iteration = observeIteration();
+    const original = server['cleanupSession'].bind(server);
+    const cleanup = vi.fn(original);
+    server['cleanupSession'] = cleanup;
+    const observed: (boolean | undefined)[] = [];
+    vi.mocked(Session.prototype.runPrompt).mockImplementationOnce(async (_, options) => {
+      observed.push(options?.admitted?.());
+      await Promise.all([iteration.stop(), iteration.stop()]);
+      observed.push(options?.admitted?.());
+      return { result: 'late response', cost: 5 };
+    });
+    try {
+      const run = await iteration.start();
+      await iteration.settled();
+      expect(observed).toEqual([true, false]);
+      expect(cleanup).toHaveBeenCalledOnce();
+      expect(run).toMatchObject({ status: 'stopped', completedTasks: 0, totalCost: 0, sessionId: null });
+    } finally {
+      iteration.restore();
+      server['cleanupSession'] = original;
+    }
+  });
+
+  it.each(['replacement', 'uncertain dispatch', 'cleanup failure'] as const)(
+    'retains the session without a second attempt after %s',
+    async failure => {
+      const iteration = observeIteration();
+      const sessions = server['sessions'];
+      const original = server['cleanupSession'].bind(server);
+      const cleanup = vi.fn(original);
+      server['cleanupSession'] = cleanup;
+      if (failure === 'cleanup failure') cleanup.mockRejectedValueOnce(new Error('Cleanup failed'));
+      const prompt = vi.mocked(Session.prototype.runPrompt);
+      const expected = {
+        replacement: /registration changed/,
+        'uncertain dispatch': /unconfirmed/,
+        'cleanup failure': /Cleanup failed/,
+      }[failure];
+      prompt.mockImplementationOnce(async function (this: Session) {
+        if (failure === 'uncertain dispatch') throw new ProviderDispatchUnconfirmedError();
+        if (failure === 'replacement') {
+          // Even the same JS object, removed then reinstalled, has a new native registration.
+          sessions.delete(this.id);
+          sessions.set(this.id, this);
+        }
+        return { result: 'synthetic response', cost: 0 };
+      });
+      try {
+        const run = await iteration.start();
+        await expect(iteration.settled()).rejects.toThrow(expected);
+        expect(run.status).toBe('stopped');
+        await expect(iteration.stop()).rejects.toThrow(expected);
+        expect(prompt).toHaveBeenCalledOnce();
+        expect(cleanup).toHaveBeenCalledTimes(failure === 'cleanup failure' ? 1 : 0);
+        const candidate = prompt.mock.contexts[0] as Session;
+        expect(run.sessionId).toBe(candidate.id);
+        expect(sessions.get(candidate.id)).toBe(candidate);
+      } finally {
+        iteration.restore();
+        server['cleanupSession'] = original;
+      }
+    }
+  );
 
   describe('GET /api/scheduled', () => {
     it('should return empty list initially', async () => {
@@ -56,7 +208,7 @@ describe('Scheduled Runs API', () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           prompt: 'echo test',
-          workingDir: '/tmp',
+          workingDir: tmpdir(),
           durationMinutes: 1,
         }),
       });
@@ -210,44 +362,20 @@ describe('Quick Run API', () => {
   });
 
   describe('POST /api/run', () => {
-    it('should create session and run prompt', async () => {
-      // Note: This test will actually try to run Claude
-      // We use a simple echo to minimize API usage
+    it.each([true, false])('runs the prompt with an explicit directory set to %s', async explicit => {
+      const workingDir = explicit ? tmpdir() : process.cwd();
       const response = await ownerFetch(`${baseUrl}/api/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          prompt: 'say "test"',
-          workingDir: '/tmp',
-        }),
+        body: JSON.stringify({ prompt: 'test prompt', ...(explicit && { workingDir }) }),
       });
       const data = await response.json();
-
-      // On success the payload is wrapped ({ success:true, data:{ sessionId, ... } });
-      // on failure the handler returns the standard error envelope
-      // ({ success:false, error, errorCode }) with the dead session id in the message.
-      if (data.success) {
-        expect(data.data?.sessionId).toBeDefined();
-      } else {
-        expect(data.errorCode).toBeDefined();
-        expect(data.error).toMatch(/session /);
-      }
-      // Note: success/failure depends on Claude actually running
+      expect(data).toMatchObject({ success: true, data: {
+        sessionId: expect.any(String), result: 'synthetic response', cost: 0,
+      } });
+      const prompt = vi.mocked(Session.prototype.runPrompt);
+      expect(prompt).toHaveBeenCalledOnce();
+      expect(prompt.mock.contexts[0]).toMatchObject({ id: data.data.sessionId, workingDir });
     });
-
-    // Skip this test - it runs real Claude CLI which is slow and flaky in CI
-    // The functionality is tested via the first test which uses workingDir: '/tmp'
-    it.skip('should use current directory when workingDir not provided', async () => {
-      const response = await ownerFetch(`${baseUrl}/api/run`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          prompt: 'pwd',
-        }),
-      });
-      const data = await response.json();
-
-      expect(data.sessionId).toBeDefined();
-    }, 60000); // Increase timeout since this runs real Claude CLI
   });
 });

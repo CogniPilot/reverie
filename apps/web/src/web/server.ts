@@ -158,7 +158,7 @@ import { normalizeBasePath, stripBasePath, joinBasePath } from '../config/base-p
 import { GLYPH, palette } from '../cli-style.js';
 import { initializeHookSecret } from '../config/hook-secret.js';
 import { EventEmitter } from 'node:events';
-import { Session, cliTakesSessionModel, type BackgroundTask } from '../session.js';
+import { Session, ProviderDispatchUnconfirmedError, cliTakesSessionModel, type BackgroundTask } from '../session.js';
 import type { ClaudeMode, SessionMode, SessionState, WorkflowRunInfo } from '../types.js';
 import type { TerminalMultiplexer } from '../mux-interface.js';
 import { TmuxManager } from '../tmux-manager.js';
@@ -546,6 +546,7 @@ export class WebServer extends EventEmitter {
   // Store session listener references for explicit cleanup (prevents memory leaks)
   private sessionListenerRefs = new Map<string, AttachedSessionListeners>();
   private scheduledRuns: Map<string, ScheduledRun> = new Map();
+  private readonly scheduledCleanups = new WeakMap<ScheduledRun, (reason: string) => Promise<void>>();
   /** De-dupe state for the swap-displacement sweep — see detectCustomModelSwapDisplacements. */
   private _customModelDisplacedNotified: Set<string> = new Set();
   /** Cron service (assigned in setupRoutes). */
@@ -4110,6 +4111,7 @@ export class WebServer extends EventEmitter {
     durationMinutes: number,
     owner?: string
   ): Promise<ScheduledRun> {
+    if (!this.sessions.listenerSetupOpen()) throw new Error('The Office is shutting down');
     const id = uuidv4();
     const now = Date.now();
 
@@ -4147,17 +4149,20 @@ export class WebServer extends EventEmitter {
     return run;
   }
 
+  private scheduledRunCurrent(run: ScheduledRun): boolean {
+    return this.scheduledRuns.get(run.id) === run && run.status === 'running' && this.sessions.listenerSetupOpen();
+  }
+
   private async runScheduledLoop(runId: string): Promise<void> {
     const run = this.scheduledRuns.get(runId);
     if (!run || run.status !== 'running') return;
-
+    const active = () => this.scheduledRunCurrent(run) && Date.now() < run.endAt;
     const addLog = (msg: string) => {
       run.logs.push(`[${new Date().toISOString()}] ${msg}`);
       this.broadcast(SseEvent.ScheduledLog, { id: runId, log: run.logs[run.logs.length - 1] });
     };
 
-    while (Date.now() < run.endAt && run.status === 'running') {
-      // Check session limit before creating new session
+    while (active()) {
       const capacity = sessionCapacityState(this.sessions);
       if (capacity.atGlobalCap) {
         addLog(`Waiting: maximum concurrent sessions (${capacity.globalLimit}) reached`);
@@ -4165,100 +4170,100 @@ export class WebServer extends EventEmitter {
         continue;
       }
 
-      let session: Session | null = null;
+      let delay = ITERATION_PAUSE_MS;
+      let reason = 'scheduled_run';
       try {
-        // Workspace hooks for this iteration's session — legacy scheduled runs are
-        // always claude-mode and always local, and used to bypass the shared decision
-        // entirely: a scheduled run firing in a linked case that never had an
-        // interactive session ran hook-blind (see applyWorkspaceHooks in hooks-config;
-        // it reads the `workspaceHooksEnabled` setting itself, skips a vanished
-        // workingDir, and swallows failures — a run must never fail on hooks).
-        await applyWorkspaceHooks(run.workingDir);
-
-        // Create a session for this iteration.
-        if (isMultiUserMode()) {
-          // §6.3: resolve the permission mode with the RUN OWNER (a non-granted user
-          // must not regain --dangerously-skip-permissions here) and stamp the owner so
-          // list/delete stay scoped. owner + mode + allowedTools mirror quick-start.
-          const scheduledClaudeCfg = await this.getClaudeModeConfig();
-          session = new Session({
-            workingDir: run.workingDir,
-            owner: run.owner,
-            claudeMode: await resolveClaudeModeForUsername(scheduledClaudeCfg.claudeMode, run.owner),
-            allowedTools: scheduledClaudeCfg.allowedTools,
-          });
-        } else {
-          // Single-user: build EXACTLY as master (bare workingDir → Session's default
-          // mode) so the flag-off path stays byte-identical.
-          session = new Session({ workingDir: run.workingDir });
-        }
-        await this.registerSessionWithLayout(session, undefined, undefined, undefined, 'global');
-        this.store.incrementSessionsCreated();
-        this.persistSessionState(session);
-        await this.setupSessionListeners(session);
-        run.sessionId = session.id;
-
-        addLog(`Starting task iteration with session ${session.id.slice(0, 8)}`);
-        this.broadcast(SseEvent.ScheduledUpdated, run);
-
-        // Run the prompt
-        const timeRemaining = Math.round((run.endAt - Date.now()) / 60000);
-        const enhancedPrompt = `${run.prompt}\n\nNote: You have approximately ${timeRemaining} minutes remaining in this scheduled run. Work efficiently.`;
-
-        const result = await session.runPrompt(enhancedPrompt);
-        run.completedTasks++;
-        run.totalCost += result.cost;
-
-        addLog(`Task completed. Cost: $${result.cost.toFixed(4)}. Total tasks: ${run.completedTasks}`);
-        this.broadcast(SseEvent.ScheduledUpdated, run);
-
-        // Clean up the session after iteration to prevent memory leaks
-        await this.cleanupSession(session.id, true, 'scheduled_run');
-        run.sessionId = null;
-
-        // Small pause between iterations
-        await new Promise((r) => setTimeout(r, ITERATION_PAUSE_MS));
+        await this.runScheduledIteration(run, active, addLog);
       } catch (err) {
-        addLog(`Error: ${getErrorMessage(err)}`);
-        this.broadcast(SseEvent.ScheduledUpdated, run);
-
-        // Clean up the session on error too
-        if (session) {
-          try {
-            await this.cleanupSession(session.id, true, 'scheduled_run_error');
-          } catch {
-            // Ignore cleanup errors
-          }
-          run.sessionId = null;
+        if (err instanceof ProviderDispatchUnconfirmedError) throw err;
+        reason = 'scheduled_run_error';
+        delay = SESSION_LIMIT_WAIT_MS;
+        if (active()) {
+          addLog(`Error: ${getErrorMessage(err)}`);
+          this.broadcast(SseEvent.ScheduledUpdated, run);
         }
-
-        // Continue despite errors
-        await new Promise((r) => setTimeout(r, SESSION_LIMIT_WAIT_MS));
       }
+      // A failed cleanup ends the run. Retrying by ID could remove a successor.
+      await this.scheduledCleanups.get(run)?.(reason);
+      if (active()) await new Promise((r) => setTimeout(r, delay));
     }
 
-    if (run.status === 'running') {
+    if (this.scheduledRunCurrent(run)) {
       run.status = 'completed';
       addLog(`Scheduled run completed. Total tasks: ${run.completedTasks}, Total cost: $${run.totalCost.toFixed(4)}`);
+      this.broadcast(SseEvent.ScheduledCompleted, run);
     }
+  }
 
-    this.broadcast(SseEvent.ScheduledCompleted, run);
+  private async runScheduledIteration(run: ScheduledRun, active: () => boolean, addLog: (message: string) => void) {
+    await applyWorkspaceHooks(run.workingDir);
+    if (!active()) return;
+
+    // Resolve permissions against the run owner. A single-user launch keeps Session's defaults.
+    const config = isMultiUserMode() ? await this.getClaudeModeConfig() : undefined;
+    const session = new Session({
+      workingDir: run.workingDir,
+      ...(config && {
+        owner: run.owner,
+        claudeMode: await resolveClaudeModeForUsername(config.claudeMode, run.owner),
+        allowedTools: config.allowedTools,
+      }),
+    });
+    const owner = session.owner;
+    // A stop bars registration. Once the slot exists, finish acquiring its native
+    // publication proof for cleanup even if the stop arrived during layout commit.
+    const register = () => this.sessions.get(session.id) === session || active();
+    const publication = await this.registerSessionWithLayout(session, undefined, register, undefined, 'global');
+    const registered = () => publication.current() && session.owner === owner && this.sessions.get(session.id) === session;
+    let closing: Promise<void> | undefined;
+    let unconfirmed = false;
+    const admitted = () => !closing && !unconfirmed && active() && registered();
+    // The user, shutdown and loop completion share one stop of the original publication.
+    const close = (reason: string) => closing ??= Promise.resolve().then(async () => {
+      if (unconfirmed || session.providerDispatchHeld) throw new ProviderDispatchUnconfirmedError();
+      if (!registered()) throw new Error('Scheduled session registration changed before cleanup');
+      await this.cleanupSession(session.id, true, reason, { session, owner });
+      run.sessionId = null;
+      this.scheduledCleanups.delete(run);
+    });
+    this.scheduledCleanups.set(run, close);
+    run.sessionId = session.id;
+    if (!admitted()) return;
+    this.store.incrementSessionsCreated();
+    this.persistSessionState(session);
+    await this.setupSessionListeners(session);
+    if (!admitted()) return;
+
+    addLog(`Starting task iteration with session ${session.id.slice(0, 8)}`);
+    this.broadcast(SseEvent.ScheduledUpdated, run);
+    const timeRemaining = Math.round((run.endAt - Date.now()) / 60000);
+    const enhancedPrompt = `${run.prompt}\n\nNote: You have approximately ${timeRemaining} minutes remaining in this scheduled run. Work efficiently.`;
+    try {
+      const result = await session.runPrompt(enhancedPrompt, { admitted });
+      // The deadline bars new launches. A late result still belongs to the active run.
+      if (!this.scheduledRunCurrent(run) || !registered()) return;
+      run.completedTasks++;
+      run.totalCost += result.cost;
+      addLog(`Task completed. Cost: $${result.cost.toFixed(4)}. Total tasks: ${run.completedTasks}`);
+      this.broadcast(SseEvent.ScheduledUpdated, run);
+    } catch (error) {
+      unconfirmed = error instanceof ProviderDispatchUnconfirmedError || session.providerDispatchHeld;
+      if (unconfirmed && !(error instanceof ProviderDispatchUnconfirmedError)) throw new ProviderDispatchUnconfirmedError(error);
+      throw error;
+    }
   }
 
   private async stopScheduledRun(id: string): Promise<void> {
     const run = this.scheduledRuns.get(id);
     if (!run) return;
-
-    run.status = 'stopped';
-    run.logs.push(`[${new Date().toISOString()}] Run stopped by user`);
-
-    // Use cleanupSession for proper resource cleanup (listeners, respawn, etc.)
-    if (run.sessionId && this.sessions.has(run.sessionId)) {
-      await this.cleanupSession(run.sessionId, true, 'scheduled_run_stopped');
-      run.sessionId = null;
+    const stopping = run.status === 'running';
+    if (stopping) {
+      run.status = 'stopped';
+      run.logs.push(`[${new Date().toISOString()}] Run stopped by user`);
     }
 
-    this.broadcast(SseEvent.ScheduledStopped, run);
+    await this.scheduledCleanups.get(run)?.('scheduled_run_stopped');
+    if (stopping) this.broadcast(SseEvent.ScheduledStopped, run);
   }
 
   /**

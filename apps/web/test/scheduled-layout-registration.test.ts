@@ -58,7 +58,7 @@ describe('scheduled session layout registration', () => {
       source.indexOf('private async stopScheduledRun')
     );
 
-    const registration = loop.indexOf("await this.registerSessionWithLayout(session, undefined, undefined, undefined, 'global');");
+    const registration = loop.indexOf("await this.registerSessionWithLayout(session, undefined, register, undefined, 'global');");
     expect(registration).toBeGreaterThanOrEqual(0);
     for (const next of [
       'this.store.incrementSessionsCreated();',
