@@ -8,7 +8,7 @@ import type { Session } from '../../session.js';
 import type { SessionState } from '../../types.js';
 import type { TabLayout } from '../../tab-layout.js';
 import type { SessionPlacementHint } from '../../tab-layout-service.js';
-import type { DeletionIntent, DetachedSessionRetirement, LiveSessionVacancy } from '../../rust-front/live-session-map.js';
+import type { DetachedSessionRetirement, LiveSessionMap, LiveSessionVacancy, NativeDeletionTicket } from '../../rust-front/live-session-map.js';
 import type { SessionCapacityScope } from '../../session-capacity.js';
 import type { NativeRestoreTarget } from '../../owner-auth/native-module.js';
 
@@ -54,7 +54,8 @@ export interface SessionPort {
     reason?: string,
     expected?: { session: Session; owner: string | undefined }
   ): Promise<void>;
-  captureSessionDeletion(session: Session, intent: DeletionIntent): LiveSessionDeletion;
+  reviewSessionDeletion: LiveSessionMap['reviewDeletion'];
+  captureSessionDeletion(session: Session, intent: NativeDeletionTicket | 'replace-employee'): LiveSessionDeletion;
   retireDetachedSession(id: string, mayAccess: (owner: string | undefined) => boolean): DetachedSessionRetirement;
   setupSessionListeners(session: Session): Promise<void>;
   persistSessionState(session: Session): void;

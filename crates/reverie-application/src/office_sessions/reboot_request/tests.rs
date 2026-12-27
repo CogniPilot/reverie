@@ -99,13 +99,7 @@ fn filters_before_company_check_and_never_widens_the_result() {
             5
         );
     }
-    assert!(
-        !Caller {
-            username: vec![],
-            ..caller()
-        }
-        .allows(Some(&[]))
-    );
+    assert!(!SessionAccess::for_user(true, false, vec![]).allows(Some(&[])));
 }
 
 #[test]

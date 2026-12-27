@@ -1076,6 +1076,7 @@ export class WebServer extends EventEmitter {
       addSession: this.registerSessionWithLayout.bind(this),
       tabLayouts: this.tabLayouts,
       cleanupSession: this.cleanupSession.bind(this),
+      reviewSessionDeletion: this.sessions.reviewDeletion.bind(this.sessions),
       captureSessionDeletion: this.captureSessionDeletion.bind(this),
       retireDetachedSession: (id: string, mayAccess: (owner: string | undefined) => boolean) =>
         this.store.retireDetachedSession(this.sessions, id, mayAccess),

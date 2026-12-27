@@ -26,6 +26,34 @@ it('keeps live session object identity and Map iteration across registration cha
   expect(entries.next().done).toBe(true);
 });
 
+it('spends a native detach decision once, only on its original registration', async () => {
+  const { Session } = await import('../src/session.js');
+  const live = new LiveSessionMap();
+  const session = new Session({ id: 'selected', workingDir: '/work', owner: 'original' });
+  live.set(session.id, session);
+  const choose = () => {
+    const decision = live.reviewDeletion({ kind: 'single', id: session.id }, {
+      username: 'original', admin: false, multiUser: true, query: '{"killMux":"false"}',
+    });
+    if (decision.kind !== 'live') throw new Error('Expected a live session');
+    return decision.ticket;
+  };
+  try {
+    const stale = choose();
+    live.delete(session.id);
+    live.set(session.id, session);
+    expect(live.selectDeletion(session, stale)(true)).toBeUndefined();
+    const ticket = choose();
+    const first = live.selectDeletion(session, ticket);
+    expect(live.selectDeletion(session, ticket)(true)).toBeUndefined();
+    const claim = first(true)!;
+    expect(claim.killMux).toBe(false);
+    expect(claim.claim.release()).toBe(true);
+  } finally {
+    live.clear();
+  }
+});
+
 it('never revives pending registration effects after ownership changes away and back', async () => {
   const { Session } = await import('../src/session.js');
   const live = new LiveSessionMap();

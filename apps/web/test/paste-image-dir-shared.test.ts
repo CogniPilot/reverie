@@ -134,7 +134,21 @@ describe('deleting a session that shares its working directory', () => {
     mkdirSync(imageDir, { recursive: true });
     writeFileSync(join(imageDir, 'paste-2.png'), 'x');
 
+    const { sessions } = server as unknown as { sessions: Map<string, Session> };
+    const original = sessions.get(detached);
+    expect(original).toBeDefined();
+    for (const path of [`/${detached}?killMux=false&killMux=false`, '?killMux=false']) {
+      const response = await fetch(`${base}/api/sessions${path}`, { method: 'DELETE' });
+      expect(response.status).toBe(400);
+      expect(sessions.get(detached)).toBe(original);
+      expect(sessions.has(deleted)).toBe(true);
+      expect(existsSync(join(imageDir, 'paste-2.png'))).toBe(true);
+    }
     expect((await fetch(`${base}/api/sessions/${detached}?killMux=false`, { method: 'DELETE' })).status).toBe(200);
+    const retained = store.getSession(detached);
+    expect(retained).toBeTruthy();
+    expect((await fetch(`${base}/api/sessions/${detached}?killMux=false`, { method: 'DELETE' })).status).toBe(404);
+    expect(store.getSession(detached)).toEqual(retained);
     expect((await remove(deleted)).status).toBe(200);
     expect(existsSync(join(imageDir, 'paste-2.png'))).toBe(true);
   });

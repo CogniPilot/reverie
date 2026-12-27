@@ -842,6 +842,47 @@ describe('session-routes', () => {
   // ========== DELETE /api/sessions/:id ==========
 
   describe('DELETE /api/sessions/:id', () => {
+    it.each([
+      'killMux=false&killMux=false',
+      'killMux=false&killMux=true',
+      'killMux=',
+      'killMux=0',
+      'killMux=FALSE',
+      'killmux=false',
+      'killMux[]=false',
+    ])('rejects ambiguous teardown intent before selecting a terminal (%s)', async query => {
+      for (const id of [harness.ctx._sessionId, 'saved-only']) {
+        const response = await harness.app.inject({ method: 'DELETE', url: `/api/sessions/${id}?${query}` });
+        expect(response.statusCode).toBe(400);
+        expect(response.json().errorCode).toBe('INVALID_INPUT');
+      }
+      expect(harness.ctx.captureSessionDeletion).not.toHaveBeenCalled();
+      expect(harness.ctx.retireDetachedSession).not.toHaveBeenCalled();
+      expect(harness.ctx.cleanupSession).not.toHaveBeenCalled();
+      expect(harness.ctx.broadcast).not.toHaveBeenCalled();
+    });
+
+    it('rejects misplaced intent in the body without selecting any session', async () => {
+      for (const [url, payload] of [
+        [`/api/sessions/${harness.ctx._sessionId}`, { killMux: false }],
+        ['/api/sessions', { id: harness.ctx._sessionId }],
+      ] as const) {
+        const response = await harness.app.inject({ method: 'DELETE', url, payload });
+        expect(response.statusCode).toBe(400);
+        expect(response.json().errorCode).toBe('INVALID_INPUT');
+      }
+      expect(harness.ctx.captureSessionDeletion).not.toHaveBeenCalled();
+      expect(harness.ctx.retireDetachedSession).not.toHaveBeenCalled();
+      expect(harness.ctx.cleanupSession).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])('honours an explicit killMux=%s', async kill => {
+      const id = harness.ctx._sessionId;
+      const response = await harness.app.inject({ method: 'DELETE', url: `/api/sessions/${id}?killMux=${kill}` });
+      expect(response.statusCode).toBe(200);
+      expect(harness.ctx.cleanupSession).toHaveBeenCalledExactlyOnceWith(id, kill, 'user_delete');
+    });
+
     it('deletes existing session', async () => {
       const res = await harness.app.inject({
         method: 'DELETE',
@@ -871,6 +912,14 @@ describe('session-routes', () => {
       expect(res.statusCode).toBe(404);
       const body = JSON.parse(res.body);
       expect(body.success).toBe(false);
+    });
+
+    it('never retires the saved session when a detach is repeated', async () => {
+      harness.ctx.retireDetachedSession.mockReturnValueOnce('removed');
+      const result = await harness.app.inject({ method: 'DELETE', url: '/api/sessions/saved-only?killMux=false' });
+      expect(result.statusCode).toBe(404);
+      expect(harness.ctx.retireDetachedSession).not.toHaveBeenCalled();
+      expect(harness.ctx.broadcast).not.toHaveBeenCalled();
     });
 
     it('retires a detached session through the guarded saved-row operation', async () => {
@@ -914,6 +963,14 @@ describe('session-routes', () => {
   // ========== DELETE /api/sessions (delete all) ==========
 
   describe('DELETE /api/sessions', () => {
+    it.each(['killMux=false', 'id=not-a-bulk-request'])('never expands a narrower request into a bulk stop (%s)', async query => {
+      const response = await harness.app.inject({ method: 'DELETE', url: `/api/sessions?${query}` });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().errorCode).toBe('INVALID_INPUT');
+      expect(harness.ctx.captureSessionDeletion).not.toHaveBeenCalled();
+      expect(harness.ctx.cleanupSession).not.toHaveBeenCalled();
+    });
+
     it('deletes all sessions', async () => {
       const res = await harness.app.inject({
         method: 'DELETE',
@@ -939,12 +996,18 @@ describe('session-routes', () => {
         scoped.ctx.sessions.set(own.id, own);
         scoped.ctx.sessions.set('foreign', { ...current, id: 'foreign', owner: 'bob' });
         scoped.ctx.sessions.set('unowned', { ...current, id: 'unowned', owner: undefined });
+        for (const id of ['foreign', 'unowned']) {
+          const response = await scoped.app.inject({ method: 'DELETE', url: `/api/sessions/${id}` });
+          expect(response.statusCode).toBe(404);
+        }
+        expect(scoped.ctx.retireDetachedSession).not.toHaveBeenCalled();
         scoped.ctx.cleanupSession.mockImplementationOnce(async () => {
           scoped.ctx.sessions.set('new', { ...own, id: 'new' });
         });
         const result = await scoped.app.inject({ method: 'DELETE', url: '/api/sessions' });
         expect(result.json().data.killed).toBe(1);
-        expect(scoped.ctx.captureSessionDeletion).toHaveBeenCalledExactlyOnceWith(own, 'bulk-delete');
+        expect(scoped.ctx.captureSessionDeletion).toHaveBeenCalledExactlyOnceWith(own,
+          expect.objectContaining({ id: own.id, killing: true, reason: 'user_bulk_delete' }));
         expect(scoped.ctx.cleanupSession).toHaveBeenCalledExactlyOnceWith(own.id, true, 'user_bulk_delete');
       } finally {
         await scoped.app.close();

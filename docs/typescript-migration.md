@@ -1292,6 +1292,18 @@ A refusal stays unconfirmed even if the row disappears. The console supplies
 the original registration and checks its authority again after reading the
 slot, including when the stop was acknowledged.
 
+The console passes the authenticated caller, route, query and body to Rust.
+For `DELETE /api/sessions/:id`, the default and `killMux=true` request deletion.
+Only `killMux=false` requests detachment. A repeated detach of a saved-only
+session returns 404 and preserves its recovery record. The bulk endpoint
+accepts no query parameters. Both endpoints reject unknown or repeated
+parameters and nonempty request objects before selecting any session.
+
+Rust selects the caller's live registrations in order before the first stop.
+Each selection binds the original registration and intent once. A hidden
+live row cannot fall through to saved-row retirement. The console still
+registers both routes and supplies the transport callbacks.
+
 Session deletion sequences transport stop, observer cleanup, and saved-row
 retirement under the original Rust cleanup claim. A guarded candidate stops
 before any shared observer cleanup. Detach preserves its saved row and files.

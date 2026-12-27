@@ -3398,7 +3398,9 @@ export function nativeOffice(): OfficeModule {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');
   }
   requireNativeMethods(candidate.OfficeSessionStop, ['settleRegistration']);
-  requireNativeMethods(candidate.OfficeLiveSessions, ['settleRebuild', 'finishRebuildDiscard']);
+  requireNativeMethods(candidate.OfficeLiveSessions, [
+    'settleRebuild', 'finishRebuildDiscard', 'reviewDeletion', 'reviewBulkDeletion', 'bindDeletion',
+  ]);
   requireNativeMethods(candidate.OfficeRebootPlan, [
     'review', 'settle', 'selected', 'automaticPass', 'nextAutomatic', 'laptopAttachments', 'laptopConnected',
   ]);

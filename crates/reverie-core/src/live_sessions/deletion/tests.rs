@@ -1,4 +1,5 @@
 use super::*;
+use crate::live_sessions::SessionAccess;
 use crate::provider_hooks::Authority;
 use crate::{live_sessions::SessionIdentity, session_terminal::runtime::Runtime};
 use crate::{
@@ -43,6 +44,104 @@ impl Fixture {
     fn select(&self, intent: DeletionIntent) -> Option<SelectedDeletion> {
         self.live
             .select_deletion(&self.subject, &self.pane, intent, true)
+    }
+}
+
+fn caller() -> SessionAccess {
+    SessionAccess::for_user(true, false, vec![7])
+}
+
+#[test]
+fn hidden_live_rows_never_fall_through_to_detached_retirement() {
+    let f = Fixture::new();
+    for owner in [None, Some(vec![]), Some(vec![8])] {
+        f.session.set_owner(owner);
+        let request = DeletionRequest::Delete(f.session.id().to_vec());
+        assert!(matches!(
+            f.live.review_deletion(caller(), request),
+            Disposition::Absent
+        ));
+    }
+    let retry = DeletionRequest::Detach(vec![2]);
+    assert!(matches!(
+        f.live.review_deletion(caller(), retry),
+        Disposition::Absent
+    ));
+    let request = DeletionRequest::Delete(vec![2]);
+    let Disposition::Detached { id, access } = f.live.review_deletion(caller(), request) else {
+        panic!("expected a detached lookup");
+    };
+    assert_eq!(id, [2]);
+    assert!(access.allows(Some(&[7])));
+    assert!(!access.allows(None));
+    assert!(!access.allows(Some(&[8])));
+}
+
+#[test]
+fn the_reviewed_detach_is_one_registration_and_cannot_be_upgraded_to_a_kill() {
+    let mut f = Fixture::new();
+    f.session.set_owner(Some(vec![7]));
+    let review = |live: &LiveSessions| {
+        let request = DeletionRequest::Detach(f.session.id().to_vec());
+        let Disposition::Live(ticket) = live.review_deletion(caller(), request) else {
+            panic!("expected the original session");
+        };
+        ticket
+    };
+    let ticket = review(&f.live);
+    f.session.set_owner(Some(vec![8]));
+    f.session.set_owner(Some(vec![7]));
+    assert!(ticket.bind(&f.live, &f.subject, &f.pane, true).is_none());
+    let ticket = review(&f.live);
+    f.live.remove(f.session.id()).unwrap();
+    f.live.register(Rc::clone(&f.session), false).unwrap();
+    assert!(ticket.bind(&f.live, &f.subject, &f.pane, true).is_none());
+    let selected = review(&f.live)
+        .bind(&f.live, &f.subject, &f.pane, true)
+        .unwrap();
+    assert_eq!(selected.intent(), DeletionIntent::Detach);
+    let (claim, _) = selected.claim(&mut f.live, &f.pane).unwrap();
+    let request = DeletionRequest::Delete(f.session.id().to_vec());
+    assert!(matches!(
+        f.live.review_deletion(caller(), request),
+        Disposition::Busy
+    ));
+    assert!(f.live.release_cleanup(&claim));
+}
+
+#[test]
+fn bulk_review_fixes_order_and_scope_before_any_projection_can_change() {
+    let mut f = Fixture::new();
+    let first = test_session(vec![5]);
+    first.set_owner(Some(vec![7]));
+    f.live.register(first, false).unwrap();
+    let second = test_session(vec![2]);
+    second.set_owner(Some(vec![7]));
+    f.live.register(Rc::clone(&second), false).unwrap();
+    let Disposition::Bulk(mut reviewed) = f.live.review_deletion(caller(), DeletionRequest::Bulk)
+    else {
+        panic!("expected a sweep");
+    };
+    f.session.set_owner(Some(vec![7]));
+    assert_eq!(reviewed.len(), 2);
+    assert_eq!(reviewed[0].id(), [5]);
+    assert_eq!(reviewed[1].id(), [2]);
+    assert_eq!(reviewed[0].intent(), DeletionIntent::BulkDelete);
+    assert!(
+        reviewed
+            .remove(0)
+            .bind(&f.live, &f.subject, &f.pane, true)
+            .is_none()
+    );
+    second.set_owner(None);
+    for scope in [
+        SessionAccess::for_user(true, true, vec![8]),
+        SessionAccess::for_user(false, false, vec![]),
+    ] {
+        let Disposition::Bulk(all) = f.live.review_deletion(scope, DeletionRequest::Bulk) else {
+            panic!("expected an unrestricted sweep");
+        };
+        assert_eq!(all.len(), 3);
     }
 }
 

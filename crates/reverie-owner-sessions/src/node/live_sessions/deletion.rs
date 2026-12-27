@@ -1,8 +1,12 @@
 //! Keep the selected registration and its terminal stop together until claim.
+mod request;
 use super::{OfficeLiveSessions, OfficeSessionCleanup};
 use crate::node::session_terminal::{OfficeSessionStop, OfficeSessionTerminal};
 use napi::{Result, Status, bindgen_prelude::Promise, threadsafe_function::ThreadsafeFunction};
 use napi_derive::napi;
+pub use request::{
+    OfficeDeletionInput, OfficeDeletionReview, OfficeDeletionTicket, OfficeDetachedAccess,
+};
 use reverie_application::office_sessions::deletion::remove_selected;
 use reverie_core::live_sessions::deletion::{DeletionIntent, SelectedDeletion};
 
@@ -34,6 +38,15 @@ pub struct OfficeDeletionSelection {
     pub killing: bool,
 }
 
+impl From<SelectedDeletion> for OfficeDeletionSelection {
+    fn from(selection: SelectedDeletion) -> Self {
+        Self {
+            killing: selection.intent().killing(),
+            selected: OfficeSelectedDeletion(Some(selection)),
+        }
+    }
+}
+
 #[napi(object, object_from_js = false)]
 pub struct OfficeClaimedDeletion {
     pub cleanup: OfficeSessionCleanup,
@@ -57,10 +70,7 @@ impl OfficeLiveSessions {
             intent.into(),
             multiplexed,
         )?;
-        Some(OfficeDeletionSelection {
-            killing: selection.intent().killing(),
-            selected: OfficeSelectedDeletion(Some(selection)),
-        })
+        Some(selection.into())
     }
 
     #[napi]

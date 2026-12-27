@@ -81,14 +81,20 @@ export function createMockRouteContext(options?: MockRouteOptions, nativeSession
       reconcileAfterRestoration: vi.fn(async () => {}),
     },
     cleanupSession,
+    reviewSessionDeletion: (...args: Parameters<SessionPort['reviewSessionDeletion']>) => {
+      if (nativeSessions) return nativeSessions.reviewDeletion(...args);
+      const registry = new LiveSessionMap();
+      for (const [id, session] of sessions) registry.set(id, session as unknown as Session);
+      return registry.reviewDeletion(...args);
+    },
     captureSessionDeletion: vi.fn<SessionPort['captureSessionDeletion']>((selected, intent) => {
       const current = captureSessionRegistration(selected as unknown as MockSession);
       const id = selected.id;
       const owner = selected.owner;
       return async admitted => {
         if (!current() || selected.id !== id || selected.owner !== owner || (admitted && !admitted())) return false;
-        const reason = intent === 'replace-employee' ? 'employee_replaced' : intent === 'bulk-delete' ? 'user_bulk_delete' : 'user_delete';
-        await cleanupSession(id, intent !== 'detach', reason);
+        if (intent === 'replace-employee') await cleanupSession(id, true, 'employee_replaced');
+        else await cleanupSession(id, intent.killing, intent.reason);
         return true;
       };
     }),

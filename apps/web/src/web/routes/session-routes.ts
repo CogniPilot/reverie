@@ -54,6 +54,7 @@ import {
   isExternalCliMode,
 } from '../../session.js';
 import { nativeOffice } from '../../owner-auth/native-module.js';
+import type { DeletionEndpoint, NativeDeletionTicket } from '../../rust-front/live-session-map.js';
 import { REMOTE_SSH_SESSIONS_RETIRED, type PaneCaptureOptions } from '../../mux-interface.js';
 import { providerInputHeldBody } from '../../provider-hold-reconcile.js';
 import { SseEvent } from '../sse-events.js';
@@ -1728,42 +1729,47 @@ export function registerSessionRoutes(
     return { customModel: session.customModel, restarted, modelSwapInProgress: swapStatus.isLlamaSwap && !targetReady };
   });
 
-  // ========== Delete Session ==========
+  // ========== Delete Sessions ==========
 
-  app.delete('/api/sessions/:id', async (req) => {
-    const { id } = req.params as { id: string };
-    const query = req.query as { killMux?: string };
-    const killMux = query.killMux !== 'false'; // Default to true
-
-    if (!ctx.sessions.has(id)) {
-      const user = getAuthUser(req);
-      const retired = ctx.retireDetachedSession(id, (owner) => canAccessOwned(user, owner));
-      if (retired === 'absent') throw sessionNotFoundError(id);
-      if (retired === 'held' || retired === 'changed')
-        return createErrorResponse(ApiErrorCode.CONFLICT, 'The saved session is being restored or has changed');
-      ctx.broadcast(SseEvent.SessionDeleted, { id });
-      return {};
-    }
-
-    const session = findSessionOrFail(ctx, id, req);
-    if (!(await ctx.captureSessionDeletion(session, killMux ? 'delete' : 'detach')()))
-      return createErrorResponse(ApiErrorCode.CONFLICT, 'The original session changed or is already closing');
-    return {};
-  });
-
-  // ========== Delete All Sessions ==========
-
-  app.delete('/api/sessions', async (req): Promise<ApiResponse<{ killed: number }>> => {
-    // Security: scope the bulk sweep to sessions the caller can access — a non-admin
-    // must not wipe other users' sessions (canAccessOwned is allow-all for admin/single-user).
+  const capture = (ticket: NativeDeletionTicket) => {
+    const session = ctx.sessions.get(ticket.id);
+    return session ? ctx.captureSessionDeletion(session, ticket) : async () => false;
+  };
+  const changed = () => createErrorResponse(ApiErrorCode.CONFLICT, 'The original session changed or is already closing');
+  const remove = async (req: FastifyRequest, endpoint: DeletionEndpoint) => {
     const user = getAuthUser(req);
-    const candidates = Array.from(ctx.sessions.values())
-      .filter((s) => canAccessOwned(user, s.owner))
-      .map((session) => ctx.captureSessionDeletion(session, 'bulk-delete'));
-    const killed = await nativeOffice().officeDeleteSelected(candidates.length, index => candidates[index]!());
+    const decision = ctx.reviewSessionDeletion(endpoint, {
+      username: user.username, admin: user.role === 'admin', multiUser: isMultiUserMode(),
+      query: JSON.stringify(req.query), body: JSON.stringify(req.body),
+    });
+    switch (decision.kind) {
+      case 'invalid':
+        return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'Invalid session deletion request');
+      case 'absent':
+        throw sessionNotFoundError((req.params as { id: string }).id);
+      case 'busy':
+        return changed();
+      case 'detached': {
+        const { id, access } = decision;
+        const retired = ctx.retireDetachedSession(id, owner => access.allows(owner));
+        if (retired === 'absent') throw sessionNotFoundError(id);
+        if (retired === 'held' || retired === 'changed')
+          return createErrorResponse(ApiErrorCode.CONFLICT, 'The saved session is being restored or has changed');
+        ctx.broadcast(SseEvent.SessionDeleted, { id });
+        return {};
+      }
+      case 'live':
+        return await capture(decision.ticket)() ? {} : changed();
+      case 'bulk': {
+        const candidates = decision.tickets.map(capture);
+        const killed = await nativeOffice().officeDeleteSelected(candidates.length, index => candidates[index]!());
+        return { success: true, data: { killed } };
+      }
+    }
+  };
 
-    return { success: true, data: { killed } };
-  });
+  app.delete('/api/sessions/:id', req => remove(req, { kind: 'single', id: (req.params as { id: string }).id }));
+  app.delete('/api/sessions', req => remove(req, { kind: 'bulk' }));
 
   // ========== Get Session Detail ==========
 

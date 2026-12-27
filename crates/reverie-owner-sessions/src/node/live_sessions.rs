@@ -8,7 +8,8 @@ mod uploads;
 mod usage;
 
 pub use deletion::{
-    OfficeClaimedDeletion, OfficeDeletionIntent, OfficeDeletionSelection, OfficeSelectedDeletion,
+    OfficeClaimedDeletion, OfficeDeletionInput, OfficeDeletionIntent, OfficeDeletionReview,
+    OfficeDeletionSelection, OfficeDeletionTicket, OfficeDetachedAccess, OfficeSelectedDeletion,
     office_delete_selected,
 };
 pub use pane_adoption::{

@@ -6630,9 +6630,9 @@ export class Session extends EventEmitter {
    * any previous deletion or layout operation can delay this one. */
   captureDeletion(records: NativeLiveSessions, intent: DeletionIntent): (admitted: boolean) => CapturedDeletion | undefined {
     const mux = this._mux, pty = this.ptyProcess;
-    const selection = records.selectDeletion(
-      this.terminalState, intent, !!mux,
-    );
+    const selection = typeof intent === 'string'
+      ? records.selectDeletion(this.terminalState, intent, !!mux)
+      : records.bindDeletion(intent, this.terminalState, !!mux);
     if (!selection) return () => undefined;
     const endMux = selection.killing && mux ? this.captureMuxStop(mux) : undefined;
     const original = () => this._mux === mux && (this.ptyProcess === pty || this.ptyProcess === null)

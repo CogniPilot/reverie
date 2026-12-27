@@ -4,7 +4,10 @@ use reverie_contracts::{
     js_json::{self, Object, Value},
     reboot_restore::OfferSnapshot,
 };
-use reverie_core::reboot_plan::{Flight, OfferStamp, Plan};
+use reverie_core::{
+    live_sessions::SessionAccess,
+    reboot_plan::{Flight, OfferStamp, Plan},
+};
 use std::collections::HashSet;
 
 type Id = Vec<u16>;
@@ -14,14 +17,6 @@ pub struct Caller {
     pub admin: bool,
     pub username: Id,
     pub flight_owner: Option<Id>,
-}
-
-impl Caller {
-    fn allows(&self, owner: Option<&[u16]>) -> bool {
-        !self.multi_user
-            || self.admin
-            || owner.is_some_and(|id| !id.is_empty() && id == self.username)
-    }
 }
 
 enum Action {
@@ -109,9 +104,10 @@ impl Review {
                 ids: Vec::new(),
             });
         }
+        let access = SessionAccess::for_user(caller.multi_user, caller.admin, caller.username);
         let ids = plan
             .rows(matches!(action, Action::Dismiss))
-            .filter(|(id, entry)| action.includes(id) && caller.allows(entry.owner()))
+            .filter(|(id, entry)| action.includes(id) && access.allows(entry.owner()))
             .map(|(id, _)| id.clone())
             .collect();
         Some(Self {

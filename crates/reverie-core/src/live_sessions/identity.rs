@@ -17,6 +17,22 @@ struct Owner {
     revision: Revision,
 }
 
+/// Ownership scope after the Office has admitted a caller to a route.
+/// Unassigned legacy records stay private to administrators in multi-user mode.
+pub struct SessionAccess(Option<Id>);
+
+impl SessionAccess {
+    pub fn for_user(multi_user: bool, admin: bool, username: Id) -> Self {
+        Self((multi_user && !admin).then_some(username))
+    }
+
+    pub fn allows(&self, owner: Option<&[u16]>) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|username| !username.is_empty() && owner == Some(username.as_slice()))
+    }
+}
+
 pub struct SessionIdentity {
     id: Id,
     origin: SessionOrigin,

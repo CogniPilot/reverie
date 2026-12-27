@@ -12,7 +12,23 @@ declare const sessionCleanup: unique symbol;
 type NativeSessionCleanup = { readonly [sessionCleanup]: true };
 declare const deletionSelection: unique symbol;
 type NativeSelectedDeletion = { readonly [deletionSelection]: true };
-export type DeletionIntent = 'delete' | 'detach' | 'bulk-delete' | 'replace-employee';
+type InternalDeletion = 'delete' | 'detach' | 'bulk-delete' | 'replace-employee';
+declare const reviewedDeletion: unique symbol;
+export interface NativeDeletionTicket {
+  readonly [reviewedDeletion]: true;
+  readonly id: string;
+  readonly killing: boolean;
+  readonly reason: string;
+}
+export type DeletionIntent = InternalDeletion | NativeDeletionTicket;
+export type DeletionEndpoint = { kind: 'single'; id: string } | { kind: 'bulk' };
+type DeletionInput = { username: string; admin: boolean; multiUser: boolean; query: string; body?: string };
+type SingleReview =
+  | { kind: 'invalid' | 'absent' | 'busy' }
+  | { kind: 'detached'; id: string; access: { allows(owner?: string): boolean } }
+  | { kind: 'live'; ticket: NativeDeletionTicket };
+type BulkReview = { kind: 'invalid' } | { kind: 'bulk'; tickets: NativeDeletionTicket[] };
+type NativeDeletionSelection = { selected: NativeSelectedDeletion; killing: boolean } | null | undefined;
 
 export interface DeletionTransport {
   require(): void;
@@ -162,10 +178,13 @@ export interface NativeLiveSessions {
     inspection: NativeUploadInspection
   ): Promise<void>;
   claimCleanup(id: string, killing: boolean): NativeSessionCleanup | null | undefined;
+  reviewDeletion(id: string, input: DeletionInput): SingleReview;
+  reviewBulkDeletion(input: DeletionInput): BulkReview;
+  bindDeletion(ticket: NativeDeletionTicket, terminal: NativeSessionTerminal, multiplexed: boolean): NativeDeletionSelection;
   selectDeletion(
     terminal: NativeSessionTerminal,
-    intent: DeletionIntent, multiplexed: boolean,
-  ): { selected: NativeSelectedDeletion; killing: boolean } | null | undefined;
+    intent: InternalDeletion, multiplexed: boolean,
+  ): NativeDeletionSelection;
   claimDeletion(selected: NativeSelectedDeletion, terminal: NativeSessionTerminal, admitted: boolean):
     (NativeDeletionClaim & { stop: NativeSessionStop }) | null | undefined;
   cleanupCurrent(claim: NativeSessionCleanup): boolean;
@@ -414,6 +433,12 @@ export class LiveSessionMap implements Map<string, Session> {
 
   claimCleanup(id: string, killing: boolean): LiveSessionCleanup | undefined {
     return this.bindCleanup(this.records.claimCleanup(id, killing));
+  }
+
+  reviewDeletion(endpoint: DeletionEndpoint, input: DeletionInput): SingleReview | BulkReview {
+    return endpoint.kind === 'bulk'
+      ? this.records.reviewBulkDeletion(input)
+      : this.records.reviewDeletion(endpoint.id, input);
   }
 
   selectDeletion(session: Session, intent: DeletionIntent): (admitted: boolean) => SelectedCleanup | undefined {

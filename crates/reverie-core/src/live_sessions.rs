@@ -11,7 +11,7 @@ pub mod stop;
 mod uploads;
 
 use identity::Assignment;
-pub use identity::{RestoreClaim, SessionIdentity, SessionOrigin};
+pub use identity::{RestoreClaim, SessionAccess, SessionIdentity, SessionOrigin};
 pub use listeners::{ListenerSetup, SessionListeners};
 pub use pane_adoption::{AdoptionEffect, PaneAdoption};
 pub use removal::RemovalEffect;

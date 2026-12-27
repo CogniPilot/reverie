@@ -4,6 +4,9 @@ use super::{LiveSessions, SessionCleanup, SessionRegistration, SessionSubject, s
 use crate::session_terminal::SessionTerminal;
 use std::rc::Rc;
 
+mod request;
+pub use request::{DeletionRequest, Disposition, ReviewedDeletion};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeletionIntent {
     Delete,
@@ -40,12 +43,26 @@ impl LiveSessions {
         intent: DeletionIntent,
         multiplexed: bool,
     ) -> Option<SelectedDeletion> {
-        let session = &subject.session;
-        let row = self.indices.get(session.id())?;
-        if !Rc::ptr_eq(session, &row.session) || !terminal.stop_available() {
+        let registration = self.capture_registration(subject.session.id().to_vec())?;
+        self.bind_deletion(registration, subject, terminal, intent, multiplexed)
+    }
+
+    fn bind_deletion(
+        &self,
+        registration: SessionRegistration,
+        subject: &SessionSubject,
+        terminal: &SessionTerminal,
+        intent: DeletionIntent,
+        multiplexed: bool,
+    ) -> Option<SelectedDeletion> {
+        let id = self.registered_id(&registration)?;
+        let row = self.indices.get(id)?;
+        if !Rc::ptr_eq(&subject.session, &row.session)
+            || self.cleanup_pending(id)
+            || !terminal.stop_available()
+        {
             return None;
         }
-        let registration = self.capture_registration(session.id().to_vec())?;
         let stop = SessionStop::capture(subject, terminal, intent.killing(), multiplexed);
         Some(SelectedDeletion {
             registration,
