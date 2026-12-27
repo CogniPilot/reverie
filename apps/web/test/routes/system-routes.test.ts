@@ -75,6 +75,7 @@ vi.mock('../../src/image-watcher.js', () => ({
 }));
 
 vi.mock('../../src/session-lifecycle-log.js', () => ({
+  flushLifecycleLog: vi.fn(async () => {}),
   getLifecycleLog: vi.fn(() => ({
     log: vi.fn(),
     query: vi.fn(async () => []),

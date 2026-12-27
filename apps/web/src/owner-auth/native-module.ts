@@ -1933,6 +1933,12 @@ export interface NativeWorkspaceSettingsResult {
   preparation?: NativeWorkspaceHookPreparation;
 }
 
+export interface NativeHookApproval {
+  readonly _hookApproval: unique symbol;
+  readonly owner?: string | null;
+  sameEpoch(other: NativeHookApproval): boolean;
+}
+
 export interface NativeHookAuthority {
   readonly epoch: number;
   readonly initialLaunchBound: boolean;
@@ -1946,11 +1952,12 @@ export interface NativeHookAuthority {
   restoreAttachment(): void;
   attachVerifiedWorker(generation?: string): void;
   admit(live: boolean, capability: HookCapability | undefined, presented?: string): HookAdmission;
-  permitsObservation(live: boolean, capability?: HookCapability): boolean;
+  captureApproval(live: boolean, capability?: HookCapability): NativeHookApproval | null | undefined;
+  approvalCurrent(approval: NativeHookApproval, live: boolean, capability?: HookCapability): boolean;
   admitManagedPoll(live: boolean, capability: HookCapability | undefined, presented?: string): NativeManagedPollAdmission;
   managedPollCurrent(lease: NativeManagedPollLease, live: boolean, capability?: HookCapability): boolean;
   retainWorkspacePreparation(preparation?: NativeWorkspaceHookPreparation): void;
-  beginWorkspaceStart(terminal: NativeSessionTerminal, prepareProvider: boolean): NativeWorkspaceStart | null | undefined;
+  beginWorkspaceStart(prepareProvider: boolean): NativeWorkspaceStart | null | undefined;
   configureWorkspaceStart(start: NativeWorkspaceStart, configuration: HookConfiguration): boolean;
   configurePreparedWorkspaceStart(start: NativeWorkspaceStart, workspace: string): boolean;
   reserveWorkspaceLaunch(start: NativeWorkspaceStart,
@@ -1981,15 +1988,9 @@ export interface NativeHookAuthority {
   adopt(ticket: NativeHookDispatch): boolean;
   beginWorkerPaneCheck(ticket: NativeHookDispatch, pid: number, returnedPid?: number): boolean;
   observeWorkerPane(ticket: NativeHookDispatch, livePid: number | undefined, current: boolean): boolean;
-  bindInitialLaunch(mode: string, owner: string | undefined): boolean;
-  checkInitialLaunch(mode: string, owner: string | undefined, protocolCurrent: boolean): boolean;
-  settle(ticket: NativeHookDispatch, success: boolean, currentTransport: boolean, publication?: NativeProviderLaunch, transportPid?: number,
-    initialSubject?: NativeInitialLaunchSubject): { succeeded: boolean; fenced: boolean };
-}
-
-export interface NativeInitialLaunchSubject {
-  mode: string;
-  owner?: string;
+  bindInitialLaunch(original: NativeHookPublication): boolean;
+  checkInitialLaunch(protocolCurrent: boolean): boolean;
+  settle(ticket: NativeHookDispatch, success: boolean, currentTransport: boolean, publication?: NativeProviderLaunch, transportPid?: number): { succeeded: boolean; fenced: boolean };
 }
 
 export interface NativeSubmitCheck {
@@ -2247,7 +2248,7 @@ interface OfficeModule {
   officeBoxedProviderExitLines(lines: string[]): string[];
   officeRedactBoxedProviderOutput(line: string): string;
   OfficeHookCredential: new (root: string) => { readonly value: string; matches(presented?: string): boolean };
-  OfficeHookAuthority: new () => NativeHookAuthority;
+  OfficeHookAuthority: { readonly prototype: NativeHookAuthority };
   OfficeWorkspaceHookPreparation: {
     readonly prototype: NativeWorkspaceHookPreparation;
     [Symbol.hasInstance](value: unknown): boolean;
@@ -2488,7 +2489,7 @@ interface OfficeModule {
   officeWatchSubagentDirectory(path: string, listener: (change: NativeSubagentDirectoryChange) => void): NativeSubagentDirectoryWatch;
   officeSubagentFile(name: string): { id: string; metadata: boolean } | null | undefined;
   OfficeSessionTerminal: { readonly prototype: NativeSessionTerminal };
-  officeCreateSessionTerminal(config: SessionPlacement, source: NativeSessionSource, runtime: NativeSessionRuntime): NativeSessionTerminal;
+  officeCreateSessionControls(config: SessionPlacement, source: NativeSessionSource, runtime: NativeSessionRuntime): { terminal: NativeSessionTerminal; hooks: NativeHookAuthority };
   OfficeEmployeeRecoveryDispatch: new () => NativeEmployeeRecoveryDispatch;
   officeExternalAttachmentId(path: string, name: string): string;
   officePublicAttachmentRow(row: string): string;
@@ -3266,7 +3267,7 @@ export function nativeOffice(): OfficeModule {
     'OfficeSubmittedPromptTracker', 'officeDeriveSessionTitle',
     'officeMergeUnifiedSessions', 'officeFilterUnifiedSessions', 'officeProjectHistoryIndex', 'OfficeHistoryIndex',
     'OfficeSessionIdentity', 'OfficeSessionClock', 'OfficeSessionUsage', 'OfficeUsageHistory',
-    'OfficeSessionTerminal', 'officeCreateSessionTerminal', 'OfficeEmployeeRecoveryDispatch', 'OfficeSessionEnvironment', 'OfficeTerminalConnections', 'OfficeSessionWaits', 'officeTerminalControlPolicy', 'OfficeTerminalBuffer', 'OfficeMuxRegistry',
+    'OfficeSessionTerminal', 'officeCreateSessionControls', 'OfficeEmployeeRecoveryDispatch', 'OfficeSessionEnvironment', 'OfficeTerminalConnections', 'OfficeSessionWaits', 'officeTerminalControlPolicy', 'OfficeTerminalBuffer', 'OfficeMuxRegistry',
     'officeExternalAttachmentId', 'officePublicAttachmentRow',
     'OfficeSessionOutput',
     'OfficeMuxPublication', 'officePublishMuxMetadata',

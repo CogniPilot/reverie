@@ -20,6 +20,10 @@ export class SessionLifecycleLog {
     );
   }
 
+  flushed(): Promise<void> {
+    return this.writeQueue;
+  }
+
   async query(opts?: {
     sessionId?: string;
     event?: LifecycleEventType;
@@ -50,4 +54,9 @@ let instance: SessionLifecycleLog | null = null;
 
 export function getLifecycleLog(filePath?: string): SessionLifecycleLog {
   return instance ??= new SessionLifecycleLog(filePath);
+}
+
+/** Shutdown must not initialize a log that the Office never used. */
+export async function flushLifecycleLog(): Promise<void> {
+  await instance?.flushed();
 }

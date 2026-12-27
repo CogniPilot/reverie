@@ -29,6 +29,7 @@ import { matchesHookSecret, HOOK_SECRET_HEADER } from '../../config/hook-secret.
 import { isMultiUserMode } from '../../config/multiuser.js';
 import {
   findUser,
+  flushUserWrites,
   rehashAuthenticatedUser,
   readUsers,
   touchLastLogin,
@@ -691,6 +692,7 @@ function registerMultiUserAuthHook(
   userFailures: StaleExpirationMap<string, number>,
   basePath = ''
 ): void {
+  app.addHook('onClose', async () => flushUserWrites());
   const setSessionCookie = (reply: FastifyReply, token: string) =>
     reply.setCookie(AUTH_COOKIE_NAME, token, {
       httpOnly: true,

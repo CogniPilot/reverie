@@ -356,7 +356,14 @@ export class MockSession extends EventEmitter {
     const epoch = this.providerEpoch;
     const mode = this.mode;
     const originalOwner = this.owner;
-    return issueSessionProviderLease(this, () => this.providerEpoch === epoch && this.mode === mode && this.owner === originalOwner && currentOwner(), originalOwner, epoch);
+    const { identity, hooks } = this.hookFixture;
+    if ((identity.owner ?? undefined) !== originalOwner) {
+      identity.assignOwner(originalOwner);
+      hooks.restoreAttachment();
+    }
+    const approval = hooks.captureApproval(true, 'always')!;
+    return issueSessionProviderLease(this, () => currentOwner() && this.providerEpoch === epoch
+      && this.mode === mode && this.owner === originalOwner && hooks.approvalCurrent(approval, true, 'always'), approval);
   }
 
   /** Mirrors Session.setMode (POST /api/sessions/:id/mode). */
@@ -382,6 +389,7 @@ export class MockSession extends EventEmitter {
   }
 
   publishModeSelection = vi.fn((mode: string) => {
+    this.hookFixture.hooks.restoreAttachment();
     this.providerEpoch++;
     this.mode = mode;
   });
@@ -438,9 +446,16 @@ export class MockSession extends EventEmitter {
   autoResumeEnabled: boolean = false;
   autoResumeAt: number | null = null;
   isLimitPaused: boolean = false;
-  private hookTerminal?: NativeSessionTerminal;
+  private providerFixture?: ReturnType<typeof sessionTerminalFixture>;
+  private get hookFixture() {
+    if (!this.providerFixture) {
+      this.providerFixture = sessionTerminalFixture();
+      this.providerFixture.hooks.restoreAttachment();
+    }
+    return this.providerFixture;
+  }
   private get hookState(): NativeSessionTerminal {
-    return this.hookTerminal ??= sessionTerminalFixture().terminal;
+    return this.hookFixture.terminal;
   }
   get compactingSince(): number | null {
     return this.hookState.compactingSince ?? null;

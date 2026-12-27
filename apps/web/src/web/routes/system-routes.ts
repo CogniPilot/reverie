@@ -36,7 +36,7 @@ import {
 import { subagentWatcher } from '../../subagent-watcher.js';
 import { imageWatcher } from '../../image-watcher.js';
 import { workflowRunWatcher } from '../../workflow-run-watcher.js';
-import { getLifecycleLog } from '../../session-lifecycle-log.js';
+import { flushLifecycleLog, getLifecycleLog } from '../../session-lifecycle-log.js';
 import {
   buildAwayDigest,
   resolveAwayDigestRange,
@@ -159,6 +159,7 @@ export function registerSystemRoutes(
   /** Why the GPU cannot be read because the model container that holds it is not running (office-model-container.ts). */
   gpuHolderDown?: () => string | undefined
 ): void {
+  app.addHook('onClose', async () => flushLifecycleLog());
   const windowStatesPath = dataPath('subagent-window-states.json');
   const parentMapPath = dataPath('subagent-parents.json');
 

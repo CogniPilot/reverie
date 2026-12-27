@@ -182,7 +182,13 @@ async function writeUsers(users: UserRecord[]): Promise<void> {
  * create/update and clobber records, since both do readUsers(true) → mutate →
  * writeUsers against a single shared file + tmp path.
  */
-let mutateChain: Promise<unknown> = Promise.resolve();
+let mutateChain: Promise<void> = Promise.resolve();
+
+/** Wait for queued user updates, including best-effort login timestamps. */
+export function flushUserWrites(): Promise<void> {
+  return mutateChain;
+}
+
 function withUsersLock<T>(fn: () => Promise<T>): Promise<T> {
   const run = mutateChain.then(fn, fn);
   mutateChain = run.then(

@@ -95,9 +95,7 @@ mod tests {
     #[test]
     fn a_changed_transport_cannot_continue_through_the_original_launch_plan() {
         let mut office = Authority::default();
-        let mut start = office
-            .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), true)
-            .unwrap();
+        let mut start = office.begin_workspace_start(true).unwrap();
         let driver = office
             .reserve_workspace_launch(&mut start, SessionLaunchRoute::Mux)
             .unwrap();
@@ -141,9 +139,7 @@ mod tests {
     #[test]
     fn shell_launch_must_finish_its_original_native_sequence_before_settlement() {
         let mut office = Authority::default();
-        let mut start = office
-            .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
-            .unwrap();
+        let mut start = office.begin_workspace_start(false).unwrap();
         let driver = office
             .reserve_workspace_launch(&mut start, SessionLaunchRoute::Direct)
             .unwrap();

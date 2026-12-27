@@ -1,5 +1,5 @@
 use super::pane_check::PaneCheck;
-use super::{Authority, Configuration, Evidence, Generation, InitialLaunchSubject, WorkspaceStart};
+use super::{Authority, Configuration, Evidence, Generation, HookEpoch, WorkspaceStart};
 use crate::provider_launch::Publication;
 use std::sync::Arc;
 
@@ -29,9 +29,8 @@ pub struct Settlement {
 
 /// Private launch ticket. An attachment can never commit another provider start.
 pub struct Dispatch {
-    instance: Arc<()>,
+    binding: HookEpoch,
     identity: Arc<()>,
-    initial_epoch: u64,
     configuration: Configuration,
     generation: Option<Generation>,
     viewer_only: bool,
@@ -50,9 +49,8 @@ impl Dispatch {
         worker_pane_required: bool,
     ) -> Self {
         Self {
-            instance: authority.instance.clone(),
+            binding: authority.capture(),
             identity: Arc::new(()),
-            initial_epoch: authority.epoch,
             configuration,
             generation: generation
                 .filter(|_| configuration == Configuration::Prepared && !viewer_only),
@@ -106,10 +104,10 @@ impl Dispatch {
 
     pub fn current(&self, authority: &Authority) -> bool {
         let epoch = match self.phase {
-            Phase::Staged => self.initial_epoch,
+            Phase::Staged => self.binding.epoch,
             Phase::Dispatched { epoch, .. } | Phase::Finished { epoch, .. } => epoch,
         };
-        self.owns(authority)
+        self.binding.selected(authority)
             && epoch == authority.epoch
             && self
                 .workspace_start
@@ -131,7 +129,7 @@ impl Dispatch {
 
     pub fn refuse(&mut self) {
         if self.staged() {
-            self.finish(self.initial_epoch, End::Refused, false);
+            self.finish(self.binding.epoch, End::Refused, false);
         }
     }
 
@@ -174,7 +172,7 @@ impl Dispatch {
             return false;
         }
         if let Some(generation) = &self.generation {
-            authority.evidence = Evidence::Preparing(generation.clone());
+            authority.publish(Evidence::Preparing(generation.clone()));
         }
         true
     }
@@ -234,7 +232,6 @@ impl Dispatch {
         current_transport: bool,
         publication: Option<&mut Publication>,
         transport_pid: Option<f64>,
-        initial_subject: Option<InitialLaunchSubject<'_>>,
     ) -> Settlement {
         if !self.owns(authority) || !self.matches_publication(publication.as_deref()) {
             return Settlement {
@@ -261,12 +258,7 @@ impl Dispatch {
             }
         }
         let claimed = publication.as_ref().is_none_or(|launch| launch.claimed());
-        let result = self.settle_current(
-            authority,
-            success,
-            current_transport && claimed,
-            initial_subject,
-        );
+        let result = self.settle_current(authority, success, current_transport && claimed);
         self.finish_publication(publication, result.succeeded);
         result
     }
@@ -276,7 +268,6 @@ impl Dispatch {
         authority: &mut Authority,
         success: bool,
         current_transport: bool,
-        initial_subject: Option<InitialLaunchSubject<'_>>,
     ) -> Settlement {
         if self.staged() {
             if !success {
@@ -289,8 +280,7 @@ impl Dispatch {
             return self.fail(authority, !self.viewer_only && current);
         }
         if !self.viewer_only {
-            if self.workspace_start.is_some() && !authority.initial_launch.complete(initial_subject)
-            {
+            if self.workspace_start.is_some() && !authority.initial_launch.complete() {
                 return self.fail(authority, true);
             }
             seal(authority, self.configuration, self.generation());
@@ -328,12 +318,12 @@ impl Dispatch {
     }
 
     fn owns(&self, authority: &Authority) -> bool {
-        Arc::ptr_eq(&self.instance, &authority.instance)
+        Arc::ptr_eq(&self.binding.instance, &authority.instance)
     }
 }
 
 fn seal(authority: &mut Authority, configuration: Configuration, generation: Option<&str>) {
-    authority.evidence = match (&authority.evidence, configuration) {
+    let evidence = match (authority.evidence(), configuration) {
         (Evidence::Legacy, _) => Evidence::Legacy,
         (Evidence::Preparing(original), Configuration::Prepared)
             if generation == Some(original.as_str()) =>
@@ -343,4 +333,5 @@ fn seal(authority: &mut Authority, configuration: Configuration, generation: Opt
         (_, Configuration::OptedOut) => Evidence::OptedOut,
         _ => Evidence::Fenced,
     };
+    authority.publish(evidence);
 }

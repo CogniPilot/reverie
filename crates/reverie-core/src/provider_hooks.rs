@@ -8,13 +8,15 @@ mod publication;
 mod workspace_preparation;
 mod workspace_start;
 
-use crate::session_waits::Signal;
+use crate::{
+    live_sessions::{SessionSelection, SessionSubject},
+    session_waits::Signal,
+};
 pub use dispatch::{Begin, Dispatch, Settlement};
 pub use effects::{Effects, Prompt};
 use indexmap::IndexMap;
-pub use initial_launch::InitialLaunchSubject;
 pub use managed_poll::{ManagedPollAdmission, ManagedPollLease};
-pub use publication::{Publication, PublicationScope, StoppedPublication};
+pub use publication::{Approval, Publication, PublicationScope, StoppedPublication};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 pub use workspace_preparation::WorkspacePreparation;
@@ -93,24 +95,97 @@ impl Generation {
     }
 }
 
-#[derive(Default)]
+struct HookEpoch {
+    instance: Arc<()>,
+    epoch: u64,
+    selection: SessionSelection,
+}
+
+impl HookEpoch {
+    fn current(&self, authority: &Authority) -> bool {
+        self.epoch == authority.epoch && self.selected(authority)
+    }
+
+    fn selected(&self, authority: &Authority) -> bool {
+        Arc::ptr_eq(&self.instance, &authority.instance) && self.selection.current()
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.epoch == other.epoch
+            && Arc::ptr_eq(&self.instance, &other.instance)
+            && self.selection.same(&other.selection)
+    }
+}
+
+struct ReportEvidence {
+    selection: SessionSelection,
+    value: Evidence,
+}
+
 pub struct Authority {
+    subject: SessionSubject,
     epoch: u64,
     stopped_publication: Option<u64>,
-    evidence: Evidence,
+    evidence: ReportEvidence,
     instance: Arc<()>,
-    active_start: Option<Arc<crate::live_sessions::SessionSelection>>,
+    active_start: Option<Arc<SessionSelection>>,
     workspace_preparation: Option<WorkspacePreparation>,
     initial_launch: initial_launch::InitialLaunch,
 }
 
+#[cfg(test)]
+impl Default for Authority {
+    fn default() -> Self {
+        Self::new(&SessionSubject::fixture())
+    }
+}
+
 impl Authority {
+    pub fn new(subject: &SessionSubject) -> Self {
+        Self {
+            subject: subject.clone(),
+            epoch: 0,
+            stopped_publication: None,
+            evidence: ReportEvidence {
+                selection: subject.select(),
+                value: Evidence::Fenced,
+            },
+            instance: Arc::new(()),
+            active_start: None,
+            workspace_preparation: None,
+            initial_launch: initial_launch::InitialLaunch::default(),
+        }
+    }
+
+    fn capture(&self) -> HookEpoch {
+        HookEpoch {
+            instance: Arc::clone(&self.instance),
+            epoch: self.epoch,
+            selection: self.subject.select(),
+        }
+    }
+
+    fn evidence(&self) -> &Evidence {
+        if self.evidence.selection.current() {
+            &self.evidence.value
+        } else {
+            &Evidence::Fenced
+        }
+    }
+
+    fn publish(&mut self, value: Evidence) {
+        self.evidence = ReportEvidence {
+            selection: self.subject.select(),
+            value,
+        };
+    }
+
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
 
     pub fn configuration(&self) -> Configuration {
-        match self.evidence {
+        match self.evidence() {
             Evidence::Prepared(_) => Configuration::Prepared,
             Evidence::OptedOut => Configuration::OptedOut,
             _ => Configuration::Unknown,
@@ -118,7 +193,7 @@ impl Authority {
     }
 
     pub fn generation(&self) -> Option<&str> {
-        match &self.evidence {
+        match self.evidence() {
             Evidence::Preparing(generation) | Evidence::Prepared(generation) => {
                 Some(generation.as_str())
             }
@@ -127,11 +202,13 @@ impl Authority {
     }
 
     pub fn restore_attachment(&mut self) {
-        self.evidence = Evidence::Legacy;
+        self.fence();
+        self.publish(Evidence::Legacy);
     }
 
     pub fn attach_verified_worker(&mut self, generation: Option<Generation>) {
-        self.evidence = generation.map_or(Evidence::OptedOut, Evidence::Prepared);
+        self.fence();
+        self.publish(generation.map_or(Evidence::OptedOut, Evidence::Prepared));
     }
 
     pub fn fence(&mut self) {
@@ -139,7 +216,7 @@ impl Authority {
             .epoch
             .checked_add(1)
             .expect("provider hook epoch exhausted");
-        self.evidence = Evidence::Fenced;
+        self.publish(Evidence::Fenced);
         self.stopped_publication = None;
     }
 
@@ -157,7 +234,7 @@ impl Authority {
     fn admit_configured(&self, presented: Option<&str>) -> Admission {
         let matches =
             |generation: &Generation| presented.is_some_and(|raw| generation.matches(raw));
-        match &self.evidence {
+        match self.evidence() {
             Evidence::Legacy => Admission::LegacyAttachment,
             Evidence::Preparing(generation) if matches(generation) => Admission::Preparing,
             Evidence::Prepared(generation) if matches(generation) => Admission::Current,
@@ -166,7 +243,7 @@ impl Authority {
     }
 
     pub fn permits_observation(&self, live: bool, capability: Capability) -> bool {
-        live && (matches!(self.evidence, Evidence::Legacy | Evidence::Prepared(_))
+        live && (matches!(self.evidence(), Evidence::Legacy | Evidence::Prepared(_))
             || capability == Capability::Supervised)
     }
 }

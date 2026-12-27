@@ -77,6 +77,10 @@ impl RuntimeSnapshot {
 pub struct RuntimeGeneration(Revision);
 
 impl RuntimeGeneration {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.0.same(&other.0)
+    }
+
     pub(crate) fn current(&self) -> bool {
         self.0.current()
     }

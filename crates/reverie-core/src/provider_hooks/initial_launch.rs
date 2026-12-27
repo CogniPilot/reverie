@@ -1,126 +1,94 @@
 //! Process-local continuation of the owner-approved initial provider launch.
 
-use super::Authority;
-
-/// The live identity supplied at settlement after checking the launch protocol.
-pub struct InitialLaunchSubject<'a> {
-    pub mode: &'a [u16],
-    pub owner: Option<&'a [u16]>,
-}
+use super::{Authority, Publication, SessionSelection};
 
 #[derive(Default)]
 pub(super) enum InitialLaunch {
     #[default]
     Unbound,
-    Pending {
-        mode: Vec<u16>,
-        owner: Option<Vec<u16>>,
-    },
+    Pending(SessionSelection),
     Denied,
     Completed,
 }
 
 impl InitialLaunch {
-    pub(super) fn bound(&self) -> bool {
-        !matches!(self, Self::Unbound)
-    }
-
-    pub(super) fn bind(&mut self, mode: Vec<u16>, owner: Option<Vec<u16>>) -> bool {
-        if self.bound() {
-            return false;
-        }
-        *self = Self::Pending { mode, owner };
-        true
-    }
-
-    pub(super) fn check(
-        &mut self,
-        mode: &[u16],
-        owner: Option<&[u16]>,
-        protocol_current: bool,
-    ) -> bool {
+    fn check(&mut self, protocol_current: bool) -> bool {
         match self {
             Self::Unbound | Self::Completed => true,
             Self::Denied => false,
-            Self::Pending {
-                mode: original,
-                owner: expected,
-            } if protocol_current
-                && original.as_slice() == mode
-                && expected.as_deref() == owner =>
-            {
-                true
-            }
-            Self::Pending { .. } => {
+            Self::Pending(selection) if protocol_current && selection.current() => true,
+            Self::Pending(_) => {
                 *self = Self::Denied;
                 false
             }
         }
     }
 
-    /// Consume the original binding as part of confirmed provider settlement.
-    pub(super) fn complete(&mut self, subject: Option<InitialLaunchSubject<'_>>) -> bool {
-        if matches!(self, Self::Pending { .. }) {
-            if !subject.is_some_and(|subject| self.check(subject.mode, subject.owner, true)) {
-                return false;
-            }
+    /// Only a confirmed provider dispatch can consume the pending launch.
+    pub(super) fn complete(&mut self) -> bool {
+        if !self.check(true) {
+            return false;
+        }
+        if matches!(self, Self::Pending(_)) {
             *self = Self::Completed;
         }
-        !matches!(self, Self::Denied)
+        true
     }
 }
 
 impl Authority {
     pub fn initial_launch_bound(&self) -> bool {
-        self.initial_launch.bound()
+        !matches!(self.initial_launch, InitialLaunch::Unbound)
     }
 
-    pub fn bind_initial_launch(&mut self, mode: Vec<u16>, owner: Option<Vec<u16>>) -> bool {
-        self.initial_launch.bind(mode, owner)
+    pub fn bind_initial_launch(&mut self, original: &mut Publication) -> bool {
+        if self.initial_launch_bound()
+            || !original.runtime()
+            || !self.publication_current(original, true)
+        {
+            return false;
+        }
+        self.initial_launch = InitialLaunch::Pending(self.subject.select());
+        true
     }
 
-    pub fn check_initial_launch(
-        &mut self,
-        mode: &[u16],
-        owner: Option<&[u16]>,
-        protocol_current: bool,
-    ) -> bool {
-        self.initial_launch.check(mode, owner, protocol_current)
+    pub fn check_initial_launch(&mut self, protocol_current: bool) -> bool {
+        self.initial_launch.check(protocol_current)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider_hooks::PublicationScope::{Recovery, Runtime};
 
     #[test]
-    fn an_observed_owner_or_protocol_change_permanently_denies_the_launch() {
-        for (owner, protocol) in [(Some(&[2][..]), true), (Some(&[0xd800][..]), false)] {
-            let mut launch = InitialLaunch::default();
-            assert!(launch.bind(vec![1], Some(vec![0xd800])));
-            assert!(launch.check(&[1], Some(&[0xd800]), true));
-            assert!(!launch.check(&[1], owner, protocol));
-            assert!(!launch.check(&[1], Some(&[0xd800]), true));
-            assert!(!launch.complete(Some(InitialLaunchSubject {
-                mode: &[1],
-                owner: Some(&[0xd800])
-            })));
-            assert!(!launch.bind(vec![1], Some(vec![0xd800])));
-        }
+    fn the_original_runtime_must_survive_the_external_protocol_check() {
+        let mut authority = Authority::default();
+        let mut foreign = Authority::default().capture_publication(Runtime);
+        let mut original = authority.capture_publication(Runtime);
+        authority.fence();
+        assert!(!authority.bind_initial_launch(&mut original));
+        assert!(!authority.bind_initial_launch(&mut foreign));
+        let mut recovery = authority.capture_publication(Recovery);
+        assert!(!authority.bind_initial_launch(&mut recovery));
+        assert!(!authority.initial_launch_bound());
     }
 
     #[test]
-    fn a_confirmed_launch_releases_the_rule_but_not_the_one_time_binding() {
-        let mut launch = InitialLaunch::default();
-        assert!(launch.complete(None));
-        assert!(launch.bind(vec![1], None));
-        assert!(launch.check(&[1], None, true));
-        assert!(!launch.complete(None));
-        assert!(launch.complete(Some(InitialLaunchSubject {
-            mode: &[1],
-            owner: None
-        })));
-        assert!(launch.check(&[2], Some(&[3]), false));
-        assert!(!launch.bind(vec![2], Some(vec![3])));
+    fn protocol_denial_sticks_and_only_confirmed_settlement_releases_the_rule() {
+        for confirmed in [false, true] {
+            let mut authority = Authority::default();
+            let mut original = authority.capture_publication(Runtime);
+            assert!(authority.bind_initial_launch(&mut original));
+            assert!(authority.check_initial_launch(true));
+            if confirmed {
+                assert!(authority.initial_launch.complete());
+            }
+            assert_eq!(authority.check_initial_launch(false), confirmed);
+            assert_eq!(authority.check_initial_launch(true), confirmed);
+            assert_eq!(authority.initial_launch.complete(), confirmed);
+            assert!(!authority.bind_initial_launch(&mut original));
+        }
     }
 }

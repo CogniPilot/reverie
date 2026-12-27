@@ -63,9 +63,7 @@ mod tests {
     #[test]
     fn only_the_original_current_workspace_start_can_use_its_configuration() {
         let mut office = Authority::default();
-        let mut start = office
-            .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), true)
-            .unwrap();
+        let mut start = office.begin_workspace_start(true).unwrap();
         let other = Authority::default();
 
         assert!(!other.configure_workspace_start(&mut start, Configuration::Prepared));
@@ -85,9 +83,7 @@ mod tests {
         let mut office = Authority::default();
         let receipt = WorkspacePreparation::new(vec![42], Configuration::Prepared);
         office.retain_workspace_preparation(Some(&receipt));
-        let mut start = office
-            .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), true)
-            .unwrap();
+        let mut start = office.begin_workspace_start(true).unwrap();
 
         assert!(!Authority::default().configure_prepared_workspace_start(&mut start, &[42]));
         assert!(office.configure_prepared_workspace_start(&mut start, &[42]));

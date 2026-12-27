@@ -2,7 +2,7 @@
  * The persisted row is a denial after restart, never an execution permit.
  */
 import { verifyProviderLaunchAcknowledgement } from './state-store.js';
-import { nativeOffice, type NativeDirectPtyDispatch, type NativeHookAuthority, type NativeHookDispatch, type NativeInitialLaunchSubject, type NativeWorkspaceCompletionTurn, type NativeWorkspaceStart, type ProviderWriterCheck } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeDirectPtyDispatch, type NativeHookAuthority, type NativeHookDispatch, type NativeWorkspaceCompletionTurn, type NativeWorkspaceStart, type ProviderWriterCheck } from './owner-auth/native-module.js';
 
 export const PROVIDER_LAUNCH_DISK_KEY = '__providerLaunchIntentsV1';
 export type ProviderLaunchTransport =
@@ -175,8 +175,8 @@ export class ProviderLaunchPublication {
       throw new Error('Original launch publication could not be bound to its hooks');
     return {
       begin: () => authority.begin(ticket, this.#native),
-      settle: (success: boolean, current: boolean, pid?: number, initialSubject?: NativeInitialLaunchSubject) =>
-        authority.settle(ticket, success, current, this.#native, pid, initialSubject),
+      settle: (success: boolean, current: boolean, pid?: number) =>
+        authority.settle(ticket, success, current, this.#native, pid),
       reserveCompletion: (start: NativeWorkspaceStart) =>
         authority.reserveWorkspaceCompletion(start, ticket, this.#native),
       authorizeCompletion: (start: NativeWorkspaceStart, turn: NativeWorkspaceCompletionTurn) =>

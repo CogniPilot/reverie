@@ -1,4 +1,4 @@
-use super::{Admission, Authority, Capability, Evidence, Generation};
+use super::{Admission, Authority, Capability, Evidence, Generation, HookEpoch};
 use std::sync::Arc;
 
 pub enum ManagedPollAdmission {
@@ -10,8 +10,7 @@ pub enum ManagedPollAdmission {
 /// A long poll stays bound to the publication that accepted it, including when
 /// a replacement worker reports the same generation string.
 pub struct ManagedPollLease {
-    instance: Arc<()>,
-    epoch: u64,
+    binding: HookEpoch,
     generation: Generation,
 }
 
@@ -22,9 +21,8 @@ impl ManagedPollLease {
 
     pub fn current(&self, authority: &Authority, live: bool, capability: Capability) -> bool {
         live && capability == Capability::Always
-            && Arc::ptr_eq(&self.instance, &authority.instance)
-            && self.epoch == authority.epoch
-            && matches!(&authority.evidence, Evidence::Prepared(generation)
+            && self.binding.current(authority)
+            && matches!(authority.evidence(), Evidence::Prepared(generation)
                 if Arc::ptr_eq(&self.generation.0, &generation.0))
     }
 }
@@ -36,12 +34,11 @@ impl Authority {
         capability: Capability,
         presented: Option<&str>,
     ) -> ManagedPollAdmission {
-        match (self.admit(live, capability, presented), &self.evidence) {
+        match (self.admit(live, capability, presented), self.evidence()) {
             (Admission::Preparing, _) => ManagedPollAdmission::Wait,
             (Admission::Current, Evidence::Prepared(generation)) => {
                 ManagedPollAdmission::Open(ManagedPollLease {
-                    instance: Arc::clone(&self.instance),
-                    epoch: self.epoch,
+                    binding: self.capture(),
                     generation: generation.clone(),
                 })
             }
@@ -58,7 +55,7 @@ mod tests {
     fn a_poll_is_admitted_only_by_the_current_managed_publication() {
         let mut authority = Authority::default();
         let make_generation = || Generation::parse("same".into()).unwrap();
-        authority.evidence = Evidence::Preparing(make_generation());
+        authority.publish(Evidence::Preparing(make_generation()));
         assert!(matches!(
             authority.admit_managed_poll(true, Capability::Always, Some("same")),
             ManagedPollAdmission::Wait

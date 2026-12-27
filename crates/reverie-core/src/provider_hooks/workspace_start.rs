@@ -3,7 +3,7 @@
 use super::{Authority, Configuration, Dispatch};
 use crate::{
     live_sessions::{
-        SessionSelection, SessionSubject,
+        SessionSelection,
         effects::{Driver, Sequence, Turn},
     },
     provider_launch::{
@@ -97,15 +97,11 @@ impl WorkspaceStart {
 }
 
 impl Authority {
-    pub fn begin_workspace_start(
-        &mut self,
-        subject: &SessionSubject,
-        prepare_provider: bool,
-    ) -> Option<WorkspaceStart> {
+    pub fn begin_workspace_start(&mut self, prepare_provider: bool) -> Option<WorkspaceStart> {
         if self.active_start.is_some() {
             return None;
         }
-        let key = Arc::new(subject.select());
+        let key = Arc::new(self.subject.select());
         self.active_start = Some(Arc::clone(&key));
         Some(WorkspaceStart {
             authority: Arc::clone(&self.instance),

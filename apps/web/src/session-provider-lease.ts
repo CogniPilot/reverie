@@ -1,23 +1,23 @@
+import type { NativeHookApproval } from './owner-auth/native-module.js';
+
 /** In-process provider-epoch evidence. Neither JSON nor a matching SID can create a lease. */
 class ProviderLease {
   #owner: object;
   #current: () => boolean;
-  #account: string | undefined;
-  #epoch: number | symbol;
-  constructor(owner: object, current: () => boolean, account: string | undefined, epoch: number | symbol) {
+  #approval: NativeHookApproval;
+  constructor(owner: object, current: () => boolean, approval: NativeHookApproval) {
     this.#owner = owner;
-    this.#epoch = epoch;
+    this.#approval = approval;
     this.#current = current;
-    this.#account = account;
     Object.freeze(this);
   }
-  sameEpoch(other: ProviderLease): boolean {return this.#owner === other.#owner && this.#epoch === other.#epoch && this.#account === other.#account;}
-  originalOwner(): {owner: string | undefined} {return {owner: this.#account};}
+  sameEpoch(other: ProviderLease): boolean {return this.#owner === other.#owner && this.#approval.sameEpoch(other.#approval);}
+  originalOwner(): {owner: string | undefined} {return {owner: this.#approval.owner ?? undefined};}
   current(owner: object = this.#owner): boolean {return owner === this.#owner && this.#current();}
 }
 export type SessionProviderLease = ProviderLease;
-export function issueSessionProviderLease(owner: object, current: () => boolean, account?: string, epoch: number | symbol = Symbol('provider-epoch')): SessionProviderLease {
-  return new ProviderLease(owner, current, account, epoch);
+export function issueSessionProviderLease(owner: object, current: () => boolean, approval: NativeHookApproval): SessionProviderLease {
+  return new ProviderLease(owner, current, approval);
 }
 export function sessionProviderLeaseCurrent(lease: unknown, owner?: object): boolean {
   return lease instanceof ProviderLease && lease.current(owner);

@@ -2,7 +2,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import cookie from '@fastify/cookie';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import fs, { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { OfficeAuthService } from '../src/owner-auth/office.js';
@@ -258,6 +259,55 @@ it('binds an actual hash-upgrade login to the new committed credentials', async 
     first.json()
   );
   expect(JSON.parse(await readFile(file, 'utf8')).users[0].password.N).toBe(16384);
+});
+
+it.each(['last login', 'QR audit'] as const)('finishes the pending %s write before closing the Office', async (writer) => {
+  vi.stubEnv('REVERIE_MULTIUSER', '1');
+  vi.stubEnv('REVERIE_DATA_DIR', directory);
+  invalidateUsersCache();
+  await createUser({ username: 'fixture-user', password, role: 'user' });
+  const tunnel = new TunnelManager();
+  Object.assign(tunnel, { url: 'https://synthetic.invalid' });
+  await start(tunnel);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const hold = async () => {
+    entered.resolve();
+    await release.promise;
+  };
+  const rename = fs.rename;
+  const native = nativeOffice();
+  const append = native.officeLifecycleAppend;
+  const spy = writer === 'last login'
+    ? vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (to === join(directory, 'users.json')) await hold();
+        await rename(from, to);
+      })
+    : vi.spyOn(native, 'officeLifecycleAppend').mockImplementation(async (file, record) => {
+        if (JSON.parse(record).event === 'qr_auth') await hold();
+        return append(file, record);
+      });
+  try {
+    const mint = vi.spyOn(tunnel, 'mintUserToken');
+    const issued = await app!.inject({ url: '/api/tunnel/qr', headers: basic('fixture-user') });
+    expect(issued.statusCode).toBe(200);
+    expect((await app!.inject('/q/' + mint.mock.results[0].value)).statusCode).toBe(302);
+    await entered.promise;
+    let closed = false;
+    const closing = app!.close().then(() => { closed = true; });
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(closed).toBe(false);
+    } finally {
+      release.resolve();
+      await closing;
+      app = undefined;
+    }
+    expect(closed).toBe(true);
+  } finally {
+    release.resolve();
+    spy.mockRestore();
+  }
 });
 
 it.each(['recreate', 'reset', 'unchanged'] as const)(

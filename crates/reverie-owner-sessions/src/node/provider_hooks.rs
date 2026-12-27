@@ -2,7 +2,7 @@
 use super::provider_launch::OfficeProviderLaunch;
 use super::provider_preparation::{OfficePreparationDriver, OfficePreparationTurn};
 use super::session_effects::drive;
-use super::session_terminal::{OfficeSessionStartDecision, OfficeSessionTerminal};
+use super::session_terminal::OfficeSessionStartDecision;
 use napi::{
     Error, Status,
     bindgen_prelude::{ClassInstance, Promise, Utf16String},
@@ -10,13 +10,15 @@ use napi::{
 };
 use napi_derive::napi;
 use reverie_core::{
-    live_sessions::effects::{Driver, Turn},
+    live_sessions::{
+        SessionSubject,
+        effects::{Driver, Turn},
+    },
     provider_hooks::{
-        Admission, Authority, Begin, Capability, Configuration, Dispatch, Generation,
-        InitialLaunchSubject, ManagedPollAdmission, ManagedPollLease, Publication,
-        PublicationScope, Settlement, StoppedPublication, SupervisedReports,
-        WorkspaceCompletionEffect, WorkspaceLaunchEffect, WorkspacePreparation, WorkspaceStart,
-        WorkspaceStartFailure, WorkspaceStartStep,
+        Admission, Approval, Authority, Begin, Capability, Configuration, Dispatch, Generation,
+        ManagedPollAdmission, ManagedPollLease, Publication, PublicationScope, Settlement,
+        StoppedPublication, SupervisedReports, WorkspaceCompletionEffect, WorkspaceLaunchEffect,
+        WorkspacePreparation, WorkspaceStart, WorkspaceStartFailure, WorkspaceStartStep,
     },
 };
 use reverie_store::hook_secret::HookSecret;
@@ -54,7 +56,6 @@ impl OfficeHookCredential {
 }
 
 #[napi]
-#[derive(Default)]
 pub struct OfficeHookAuthority {
     authority: Authority,
 }
@@ -263,39 +264,45 @@ pub struct OfficeHookSettlement {
     pub fenced: bool,
 }
 
-#[napi(object)]
-pub struct OfficeInitialLaunchSubject {
-    pub mode: Utf16String,
-    pub owner: Option<Utf16String>,
+#[napi]
+pub struct OfficeHookApproval(Approval);
+
+#[napi]
+impl OfficeHookApproval {
+    #[napi(getter)]
+    pub fn owner(&self) -> Option<Utf16String> {
+        self.0.owner().map(|owner| owner.to_vec().into())
+    }
+
+    #[napi]
+    pub fn same_epoch(&self, other: &OfficeHookApproval) -> bool {
+        self.0.same_epoch(&other.0)
+    }
+}
+
+impl OfficeHookAuthority {
+    pub(super) fn new(subject: &SessionSubject) -> Self {
+        Self {
+            authority: Authority::new(subject),
+        }
+    }
 }
 
 #[napi]
 impl OfficeHookAuthority {
-    #[napi(constructor)]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     #[napi(getter)]
     pub fn initial_launch_bound(&self) -> bool {
         self.authority.initial_launch_bound()
     }
 
     #[napi]
-    pub fn bind_initial_launch(&mut self, mode: Utf16String, owner: Option<Utf16String>) -> bool {
-        self.authority
-            .bind_initial_launch(mode.to_vec(), owner.map(|owner| owner.to_vec()))
+    pub fn bind_initial_launch(&mut self, original: &mut OfficeHookPublication) -> bool {
+        self.authority.bind_initial_launch(&mut original.0)
     }
 
     #[napi]
-    pub fn check_initial_launch(
-        &mut self,
-        mode: Utf16String,
-        owner: Option<Utf16String>,
-        protocol_current: bool,
-    ) -> bool {
-        self.authority
-            .check_initial_launch(&mode, owner.as_deref(), protocol_current)
+    pub fn check_initial_launch(&mut self, protocol_current: bool) -> bool {
+        self.authority.check_initial_launch(protocol_current)
     }
 
     #[napi(getter)]
@@ -376,9 +383,28 @@ impl OfficeHookAuthority {
     }
 
     #[napi]
-    pub fn permits_observation(&self, live: bool, mode_capability: Option<String>) -> bool {
+    pub fn capture_approval(
+        &self,
+        live: bool,
+        mode_capability: Option<String>,
+    ) -> Option<OfficeHookApproval> {
         self.authority
-            .permits_observation(live, capability(mode_capability.as_deref()))
+            .capture_approval(live, capability(mode_capability.as_deref()))
+            .map(OfficeHookApproval)
+    }
+
+    #[napi]
+    pub fn approval_current(
+        &self,
+        approval: &OfficeHookApproval,
+        live: bool,
+        mode_capability: Option<String>,
+    ) -> bool {
+        approval.0.current(
+            &self.authority,
+            live,
+            capability(mode_capability.as_deref()),
+        )
     }
 
     #[napi]
@@ -423,11 +449,10 @@ impl OfficeHookAuthority {
     #[napi]
     pub fn begin_workspace_start(
         &mut self,
-        terminal: &OfficeSessionTerminal,
         prepare_provider: bool,
     ) -> Option<OfficeWorkspaceStart> {
         self.authority
-            .begin_workspace_start(&terminal.subject, prepare_provider)
+            .begin_workspace_start(prepare_provider)
             .map(OfficeWorkspaceStart)
     }
 
@@ -702,24 +727,16 @@ impl OfficeHookAuthority {
         current_transport: bool,
         mut publication: Option<ClassInstance<'_, OfficeProviderLaunch>>,
         transport_pid: Option<f64>,
-        initial_subject: Option<OfficeInitialLaunchSubject>,
     ) -> OfficeHookSettlement {
         let publication = publication
             .as_deref_mut()
             .map(|launch| &mut launch.publication);
-        let initial_subject = initial_subject
-            .as_ref()
-            .map(|subject| InitialLaunchSubject {
-                mode: &subject.mode,
-                owner: subject.owner.as_deref(),
-            });
         let Settlement { succeeded, fenced } = ticket.dispatch.settle(
             &mut self.authority,
             success,
             current_transport,
             publication,
             transport_pid,
-            initial_subject,
         );
         OfficeHookSettlement { succeeded, fenced }
     }

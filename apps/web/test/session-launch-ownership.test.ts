@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { Session } from '../src/session.js';
+import { sessionProviderLeaseCurrent } from '../src/session-provider-lease.js';
 import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { sessionTerminalFixture } from './helpers/session-terminal-fixture.js';
 
@@ -6,9 +8,8 @@ describe('native session launch ownership', () => {
   it.each(['assignment', 'runtime', 'same mode'] as const)(
     'revokes all pending operations on an intervening %s selection without a console notification',
     change => {
-      const { terminal, identity, runtime } = sessionTerminalFixture();
-      const hooks = new (nativeOffice().OfficeHookAuthority)();
-      const original = hooks.beginWorkspaceStart(terminal, false)!;
+      const { terminal, identity, runtime, hooks } = sessionTerminalFixture();
+      const original = hooks.beginWorkspaceStart(false)!;
       expect(hooks.configureWorkspaceStart(original, 'prepared')).toBe(true);
       const ticket = hooks.stage(undefined, false, true, false, original);
       const permit = terminal.beginLifecycle()!;
@@ -39,7 +40,7 @@ describe('native session launch ownership', () => {
       expect(terminal.lifecycleInFlight).toBe(false);
       expect(hooks.finishWorkspaceStart(original)).toBe(true);
 
-      const next = hooks.beginWorkspaceStart(terminal, false)!;
+      const next = hooks.beginWorkspaceStart(false)!;
       const fresh = terminal.beginLifecycle()!;
       expect(hooks.finishWorkspaceStart(original)).toBe(false);
       expect(terminal.finishLifecycle(permit, 21)).toBe(false);
@@ -48,6 +49,92 @@ describe('native session launch ownership', () => {
       expect(hooks.finishWorkspaceStart(next)).toBe(true);
       expect(terminal.finishLifecycle(fresh, 24)).toBe(true);
       expect(terminal.startedAt).toBe(24);
+    },
+  );
+});
+
+describe('provider selection continuity', () => {
+  it('declines an initial launch when the first protocol callback reassigns the session', () => {
+    const session = new Session({ workingDir: '/tmp', mode: 'shell', owner: 'first' });
+    expect(() => session.bindInitialLaunchAdmission(() => {
+      session.owner = 'second';
+      return true;
+    })).toThrow(/initial launch protocol changed/i);
+  });
+
+  it('cannot reuse an initial launch after an identical runtime selection', () => {
+    const session = new Session({ workingDir: '/tmp', mode: 'shell' });
+    session.bindInitialLaunchAdmission(() => true);
+    session.setMode('shell');
+    expect(session.initialLaunchAdmitted()).toBe(false);
+  });
+
+  it('rechecks the approval after the external ownership callback returns', () => {
+    const session = new Session({ workingDir: '/tmp', mode: 'claude', discoveredMuxSession: true });
+    const lease = session.captureApprovalProviderLease(() => {
+      session.owner = 'later';
+      return true;
+    });
+    expect(lease).toBeDefined();
+    expect(sessionProviderLeaseCurrent(lease, session)).toBe(false);
+  });
+
+  it('keeps the original account on revoked approvals without granting a replacement worker consent', () => {
+    const { identity, hooks } = sessionTerminalFixture();
+    const other = sessionTerminalFixture().hooks;
+    identity.assignOwner('original');
+    hooks.attachVerifiedWorker('worker');
+    other.attachVerifiedWorker('worker');
+    const approval = hooks.captureApproval(true, 'always')!;
+    const repeated = hooks.captureApproval(true, 'always')!;
+    expect(approval.sameEpoch(repeated)).toBe(true);
+    expect(hooks.approvalCurrent(approval, true, 'always')).toBe(true);
+    expect(other.approvalCurrent(approval, true, 'always')).toBe(false);
+    expect(approval.sameEpoch(other.captureApproval(true, 'always')!)).toBe(false);
+    hooks.attachVerifiedWorker('worker');
+    const replacement = hooks.captureApproval(true, 'always')!;
+    expect(hooks.approvalCurrent(approval, true, 'always')).toBe(false);
+    expect(approval.sameEpoch(replacement)).toBe(false);
+    identity.assignOwner('later');
+    expect(hooks.approvalCurrent(replacement, true, 'always')).toBe(false);
+    expect(approval.owner).toBe('original');
+  });
+
+  it.each(['assignment', 'same mode'] as const)(
+    'retires reports, poll, pending publication and non-start dispatch after %s changes',
+    change => {
+      const { identity, runtime, hooks } = sessionTerminalFixture();
+      const replaceSelection = () => {
+        if (change === 'assignment') {
+          identity.assignOwner('other');
+          identity.assignOwner(undefined);
+        } else runtime.select('shell', false);
+      };
+      const generation = 'hook-1';
+      hooks.attachVerifiedWorker(generation);
+      const poll = hooks.admitManagedPoll(true, 'always', generation);
+      if (poll.status !== 'open') throw new Error('Expected a verified worker');
+      const dispatch = hooks.stage('prepared', false, true, false);
+      const publication = hooks.capturePublication(false);
+      const recovery = hooks.capturePublication(true);
+      const current = () => [
+        hooks.managedPollCurrent(poll.lease, true, 'always'),
+        hooks.current(dispatch),
+        hooks.publicationCurrent(publication, true),
+        hooks.publicationCurrent(recovery, true),
+        hooks.admit(true, 'always', generation),
+        hooks.configuration, hooks.generation ?? null,
+      ];
+      expect(current()).toEqual([true, true, true, true, 'current', 'prepared', generation]);
+      replaceSelection();
+      expect(current()).toEqual([false, false, false, false, 'refused', 'unknown', null]);
+
+      hooks.attachVerifiedWorker(generation);
+      expect(hooks.admit(true, 'always', generation)).toBe('current');
+      const stopped = hooks.fenceStoppedPublication();
+      expect(hooks.stoppedPublicationCurrent(stopped)).toBe(true);
+      replaceSelection();
+      expect(hooks.stoppedPublicationCurrent(stopped)).toBe(false);
     },
   );
 });

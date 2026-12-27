@@ -1,6 +1,5 @@
 //! Denial leases for application publication across provider lifecycle changes.
-use super::Authority;
-use std::sync::Arc;
+use super::{Authority, Capability, HookEpoch};
 
 /// A recovery can survive its own stopped-provider fence. A runtime
 /// publication belongs only to its original epoch.
@@ -12,23 +11,54 @@ pub enum PublicationScope {
 
 /// A process-local lease. It can veto a publication, never authorize one.
 pub struct Publication {
-    instance: Arc<()>,
-    epoch: u64,
+    binding: HookEpoch,
     scope: PublicationScope,
     revoked: bool,
 }
 
 /// Proof of the single stopped epoch used by an acknowledged retirement.
 pub struct StoppedPublication {
-    instance: Arc<()>,
-    epoch: u64,
+    binding: HookEpoch,
+}
+
+impl Publication {
+    pub(super) fn runtime(&self) -> bool {
+        self.scope == PublicationScope::Runtime
+    }
+}
+
+/// The account is retained for routing even after provider consent expires.
+pub struct Approval {
+    binding: HookEpoch,
+    owner: Option<Vec<u16>>,
+}
+
+impl Approval {
+    pub fn owner(&self) -> Option<&[u16]> {
+        self.owner.as_deref()
+    }
+
+    pub fn same_epoch(&self, other: &Self) -> bool {
+        self.binding.same(&other.binding)
+    }
+
+    pub fn current(&self, authority: &Authority, live: bool, capability: Capability) -> bool {
+        self.binding.current(authority) && authority.permits_observation(live, capability)
+    }
 }
 
 impl Authority {
+    pub fn capture_approval(&self, live: bool, capability: Capability) -> Option<Approval> {
+        self.permits_observation(live, capability)
+            .then(|| Approval {
+                binding: self.capture(),
+                owner: self.subject.owner(),
+            })
+    }
+
     pub fn capture_publication(&self, scope: PublicationScope) -> Publication {
         Publication {
-            instance: Arc::clone(&self.instance),
-            epoch: self.epoch,
+            binding: self.capture(),
             scope,
             revoked: false,
         }
@@ -39,12 +69,12 @@ impl Authority {
         publication: &mut Publication,
         transport_current: bool,
     ) -> bool {
-        let same_epoch = self.epoch == publication.epoch;
+        let same_epoch = self.epoch == publication.binding.epoch;
         let followed_stop = publication.scope == PublicationScope::Recovery
             && self.stopped_publication == Some(self.epoch)
-            && publication.epoch.checked_add(1) == Some(self.epoch);
+            && publication.binding.epoch.checked_add(1) == Some(self.epoch);
         publication.revoked |= !transport_current
-            || !Arc::ptr_eq(&self.instance, &publication.instance)
+            || !publication.binding.selected(self)
             || !(same_epoch || followed_stop);
         !publication.revoked
     }
@@ -53,15 +83,12 @@ impl Authority {
         self.fence();
         self.stopped_publication = Some(self.epoch);
         StoppedPublication {
-            instance: Arc::clone(&self.instance),
-            epoch: self.epoch,
+            binding: self.capture(),
         }
     }
 
     pub fn stopped_publication_current(&self, stopped: &StoppedPublication) -> bool {
-        Arc::ptr_eq(&self.instance, &stopped.instance)
-            && self.epoch == stopped.epoch
-            && self.stopped_publication == Some(stopped.epoch)
+        stopped.binding.current(self) && self.stopped_publication == Some(self.epoch)
     }
 }
 

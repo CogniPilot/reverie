@@ -40,7 +40,7 @@ fn only_a_settled_current_start_can_signal_completion() {
     assert_eq!(preparing.signal("stop", true), None);
     assert!(
         original
-            .settle(&mut authority, true, true, Some(&mut launch), None, None)
+            .settle(&mut authority, true, true, Some(&mut launch), None)
             .succeeded
     );
     assert!(launch.returned());
@@ -82,35 +82,15 @@ fn a_stale_dispatch_cannot_revoke_a_successor_or_adopt_another_session() {
     assert!(!next.adopt(&authority));
     assert!(next.prepare(&mut authority));
     assert!(
-        next.settle(
-            &mut authority,
-            true,
-            true,
-            Some(&mut next_launch),
-            None,
-            None
-        )
-        .succeeded
+        next.settle(&mut authority, true, true, Some(&mut next_launch), None)
+            .succeeded
     );
     assert!(
-        !old.settle(
-            &mut authority,
-            false,
-            false,
-            Some(&mut old_launch),
-            None,
-            None
-        )
-        .fenced
+        !old.settle(&mut authority, false, false, Some(&mut old_launch), None)
+            .fenced
     );
-    let stale = never_dispatched.settle(
-        &mut authority,
-        true,
-        false,
-        Some(&mut unused_launch),
-        None,
-        None,
-    );
+    let stale =
+        never_dispatched.settle(&mut authority, true, false, Some(&mut unused_launch), None);
     assert!(!stale.succeeded && !stale.fenced);
     assert_eq!(
         authority.admit(true, Capability::Always, Some("old")),
@@ -124,7 +104,7 @@ fn a_stale_dispatch_cannot_revoke_a_successor_or_adopt_another_session() {
     assert!(!next.current(&another));
     assert!(
         !next
-            .settle(&mut another, true, true, Some(&mut next_launch), None, None)
+            .settle(&mut another, true, true, Some(&mut next_launch), None)
             .succeeded
     );
 }
@@ -148,7 +128,7 @@ fn viewer_activation_and_report_retries_do_not_prove_a_new_start() {
     assert!(viewer.prepare(&mut authority));
     assert!(
         viewer
-            .settle(&mut authority, true, true, None, None, None)
+            .settle(&mut authority, true, true, None, None)
             .succeeded
     );
     assert!(viewer.attempted(false, false));
@@ -185,16 +165,16 @@ fn provider_settlement_requires_the_original_claim_and_current_configuration() {
     assert!(launch.claimed());
     assert!(
         !original
-            .settle(&mut authority, true, true, None, None, None)
+            .settle(&mut authority, true, true, None, None)
             .succeeded
     );
     assert!(
         !original
-            .settle(&mut authority, true, true, Some(&mut other), None, None)
+            .settle(&mut authority, true, true, Some(&mut other), None)
             .succeeded
     );
     assert!(launch.claimed() && other.claimed());
-    let refused = original.settle(&mut authority, true, false, Some(&mut launch), None, None);
+    let refused = original.settle(&mut authority, true, false, Some(&mut launch), None);
     assert!(!refused.succeeded && refused.fenced);
     assert!(launch.check_open().is_err());
     assert_eq!(
@@ -215,17 +195,17 @@ fn withdrawal_after_return_keeps_the_current_hook_and_publication_fenced() {
     assert!(original.prepare(&mut authority));
     assert!(
         original
-            .settle(&mut authority, true, true, Some(&mut launch), None, None)
+            .settle(&mut authority, true, true, Some(&mut launch), None)
             .succeeded
     );
     assert!(
         original
-            .settle(&mut authority, true, true, Some(&mut launch), None, None)
+            .settle(&mut authority, true, true, Some(&mut launch), None)
             .succeeded
     );
     assert!(
         original
-            .settle(&mut authority, false, false, Some(&mut launch), None, None)
+            .settle(&mut authority, false, false, Some(&mut launch), None)
             .fenced
     );
     assert!(launch.check_open().is_err());
@@ -269,14 +249,7 @@ fn worker_settlement_requires_the_original_pane_at_publication() {
             assert!(ticket.observe_worker_pane(&authority, Some(71.), true));
             assert!(!ticket.observe_worker_pane(&authority, Some(71.), true));
         }
-        let result = ticket.settle(
-            &mut authority,
-            true,
-            true,
-            Some(&mut launch),
-            current_pid,
-            None,
-        );
+        let result = ticket.settle(&mut authority, true, true, Some(&mut launch), current_pid);
         assert_eq!(result.succeeded, confirmed);
         assert_eq!(launch.returned(), confirmed);
     }
@@ -297,14 +270,7 @@ fn a_changed_worker_pane_cannot_be_reobserved_by_the_same_dispatch() {
         assert!(!ticket.observe_worker_pane(&authority, Some(71.), true));
         assert!(
             !ticket
-                .settle(
-                    &mut authority,
-                    true,
-                    true,
-                    Some(&mut launch),
-                    Some(71.),
-                    None
-                )
+                .settle(&mut authority, true, true, Some(&mut launch), Some(71.))
                 .succeeded
         );
     }
@@ -314,14 +280,8 @@ fn a_changed_worker_pane_cannot_be_reobserved_by_the_same_dispatch() {
 fn retirement_releases_only_the_original_workspace_start() {
     let mut office = Authority::default();
     let mut other = Authority::default();
-    let mut original = office
-        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
-        .unwrap();
-    assert!(
-        office
-            .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
-            .is_none()
-    );
+    let mut original = office.begin_workspace_start(false).unwrap();
+    assert!(office.begin_workspace_start(false).is_none());
     assert!(office.workspace_start_current(&original, true));
     assert!(!other.workspace_start_current(&original, true));
     assert!(!other.finish_workspace_start(&original));
@@ -333,9 +293,7 @@ fn retirement_releases_only_the_original_workspace_start() {
     assert!(office.retire_workspace_start(&mut original));
     assert!(original.retired());
 
-    let later = office
-        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
-        .unwrap();
+    let later = office.begin_workspace_start(false).unwrap();
     assert!(!office.finish_workspace_start(&original));
     assert!(!office.retire_workspace_start(&mut original));
     assert!(office.workspace_start_current(&later, true));
@@ -349,9 +307,7 @@ fn interactive_dispatch_requires_the_original_provider_preparation() {
     use crate::provider_launch::preparation::PreparationEffect;
 
     let mut office = Authority::default();
-    let mut start = office
-        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), true)
-        .unwrap();
+    let mut start = office.begin_workspace_start(true).unwrap();
     let mut ticket = dispatch(&office, "prepared-interactive");
     assert!(!ticket.bind_workspace_start(&office, &start));
     let driver = office.reserve_workspace_preparation(&mut start).unwrap();
@@ -365,9 +321,7 @@ fn interactive_dispatch_requires_the_original_provider_preparation() {
     assert!(ticket.bind_workspace_start(&office, &start));
 
     assert!(office.finish_workspace_start(&start));
-    let mut revoked = office
-        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), true)
-        .unwrap();
+    let mut revoked = office.begin_workspace_start(true).unwrap();
     let driver = office.reserve_workspace_preparation(&mut revoked).unwrap();
     let first = driver.take_turns().unwrap().next().unwrap();
     office.fence();
@@ -377,14 +331,14 @@ fn interactive_dispatch_requires_the_original_provider_preparation() {
 
 #[test]
 fn a_bound_ticket_cannot_outlive_its_assignment_even_without_an_epoch_change() {
-    let mut office = Authority::default();
     let session = crate::live_sessions::test_session(vec![1]);
     let runtime = crate::session_terminal::runtime::Runtime::new(vec![1], false, None);
     let subject = crate::live_sessions::SessionSubject::new(
         session.clone(),
         std::rc::Rc::new(std::cell::RefCell::new(runtime)),
     );
-    let start = office.begin_workspace_start(&subject, false).unwrap();
+    let mut office = Authority::new(&subject);
+    let start = office.begin_workspace_start(false).unwrap();
     let mut ticket = dispatch(&office, "original");
     assert!(ticket.bind_workspace_start(&office, &start));
     session.set_owner(Some(vec![2]));
@@ -396,9 +350,7 @@ fn a_bound_ticket_cannot_outlive_its_assignment_even_without_an_epoch_change() {
 #[test]
 fn the_original_workspace_start_remains_required_through_dispatch_settlement() {
     let mut office = Authority::default();
-    let mut start = office
-        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
-        .unwrap();
+    let mut start = office.begin_workspace_start(false).unwrap();
     let mut ticket = dispatch(&office, "starting");
     assert!(ticket.bind_workspace_start(&office, &start));
     assert!(!ticket.bind_workspace_start(&office, &start));
@@ -411,12 +363,10 @@ fn the_original_workspace_start_remains_required_through_dispatch_settlement() {
     assert!(office.workspace_start_current(&start, false));
     assert!(ticket.prepare(&mut office));
     assert!(office.retire_workspace_start(&mut start));
-    let later = office
-        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
-        .unwrap();
+    let later = office.begin_workspace_start(false).unwrap();
     assert!(
         !ticket
-            .settle(&mut office, true, true, Some(&mut launch), None, None)
+            .settle(&mut office, true, true, Some(&mut launch), None)
             .succeeded
     );
     assert!(!launch.returned());
@@ -426,9 +376,7 @@ fn the_original_workspace_start_remains_required_through_dispatch_settlement() {
 #[test]
 fn workspace_start_completion_requires_its_worker_observation_and_durable_publication() {
     let mut office = Authority::default();
-    let mut start = office
-        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
-        .unwrap();
+    let mut start = office.begin_workspace_start(false).unwrap();
     let mut unrelated = dispatch(&office, "unrelated");
     assert!(unrelated.bind_workspace_start(&office, &start));
     let other_publication = claimed_publication(&mut unrelated);
@@ -483,7 +431,7 @@ fn workspace_start_completion_requires_its_worker_observation_and_durable_public
     assert!(publish.admitted());
     assert!(
         ticket
-            .settle(&mut office, true, true, Some(&mut launch), Some(71.), None)
+            .settle(&mut office, true, true, Some(&mut launch), Some(71.))
             .succeeded
     );
     assert_eq!(
@@ -499,9 +447,7 @@ fn workspace_start_completion_requires_its_worker_observation_and_durable_public
 #[test]
 fn workspace_start_abandonment_keeps_a_claimed_provider_held_until_original_retirement() {
     let mut office = Authority::default();
-    let mut start = office
-        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
-        .unwrap();
+    let mut start = office.begin_workspace_start(false).unwrap();
     let mut ticket = dispatch(&office, "original");
     assert!(ticket.bind_workspace_start(&office, &start));
     let launch = claimed_publication(&mut ticket);
@@ -529,9 +475,7 @@ fn workspace_start_abandonment_keeps_a_claimed_provider_held_until_original_reti
         WorkspaceStartFailure::ProviderUnconfirmed
     );
     assert!(office.retire_workspace_start(&mut start));
-    let replacement = office
-        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
-        .unwrap();
+    let replacement = office.begin_workspace_start(false).unwrap();
     assert_eq!(
         office.abort_workspace_completion(&mut start, Some(&ticket), Some(&launch)),
         WorkspaceStartFailure::Stopped
@@ -542,9 +486,7 @@ fn workspace_start_abandonment_keeps_a_claimed_provider_held_until_original_reti
 #[test]
 fn a_missing_pane_observation_closes_the_completion_driver() {
     let mut office = Authority::default();
-    let mut start = office
-        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
-        .unwrap();
+    let mut start = office.begin_workspace_start(false).unwrap();
     let mut ticket = Dispatch::new(&office, Configuration::OptedOut, false, None, true);
     assert!(ticket.bind_workspace_start(&office, &start));
     let launch = claimed_publication(&mut ticket);
@@ -584,17 +526,22 @@ fn a_missing_pane_observation_closes_the_completion_driver() {
 
 #[test]
 fn confirmed_workspace_provider_settlement_completes_the_initial_admission() {
-    for (current_transport, final_owner, succeeds) in [
-        (true, Some(&[2][..]), true),
-        (true, Some(&[3][..]), false),
-        (false, Some(&[2][..]), false),
-        (true, None, false),
+    for (current_transport, owner_changed, succeeds) in [
+        (true, false, true),
+        (true, true, false),
+        (false, false, false),
     ] {
-        let mut office = Authority::default();
-        assert!(office.bind_initial_launch(vec![1], Some(vec![2])));
-        let start = office
-            .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
-            .unwrap();
+        let session = crate::live_sessions::test_session(vec![1]);
+        let subject = crate::live_sessions::SessionSubject::new(
+            session.clone(),
+            std::rc::Rc::new(std::cell::RefCell::new(
+                crate::session_terminal::runtime::Runtime::new(vec![1], false, None),
+            )),
+        );
+        let mut office = Authority::new(&subject);
+        let mut original = office.capture_publication(PublicationScope::Runtime);
+        assert!(office.bind_initial_launch(&mut original));
+        let start = office.begin_workspace_start(false).unwrap();
         let mut ticket = dispatch(&office, "workspace");
         assert!(ticket.bind_workspace_start(&office, &start));
         let mut launch = claimed_publication(&mut ticket);
@@ -603,16 +550,16 @@ fn confirmed_workspace_provider_settlement_completes_the_initial_admission() {
             Begin::Dispatched { .. }
         ));
         assert!(ticket.prepare(&mut office));
+        if owner_changed {
+            session.set_owner(Some(vec![2]));
+            session.set_owner(None);
+        }
         let result = ticket.settle(
             &mut office,
             true,
             current_transport,
             Some(&mut launch),
             None,
-            final_owner.map(|owner| InitialLaunchSubject {
-                mode: &[1],
-                owner: Some(owner),
-            }),
         );
         assert_eq!(result.succeeded, succeeds);
         assert_eq!(launch.returned(), succeeds);
@@ -624,10 +571,7 @@ fn confirmed_workspace_provider_settlement_completes_the_initial_admission() {
                 Admission::Refused
             },
         );
-        assert_eq!(
-            office.check_initial_launch(&[4], Some(&[4]), false),
-            succeeds
-        );
+        assert_eq!(office.check_initial_launch(false), succeeds);
         assert!(office.initial_launch_bound());
     }
 }
@@ -635,10 +579,9 @@ fn confirmed_workspace_provider_settlement_completes_the_initial_admission() {
 #[test]
 fn attaching_a_workspace_viewer_keeps_the_initial_admission_pending() {
     let mut office = Authority::default();
-    assert!(office.bind_initial_launch(vec![1], Some(vec![2])));
-    let mut start = office
-        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
-        .unwrap();
+    let mut original = office.capture_publication(PublicationScope::Runtime);
+    assert!(office.bind_initial_launch(&mut original));
+    let mut start = office.begin_workspace_start(false).unwrap();
     let mut viewer = Dispatch::new(&office, Configuration::OptedOut, true, None, false);
     assert!(viewer.bind_workspace_start(&office, &start));
     assert!(matches!(
@@ -655,15 +598,11 @@ fn attaching_a_workspace_viewer_keeps_the_initial_admission_pending() {
         office.authorize_workspace_completion(&mut start, &viewer, None, &publish),
         WorkspaceStartStep::Publish
     );
-    assert!(
-        viewer
-            .settle(&mut office, true, true, None, None, None)
-            .succeeded
-    );
+    assert!(viewer.settle(&mut office, true, true, None, None).succeeded);
     assert_eq!(
         office.authorize_workspace_completion(&mut start, &viewer, None, &complete),
         WorkspaceStartStep::Complete
     );
-    assert!(office.check_initial_launch(&[1], Some(&[2]), true));
-    assert!(!office.check_initial_launch(&[4], Some(&[4]), false));
+    assert!(office.check_initial_launch(true));
+    assert!(!office.check_initial_launch(false));
 }

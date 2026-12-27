@@ -30,6 +30,7 @@ impl Revision {
     }
 }
 
+#[derive(Clone)]
 pub struct SessionSubject {
     pub(super) session: Rc<SessionIdentity>,
     runtime: Rc<RefCell<Runtime>>,
@@ -51,6 +52,10 @@ impl SessionSubject {
         (self.session.reserve_restore(), Rc::clone(&self.runtime))
     }
 
+    pub(crate) fn owner(&self) -> Option<Vec<u16>> {
+        self.session.owner()
+    }
+
     pub(crate) fn select(&self) -> SessionSelection {
         SessionSelection {
             assignment: self.session.owner_revision(),
@@ -68,6 +73,10 @@ impl SessionSubject {
 }
 
 impl SessionSelection {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.assignment.same(&other.assignment) && self.runtime.same(&other.runtime)
+    }
+
     pub(crate) fn current(&self) -> bool {
         self.assignment.current() && self.runtime.current()
     }
@@ -77,9 +86,57 @@ impl SessionSelection {
 mod tests {
     use super::*;
     use crate::{
-        provider_hooks::{Authority, Configuration, WorkspacePreparation},
+        provider_hooks::{
+            Authority, Capability, Configuration, Dispatch, Generation, ManagedPollAdmission,
+            PublicationScope, WorkspacePreparation,
+        },
         session_terminal::{PanePlacement, SessionTerminal},
     };
+
+    #[test]
+    fn provider_observations_cannot_follow_an_assignment_or_runtime_round_trip() {
+        for reassign in [false, true] {
+            let subject = SessionSubject::fixture();
+            subject.session.set_owner(Some(vec![0xd800]));
+            let mut office = Authority::new(&subject);
+            let generation = Generation::parse("same".to_owned()).unwrap();
+            office.attach_verified_worker(Some(generation.clone()));
+            let approval = || office.capture_approval(true, Capability::Always).unwrap();
+            let original = approval();
+            assert_eq!(original.owner(), Some(&[0xd800][..]));
+            assert!(original.same_epoch(&approval()));
+            assert!(original.current(&office, true, Capability::Always));
+            let mut launch = office.capture_publication(PublicationScope::Runtime);
+            assert!(office.bind_initial_launch(&mut launch));
+            let ticket = Dispatch::new(&office, Configuration::Prepared, false, None, false);
+            let ManagedPollAdmission::Open(poll) =
+                office.admit_managed_poll(true, Capability::Always, Some("same"))
+            else {
+                panic!("the original worker should be available");
+            };
+            let epoch = office.epoch();
+            if reassign {
+                subject.session.set_owner(None);
+                subject.session.set_owner(Some(vec![0xd800]));
+            } else {
+                subject.runtime.borrow_mut().select(vec![1], false);
+            }
+            assert_eq!(office.epoch(), epoch);
+            assert!(!original.current(&office, true, Capability::Always));
+            assert!(!poll.current(&office, true, Capability::Always));
+            assert!(!office.publication_current(&mut launch, true));
+            assert!(!office.check_initial_launch(true));
+            assert!(!ticket.current(&office));
+            assert_eq!(office.generation(), None);
+            assert!(office.capture_approval(true, Capability::Always).is_none());
+            office.attach_verified_worker(Some(generation));
+            let fresh = office.capture_approval(true, Capability::Always).unwrap();
+            assert!(!original.same_epoch(&fresh));
+            assert!(!original.current(&office, true, Capability::Always));
+            assert!(!poll.current(&office, true, Capability::Always));
+            assert!(fresh.current(&office, true, Capability::Always));
+        }
+    }
 
     #[test]
     fn runtime_rollback_revokes_copied_permits_even_with_the_same_owner_and_mode() {
@@ -106,10 +163,10 @@ mod tests {
         let subject = SessionSubject::fixture();
         let mut terminal = SessionTerminal::new(PanePlacement::Local, false, false, false);
         let permit = terminal.begin_session_lifecycle(&subject).unwrap();
-        let mut office = Authority::default();
+        let mut office = Authority::new(&subject);
         let receipt = WorkspacePreparation::new(vec![42], Configuration::Prepared);
         office.retain_workspace_preparation(Some(&receipt));
-        let mut stale = office.begin_workspace_start(&subject, true).unwrap();
+        let mut stale = office.begin_workspace_start(true).unwrap();
         subject.session.set_owner(Some(vec![7]));
         subject.session.set_owner(None);
         assert!(!terminal.lifecycle_current(&permit));
@@ -117,7 +174,7 @@ mod tests {
         assert!(!office.configure_prepared_workspace_start(&mut stale, &[42]));
         assert!(!office.retire_workspace_start(&mut stale));
         assert!(office.finish_workspace_start(&stale));
-        let mut fresh = office.begin_workspace_start(&subject, true).unwrap();
+        let mut fresh = office.begin_workspace_start(true).unwrap();
         assert!(office.configure_prepared_workspace_start(&mut fresh, &[42]));
         assert_eq!(
             office.workspace_start_configuration(&fresh),
@@ -129,8 +186,8 @@ mod tests {
     #[test]
     fn identical_reselection_revokes_the_remaining_provider_preparation() {
         let subject = SessionSubject::fixture();
-        let mut office = Authority::default();
-        let mut start = office.begin_workspace_start(&subject, true).unwrap();
+        let mut office = Authority::new(&subject);
+        let mut start = office.begin_workspace_start(true).unwrap();
         let driver = office.reserve_workspace_preparation(&mut start).unwrap();
         let mut turns = driver.take_turns().unwrap();
         assert!(office.authorize_workspace_preparation(&mut start, &turns.next().unwrap(), true));

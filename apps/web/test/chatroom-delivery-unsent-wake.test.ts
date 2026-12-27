@@ -17,7 +17,7 @@ import { useFakeSubmitTimers, useRealSubmitTimers } from './helpers/submit-verif
 import { sessionTerminal, setPaneWorking } from './helpers/session-terminal.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ChatroomDelivery, UNSENT_WAKE_RETRY_MS, type DeliverySession, type DeliveryStall } from '../src/chatroom-delivery.js';
-import { nativeOffice } from '../src/owner-auth/native-module.js';
+import { sessionTerminalFixture } from './helpers/session-terminal-fixture.js';
 import { Session } from '../src/session.js';
 import { typeAndSubmit } from '../src/submit-settle.js';
 import { TerminalInputAttempt } from '../src/terminal-input-outcome.js';
@@ -118,7 +118,7 @@ describe('a wake line left unsent in the composer', () => {
     const f = fixture('owner draft');
     const original = new AbortController();
     const replacement = new AbortController();
-    const authority = new (nativeOffice().OfficeHookAuthority)();
+    const { hooks: authority } = sessionTerminalFixture();
     const generation = 'original';
     authority.attachVerifiedWorker(generation);
     const firstPoll = authority.admitManagedPoll(true, 'always', generation);

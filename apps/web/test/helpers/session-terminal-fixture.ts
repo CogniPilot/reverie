@@ -7,8 +7,8 @@ export function sessionTerminalFixture() {
     id: 'fixture', remote: false, workerAttachOnly: false, historyLimit: 100, createdAt: 1,
   });
   const runtime = new office.OfficeSessionRuntime('shell', false);
-  const terminal = office.officeCreateSessionTerminal({
+  const { terminal, hooks } = office.officeCreateSessionControls({
     docker: false, remote: false, workerSocket: false, discovered: false, dockerContinuation: false, restoredHold: false,
   }, identity.source(), runtime);
-  return { terminal, identity, runtime };
+  return { terminal, identity, runtime, hooks };
 }

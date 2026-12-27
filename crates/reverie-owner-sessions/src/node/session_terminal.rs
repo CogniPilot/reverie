@@ -209,14 +209,20 @@ pub fn office_terminal_control_policy(alternate_screen: Option<String>, uses_mux
         .into()
 }
 
+#[napi(object, object_from_js = false)]
+pub struct OfficeSessionControls {
+    pub terminal: OfficeSessionTerminal,
+    pub hooks: super::provider_hooks::OfficeHookAuthority,
+}
+
 /// Bind the source and runtime once. Later callbacks cannot substitute another
 /// assignment or supply a reconstructed mode in place of the original selection.
 #[napi]
-pub fn office_create_session_terminal(
+pub fn office_create_session_controls(
     config: OfficeSessionPlacement,
     source: &OfficeSessionSource,
     runtime: &OfficeSessionRuntime,
-) -> OfficeSessionTerminal {
+) -> OfficeSessionControls {
     let placement = PanePlacement::select(config.docker, config.remote, config.worker_socket);
     let mut terminal = SessionTerminal::new(
         placement,
@@ -227,8 +233,10 @@ pub fn office_create_session_terminal(
     if config.restored_unconfirmed_input == Some(true) {
         terminal.hold_unconfirmed_input();
     }
-    OfficeSessionTerminal {
-        subject: SessionSubject::new(source.shared(), runtime.shared()),
+    let subject = SessionSubject::new(source.shared(), runtime.shared());
+    let hooks = super::provider_hooks::OfficeHookAuthority::new(&subject);
+    let terminal = OfficeSessionTerminal {
+        subject,
         terminal,
         employee_recovery: reverie_core::employee_recovery::SessionRecovery::default(),
         pty_size: Dimensions {
@@ -245,7 +253,8 @@ pub fn office_create_session_terminal(
         first_run: super::first_run_scan::OfficeFirstRunScan::new(None),
         maintenance: super::token_maintenance::OfficeTokenMaintenance::new(None, None),
         resume: super::limit_resume::OfficeLimitResume::new(),
-    }
+    };
+    OfficeSessionControls { terminal, hooks }
 }
 
 #[napi]

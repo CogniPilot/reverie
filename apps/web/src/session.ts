@@ -1,6 +1,6 @@
 import type { CapturedDeletion, DeletionIntent, DeletionTransport, NativeLiveSessions } from './rust-front/live-session-map.js';
 import { sameCopyStep, type CrossAccountCopyDecision } from './cross-account-decision.js';
-import { nativeOffice, type ConversationChange, type HookAdmission, type NativeHookDispatch, type NativeManagedPollLease, type NativeCompactionReport, type NativeConsolePty, type NativeInputIdentity, type NativeMuxRestartKind, type NativeMuxStartup, type NativeMuxStartupPane, type NativeMuxStartupRefusal, type NativeMuxWrite, type NativePaneDeadline, type NativePaneOperation, type NativeProviderCheck, type NativeReplayInput, type NativeRuntimeThread, type NativeSessionClock, type NativeSessionIdentity, type NativeSessionContextReset, type NativeSessionConversation, type NativeSessionTab, type NativeSessionTerminal, type NativeTerminalReplay, type NativeTerminalClientKind, type NativeViewerProbe, type NativeWorkspaceStart } from './owner-auth/native-module.js';
+import { nativeOffice, type ConversationChange, type HookAdmission, type NativeHookAuthority, type NativeHookDispatch, type NativeManagedPollLease, type NativeCompactionReport, type NativeConsolePty, type NativeInputIdentity, type NativeMuxRestartKind, type NativeMuxStartup, type NativeMuxStartupPane, type NativeMuxStartupRefusal, type NativeMuxWrite, type NativePaneDeadline, type NativePaneOperation, type NativeProviderCheck, type NativeReplayInput, type NativeRuntimeThread, type NativeSessionClock, type NativeSessionIdentity, type NativeSessionContextReset, type NativeSessionConversation, type NativeSessionTab, type NativeSessionTerminal, type NativeTerminalReplay, type NativeTerminalClientKind, type NativeViewerProbe, type NativeWorkspaceStart } from './owner-auth/native-module.js';
 import type { NativeSessionStop, NativeStopTarget, NativePromptLine, NativeSessionRuntime, NativeStopMuxEffect, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
 import type { NativeLaunchSettle, NativeProviderPreparation, NativeProviderPreparationTurn } from './owner-auth/native-module.js';
 import type { NativeSessionStartKind, NativeSessionStartRoute, NativeStoppedHookPublication, PaneInspectionResult, NativeWorkspaceCompletion, NativeWorkspaceCompletionTurn } from './owner-auth/native-module.js';
@@ -898,7 +898,7 @@ export class Session extends EventEmitter {
     this._assertProviderEffectAdmission();
     if (this.#identity.workerAttachOnly) throw new WorkerViewerProviderLaunchError();
   }
-  readonly #hooks = new (nativeOffice().OfficeHookAuthority)();
+  readonly #hooks: NativeHookAuthority;
   #hookStartAttempt?: HookStartAttempt;
 
   /** Configuration evidence only; no provider-readiness or hook-emission claim. */
@@ -931,13 +931,11 @@ export class Session extends EventEmitter {
 
   /** A prompt may authorize input only to the same provider epoch and Session object. */
   captureApprovalProviderLease(currentOwner: () => boolean = () => true): SessionProviderLease | undefined {
-    if (!this.providerHooksObservable
-      || !this.#hooks.permitsObservation(true, getCli(this.mode)?.capabilities.hooks)) return;
-    const epoch = this.#hooks.epoch;
-    const mode = this.mode;
-    const originalOwner = this.owner;
-    return issueSessionProviderLease(this, () => this.providerHooksObservable
-      && this.#hooks.epoch === epoch && this.mode === mode && this.owner === originalOwner && currentOwner(), originalOwner, epoch);
+    const approval = this.#hooks.captureApproval(this.providerHooksObservable, getCli(this.mode)?.capabilities.hooks);
+    if (!approval) return;
+    return issueSessionProviderLease(this, () => this.#hooks.approvalCurrent(
+      approval, currentOwner() && this.providerHooksObservable, getCli(this.mode)?.capabilities.hooks,
+    ), approval);
   }
 
   private _invalidateWorkspaceHooks(): void {
@@ -957,11 +955,11 @@ export class Session extends EventEmitter {
   private _publishLocalWorkspaceHooks(): void {
     const mux = this._mux, pane = this._muxSession, generation = this.#hooks.generation;
     if (!mux?.publishLocalProviderHooks || !pane || !generation || getCli(this.mode)?.capabilities.hooks !== 'always') return;
-    const epoch = this.#hooks.epoch;
-    void mux.publishLocalProviderHooks(pane, generation, () =>
+    const lease = this.#hooks.capturePublication(false);
+    void mux.publishLocalProviderHooks(pane, generation, () => this.#hooks.publicationCurrent(lease,
       !this._closing && !this._isStopped && !this.providerDispatchHeld && this._mux === mux && this._muxSession === pane
-      && this.#hooks.epoch === epoch && this.#hooks.generation === generation
-    ).catch(() => console.warn('[hooks] Local launch evidence could not be published'));
+      && this.#hooks.generation === generation
+    )).catch(() => console.warn('[hooks] Local launch evidence could not be published'));
   }
 
   private _environmentOverrides(): Record<string, string> | undefined {
@@ -995,7 +993,7 @@ export class Session extends EventEmitter {
     const originalMux = this._mux, originalSubject = this._muxSession;
     let identity = originalSubject ? this._captureMuxSessionIdentity() : undefined;
     let workerPaneCurrent: (() => boolean) | undefined;
-    const contextCurrent = () => authority() && (viewerOnly || this._providerEffectsAdmitted()) && !this._closing && !this._isStopped && mode === this.mode
+    const contextCurrent = () => authority() && (viewerOnly || this._providerEffectsAdmitted()) && !this._closing && !this._isStopped
       && this._mux === originalMux
       && this.#hooks.current(ticket);
     const current = () => contextCurrent() && (identity ? identity.current() : !originalSubject);
@@ -1060,10 +1058,9 @@ export class Session extends EventEmitter {
       } : undefined,
       settle: (success) => {
         const observed = success && ticket.dispatched && current() && (!workerPaneRequired || workerPaneCurrent?.() === true);
-        const providerCurrent = !!hooks && observed && configurationCurrent();
-        const initialSubject = providerCurrent && start ? { mode: this.mode, owner: this.owner } : undefined;
+        const providerCurrent = !!hooks && observed && configurationCurrent() && (!start || this.initialLaunchAdmitted());
         const result = hooks
-          ? hooks.settle(success, providerCurrent, identity?.subject.pid, initialSubject)
+          ? hooks.settle(success, providerCurrent, identity?.subject.pid)
           : this.#hooks.settle(ticket, success, observed);
         if (result.succeeded && hooks && start) this.#initialLaunchProtocol = undefined;
         if (result.fenced) this._noticeWorkspaceHookFence();
@@ -1102,17 +1099,17 @@ export class Session extends EventEmitter {
   }
   bindInitialLaunchAdmission(admitted: () => boolean): void {
     if (this.#hooks.initialLaunchBound) throw new Error('Initial launch admission was already bound');
-    if (!admitted()) throw new Error('Initial launch protocol changed before publication');
-    if (!this.#hooks.bindInitialLaunch(this.mode, this.owner)) throw new Error('Initial launch admission was already bound');
+    const original = this.#hooks.capturePublication(false);
+    if (!admitted() || !this.#hooks.bindInitialLaunch(original)) throw new Error('Initial launch protocol changed before publication');
     this.#initialLaunchProtocol = admitted;
   }
 
   initialLaunchAdmitted(): boolean {
-    if (!this.#hooks.checkInitialLaunch(this.mode, this.owner, true)) return false;
+    if (!this.#hooks.checkInitialLaunch(true)) return false;
     const protocol = this.#initialLaunchProtocol;
     if (!protocol) return true;
     const current = protocol();
-    return this.#hooks.checkInitialLaunch(this.mode, this.owner, current);
+    return this.#hooks.checkInitialLaunch(current);
   }
 
   private async _withWorkspaceHookStart(
@@ -1120,7 +1117,7 @@ export class Session extends EventEmitter {
   ): Promise<void> {
     if (this._isStopped) throw new Error('Session is stopped');
     if (!this.initialLaunchAdmitted()) throw new Error('Initial launch protocol changed; no new provider was admitted');
-    const lease = this.#hooks.beginWorkspaceStart(this.terminalState, prepareProvider);
+    const lease = this.#hooks.beginWorkspaceStart(prepareProvider);
     if (!lease) throw new Error('Session launch is already in progress');
     let attempt: HookStartAttempt | undefined;
     try {
@@ -1313,7 +1310,7 @@ export class Session extends EventEmitter {
     this.#runtime = new (nativeOffice().OfficeSessionRuntime)(
       mode, getCli(mode)?.capabilities.startMode !== 'shell', config.resumeSessionId, config.niceConfig,
     );
-    this.terminalState = nativeOffice().officeCreateSessionTerminal({
+    const controls = nativeOffice().officeCreateSessionControls({
       docker: !!config.docker,
       remote: !!config.remote,
       workerSocket: Boolean(process.env.REVERIE_WORKER_SOCKET),
@@ -1322,6 +1319,8 @@ export class Session extends EventEmitter {
       restoredHold: config.viewerInputHeld === true,
       restoredUnconfirmedInput: config.terminalInputHeld === true,
     }, this.#identity.source(), this.#runtime);
+    this.terminalState = controls.terminal;
+    this.#hooks = controls.hooks;
     this._workerResourceLaunch = config.workerResourceLaunch;
     if (config.providerDispatchHeld === true) this._holdUnconfirmedProvider();
     this.#hooks.retainWorkspacePreparation(config.workspaceHookPreparation);
@@ -1838,7 +1837,6 @@ export class Session extends EventEmitter {
       this._invalidateWorkspaceHooks();
     }
     this.#identity.assignOwner(username);
-    this.#hooks.checkInitialLaunch(this.mode, this.owner, true);
   }
 
   // Adopt a Claude conversation ID observed from an external source (e.g. hook
@@ -2441,7 +2439,6 @@ export class Session extends EventEmitter {
       }
     }
     if (!applied) return false;
-    this.#hooks.checkInitialLaunch(this.mode, this.owner, true);
     if (entry.launch.resumeSelection !== 'claude-transcript') this.#conversation.cancelSelection();
     return true;
   }
@@ -3527,10 +3524,9 @@ export class Session extends EventEmitter {
    * neither input authority nor native process/readiness/death evidence. */
   private captureLifecyclePublication(followOwnStoppedEpoch: boolean): () => boolean {
     const publication = this.#hooks.capturePublication(followOwnStoppedEpoch);
-    const { mode, owner, ptyProcess, _mux: mux, _muxSession: subject } = this;
+    const { ptyProcess, _mux: mux, _muxSession: subject } = this;
     return () => this.#hooks.publicationCurrent(publication,
-      !this._closing && this.mode === mode && this.owner === owner &&
-      this._mux === mux && this._muxSession === subject && this.ptyProcess === ptyProcess);
+      !this._closing && this._mux === mux && this._muxSession === subject && this.ptyProcess === ptyProcess);
   }
   captureEmployeeRecoveryCurrent(): () => boolean {
     return this.captureLifecyclePublication(true);
@@ -3544,11 +3540,10 @@ export class Session extends EventEmitter {
   private _captureMuxPaneObservation(stillCurrent: () => boolean = () => true) {
     const identity = this._captureMuxSessionIdentity();
     if (!identity) return undefined;
-    const mode = this.mode, pid = identity.subject.pid;
+    const pid = identity.subject.pid;
     const lease = this.#hooks.capturePublication(false);
     const current = () => this.#hooks.publicationCurrent(lease,
-      stillCurrent() && identity.current() && !this._isStopped &&
-      this.mode === mode && identity.subject.pid === pid);
+      stillCurrent() && identity.current() && !this._isStopped && identity.subject.pid === pid);
     return { ...identity, current, pid };
   }
 
