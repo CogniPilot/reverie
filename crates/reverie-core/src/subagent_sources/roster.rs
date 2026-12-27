@@ -218,6 +218,10 @@ impl SubagentSources {
     }
 
     pub fn complete_agent(&mut self, agent: &[u16], generation: u32) -> Option<AgentRow> {
+        // A concurrent liveness scan cannot settle a pending process stop.
+        if self.stopping(&self.agent(agent)?.info.session_id) {
+            return None;
+        }
         let row = self.agent_current_mut(agent, generation)?;
         if !row.active() {
             return None;

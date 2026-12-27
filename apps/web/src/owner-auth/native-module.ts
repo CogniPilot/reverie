@@ -2234,7 +2234,7 @@ export interface NativePlanReaderConfiguration {
 export interface NativeSubagentProcess {
   readonly pid: number;
   matches(session: string): boolean;
-  terminate(session: string): boolean;
+  terminate(session: string): Promise<boolean>;
   close(): void;
 }
 
@@ -2483,7 +2483,10 @@ interface OfficeModule {
     close(): void;
   };
   officeRestartEligibility(evidence: RestartEvidence, now: number): { blocked: boolean; recoverable: boolean };
-  OfficeSubagentSources: new () => NativeSubagentSources;
+  OfficeSubagentSources: {
+    new (): NativeSubagentSources;
+    readonly prototype: NativeSubagentSources;
+  };
   officeDiscoverSubagentDirectories(root: string): Promise<SubagentDirectory[]>;
   officeReadSubagentTranscript(path: string, position: number): Promise<{ lines: string[]; position: number; more: boolean }>;
   officeReadClaudeResponse(path: string, context: 'latest' | 'turn' | 'full'): Promise<string>;
@@ -3385,6 +3388,11 @@ export function nativeOffice(): OfficeModule {
   }
   if (typeof candidate.OfficeSessionStop?.prototype?.settleRegistration !== 'function')
     throw new Error('Invalid native Office authority module');
+  // Older builds expose the same constructor but acknowledge a signal before exit.
+  for (const method of ['stopAgent', 'stopSessionAgents', 'admitAgentStop', 'finishAgentStop'] as const) {
+    if (typeof candidate.OfficeSubagentSources?.prototype?.[method] !== 'function')
+      throw new Error('Invalid native Office authority module');
+  }
   binding = candidate as OfficeModule;
   return binding;
 }

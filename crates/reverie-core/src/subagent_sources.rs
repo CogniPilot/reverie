@@ -3,7 +3,9 @@ use indexmap::IndexMap;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 mod roster;
+mod stop;
 pub use roster::{AgentRegistration, AgentRow, AgentStatus, RegisteredAgent};
+pub use stop::AgentStop;
 
 type Text = Vec<u16>;
 const TOOL_CALL_LIMIT: usize = 100;
@@ -65,6 +67,7 @@ pub struct SubagentSources {
     directories: HashSet<Text>,
     sources: HashMap<Text, Source>,
     agents: IndexMap<Text, AgentRow>,
+    stops: HashMap<Text, std::sync::Weak<()>>,
     sequence: u32,
 }
 
@@ -200,6 +203,7 @@ impl SubagentSources {
         self.directories.clear();
         self.sources.clear();
         self.agents.clear();
+        self.stops.clear();
     }
 }
 

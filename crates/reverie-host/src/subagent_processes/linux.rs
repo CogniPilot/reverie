@@ -32,6 +32,21 @@ impl SubagentProcess {
             && pidfd_send_signal(&self.child, Signal::TERM).is_ok()
     }
 
+    /// Signal delivery alone cannot confirm process exit. Only the original
+    /// descriptor becoming readable during this bounded wait can do so.
+    pub fn confirm_exit(&self) -> bool {
+        self.exited_within(Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        })
+    }
+
+    fn exited_within(&self, timeout: Timespec) -> bool {
+        let mut fd = [PollFd::new(&self.child, PollFlags::IN)];
+        poll(&mut fd, Some(&timeout)).is_ok_and(|ready| ready == 1)
+            && fd[0].revents().contains(PollFlags::IN)
+    }
+
     fn running(&self) -> bool {
         let mut fd = [PollFd::new(&self.child, PollFlags::IN)];
         poll(&mut fd, Some(&Timespec::default())).is_ok_and(|ready| ready == 0)
@@ -181,7 +196,9 @@ mod tests {
                 .all(|process| process.pid() != managed.id())
         );
         assert!(!observation.terminate("another-session"));
+        assert!(!observation.exited_within(Timespec::default()));
         assert!(observation.terminate(&session));
+        assert!(observation.confirm_exit());
         assert_eq!(child.wait().unwrap().signal(), Some(Signal::TERM.as_raw()));
         assert!(!observation.terminate(&session));
         assert!(managed.try_wait().unwrap().is_none());

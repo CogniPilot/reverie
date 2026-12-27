@@ -143,7 +143,12 @@ applies history limits after skipping malformed entries, and recovers the
 latest task descriptions from the parent transcript's bounded tail. Rust
 also observes local Claude subagents and stops them through the original
 Linux process descriptor after checking the session binding and excluding
-the main mux-managed process. Rust installs directory notifications before
+the main mux-managed process. A stop reserves the original active roster.
+A session match cannot select a single agent when several share that
+session. Session cleanup checks the project and requires one distinct
+process per active transcript. Completion waits for exit on the original
+process descriptors and a fresh check of the registered agents.
+Rust installs directory notifications before
 the console lists the existing files and requests reconciliation after an
 event queue overflow. The console still publishes entries and applies
 application events. Directory listings, file timestamps, opening prompts

@@ -13,9 +13,11 @@ use reverie_host::{
 use std::path::PathBuf;
 
 mod roster;
+mod stop;
 pub use roster::{
     OfficeAgentRegistration, OfficeAgentRow, OfficeAgentStatus, OfficeRegisteredAgent,
 };
+pub use stop::OfficeAgentStop;
 
 #[napi]
 #[derive(Default)]

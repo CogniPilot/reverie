@@ -1252,7 +1252,9 @@ describe('system-routes', () => {
       expect(res.statusCode).toBe(200);
       const body = JSON.parse(res.body);
       expect(body.success).toBe(false);
+      expect(body.error).toContain('Stop unconfirmed');
       expect(body.error).toContain('already completed');
+      expect(body.data).toBeUndefined();
     });
   });
 

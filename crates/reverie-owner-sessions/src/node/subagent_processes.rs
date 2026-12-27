@@ -23,10 +23,14 @@ impl OfficeSubagentProcess {
     }
 
     #[napi]
-    pub fn terminate(&self, session: String) -> bool {
-        self.observation
-            .as_ref()
-            .is_some_and(|process| process.terminate(&session))
+    pub fn terminate(&mut self, session: String) -> AsyncTask<ConfirmExit> {
+        // Authorize and signal once on the original turn. Only the bounded
+        // wait for the same process moves off the event loop.
+        let sent = self
+            .observation
+            .take()
+            .filter(|process| process.terminate(&session));
+        AsyncTask::new(ConfirmExit(sent))
     }
 
     #[napi]
@@ -38,6 +42,21 @@ impl OfficeSubagentProcess {
 #[napi]
 pub fn office_scan_subagent_processes(sessions: Vec<String>) -> AsyncTask<ScanProcesses> {
     AsyncTask::new(ScanProcesses(sessions))
+}
+
+pub struct ConfirmExit(Option<SubagentProcess>);
+
+impl Task for ConfirmExit {
+    type Output = bool;
+    type JsValue = bool;
+
+    fn compute(&mut self) -> Result<bool> {
+        Ok(self.0.take().is_some_and(|process| process.confirm_exit()))
+    }
+
+    fn resolve(&mut self, _env: Env, exited: bool) -> Result<bool> {
+        Ok(exited)
+    }
 }
 
 pub struct ScanProcesses(Vec<String>);

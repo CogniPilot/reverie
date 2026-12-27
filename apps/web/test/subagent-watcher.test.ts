@@ -1718,41 +1718,66 @@ describe('SubagentWatcher', () => {
       expect(result).toBe(false);
     });
 
-    it('should emit completed event when killing active agent', async () => {
-      const mockRl = createMockRl();
-      mockCreateInterface.mockReturnValue(mockRl);
-      mockCreateReadStream.mockReturnValue({ destroy: vi.fn() });
+    it.each(['confirmed', 'missing', 'refused', 'ambiguous', 'lost', 'overlap', 'rejected'] as const)(
+      'only confirms a stopped agent after its original process exits (%s)', async outcome => {
+        const mockRl = createMockRl();
+        mockCreateInterface.mockReturnValue(mockRl);
+        mockCreateReadStream.mockReturnValue({ destroy: vi.fn() });
 
-      mockExistsSync.mockReturnValue(true);
-      mockReaddirSync.mockImplementation((path: string) => {
-        if (path.includes('subagents')) return ['agent-killactive.jsonl'];
-        if (path.includes('session1')) return ['subagents'];
-        if (path.includes('project1')) return ['session1'];
-        return ['project1'];
-      });
-      mockStatSync.mockReturnValue({
-        isDirectory: () => true,
-        birthtime: new Date(),
-        mtime: new Date(),
-        size: 100,
-      });
-      mockReadFileSync.mockReturnValue(createUserEntry('Test subagent task'));
+        mockExistsSync.mockReturnValue(true);
+        mockReaddirSync.mockImplementation((path: string) => {
+          if (path.includes('subagents')) return ['agent-killactive.jsonl'];
+          if (path.includes('session1')) return ['subagents'];
+          if (path.includes('project1')) return ['session1'];
+          return ['project1'];
+        });
+        mockStatSync.mockReturnValue({
+          isDirectory: () => true,
+          birthtime: new Date(),
+          mtime: new Date(),
+          size: 100,
+        });
+        mockReadFileSync.mockReturnValue(createUserEntry('Test subagent task'));
 
-      const completedHandler = vi.fn();
-      watcher.on('subagent:completed', completedHandler);
+        const completedHandler = vi.fn();
+        watcher.on('subagent:completed', completedHandler);
 
-      watcher.start();
-      await flushAsyncScan();
-      mockRl.emit('close');
+        watcher.start();
+        await flushAsyncScan();
+        mockRl.emit('close');
 
-      await vi.advanceTimersByTimeAsync(100);
+        await vi.advanceTimersByTimeAsync(100);
 
-      const result = await watcher.killSubagent('killactive');
-      expect(result).toBe(true);
-      expect(completedHandler).toHaveBeenCalled();
-    });
+        const processView = (pid: number) => ({
+          pid, matches: (id: string) => id === 'session1', close: vi.fn(),
+          terminate: vi.fn(async () => {
+            expect(completedHandler).not.toHaveBeenCalled();
+            if (outcome === 'lost') watcher.stop();
+            if (outcome === 'rejected') throw new Error('Original process exit unconfirmed');
+            return outcome !== 'refused';
+          }),
+        });
+        const first = processView(31);
+        const other = processView(32);
+        const processes = outcome === 'missing' ? [] : outcome === 'ambiguous' ? [first, other] : [first];
+        scanProcesses.mockResolvedValueOnce(processes);
+        const result = watcher.killSubagent('killactive');
+        if (outcome === 'overlap') {
+          expect(await watcher.killSubagent('killactive')).toBe(false);
+          expect(completedHandler).not.toHaveBeenCalled();
+        }
+        const confirmed = outcome === 'confirmed' || outcome === 'overlap';
+        expect(await result).toBe(confirmed);
+        expect(completedHandler).toHaveBeenCalledTimes(confirmed ? 1 : 0);
+        expect(scanProcesses).toHaveBeenCalledOnce();
+        expect(first.terminate).toHaveBeenCalledTimes(processes.length === 1 ? 1 : 0);
+        expect(other.terminate).not.toHaveBeenCalled();
+        for (const observed of processes) expect(observed.close).toHaveBeenCalledOnce();
+        if (!confirmed && outcome !== 'lost') expect(watcher.getSubagent('killactive')?.status).toBe('active');
+      }
+    );
 
-    it.each(['current', 'during-scan', 'after-first'] as const)('uses one scan and checks session admission before every stop (%s)', async change => {
+    it.each(['current', 'during-scan', 'after-first', 'partial', 'refused'] as const)('uses one scan and checks session admission before every stop (%s)', async change => {
       // One readline per transcript: discovery reads each agent's file in turn.
       const rls: ReturnType<typeof createMockRl>[] = [];
       mockCreateInterface.mockImplementation(() => {
@@ -1781,8 +1806,14 @@ describe('SubagentWatcher', () => {
       expect(agents.map((a) => a.agentId).sort()).toEqual(['k1', 'k2', 'k3']);
 
       const matching = { pid: 4242, matches: (session: string) => session === 'session1',
-        terminate: vi.fn(() => true), close: vi.fn() };
-      const other = { pid: 4343, matches: () => false, terminate: vi.fn(() => true), close: vi.fn() };
+        terminate: vi.fn(async () => change !== 'refused'), close: vi.fn() };
+      const other = { pid: 4343, matches: () => false, terminate: vi.fn(async () => true), close: vi.fn() };
+      const siblings = [4545, 4646].map(pid => ({
+        pid, matches: matching.matches, terminate: vi.fn(async () => true), close: vi.fn(),
+      }));
+      // A session binding alone cannot distinguish one of three active transcripts.
+      expect(await watcher.killSubagent('k1')).toBe(false);
+      expect(scanProcesses).not.toHaveBeenCalled();
       let current = true;
       const completed = vi.fn(() => {
         if (change === 'after-first') current = false;
@@ -1790,23 +1821,29 @@ describe('SubagentWatcher', () => {
       watcher.on('subagent:completed', completed);
       scanProcesses.mockImplementationOnce(async () => {
         if (change === 'during-scan') current = false;
-        return [matching, other];
+        return change === 'partial' ? [matching, other] : [matching, other, ...siblings];
       });
       const stopping = watcher.killSubagentsForSession('/home/user/project', 'session1', () => {
         if (!current) throw new Error('Original selection changed');
       });
-      if (change === 'current') await stopping;
-      else await expect(stopping).rejects.toThrow('Original selection changed');
+      if (change === 'during-scan' || change === 'after-first')
+        await expect(stopping).rejects.toThrow('Original selection changed');
+      else await stopping;
       expect(scanProcesses).toHaveBeenCalledExactlyOnceWith(['session1']);
       expect(other.terminate).not.toHaveBeenCalled();
       expect(matching.close).toHaveBeenCalledTimes(1);
       expect(other.close).toHaveBeenCalledTimes(1);
-      if (change === 'during-scan') {
+      for (const sibling of siblings) expect(sibling.close).toHaveBeenCalledTimes(change === 'partial' ? 0 : 1);
+      if (change === 'during-scan' || change === 'partial') {
         expect(matching.terminate).not.toHaveBeenCalled();
         expect(completed).not.toHaveBeenCalled();
         return;
       }
       expect(matching.terminate).toHaveBeenCalledExactlyOnceWith('session1');
+      if (change === 'refused') {
+        expect(completed).not.toHaveBeenCalled();
+        return;
+      }
       if (change === 'after-first') {
         expect(completed).toHaveBeenCalledOnce();
         return;

@@ -1318,7 +1318,7 @@ export function registerSystemRoutes(
     if (killed) {
       return { success: true, data: { agentId, status: 'killed' } };
     }
-    return createErrorResponse(ApiErrorCode.OPERATION_FAILED, 'Subagent not found or already completed');
+    return createErrorResponse(ApiErrorCode.OPERATION_FAILED, 'Stop unconfirmed. The subagent may have already completed or its process could not be identified.');
   });
 
   app.post('/api/subagents/cleanup', async (req, reply) => {

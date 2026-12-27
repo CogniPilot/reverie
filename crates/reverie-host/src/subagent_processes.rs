@@ -19,6 +19,10 @@ mod unsupported {
             match *self {}
         }
 
+        pub fn confirm_exit(&self) -> bool {
+            match *self {}
+        }
+
         pub fn terminate(&self, _session: &str) -> bool {
             match *self {}
         }

@@ -83,3 +83,84 @@ fn pruning_clears_expired_rows_and_their_sources_but_keeps_active_rows() {
     assert!(sources.source(&idle.info.file_path).is_none());
     assert!(sources.agent(&text("c")).unwrap().active());
 }
+
+#[test]
+fn a_single_stop_requires_an_unambiguous_session_and_exact_exit() {
+    let mut sources = SubagentSources::default();
+    let row = sources
+        .register_agent(input("a", "a.jsonl", false))
+        .unwrap()
+        .row;
+    let mut stop = sources.stop_agent(&text("a")).unwrap();
+    assert!(sources.stop_agent(&text("a")).is_none());
+    assert!(
+        sources
+            .stop_session_agents(&text("project"), text("session"))
+            .is_none()
+    );
+    assert!(sources.complete_agent(&text("a"), row.generation).is_none());
+    assert!(!stop.admit(&sources, vec![]));
+    assert!(!stop.admit(&sources, vec![42, 43]));
+    assert!(!stop.admit(&sources, vec![1]));
+    assert!(stop.admit(&sources, vec![42]));
+    assert!(!stop.admit(&sources, vec![42]));
+    assert!(stop.finish(&mut sources, &[43]).is_none());
+    assert!(sources.agent(&text("a")).unwrap().active());
+    let mut next = sources.stop_agent(&text("a")).unwrap();
+    assert!(next.admit(&sources, vec![42]));
+    assert_eq!(next.finish(&mut sources, &[42]).unwrap().len(), 1);
+    assert!(sources.stop_agent(&text("a")).is_none());
+}
+
+#[test]
+fn a_shared_session_requires_the_whole_roster_and_distinct_processes() {
+    let mut sources = SubagentSources::default();
+    sources
+        .register_agent(input("a", "a.jsonl", false))
+        .unwrap();
+    sources
+        .register_agent(input("b", "b.jsonl", false))
+        .unwrap();
+    assert!(sources.stop_agent(&text("a")).is_none());
+    assert!(
+        sources
+            .stop_session_agents(&text("other"), text("session"))
+            .is_none()
+    );
+    let mut stop = sources
+        .stop_session_agents(&text("project"), text("session"))
+        .unwrap();
+    assert!(!stop.admit(&sources, vec![42]));
+    assert!(!stop.admit(&sources, vec![42, 42]));
+    assert!(stop.admit(&sources, vec![42, 43]));
+    assert!(stop.finish(&mut sources, &[42]).is_none());
+    assert!(sources.agents().all(AgentRow::active));
+    let mut next = sources
+        .stop_session_agents(&text("project"), text("session"))
+        .unwrap();
+    assert!(next.admit(&sources, vec![42, 43]));
+    assert_eq!(next.finish(&mut sources, &[42, 43]).unwrap().len(), 2);
+    assert!(!sources.agents().any(AgentRow::active));
+}
+
+#[test]
+fn a_replacement_during_census_or_exit_wait_revokes_the_stop() {
+    let mut sources = SubagentSources::default();
+    sources
+        .register_agent(input("a", "a.jsonl", false))
+        .unwrap();
+    let mut stale = sources.stop_agent(&text("a")).unwrap();
+    sources
+        .register_agent(input("a", "b.jsonl", false))
+        .unwrap();
+    assert!(!stale.admit(&sources, vec![42]));
+    drop(stale);
+    let mut stop = sources.stop_agent(&text("a")).unwrap();
+    assert!(stop.admit(&sources, vec![42]));
+    sources.clear();
+    sources
+        .register_agent(input("a", "a.jsonl", false))
+        .unwrap();
+    assert!(stop.finish(&mut sources, &[42]).is_none());
+    assert!(sources.agent(&text("a")).unwrap().active());
+}
