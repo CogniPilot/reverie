@@ -26,6 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { PlanOfficeBootstrap } from './plan-office-bootstrap.js';
+import { LEGACY as boxedCanary } from '../fixtures/boxed-canary-fixture-contract.mjs';
 import { authenticateRestartedPlanOfficeOwner, enrollIsolatedPlanOfficeOwner, resumeIsolatedPlanOfficeOwner } from './docker-continuation-auth-canary.js';
 import { dockerContinuationDigest } from '../../src/docker-employee-continuation.js';
 import { nativeThreadProfile } from '../../src/utils/native-thread-profile.js';
@@ -35,6 +36,7 @@ import {
   runPlanOfficeViewerRepair,
   PlanOfficeViewerCommandInput,
   PlanOfficeViewerCommandReceipt,
+  PlanOfficeViewerPane,
   PlanOfficeWebsiteClient,
   PlanOfficeViewerRepairCompletion,
   PLAN_OFFICE_WEBSITE_CLIENT_PROGRAM,
@@ -1131,7 +1133,7 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
         User: driver.user,
         Entrypoint: cfg.Entrypoint,
         Cmd: [],
-        WorkingDir: '/reverie_workspace/cases/boxed-canary',
+        WorkingDir: boxedCanary.workdir,
         Env: [...(cfg.Env as string[]), 'REVERIE_API_URL=http://reverie:3000'],
         Labels: {
           ...driver.labels('source'),
@@ -1892,14 +1894,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
 }) {
   const { input, evidence, driver, control, owner, caller, target, current } = p;
   assert.equal(input.acceptance, 'team-plan-move');
-  const native = z
-    .object({
-      paneId: z.string().regex(/^%[0-9]+$/),
-      panePid: z.number().int().min(2),
-      paneStartTicks: z.string().regex(/^[1-9][0-9]*$/),
-      hooks: z.object({ kind: z.literal('generation'), generation: z.string() }).strict(),
-    })
-    .strict();
+  const native = PlanOfficeViewerPane;
   const callerNative = native.parse(p.originalCallerNative),
     targetNative = native.parse(p.targetPhysical.pane);
   const controlConfig = driver.owned(control, 'control').Config as Json;
@@ -1975,6 +1970,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
       await owner.request('/api/sessions/' + row.request.sessionId),
       row.request.sessionId
     );
+    p.entered('team-viewer-mux');
     const mux = z
       .array(
         z
@@ -1991,19 +1987,23 @@ async function runPlanOfficeTeamViewerRepair(p: {
     assert.equal(mux.length, 1);
     assert.equal(mux[0]!.muxName, 'reverie-' + row.request.sessionId.slice(0, 8));
     assert.equal(mux[0]!.docker.containerName, row.destination!.containerId);
+    assert.equal(mux[0]!.docker.containerWorkdir, boxedCanary.workdir);
     assert.equal((mux[0]!.docker.continuation as Json).operationId, row.request.operationId);
     return {
       operation: 'observe',
       sessionId: row.request.sessionId,
       pid: z.number().int().min(2).parse(session.pid),
       outerPid: mux[0]!.pid,
+      transport: who === 'caller' ? { kind: 'restored-attachment', pane: callerNative } : { kind: 'paid-launch' },
       containerId: row.destination!.containerId,
       operationId: row.request.operationId,
       controlCommand: controlCommand as PlanOfficeWebsiteClientInput['controlCommand'],
     };
   };
-  const website = async (who: 'caller' | 'target') =>
-    PlanOfficeWebsiteClient.parse(
+  const website = async (who: 'caller' | 'target') => {
+    const input = await websiteInput(who);
+    p.entered(who === 'caller' ? 'team-viewer-caller-attachment' : 'team-viewer-target-launch');
+    const observed = PlanOfficeWebsiteClient.parse(
       JSON.parse(
         metadata([
           'exec',
@@ -2014,10 +2014,13 @@ async function runPlanOfficeTeamViewerRepair(p: {
           PLAN_OFFICE_WEBSITE_CLIENT_PROGRAM,
           '--',
           module,
-          JSON.stringify(await websiteInput(who)),
+          JSON.stringify(input),
         ])
       )
     );
+    assert.equal(observed.outerForm, input.transport.kind);
+    return observed;
+  };
   const presence = (record: Json, key: string) => ({ present: Object.hasOwn(record, key), value: record[key] ?? null });
   const snapshot = async () => {
     p.entered('team-viewer-observe');
@@ -2028,6 +2031,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
     const records = await Promise.all(
       (['caller', 'target'] as const).map(async (who) => {
         const { row, current: employee } = chosen[who];
+        p.entered('team-viewer-provider');
         const actual = DockerEmployeeInspect.parse(driver.inspect(row.destination!.containerId));
         assert.equal(actual.State.Running, true);
         const view = observeProvider(row);
@@ -2035,6 +2039,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
         const limits = await data(
           await owner.request('/api/company/employees/' + row.employeeId + '/docker-resources')
         );
+        p.entered('team-viewer-resources');
         assert.equal(limits.enforcement, 'fresh-native-readback');
         assert.equal(limits.actualMemoryHighBytes, row.policy.memoryHighBytes);
         assert.equal(limits.memoryMaxBytes, row.policy.memoryMaxBytes);
@@ -2044,6 +2049,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
           await owner.request('/api/sessions/' + row.request.sessionId),
           row.request.sessionId
         );
+        p.entered('team-viewer-session');
         assert.ok(planFixtureInputWritable(session));
         const viewCurrent = z.boolean().parse(session.dockerProviderViewCurrent);
         if (who === 'target' && requirePublishedView)
@@ -2266,9 +2272,9 @@ async function runPlanOfficeTeamViewerRepair(p: {
     },
     snapshot,
     detach: async () => {
-      p.entered('team-viewer-detach');
       const original = await website('target'),
         request = { ...(await websiteInput('target')), operation: 'detach', expected: original };
+      p.entered('team-viewer-detach');
       evidence.save('viewer-detach-intent', { original, noReplay: true, control });
       const acknowledged = PlanOfficeWebsiteClient.parse(
         JSON.parse(

@@ -653,6 +653,12 @@ it('projects only complete correlated startup stages/classes/codes and never hos
   expect(readPlanOfficeStartupDiagnostic(frame, instance)).toEqual(value);
   const publicReport = planOfficeCiFailureDiagnostic({ status: 1, signal: null, startup: value }, [], instance);
   const pending = planOfficeStartupDiagnostic('agent-force-await-receipt', instance, error);
+  for (const stage of ['team-viewer-caller-attachment', 'team-viewer-target-launch'] as const) {
+    const diagnostic = planOfficeStartupDiagnostic(stage, instance, error);
+    const row = PLAN_OFFICE_STARTUP_PREFIX + JSON.stringify(diagnostic) + '\n';
+    expect(readPlanOfficeStartupDiagnostic(row, instance)?.stage).toBe(stage);
+    expect(row).not.toContain(token);
+  }
   const frameWithOperation = planOfficeCiFailureDiagnostic({ status: 1, signal: null, startup: pending }, [], instance);
   expect(frameWithOperation.startup?.stage).toBe('agent-force-await-receipt');
   expect(JSON.stringify(frameWithOperation)).not.toContain(token);

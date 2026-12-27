@@ -7,6 +7,7 @@ import { EmployeeSchema, EmployeePermissionsSchema, CompanySettingsSchema } from
 import { StateStore } from '../../src/state-store.js';
 import type { SubscriptionProfile } from '../../src/subscription-profiles.js';
 import type { SessionState } from '../../src/types.js';
+import { LEGACY as boxedCanary } from '../fixtures/boxed-canary-fixture-contract.mjs';
 
 const uuid = z.string().uuid();
 export const PlanOfficeBootstrap = z
@@ -109,7 +110,7 @@ export async function seedPlanOffice(input: unknown) {
     const subscriptionProfile = { id: profile.id, label: profile.label, provider: profile.provider };
     const recipe = {
       mode: 'claude',
-      workingDir: '/reverie_workspace/cases/boxed-canary',
+      workingDir: boxedCanary.workdir,
       subscriptionProfile,
       configs: {},
     };

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { LEGACY as boxedCanary } from '../fixtures/boxed-canary-fixture-contract.mjs';
 import { PlanRequestId } from '../../src/plan-request-capability.js';
 import { PlanProviderFixtureContract, type PlanProviderFixtureReport } from './boxed-plan-provider.js';
 import { PlanOfficePermissionProbe, PlanOfficePermissionReceipt } from './plan-office-permission-probe.js';
@@ -558,7 +559,7 @@ export function preparePlanOfficeWorkerHome(home: string, input: unknown) {
               sessionId: value.nativeThreadId,
               uuid: user,
               parentUuid: null,
-              cwd: '/reverie_workspace/cases/boxed-canary',
+              cwd: boxedCanary.workdir,
               message: {
                 role: 'user',
                 content: 'Synthetic unpaid plan-office context; preserve this conversation across the move.',

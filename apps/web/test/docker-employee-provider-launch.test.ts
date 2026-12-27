@@ -28,6 +28,9 @@ import { tmuxSourceCommands } from '../src/tmux-source-command.js';
 import type { SessionDocker, SessionMode, SessionState } from '../src/types.js';
 import { fakeTerminalOwner } from './helpers/fake-terminal-owner.js';
 import { fakeTmuxEffects } from './helpers/fake-tmux-effects.js';
+import { LEGACY as boxedCanary } from './fixtures/boxed-canary-fixture-contract.mjs';
+import { requirePlanOfficeViewerTransport } from './helpers/plan-office-viewer-repair.js';
+import type { DockerViewerCommand } from '../src/docker-viewer-pane.js';
 const eid = '10000000-0000-4000-8000-000000000001',
   sid = '20000000-0000-4000-8000-000000000002',
   oid = '30000000-0000-4000-8000-000000000003';
@@ -39,7 +42,7 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   for (const session of sessions.splice(0)) await session.stop(false);
 });
-function docker(): SessionDocker {
+function docker(containerWorkdir = '/synthetic/work'): SessionDocker {
   return {
     hostId: 'boxed',
     label: 'Boxed',
@@ -47,7 +50,7 @@ function docker(): SessionDocker {
     image,
     containerName: cid,
     hostWorkspacePath: '/',
-    containerWorkdir: '/synthetic/work',
+    containerWorkdir,
     network: 'bridge',
     mountCredentials: false,
     hooksEnabled: false,
@@ -63,8 +66,8 @@ function docker(): SessionDocker {
     },
   };
 }
-function fixture(mode: 'claude' | 'codex' | 'hands' = 'claude', publicationStore?: StateStore) {
-  const place = docker(),
+function fixture(mode: 'claude' | 'codex' | 'hands' = 'claude', publicationStore?: StateStore, workdir?: string) {
+  const place = docker(workdir),
     session = new Session({ id: sid, workingDir: place.containerWorkdir, mode: mode as SessionMode, docker: place, publicationStore });
   sessions.push(session);
   const binding = {
@@ -90,6 +93,23 @@ function fixture(mode: 'claude' | 'codex' | 'hands' = 'claude', publicationStore
   return { place, session, binding, opts };
 }
 describe('boxed original provider publication', () => {
+  it('matches the hosted plan viewer to the actual launch in the seeded case directory only', () => {
+    const { opts, binding, session } = fixture('claude', undefined, boxedCanary.workdir);
+    const captureExecution = vi.fn<(command: DockerViewerCommand) => void>();
+    buildDockerLaunchCommand({
+      ...opts,
+      continuationLaunch: captureDockerEmployeeProviderLaunch(session, binding, () => {}),
+      captureExecution,
+    });
+    expect(captureExecution).toHaveBeenCalledTimes(1);
+    const { argv: args } = captureExecution.mock.calls[0]![0];
+    const inspect = (argv: readonly string[]) =>
+      requirePlanOfficeViewerTransport({ parent: 71, args: argv }, 71, { ...binding, transport: { kind: 'paid-launch' } });
+    inspect(args);
+    for (const other of ['/workspace', boxedCanary.workdir + '-other'])
+      expect(() => inspect(args.map(arg => arg === boxedCanary.workdir ? other : arg))).toThrow();
+  });
+
   it('honors the native recovery hold when the console reopens a saved boxed session', () => {
     const root = mkdtempSync(join(tmpdir(), 'boxed-recovery-hold-'));
     vi.stubEnv('REVERIE_DATA_DIR', root);

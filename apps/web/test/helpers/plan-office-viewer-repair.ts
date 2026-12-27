@@ -10,6 +10,8 @@ import { z } from 'zod';
 import { frontLaunch } from '../../src/rust-front/launch.js';
 import { resolveAgentContext } from '../../src/cli-agent.js';
 import { viewerRecoveryStatus } from '../../src/cli-agent-viewer.js';
+import { dockerProviderProbeArguments } from '../../src/docker-employee-provider-view-native.js';
+import { LEGACY as boxedCanary } from '../fixtures/boxed-canary-fixture-contract.mjs';
 import { PlanOfficeForceChild, planOfficeForceChildArgs } from './plan-office-force-child.js';
 
 /** The raw readonly facts of one file, as the hosted observer reads them. */
@@ -350,6 +352,20 @@ export async function runPlanOfficeViewerRepair(ports: PlanOfficeViewerRepairPor
 
 const positivePid = z.number().int().min(2).max(2147483647);
 const birth = z.string().regex(/^[1-9][0-9]{0,19}$/);
+export const PlanOfficeViewerPane = z
+  .object({
+    paneId: z.string().regex(/^%[0-9]+$/),
+    panePid: positivePid,
+    paneStartTicks: birth,
+    hooks: z.object({ kind: z.literal('generation'), generation: z.string().min(1) }).strict(),
+  })
+  .strict();
+const paidLaunch = z.literal('paid-launch');
+const restoredAttachment = z.literal('restored-attachment');
+const viewerTransport = z.discriminatedUnion('kind', [
+  z.object({ kind: paidLaunch }).strict(),
+  z.object({ kind: restoredAttachment, pane: PlanOfficeViewerPane }).strict(),
+]);
 export const PlanOfficeWebsiteClient = z
   .object({
     sessionId: uuid,
@@ -367,12 +383,13 @@ export const PlanOfficeWebsiteClient = z
     outerPid: positivePid,
     outerBirth: birth,
     outerCommandDigest: hash,
-    outerForm: z.literal('paid-launch'),
+    outerForm: z.union([paidLaunch, restoredAttachment]),
     manifestDigest: hash,
   })
   .strict();
 export type PlanOfficeWebsiteClient = z.infer<typeof PlanOfficeWebsiteClient>;
-const websiteReceipt = PlanOfficeWebsiteClient.omit({ socketPath: true }).extend({ socketPathSha256: hash });
+const targetClient = PlanOfficeWebsiteClient.extend({ outerForm: paidLaunch });
+const websiteReceipt = targetClient.omit({ socketPath: true }).extend({ socketPathSha256: hash });
 const flagPresence = z
   .object({ present: z.boolean(), value: z.boolean().nullable() })
   .strict()
@@ -461,11 +478,14 @@ export const PlanOfficeWebsiteClientInput = z
     containerId: z.string().regex(/^[a-f0-9]{64}$/),
     operationId: uuid,
     controlCommand: websiteControlCommand,
-    expected: PlanOfficeWebsiteClient.optional(),
+    transport: viewerTransport,
+    expected: targetClient.optional(),
   })
   .strict()
   .refine((value) => value.pid !== value.outerPid)
-  .refine((value) => (value.operation === 'observe' ? value.expected === undefined : value.expected !== undefined));
+  .refine((value) => value.operation === 'observe'
+    ? value.expected === undefined
+    : value.transport.kind === 'paid-launch' && value.expected !== undefined);
 export type PlanOfficeWebsiteClientInput = z.infer<typeof PlanOfficeWebsiteClientInput>;
 function nativeStat(text: string, pid: number) {
   assert.ok(Buffer.byteLength(text) <= 8192 && text.startsWith(pid + ' ('));
@@ -566,6 +586,40 @@ export function requirePlanOfficeViewerAttachment(website: { parent: number; arg
   assert.equal(website.parent, 1);
   assert.deepEqual(website.args, ['tmux', '-N', '-L', 'reverie', 'attach-session', '-t', '=' + muxName]);
 }
+/** The control restart reattaches to the caller. Only the replacement starts a new provider. */
+export function requirePlanOfficeViewerTransport(
+  outer: { parent: number; args: readonly string[] },
+  serverPid: number,
+  input: Pick<PlanOfficeWebsiteClientInput, 'containerId' | 'sessionId' | 'operationId' | 'transport'>
+) {
+  assert.equal(outer.parent, serverPid);
+  assert.deepEqual(outer.args.slice(1, 7), [
+    '--host',
+    'unix:///run/reverie-engine/docker.sock',
+    'exec',
+    '-it',
+    '--workdir',
+    boxedCanary.workdir,
+  ]);
+  const container = outer.args.indexOf(input.containerId);
+  assert.ok(container > 7 && outer.args.lastIndexOf(input.containerId) === container);
+  const command = outer.args.slice(container + 1);
+  if (input.transport.kind === 'paid-launch') {
+    assert.deepEqual(command.slice(0, 2), ['sh', '-lc']);
+    assert.ok(command.length === 3 && command[2]);
+  } else {
+    const { pane } = input.transport;
+    assert.deepEqual(command, [
+      ...dockerProviderProbeArguments('attach', input.sessionId, input.operationId, pane.hooks.kind, undefined, true),
+      pane.paneId, String(pane.panePid), pane.paneStartTicks, pane.hooks.generation,
+    ]);
+  }
+  for (const expected of [
+    'REVERIE_SESSION_ID=' + input.sessionId,
+    'REVERIE_DOCKER_OPERATION_ID=' + input.operationId,
+  ])
+    assert.equal(outer.args.filter((value) => value === expected).length, 1);
+}
 function controlParent(command: PlanOfficeWebsiteClientInput['controlCommand']) {
   const before = nativeStat(privateProc(1, 'stat').toString('utf8'), 1);
   assert.equal(before.parent, 0);
@@ -637,23 +691,7 @@ function openWebsiteClient(input: PlanOfficeWebsiteClientInput) {
         input.outerPid,
         '/bin/docker'
       );
-      assert.equal(outer.parent, serverPid);
-      assert.deepEqual(outer.args.slice(1, 7), [
-        '--host',
-        'unix:///run/reverie-engine/docker.sock',
-        'exec',
-        '-it',
-        '--workdir',
-        '/workspace',
-      ]);
-      const container = outer.args.indexOf(input.containerId);
-      assert.ok(container > 7 && outer.args.lastIndexOf(input.containerId) === container);
-      assert.deepEqual(outer.args.slice(container + 1, container + 3), ['sh', '-lc']);
-      for (const expected of [
-        'REVERIE_SESSION_ID=' + input.sessionId,
-        'REVERIE_DOCKER_OPERATION_ID=' + input.operationId,
-      ])
-        assert.equal(outer.args.filter((value) => value === expected).length, 1);
+      requirePlanOfficeViewerTransport(outer, serverPid, input);
       const pane = websiteTmux([
         'list-panes',
         '-t',
@@ -691,7 +729,7 @@ function openWebsiteClient(input: PlanOfficeWebsiteClientInput) {
         outerPid: input.outerPid,
         outerBirth: outer.birth,
         outerCommandDigest: planOfficeViewerDigest(JSON.stringify(outer.args)),
-        outerForm: 'paid-launch',
+        outerForm: input.transport.kind,
         manifestDigest: outer.manifestDigest,
       });
     };
@@ -729,6 +767,7 @@ export function planOfficeWebsiteClientOperation(
     assert.equal(value.pid, input.pid);
     assert.equal(value.outerPid, input.outerPid);
     assert.equal(value.sessionId, input.sessionId);
+    assert.equal(value.outerForm, input.transport.kind);
     if (input.operation === 'detach') {
       assert.deepEqual(value, input.expected, 'The original captured website client changed before detach');
       ports.detach(value.tty); // No await, signal, pane command or retry between final native read and this effect.
@@ -757,7 +796,7 @@ export const PLAN_OFFICE_WEBSITE_CLIENT_PROGRAM =
  * membership are joined to the still-original server/socket/paid outer pane. */
 export function planOfficeWebsiteClientGone(unchecked: unknown) {
   const input = z
-    .object({ value: PlanOfficeWebsiteClient, controlCommand: websiteControlCommand })
+    .object({ value: targetClient, controlCommand: websiteControlCommand })
     .strict()
     .parse(unchecked);
   const expected = input.value;

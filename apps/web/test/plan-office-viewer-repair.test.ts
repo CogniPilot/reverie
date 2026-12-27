@@ -7,6 +7,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DockerWorkerIdentityAuthentication } from '../src/docker-worker-identity.js';
 import type { MuxSession } from '../src/mux-interface.js';
+import { LEGACY as boxedCanary } from './fixtures/boxed-canary-fixture-contract.mjs';
 import { installRecordedDockerViewer, recordedDockerViewerStat } from './helpers/recorded-docker-viewer.js';
 import { planOfficeForceChildArgs } from './helpers/plan-office-force-child.js';
 import {
@@ -15,12 +16,12 @@ import {
   planOfficeViewerArgs,
   planOfficeViewerParentCommand,
   requirePlanOfficeViewerAttachment,
+  requirePlanOfficeViewerTransport,
   planOfficeViewerPrompt,
   runPlanOfficeViewerCommand,
   planOfficeViewerDigest,
   runPlanOfficeViewerRepair,
   planOfficeWebsiteClientOperation,
-  type PlanOfficeWebsiteClient,
   parsePlanOfficeViewerProcess,
   type PlanOfficeWebsiteClientInput,
 } from './helpers/plan-office-viewer-repair.js';
@@ -241,7 +242,7 @@ it('publishes only one canonical CR trigger and the fixed command vector', () =>
 });
 
 const prefix = '/nix/store/' + 'a'.repeat(32);
-function website(): PlanOfficeWebsiteClient {
+function website(): NonNullable<PlanOfficeWebsiteClientInput['expected']> {
   return {
     sessionId: targetSid,
     muxName: 'reverie-' + targetSid.slice(0, 8),
@@ -265,6 +266,7 @@ function website(): PlanOfficeWebsiteClient {
 function websiteInput(): PlanOfficeWebsiteClientInput {
   return {
     operation: 'detach',
+    transport: { kind: 'paid-launch' },
     sessionId: targetSid,
     pid: 31,
     outerPid: 22,
@@ -309,6 +311,32 @@ it('accepts only the native front’s exact attach-only tmux client for the sele
     args.map(arg => arg === 'reverie' ? 'other' : arg),
     [...args, '-d'],
   ]) expect(() => requirePlanOfficeViewerAttachment({ parent: 1, args: changed }, muxName)).toThrow();
+});
+
+it('requires the original native pane and hook generation for the caller restored across the restart', () => {
+  const { sessionId, operationId, containerId } = websiteInput();
+  const pane = { paneId: '%4', panePid: 812, paneStartTicks: '952', hooks: { kind: 'generation', generation: 'a'.repeat(64) } } as const;
+  const caller = { sessionId, operationId, containerId, transport: { kind: 'restored-attachment', pane } } as const;
+  const prefix = [
+    '/bin/docker', '--host', 'unix:///run/reverie-engine/docker.sock', 'exec', '-it', '--workdir', boxedCanary.workdir,
+    '--env', 'REVERIE_SESSION_ID=' + sessionId, '--env', 'REVERIE_DOCKER_OPERATION_ID=' + operationId, containerId,
+  ];
+  const attach = [
+    ...prefix, '/opt/reverie-worker-tools/reverie-docker-resources', 'provider-view', 'attach', sessionId, operationId,
+    'generation', pane.paneId, String(pane.panePid), pane.paneStartTicks, pane.hooks.generation,
+  ];
+  const check = (args: string[]) => requirePlanOfficeViewerTransport({ parent: 71, args }, 71, caller);
+  check(attach);
+  for (const value of attach.slice(prefix.length))
+    expect(() => check(attach.map(arg => arg === value ? value + '0' : arg))).toThrow();
+  expect(() => check([...prefix, 'sh', '-lc', 'launch'])).toThrow();
+  expect(() => check([...attach, 'extra'])).toThrow();
+  expect(() => requirePlanOfficeViewerTransport({ parent: 71, args: attach }, 71, websiteInput())).toThrow();
+
+  const detach = vi.fn(), open = vi.fn();
+  expect(() => planOfficeWebsiteClientOperation({ ...websiteInput(), ...caller }, { open, detach })).toThrow();
+  expect(open).not.toHaveBeenCalled();
+  expect(detach).not.toHaveBeenCalled();
 });
 
 it('rechecks the complete original tuple with both readonly TTY descriptors held before one exact detach', () => {
@@ -400,7 +428,7 @@ function rawProcess() {
     muxName: 'reverie-' + targetSid.slice(0, 8),
     pid: 72,
     createdAt: 1,
-    workingDir: '/workspace',
+    workingDir: boxedCanary.workdir,
     mode: 'claude',
     attached: true,
   };
@@ -414,7 +442,7 @@ function rawProcess() {
         'exec',
         '-it',
         '--workdir',
-        '/workspace',
+        boxedCanary.workdir,
       ],
       shellCommand: 'fixed fixture command',
     },
