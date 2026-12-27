@@ -18,7 +18,7 @@ import { useFakeSubmitTimers, useRealSubmitTimers } from './helpers/submit-verif
 import { WAKE_LINE } from './helpers/wake-payload.js';
 import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
 import { sessionTerminal } from './helpers/session-terminal.js';
-import { nativeOffice } from '../src/owner-auth/native-module.js';
+import { sessionTerminalFixture } from './helpers/session-terminal-fixture.js';
 import { Session } from '../src/session.js';
 import { submitAndConfirm, typeAndSubmit, withWriteGate, writeGateTypedUnsent } from '../src/submit-settle.js';
 import { promptStillInComposer, turnRunning } from '../src/session-submit-verifier.js';
@@ -109,9 +109,7 @@ describe('a submit is "started" only when the text left the composer', () => {
 });
 
 describe('the office remembers text it typed and could not send', () => {
-  const terminal = () => new (nativeOffice().OfficeSessionTerminal)({
-    docker: false, remote: false, workerSocket: false, discovered: false, dockerContinuation: false, restoredHold: false,
-  });
+  const terminal = () => sessionTerminalFixture().terminal;
 
   it('holds the next line while an unsent one has not shown, and forgets it once it showed and left', () => {
     const text = terminal();

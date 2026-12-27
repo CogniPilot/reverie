@@ -1,10 +1,6 @@
 //! Keep the selected registration and its terminal stop together until claim.
 use super::{OfficeLiveSessions, OfficeSessionCleanup};
-use crate::node::{
-    session_identity::OfficeSessionSource,
-    session_runtime::OfficeSessionRuntime,
-    session_terminal::{OfficeSessionStop, OfficeSessionTerminal},
-};
+use crate::node::session_terminal::{OfficeSessionStop, OfficeSessionTerminal};
 use napi::{Result, Status, bindgen_prelude::Promise, threadsafe_function::ThreadsafeFunction};
 use napi_derive::napi;
 use reverie_application::office_sessions::deletion::remove_selected;
@@ -51,15 +47,12 @@ impl OfficeLiveSessions {
     #[napi]
     pub fn select_deletion(
         &self,
-        session: &OfficeSessionSource,
-        runtime: &OfficeSessionRuntime,
         terminal: &OfficeSessionTerminal,
         intent: OfficeDeletionIntent,
         multiplexed: bool,
     ) -> Option<OfficeDeletionSelection> {
         let selection = self.0.select_deletion(
-            &session.shared(),
-            runtime.shared(),
+            &terminal.subject,
             &terminal.terminal,
             intent.into(),
             multiplexed,

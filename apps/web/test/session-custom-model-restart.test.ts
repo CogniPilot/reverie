@@ -74,7 +74,7 @@ function liveSession(mode: SessionMode, extra: Record<string, unknown> = {}) {
   sessions.push(session);
   vi.spyOn(mux, 'observeStartupPane').mockResolvedValue('live');
   const respawn = vi.spyOn(mux, 'respawnPane').mockImplementation(async options => {await acknowledgeMuxFixture(options); return 4242;});
-  return { session, respawn };
+  return { session, respawn, mux };
 }
 
 const CLAUDE_KEYS = ['ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_DEFAULT_SONNET_MODEL'];
@@ -138,6 +138,32 @@ describe('clearing a selection unsets what it injected', () => {
 });
 
 describe('restartCli() must not kill a working pane', () => {
+  it.each(['assignment', 'mode', 'reselection'] as const)(
+    'rejects a stale restart when %s changes during the pane probe and looks the same again',
+    async change => {
+      const { session, mux, respawn } = liveSession('claude');
+      const startedAt = session.paneStartedAt;
+      vi.mocked(mux.observeStartupPane).mockImplementationOnce(async () => {
+        if (change === 'assignment') {
+          const owner = session.owner;
+          session.owner = 'another';
+          session.owner = owner;
+        } else {
+          if (change === 'mode') session.setMode('shell');
+          session.setMode('claude');
+        }
+        return 'live';
+      });
+      expect(await session.restartCli()).toBe(false);
+      expect(respawn).not.toHaveBeenCalled();
+      expect(session.paneLifecycleInFlight).toBe(false);
+      expect(session.paneStartedAt).toBe(startedAt);
+      expect(session.providerDispatchHeld).toBe(false);
+      expect(await session.restartCli()).toBe(true);
+      expect(respawn).toHaveBeenCalledOnce();
+    },
+  );
+
   it('claude: delegates transcript selection to its actual runtime with the exact owner-bound candidate', async () => {
     const { session, respawn } = liveSession('claude');
     giveTranscript(session.id);

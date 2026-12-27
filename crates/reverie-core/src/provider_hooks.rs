@@ -99,7 +99,7 @@ pub struct Authority {
     stopped_publication: Option<u64>,
     evidence: Evidence,
     instance: Arc<()>,
-    active_start: Option<Arc<()>>,
+    active_start: Option<Arc<crate::live_sessions::SessionSelection>>,
     workspace_preparation: Option<WorkspacePreparation>,
     initial_launch: initial_launch::InitialLaunch,
 }

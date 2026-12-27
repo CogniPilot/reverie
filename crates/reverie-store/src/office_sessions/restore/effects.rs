@@ -112,6 +112,12 @@ impl RestoreEffects {
         })
     }
 
+    /// Completion consumes history, but the same launch client remains current.
+    /// Only a prepared or completed plan may follow that client.
+    pub fn has_prepared(&self) -> bool {
+        matches!(self.0, Phase::Prepared(_) | Phase::Applied)
+    }
+
     pub fn requires_environment(&self) -> bool {
         matches!(
             self.0,

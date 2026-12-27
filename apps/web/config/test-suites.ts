@@ -202,8 +202,6 @@ export const NIX_UNCHECKED_TESTS: Record<string, string> = {
     '3 of 62 fail: the pi and opencode work-detection descriptors no longer set the expected submit field.',
   'test/session-cleanup.test.ts':
     '1 of 7 fails: stopping a scheduled run does not succeed.',
-  'test/session-custom-model-restart.test.ts':
-    '1 of 11 fails: the pinned conversation id is undefined where the test expects null.',
   'test/session-model-recovery.test.ts':
     '6 of 12 fail: the spawn command is now a /bin/sh -c launcher, so the model flag is not found where the test looks.',
   'test/spreadsheet-preview-worker.test.ts':

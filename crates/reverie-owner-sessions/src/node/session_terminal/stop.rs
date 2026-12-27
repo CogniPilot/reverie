@@ -1,5 +1,4 @@
 //! Project the native session stop to the console's transport callbacks.
-use super::super::{session_identity::OfficeSessionSource, session_runtime::OfficeSessionRuntime};
 use super::OfficeSessionTerminal;
 use napi::{Error, Result};
 use napi_derive::napi;
@@ -62,12 +61,7 @@ impl OfficeSessionStop {
 #[napi]
 impl OfficeSessionStop {
     #[napi(constructor)]
-    pub fn new(
-        source: &OfficeSessionSource,
-        runtime: &OfficeSessionRuntime,
-        terminal: &OfficeSessionTerminal,
-        target: OfficeStopTarget,
-    ) -> Self {
+    pub fn new(terminal: &OfficeSessionTerminal, target: OfficeStopTarget) -> Self {
         let target = match target {
             OfficeStopTarget::Detach => StopTarget::Detach,
             OfficeStopTarget::Direct => StopTarget::Direct,
@@ -77,8 +71,7 @@ impl OfficeSessionStop {
             OfficeStopTarget::CandidateEmpty => StopTarget::CandidateEmpty,
         };
         Self(SessionStop::capture(
-            &source.shared(),
-            runtime.shared(),
+            &terminal.subject,
             &terminal.terminal,
             target,
         ))

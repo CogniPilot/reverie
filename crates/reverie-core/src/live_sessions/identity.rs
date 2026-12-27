@@ -1,5 +1,5 @@
 //! One native identity follows a live session through registration, restore and cleanup.
-use super::{Id, RegisteredUsage, SessionUsage};
+use super::{Id, RegisteredUsage, Revision, SessionUsage};
 use std::{cell::RefCell, rc::Rc};
 
 #[derive(Default)]
@@ -12,10 +12,15 @@ pub struct SessionOrigin {
     pub parent_session_id: Option<Vec<u16>>,
 }
 
+struct Owner {
+    name: Option<Id>,
+    revision: Revision,
+}
+
 pub struct SessionIdentity {
     id: Id,
     origin: SessionOrigin,
-    owner: RefCell<Rc<Option<Id>>>,
+    owner: RefCell<Owner>,
     restore: RefCell<Option<Rc<()>>>,
     parent_agent: RefCell<Option<Id>>,
     children: RefCell<Vec<Id>>,
@@ -27,20 +32,20 @@ pub struct SessionIdentity {
 #[derive(Clone)]
 pub(super) struct Assignment {
     session: Rc<SessionIdentity>,
-    owner: Rc<Option<Id>>,
+    owner: Revision,
 }
 
 impl Assignment {
-    pub(super) fn clear_children(&self) {
-        self.session.children.borrow_mut().clear();
-    }
-
     pub(super) fn current(&self) -> bool {
-        Rc::ptr_eq(&self.owner, &self.session.owner.borrow())
+        self.owner.current()
     }
 }
 
 impl SessionIdentity {
+    pub(super) fn clear_children(&self) {
+        self.children.borrow_mut().clear();
+    }
+
     pub fn new(
         id: Id,
         mut origin: SessionOrigin,
@@ -53,7 +58,10 @@ impl SessionIdentity {
         Rc::new(Self {
             id,
             origin,
-            owner: RefCell::new(Rc::new(owner)),
+            owner: RefCell::new(Owner {
+                name: owner,
+                revision: Revision::default(),
+            }),
             restore: RefCell::default(),
             parent_agent: RefCell::default(),
             children: RefCell::default(),
@@ -70,23 +78,29 @@ impl SessionIdentity {
     }
 
     pub fn owner(&self) -> Option<Id> {
-        self.owner.borrow().as_ref().clone()
+        self.owner.borrow().name.clone()
     }
 
     pub fn owned_by(&self, owner: Option<&[u16]>) -> bool {
-        self.owner.borrow().as_deref() == owner
+        self.owner.borrow().name.as_deref() == owner
     }
 
     pub fn set_owner(&self, owner: Option<Id>) {
-        if !self.owned_by(owner.as_deref()) {
-            self.owner.replace(Rc::new(owner));
+        let mut selected = self.owner.borrow_mut();
+        if selected.name != owner {
+            selected.revision.replace();
+            selected.name = owner;
         }
+    }
+
+    pub(super) fn owner_revision(&self) -> Revision {
+        self.owner.borrow().revision.clone()
     }
 
     pub(super) fn assignment(self: &Rc<Self>) -> Assignment {
         Assignment {
             session: Rc::clone(self),
-            owner: Rc::clone(&self.owner.borrow()),
+            owner: self.owner_revision(),
         }
     }
 

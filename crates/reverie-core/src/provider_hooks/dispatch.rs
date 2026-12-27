@@ -37,7 +37,7 @@ pub struct Dispatch {
     viewer_only: bool,
     publication_key: Option<Arc<()>>,
     pane_check: PaneCheck,
-    workspace_start: Option<Arc<()>>,
+    workspace_start: Option<Arc<crate::live_sessions::SessionSelection>>,
     phase: Phase,
 }
 
@@ -114,7 +114,7 @@ impl Dispatch {
             && self
                 .workspace_start
                 .as_ref()
-                .is_none_or(|key| authority.owns_workspace_start(key))
+                .is_none_or(|key| authority.workspace_selection_current(key))
     }
 
     pub fn bind_workspace_start(&mut self, authority: &Authority, start: &WorkspaceStart) -> bool {

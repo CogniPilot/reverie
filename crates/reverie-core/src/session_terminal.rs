@@ -474,6 +474,10 @@ impl SessionTerminal {
         self.lifecycle.restore_transport(target)
     }
 
+    pub fn restore_transport_original(&self, restore: &RestoreTransport) -> bool {
+        self.lifecycle.restore_transport_original(restore)
+    }
+
     pub fn restore_transport_current(&self, restore: &RestoreTransport) -> bool {
         self.lifecycle.restore_transport_current(restore)
     }
@@ -543,8 +547,16 @@ impl SessionTerminal {
         self.lifecycle.started_at()
     }
 
-    pub fn begin_lifecycle(&mut self) -> Option<PaneOperation> {
-        let operation = self.lifecycle.begin()?;
+    #[cfg(test)]
+    fn begin_lifecycle(&mut self) -> Option<PaneOperation> {
+        self.begin_session_lifecycle(&crate::live_sessions::SessionSubject::fixture())
+    }
+
+    pub fn begin_session_lifecycle(
+        &mut self,
+        subject: &crate::live_sessions::SessionSubject,
+    ) -> Option<PaneOperation> {
+        let operation = self.lifecycle.begin(subject)?;
         self.cancel_launch_settle();
         self.invalidate_observations();
         Some(operation)
@@ -730,7 +742,8 @@ mod tests {
         let mut before = pane.begin_pane_end_observation().unwrap();
         let first = pane.begin_lifecycle().unwrap();
         let second = pane.begin_lifecycle().unwrap();
-        assert!(pane.finish_lifecycle(&first, 300.0));
+        assert!(!pane.finish_lifecycle(&first, 300.0));
+        assert_eq!(pane.started_at(), 0.0);
         assert!(!pane.finish_lifecycle(&first, 999.0));
         assert!(pane.begin_pane_end_observation().is_none());
         assert!(pane.finish_lifecycle(&second, 301.0));

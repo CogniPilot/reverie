@@ -1950,21 +1950,21 @@ export interface NativeHookAuthority {
   admitManagedPoll(live: boolean, capability: HookCapability | undefined, presented?: string): NativeManagedPollAdmission;
   managedPollCurrent(lease: NativeManagedPollLease, live: boolean, capability?: HookCapability): boolean;
   retainWorkspacePreparation(preparation?: NativeWorkspaceHookPreparation): void;
-  beginWorkspaceStart(mode: string, prepareProvider: boolean): NativeWorkspaceStart | null | undefined;
-  configureWorkspaceStart(start: NativeWorkspaceStart, mode: string, configuration: HookConfiguration): boolean;
-  configurePreparedWorkspaceStart(start: NativeWorkspaceStart, mode: string, workspace: string): boolean;
-  reserveWorkspaceLaunch(start: NativeWorkspaceStart, mode: string,
+  beginWorkspaceStart(terminal: NativeSessionTerminal, prepareProvider: boolean): NativeWorkspaceStart | null | undefined;
+  configureWorkspaceStart(start: NativeWorkspaceStart, configuration: HookConfiguration): boolean;
+  configurePreparedWorkspaceStart(start: NativeWorkspaceStart, workspace: string): boolean;
+  reserveWorkspaceLaunch(start: NativeWorkspaceStart,
     route: NativeSessionStartRoute): NativeEffectDriver<WorkspaceLaunchEffect> | null | undefined;
-  authorizeWorkspaceLaunch(start: NativeWorkspaceStart, mode: string, turn: NativeEffectTurn<WorkspaceLaunchEffect>,
+  authorizeWorkspaceLaunch(start: NativeWorkspaceStart, turn: NativeEffectTurn<WorkspaceLaunchEffect>,
     observed?: NativeSessionStartRoute): boolean;
-  reserveWorkspacePreparation(start: NativeWorkspaceStart, mode: string): NativeProviderPreparation | null | undefined;
-  authorizeWorkspacePreparation(start: NativeWorkspaceStart, mode: string, turn: NativeProviderPreparationTurn,
+  reserveWorkspacePreparation(start: NativeWorkspaceStart): NativeProviderPreparation | null | undefined;
+  authorizeWorkspacePreparation(start: NativeWorkspaceStart, turn: NativeProviderPreparationTurn,
     admitted: boolean): boolean;
-  workspaceStartCurrent(start: NativeWorkspaceStart, mode: string, preparing: boolean): boolean;
+  workspaceStartCurrent(start: NativeWorkspaceStart, preparing: boolean): boolean;
   finishWorkspaceStart(start: NativeWorkspaceStart): boolean;
-  reserveWorkspaceCompletion(start: NativeWorkspaceStart, mode: string,
+  reserveWorkspaceCompletion(start: NativeWorkspaceStart,
     ticket?: NativeHookDispatch, publication?: NativeProviderLaunch): NativeWorkspaceCompletion;
-  authorizeWorkspaceCompletion(start: NativeWorkspaceStart, mode: string, ticket: NativeHookDispatch,
+  authorizeWorkspaceCompletion(start: NativeWorkspaceStart, ticket: NativeHookDispatch,
     turn: NativeWorkspaceCompletionTurn, publication?: NativeProviderLaunch): NativeWorkspaceStartStep;
   abortWorkspaceCompletion(start: NativeWorkspaceStart, ticket?: NativeHookDispatch,
     publication?: NativeProviderLaunch): NativeWorkspaceStartFailure;
@@ -2376,11 +2376,11 @@ interface OfficeModule {
   OfficeSessionTab: new (name: string, source?: SessionNameSource) => NativeSessionTab;
   officeDeleteSelected(count: number, remove: (index: number) => Promise<boolean>): Promise<number>;
   OfficeSessionStop: new (
-    source: NativeSessionSource, runtime: NativeSessionRuntime, terminal: NativeSessionTerminal, target: NativeStopTarget,
+    terminal: NativeSessionTerminal, target: NativeStopTarget,
   ) => NativeSessionStop;
   OfficeSettingsRestore: new (
-    saved: string, target: NativeRestoreTarget, tab: NativeSessionTab, source: NativeSessionSource,
-    runtime: NativeSessionRuntime, terminal: NativeSessionTerminal, environment: NativeSessionEnvironment
+    saved: string, target: NativeRestoreTarget, tab: NativeSessionTab,
+    terminal: NativeSessionTerminal, environment: NativeSessionEnvironment
   ) => {
     current(terminal: NativeSessionTerminal, environment: NativeSessionEnvironment): boolean;
     prepare(terminal: NativeSessionTerminal, environment: NativeSessionEnvironment): string | null | undefined;
@@ -2487,7 +2487,8 @@ interface OfficeModule {
   officeScanSubagentProcesses(sessions: string[]): Promise<NativeSubagentProcess[]>;
   officeWatchSubagentDirectory(path: string, listener: (change: NativeSubagentDirectoryChange) => void): NativeSubagentDirectoryWatch;
   officeSubagentFile(name: string): { id: string; metadata: boolean } | null | undefined;
-  OfficeSessionTerminal: new (config: SessionPlacement) => NativeSessionTerminal;
+  OfficeSessionTerminal: { readonly prototype: NativeSessionTerminal };
+  officeCreateSessionTerminal(config: SessionPlacement, source: NativeSessionSource, runtime: NativeSessionRuntime): NativeSessionTerminal;
   OfficeEmployeeRecoveryDispatch: new () => NativeEmployeeRecoveryDispatch;
   officeExternalAttachmentId(path: string, name: string): string;
   officePublicAttachmentRow(row: string): string;
@@ -3265,7 +3266,7 @@ export function nativeOffice(): OfficeModule {
     'OfficeSubmittedPromptTracker', 'officeDeriveSessionTitle',
     'officeMergeUnifiedSessions', 'officeFilterUnifiedSessions', 'officeProjectHistoryIndex', 'OfficeHistoryIndex',
     'OfficeSessionIdentity', 'OfficeSessionClock', 'OfficeSessionUsage', 'OfficeUsageHistory',
-    'OfficeSessionTerminal', 'OfficeEmployeeRecoveryDispatch', 'OfficeSessionEnvironment', 'OfficeTerminalConnections', 'OfficeSessionWaits', 'officeTerminalControlPolicy', 'OfficeTerminalBuffer', 'OfficeMuxRegistry',
+    'OfficeSessionTerminal', 'officeCreateSessionTerminal', 'OfficeEmployeeRecoveryDispatch', 'OfficeSessionEnvironment', 'OfficeTerminalConnections', 'OfficeSessionWaits', 'officeTerminalControlPolicy', 'OfficeTerminalBuffer', 'OfficeMuxRegistry',
     'officeExternalAttachmentId', 'officePublicAttachmentRow',
     'OfficeSessionOutput',
     'OfficeMuxPublication', 'officePublishMuxMetadata',

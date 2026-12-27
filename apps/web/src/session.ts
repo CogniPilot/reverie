@@ -977,7 +977,7 @@ export class Session extends EventEmitter {
   private _hookStartCurrent(): boolean {
     const attempt = this.#hookStartAttempt;
     return !this._isStopped && !this._closing && (!attempt ||
-      (this.#hooks.workspaceStartCurrent(attempt.lease, this.mode, !attempt.operation) &&
+      (this.#hooks.workspaceStartCurrent(attempt.lease, !attempt.operation) &&
         (!attempt.operation || attempt.operation.current())));
   }
 
@@ -1051,11 +1051,11 @@ export class Session extends EventEmitter {
       current,
       confirmPane,
       startup: start ? {
-        reserve: () => hooks ? hooks.reserveCompletion(start, this.mode)
-          : this.#hooks.reserveWorkspaceCompletion(start, this.mode, ticket),
-        observe: () => confirmPane(() => this.#hooks.workspaceStartCurrent(start, this.mode, false)),
-        authorize: turn => hooks ? hooks.authorizeCompletion(start, this.mode, turn)
-          : this.#hooks.authorizeWorkspaceCompletion(start, this.mode, ticket, turn),
+        reserve: () => hooks ? hooks.reserveCompletion(start)
+          : this.#hooks.reserveWorkspaceCompletion(start, ticket),
+        observe: () => confirmPane(() => this.#hooks.workspaceStartCurrent(start, false)),
+        authorize: turn => hooks ? hooks.authorizeCompletion(start, turn)
+          : this.#hooks.authorizeWorkspaceCompletion(start, ticket, turn),
         abort: () => hooks ? hooks.abortCompletion(start) : this.#hooks.abortWorkspaceCompletion(start, ticket),
       } : undefined,
       settle: (success) => {
@@ -1081,7 +1081,7 @@ export class Session extends EventEmitter {
     if (attempt.operation?.attempted()) throw new Error('A provider dispatch is already unsettled');
     const viewerOnly = this.#identity.workerAttachOnly || this._remote?.owned === false || (!!this._docker?.continuation && !this._dockerContinuationLaunch);
     const operation = this._stageProviderHookDispatch(undefined,
-      () => this.#hooks.workspaceStartCurrent(attempt.lease, this.mode, false) && (!this.#dockerContinuationView || this.dockerContinuationViewCurrent),
+      () => this.#hooks.workspaceStartCurrent(attempt.lease, false) && (!this.#dockerContinuationView || this.dockerContinuationViewCurrent),
       undefined, viewerOnly ? 'viewer' : 'provider', attempt.lease);
     attempt.operation = operation;
     return operation;
@@ -1120,7 +1120,7 @@ export class Session extends EventEmitter {
   ): Promise<void> {
     if (this._isStopped) throw new Error('Session is stopped');
     if (!this.initialLaunchAdmitted()) throw new Error('Initial launch protocol changed; no new provider was admitted');
-    const lease = this.#hooks.beginWorkspaceStart(this.mode, prepareProvider);
+    const lease = this.#hooks.beginWorkspaceStart(this.terminalState, prepareProvider);
     if (!lease) throw new Error('Session launch is already in progress');
     let attempt: HookStartAttempt | undefined;
     try {
@@ -1134,8 +1134,8 @@ export class Session extends EventEmitter {
       }
       if (configuration !== undefined) this.#hooks.retainWorkspacePreparation();
       const configured = configuration === undefined
-        ? this.#hooks.configurePreparedWorkspaceStart(lease, this.mode, this.workingDir)
-        : this.#hooks.configureWorkspaceStart(lease, this.mode, configuration);
+        ? this.#hooks.configurePreparedWorkspaceStart(lease, this.workingDir)
+        : this.#hooks.configureWorkspaceStart(lease, configuration);
       if (!configured) {
         throw new Error('Session launch authorization changed');
       }
@@ -1143,7 +1143,7 @@ export class Session extends EventEmitter {
       this.#hookStartAttempt = attempt;
       if (await start() === 'retained-pane-restarted') {
         // The mux restart has already published its provider and advanced the hook epoch.
-        if (!this.#hooks.workspaceStartCurrent(lease, this.mode, false))
+        if (!this.#hooks.workspaceStartCurrent(lease, false))
           throw new Error('Session launch authorization changed');
         return;
       }
@@ -1171,7 +1171,7 @@ export class Session extends EventEmitter {
   private async _completeWorkspaceHookStart(attempt: HookStartAttempt): Promise<NativeWorkspaceStartStep> {
     const operation = attempt.operation;
     const completion = operation?.startup;
-    const reservation = completion?.reserve() ?? this.#hooks.reserveWorkspaceCompletion(attempt.lease, this.mode);
+    const reservation = completion?.reserve() ?? this.#hooks.reserveWorkspaceCompletion(attempt.lease);
     let step = reservation.step;
     if (!operation || !completion || !reservation.driver) return step;
     const finished = await runNativeTurns(reservation.driver, async turn => {
@@ -1293,16 +1293,6 @@ export class Session extends EventEmitter {
   ) {
     super();
     this.setMaxListeners(25);
-    this.terminalState = new (nativeOffice().OfficeSessionTerminal)({
-      docker: !!config.docker,
-      remote: !!config.remote,
-      workerSocket: Boolean(process.env.REVERIE_WORKER_SOCKET),
-      discovered: config.discoveredMuxSession === true,
-      dockerContinuation: !!config.docker?.continuation,
-      restoredHold: config.viewerInputHeld === true,
-      restoredUnconfirmedInput: config.terminalInputHeld === true,
-    });
-
     // Default error handler prevents unhandled 'error' events from crashing the process.
     // Server attaches its own handler after construction — this is a safety net for the gap.
     this.on('error', (err) => {
@@ -1319,13 +1309,22 @@ export class Session extends EventEmitter {
       parentSessionId: config.parentSessionId,
       owner: config.owner,
     }, this.#usage);
-    this._workerResourceLaunch = config.workerResourceLaunch;
-    if (config.providerDispatchHeld === true) this._holdUnconfirmedProvider();
-    this.#hooks.retainWorkspacePreparation(config.workspaceHookPreparation);
     const mode = config.mode || 'claude';
     this.#runtime = new (nativeOffice().OfficeSessionRuntime)(
       mode, getCli(mode)?.capabilities.startMode !== 'shell', config.resumeSessionId, config.niceConfig,
     );
+    this.terminalState = nativeOffice().officeCreateSessionTerminal({
+      docker: !!config.docker,
+      remote: !!config.remote,
+      workerSocket: Boolean(process.env.REVERIE_WORKER_SOCKET),
+      discovered: config.discoveredMuxSession === true,
+      dockerContinuation: !!config.docker?.continuation,
+      restoredHold: config.viewerInputHeld === true,
+      restoredUnconfirmedInput: config.terminalInputHeld === true,
+    }, this.#identity.source(), this.#runtime);
+    this._workerResourceLaunch = config.workerResourceLaunch;
+    if (config.providerDispatchHeld === true) this._holdUnconfirmedProvider();
+    this.#hooks.retainWorkspacePreparation(config.workspaceHookPreparation);
     this.subscriptionProfile = config.subscriptionProfile;
     this.tab = new (nativeOffice().OfficeSessionTab)(config.name || '', config.nameSource);
     const restoredActivity = typeof config.lastActivityAt === 'number' ? config.lastActivityAt : undefined;
@@ -2356,8 +2355,7 @@ export class Session extends EventEmitter {
     saved: SessionState, options: SessionRestoreOptions, rebuild: RestoreModelEnvironment,
   ): PersistedSessionRestore {
     return sessionRestoreEffects(saved, options, {
-      tab: this.tab, source: this.#identity.source(), runtime: this.#runtime,
-      terminal: this.terminalState, environment: this.#environment,
+      tab: this.tab, terminal: this.terminalState, environment: this.#environment,
     }, rebuild, (effects) => {
       for (const { mode, threshold } of effects.thresholdWarnings) this._warnMaintenanceThreshold(mode, threshold);
       if (effects.resume) this._scheduleLimitResume(effects.resume);
@@ -3757,9 +3755,8 @@ export class Session extends EventEmitter {
     if (!original || ownerStopPending(this.id)) return false;
     const { mux, subject, name } = original;
     const terminal = this.terminalState;
-    const originalMode = this.mode;
     const registration = mux.capturePaneRegistration?.(this.id, subject);
-    const current = () => stillCurrent() && original.current() && this.mode === originalMode && terminal.lifecycleCurrent(permit);
+    const current = () => stillCurrent() && original.current() && terminal.lifecycleCurrent(permit);
     const originalCurrent = () => current() && (!mux.capturePaneRegistration || registration?.() === true);
     if (!originalCurrent() || !dispatchAdmitted()) return false;
     const evidence = await this._observeMuxStartupPane(mux, name);
@@ -4140,15 +4137,15 @@ export class Session extends EventEmitter {
       if (!current() || this._mux !== originalMux) throw new Error('Session launch authorization changed');
     };
     const completed = await runSessionEffects(
-      this.#hooks.reserveWorkspaceLaunch(lease, this.mode, route),
-      turn => this.#hooks.authorizeWorkspaceLaunch(lease, this.mode, turn,
+      this.#hooks.reserveWorkspaceLaunch(lease, route),
+      turn => this.#hooks.authorizeWorkspaceLaunch(lease, turn,
         turn.effect === 'complete' ? undefined : observe()),
       {
         prepare: async () => {
           this._ensurePaneDialogScan();
           if (!(await this._prepareProviderLaunch(
-            this.#hooks.reserveWorkspacePreparation(lease, this.mode),
-            turn => this.#hooks.authorizeWorkspacePreparation(lease, this.mode, turn, current()),
+            this.#hooks.reserveWorkspacePreparation(lease),
+            turn => this.#hooks.authorizeWorkspacePreparation(lease, turn, current()),
           ))) throw new Error('Session launch authorization changed');
         },
         mux: () => launch(true, assertAdmission),
@@ -6597,7 +6594,7 @@ export class Session extends EventEmitter {
   }
 
   private captureStopPlan(target: NativeStopTarget): NativeSessionStop {
-    return new (nativeOffice().OfficeSessionStop)(this.#identity.source(), this.#runtime, this.terminalState, target);
+    return new (nativeOffice().OfficeSessionStop)(this.terminalState, target);
   }
 
   private captureStopTransport(killMux: boolean, admitted?: () => boolean): SessionStopOptions {
@@ -6613,7 +6610,7 @@ export class Session extends EventEmitter {
   captureDeletion(records: NativeLiveSessions, intent: DeletionIntent): (admitted: boolean) => CapturedDeletion | undefined {
     const mux = this._mux, pty = this.ptyProcess;
     const selection = records.selectDeletion(
-      this.#identity.source(), this.#runtime, this.terminalState, intent, !!mux,
+      this.terminalState, intent, !!mux,
     );
     if (!selection) return () => undefined;
     const endMux = selection.killing && mux ? this.captureMuxStop(mux) : undefined;

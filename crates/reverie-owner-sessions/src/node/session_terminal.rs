@@ -1,11 +1,13 @@
 //! Node transport for the live session's native terminal state.
 use super::{
     input_identity::OfficeInputIdentity, input_receipts::OfficeInputSubject,
+    session_identity::OfficeSessionSource, session_runtime::OfficeSessionRuntime,
     terminal_panes::OfficePaneExit,
 };
 use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
 use reverie_application::office_sessions::attachments::SessionAttachments;
+use reverie_core::live_sessions::SessionSubject;
 use reverie_core::session_terminal::{
     LaunchSettle, MuxWrite, PaneOperation, PanePlacement, RuntimeHealth, SessionTerminal,
     StartupClear, TerminalClientKind, TerminalClientObservation,
@@ -80,6 +82,7 @@ pub struct OfficeSessionPlacement {
 
 #[napi]
 pub struct OfficeSessionTerminal {
+    pub(super) subject: SessionSubject,
     pub(super) terminal: SessionTerminal,
     pub(super) employee_recovery: reverie_core::employee_recovery::SessionRecovery,
     pty_size: Dimensions,
@@ -206,40 +209,47 @@ pub fn office_terminal_control_policy(alternate_screen: Option<String>, uses_mux
         .into()
 }
 
+/// Bind the source and runtime once. Later callbacks cannot substitute another
+/// assignment or supply a reconstructed mode in place of the original selection.
+#[napi]
+pub fn office_create_session_terminal(
+    config: OfficeSessionPlacement,
+    source: &OfficeSessionSource,
+    runtime: &OfficeSessionRuntime,
+) -> OfficeSessionTerminal {
+    let placement = PanePlacement::select(config.docker, config.remote, config.worker_socket);
+    let mut terminal = SessionTerminal::new(
+        placement,
+        config.discovered,
+        config.docker_continuation,
+        config.restored_hold,
+    );
+    if config.restored_unconfirmed_input == Some(true) {
+        terminal.hold_unconfirmed_input();
+    }
+    OfficeSessionTerminal {
+        subject: SessionSubject::new(source.shared(), runtime.shared()),
+        terminal,
+        employee_recovery: reverie_core::employee_recovery::SessionRecovery::default(),
+        pty_size: Dimensions {
+            cols: 120,
+            rows: 40,
+        },
+        launch_timer: None,
+        compaction_timer: None,
+        office_sweep_timer: None,
+        retain_permission_recipe: false,
+        attachments: SessionAttachments::default(),
+        screen_replies: pane_reads::ScreenReplies::default(),
+        provider_reply: None,
+        first_run: super::first_run_scan::OfficeFirstRunScan::new(None),
+        maintenance: super::token_maintenance::OfficeTokenMaintenance::new(None, None),
+        resume: super::limit_resume::OfficeLimitResume::new(),
+    }
+}
+
 #[napi]
 impl OfficeSessionTerminal {
-    #[napi(constructor)]
-    pub fn new(config: OfficeSessionPlacement) -> Self {
-        let placement = PanePlacement::select(config.docker, config.remote, config.worker_socket);
-        let mut terminal = SessionTerminal::new(
-            placement,
-            config.discovered,
-            config.docker_continuation,
-            config.restored_hold,
-        );
-        if config.restored_unconfirmed_input == Some(true) {
-            terminal.hold_unconfirmed_input();
-        }
-        Self {
-            terminal,
-            employee_recovery: reverie_core::employee_recovery::SessionRecovery::default(),
-            pty_size: Dimensions {
-                cols: 120,
-                rows: 40,
-            },
-            launch_timer: None,
-            compaction_timer: None,
-            office_sweep_timer: None,
-            retain_permission_recipe: false,
-            attachments: SessionAttachments::default(),
-            screen_replies: pane_reads::ScreenReplies::default(),
-            provider_reply: None,
-            first_run: super::first_run_scan::OfficeFirstRunScan::new(None),
-            maintenance: super::token_maintenance::OfficeTokenMaintenance::new(None, None),
-            resume: super::limit_resume::OfficeLimitResume::new(),
-        }
-    }
-
     #[napi]
     pub fn bind_client(
         &mut self,
@@ -767,7 +777,7 @@ impl OfficeSessionTerminal {
 
     #[napi]
     pub fn begin_lifecycle(&mut self) -> Option<OfficePaneOperation> {
-        let operation = self.terminal.begin_lifecycle()?;
+        let operation = self.terminal.begin_session_lifecycle(&self.subject)?;
         self.launch_timer = None;
         Some(OfficePaneOperation { operation })
     }

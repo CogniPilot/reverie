@@ -1,10 +1,8 @@
 //! A deletion selects the registration and transport before any earlier
 //! employee, stop ledger or layout update can delay the request.
-use super::{
-    LiveSessions, SessionCleanup, SessionIdentity, SessionRegistration, stop::SessionStop,
-};
-use crate::session_terminal::{SessionTerminal, StopTarget, runtime::Runtime};
-use std::{cell::RefCell, rc::Rc};
+use super::{LiveSessions, SessionCleanup, SessionRegistration, SessionSubject, stop::SessionStop};
+use crate::session_terminal::{SessionTerminal, StopTarget};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeletionIntent {
@@ -47,18 +45,18 @@ pub struct SelectedDeletion {
 impl LiveSessions {
     pub fn select_deletion(
         &self,
-        session: &Rc<SessionIdentity>,
-        runtime: Rc<RefCell<Runtime>>,
+        subject: &SessionSubject,
         terminal: &SessionTerminal,
         intent: DeletionIntent,
         multiplexed: bool,
     ) -> Option<SelectedDeletion> {
+        let session = &subject.session;
         let row = self.indices.get(session.id())?;
         if !Rc::ptr_eq(session, &row.session) || !terminal.stop_available() {
             return None;
         }
         let registration = self.capture_registration(session.id().to_vec())?;
-        let stop = SessionStop::capture(session, runtime, terminal, intent.target(multiplexed));
+        let stop = SessionStop::capture(subject, terminal, intent.target(multiplexed));
         Some(SelectedDeletion {
             registration,
             intent,

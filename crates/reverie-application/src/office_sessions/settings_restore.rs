@@ -2,7 +2,7 @@
 //! Only the endpoint read and installed adapter effects leave the Office thread.
 use reverie_contracts::js_json::Object;
 use reverie_core::{
-    live_sessions::{RestoreClaim, SessionIdentity},
+    live_sessions::{RestoreClaim, SessionSubject},
     session_environment::{EnvEntry, EnvironmentLaunchCheck, SessionEnvironment},
     session_tab::SessionTab,
     session_terminal::{
@@ -30,21 +30,21 @@ impl SettingsRestore {
     pub fn new(
         saved: &Object,
         target: RestoreTarget,
-        session: &Rc<SessionIdentity>,
+        session: &SessionSubject,
         tab: Rc<RefCell<SessionTab>>,
-        runtime: Rc<RefCell<Runtime>>,
         terminal: &SessionTerminal,
         environment: &SessionEnvironment,
     ) -> Result<Self, &'static str> {
         // Decode before superseding an accepted plan. A rejected record cannot
         // invalidate an outstanding endpoint read.
         let effects = RestoreEffects::new(saved, matches!(target, RestoreTarget::SurvivingPane))?;
+        let (claim, runtime) = session.reserve_restore();
         let generation = runtime.borrow().generation();
         let model = runtime.borrow().launch().custom_model_revision();
         let transport = terminal.restore_transport(target);
         let environment = environment.capture_launch(environment_recipe());
         Ok(Self {
-            claim: session.reserve_restore(),
+            claim,
             effects,
             tab,
             runtime,
@@ -55,10 +55,9 @@ impl SettingsRestore {
         })
     }
 
-    fn binding_current(&self, terminal: &SessionTerminal) -> bool {
+    fn binding_current(&self) -> bool {
         let runtime = self.runtime.borrow();
         self.claim.current()
-            && terminal.restore_transport_current(&self.transport)
             && runtime.generation_current(&self.generation)
             && runtime.launch().custom_model_current(&self.model)
     }
@@ -66,7 +65,13 @@ impl SettingsRestore {
     /// A model rebuild can write configuration before returning its environment.
     /// Recheck the original input even before that first external effect.
     pub fn current(&self, terminal: &SessionTerminal, environment: &SessionEnvironment) -> bool {
-        self.binding_current(terminal)
+        let transport_current = if self.effects.has_prepared() {
+            terminal.restore_transport_current(&self.transport)
+        } else {
+            terminal.restore_transport_original(&self.transport)
+        };
+        self.binding_current()
+            && transport_current
             && (!self.effects.requires_environment()
                 || environment.launch_current(&self.environment, &environment_recipe()))
     }
@@ -106,7 +111,7 @@ impl SettingsRestore {
     }
 
     pub fn complete(&mut self, terminal: &SessionTerminal, now: f64) -> Option<RestoreCompletion> {
-        if !self.binding_current(terminal) || !terminal.restore_transport_ready(&self.transport) {
+        if !self.binding_current() || !terminal.restore_transport_ready(&self.transport) {
             return None;
         }
         self.claim.with_usage(|usage| {

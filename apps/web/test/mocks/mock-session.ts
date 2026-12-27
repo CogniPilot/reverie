@@ -1,3 +1,4 @@
+import { sessionTerminalFixture } from '../helpers/session-terminal-fixture.js';
 import {issueInputAdmission, TerminalInputUnconfirmedError} from '../../src/terminal-input-outcome.js';
 import {nativeOffice, type NativeInputSubject} from '../../src/owner-auth/native-module.js';
 import {issueSessionProviderLease, type SessionProviderLease} from '../../src/session-provider-lease.js';
@@ -439,9 +440,7 @@ export class MockSession extends EventEmitter {
   isLimitPaused: boolean = false;
   private hookTerminal?: NativeSessionTerminal;
   private get hookState(): NativeSessionTerminal {
-    return this.hookTerminal ??= new (nativeOffice().OfficeSessionTerminal)({
-      docker: false, remote: false, workerSocket: false, discovered: false, dockerContinuation: false, restoredHold: false,
-    });
+    return this.hookTerminal ??= sessionTerminalFixture().terminal;
   }
   get compactingSince(): number | null {
     return this.hookState.compactingSince ?? null;

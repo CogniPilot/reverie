@@ -63,12 +63,14 @@ mod tests {
     #[test]
     fn only_the_original_current_workspace_start_can_use_its_configuration() {
         let mut office = Authority::default();
-        let mut start = office.begin_workspace_start(vec![1], true).unwrap();
+        let mut start = office
+            .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), true)
+            .unwrap();
         let other = Authority::default();
 
-        assert!(!office.configure_workspace_start(&mut start, &[2], Configuration::Prepared));
-        assert!(office.configure_workspace_start(&mut start, &[1], Configuration::Prepared));
-        assert!(!office.configure_workspace_start(&mut start, &[1], Configuration::OptedOut));
+        assert!(!other.configure_workspace_start(&mut start, Configuration::Prepared));
+        assert!(office.configure_workspace_start(&mut start, Configuration::Prepared));
+        assert!(!office.configure_workspace_start(&mut start, Configuration::OptedOut));
         assert_eq!(other.workspace_start_configuration(&start), None);
         assert_eq!(
             office.workspace_start_configuration(&start),
@@ -83,15 +85,17 @@ mod tests {
         let mut office = Authority::default();
         let receipt = WorkspacePreparation::new(vec![42], Configuration::Prepared);
         office.retain_workspace_preparation(Some(&receipt));
-        let mut start = office.begin_workspace_start(vec![1], true).unwrap();
+        let mut start = office
+            .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), true)
+            .unwrap();
 
-        assert!(!office.configure_prepared_workspace_start(&mut start, &[2], &[42]));
-        assert!(office.configure_prepared_workspace_start(&mut start, &[1], &[42]));
+        assert!(!Authority::default().configure_prepared_workspace_start(&mut start, &[42]));
+        assert!(office.configure_prepared_workspace_start(&mut start, &[42]));
         assert_eq!(
             office.workspace_start_configuration(&start),
             Some(Configuration::Prepared)
         );
         assert_eq!(receipt.consume(&[42]), Configuration::Unknown);
-        assert!(!office.configure_prepared_workspace_start(&mut start, &[1], &[42]));
+        assert!(!office.configure_prepared_workspace_start(&mut start, &[42]));
     }
 }

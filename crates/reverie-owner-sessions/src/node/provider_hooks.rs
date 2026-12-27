@@ -2,7 +2,7 @@
 use super::provider_launch::OfficeProviderLaunch;
 use super::provider_preparation::{OfficePreparationDriver, OfficePreparationTurn};
 use super::session_effects::drive;
-use super::session_terminal::OfficeSessionStartDecision;
+use super::session_terminal::{OfficeSessionStartDecision, OfficeSessionTerminal};
 use napi::{
     Error, Status,
     bindgen_prelude::{ClassInstance, Promise, Utf16String},
@@ -423,11 +423,11 @@ impl OfficeHookAuthority {
     #[napi]
     pub fn begin_workspace_start(
         &mut self,
-        mode: Utf16String,
+        terminal: &OfficeSessionTerminal,
         prepare_provider: bool,
     ) -> Option<OfficeWorkspaceStart> {
         self.authority
-            .begin_workspace_start(mode.to_vec(), prepare_provider)
+            .begin_workspace_start(&terminal.subject, prepare_provider)
             .map(OfficeWorkspaceStart)
     }
 
@@ -435,35 +435,30 @@ impl OfficeHookAuthority {
     pub fn configure_workspace_start(
         &self,
         mut start: ClassInstance<'_, OfficeWorkspaceStart>,
-        mode: Utf16String,
         configuration: String,
     ) -> napi::Result<bool> {
-        Ok(self.authority.configure_workspace_start(
-            &mut start.0,
-            &mode,
-            parse_configuration(&configuration)?,
-        ))
+        Ok(self
+            .authority
+            .configure_workspace_start(&mut start.0, parse_configuration(&configuration)?))
     }
 
     #[napi]
     pub fn configure_prepared_workspace_start(
         &mut self,
         mut start: ClassInstance<'_, OfficeWorkspaceStart>,
-        mode: Utf16String,
         workspace: Utf16String,
     ) -> bool {
         self.authority
-            .configure_prepared_workspace_start(&mut start.0, &mode, &workspace)
+            .configure_prepared_workspace_start(&mut start.0, &workspace)
     }
 
     #[napi]
     pub fn reserve_workspace_preparation(
         &self,
         mut start: ClassInstance<'_, OfficeWorkspaceStart>,
-        mode: Utf16String,
     ) -> Option<OfficePreparationDriver> {
         self.authority
-            .reserve_workspace_preparation(&mut start.0, &mode)
+            .reserve_workspace_preparation(&mut start.0)
             .map(OfficePreparationDriver)
     }
 
@@ -471,11 +466,10 @@ impl OfficeHookAuthority {
     pub fn reserve_workspace_launch(
         &self,
         mut start: ClassInstance<'_, OfficeWorkspaceStart>,
-        mode: Utf16String,
         decision: OfficeSessionStartDecision,
     ) -> Option<OfficeWorkspaceLaunchDriver> {
         self.authority
-            .reserve_workspace_launch(&mut start.0, &mode, decision.route()?)
+            .reserve_workspace_launch(&mut start.0, decision.route()?)
             .map(OfficeWorkspaceLaunchDriver)
     }
 
@@ -483,13 +477,11 @@ impl OfficeHookAuthority {
     pub fn authorize_workspace_launch(
         &self,
         mut start: ClassInstance<'_, OfficeWorkspaceStart>,
-        mode: Utf16String,
         turn: &OfficeWorkspaceLaunchTurn,
         observed: Option<OfficeSessionStartDecision>,
     ) -> bool {
         self.authority.authorize_workspace_launch(
             &mut start.0,
-            &mode,
             &turn.0,
             observed
                 .as_ref()
@@ -501,23 +493,20 @@ impl OfficeHookAuthority {
     pub fn authorize_workspace_preparation(
         &self,
         mut start: ClassInstance<'_, OfficeWorkspaceStart>,
-        mode: Utf16String,
         turn: &OfficePreparationTurn,
         admitted: bool,
     ) -> bool {
         self.authority
-            .authorize_workspace_preparation(&mut start.0, &mode, &turn.0, admitted)
+            .authorize_workspace_preparation(&mut start.0, &turn.0, admitted)
     }
 
     #[napi]
     pub fn workspace_start_current(
         &self,
         start: ClassInstance<'_, OfficeWorkspaceStart>,
-        mode: Utf16String,
         preparing: bool,
     ) -> bool {
-        self.authority
-            .workspace_start_current(&start.0, &mode, preparing)
+        self.authority.workspace_start_current(&start.0, preparing)
     }
 
     #[napi]
@@ -532,13 +521,11 @@ impl OfficeHookAuthority {
     pub fn reserve_workspace_completion(
         &self,
         mut start: ClassInstance<'_, OfficeWorkspaceStart>,
-        mode: Utf16String,
         ticket: Option<ClassInstance<'_, OfficeHookDispatch>>,
         publication: Option<ClassInstance<'_, OfficeProviderLaunch>>,
     ) -> OfficeWorkspaceCompletion {
         let (step, driver) = self.authority.reserve_workspace_completion(
             &mut start.0,
-            &mode,
             ticket.as_deref().map(|ticket| &ticket.dispatch),
             publication.as_deref().map(|launch| &launch.publication),
         );
@@ -552,7 +539,6 @@ impl OfficeHookAuthority {
     pub fn authorize_workspace_completion(
         &self,
         mut start: ClassInstance<'_, OfficeWorkspaceStart>,
-        mode: Utf16String,
         ticket: ClassInstance<'_, OfficeHookDispatch>,
         turn: &OfficeWorkspaceCompletionTurn,
         publication: Option<ClassInstance<'_, OfficeProviderLaunch>>,
@@ -560,7 +546,6 @@ impl OfficeHookAuthority {
         self.authority
             .authorize_workspace_completion(
                 &mut start.0,
-                &mode,
                 &ticket.dispatch,
                 publication.as_deref().map(|launch| &launch.publication),
                 &turn.0,

@@ -1,8 +1,10 @@
 use super::*;
+use crate::session_terminal::runtime::Runtime;
 use crate::{
     live_sessions::SessionOrigin,
     session_terminal::{PanePlacement, TerminalClientKind},
 };
+use std::cell::RefCell;
 
 struct Fixture {
     session: Rc<SessionIdentity>,
@@ -26,7 +28,11 @@ impl Fixture {
     }
 
     fn capture(&self, target: StopTarget) -> SessionStop {
-        SessionStop::capture(&self.session, Rc::clone(&self.runtime), &self.pane, target)
+        SessionStop::capture(
+            &SessionSubject::new(Rc::clone(&self.session), Rc::clone(&self.runtime)),
+            &self.pane,
+            target,
+        )
     }
 
     fn active(&mut self, target: StopTarget) -> SessionStop {

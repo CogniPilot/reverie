@@ -1,13 +1,12 @@
 //! A captured teardown may affect only the same assignment, runtime and client.
 //! The client can exit naturally. Binding even a short-lived replacement revokes
 //! the capture, as does another start or stop on the terminal.
-use super::{Assignment, SessionIdentity};
+use super::{SessionIdentity, SessionSelection, SessionSubject};
 use crate::session_terminal::{
     PaneStop, SessionTerminal, StopCapture, StopClient, StopClientEffect, StopMuxEffect,
     StopMuxOutcome, StopRequest, StopTarget,
-    runtime::{Runtime, RuntimeGeneration},
 };
-use std::{cell::RefCell, rc::Rc};
+use std::rc::Rc;
 
 enum Phase {
     Captured(StopCapture),
@@ -16,9 +15,8 @@ enum Phase {
 }
 
 pub struct SessionStop {
-    assignment: Assignment,
-    runtime: Rc<RefCell<Runtime>>,
-    generation: RuntimeGeneration,
+    session: Rc<SessionIdentity>,
+    selection: SessionSelection,
     target: StopTarget,
     phase: Phase,
 }
@@ -34,16 +32,13 @@ pub enum StopError {
 
 impl SessionStop {
     pub fn capture(
-        session: &Rc<SessionIdentity>,
-        runtime: Rc<RefCell<Runtime>>,
+        subject: &SessionSubject,
         terminal: &SessionTerminal,
         target: StopTarget,
     ) -> Self {
-        let generation = runtime.borrow().generation();
         Self {
-            assignment: session.assignment(),
-            runtime,
-            generation,
+            session: Rc::clone(&subject.session),
+            selection: subject.select(),
             target,
             phase: Phase::Captured(terminal.capture_stop()),
         }
@@ -54,8 +49,7 @@ impl SessionStop {
     }
 
     pub fn current(&self, terminal: &SessionTerminal) -> bool {
-        self.assignment.current()
-            && self.runtime.borrow().generation_current(&self.generation)
+        self.selection.current()
             && match &self.phase {
                 Phase::Captured(capture) => terminal.capture_current(capture),
                 Phase::Active(claim) => terminal.stop_current(claim),
@@ -122,7 +116,7 @@ impl SessionStop {
         let claim = self.active(terminal)?;
         match terminal.settle_stop_mux(claim, killed, registered) {
             Some(StopMuxOutcome::Confirmed) => {
-                self.assignment.clear_children();
+                self.session.clear_children();
                 Ok(())
             }
             Some(StopMuxOutcome::CandidateRemains) => Err(StopError::CandidateRemains),

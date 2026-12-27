@@ -2,7 +2,10 @@
 
 use super::{Authority, Configuration, Dispatch};
 use crate::{
-    live_sessions::effects::{Driver, Sequence, Turn},
+    live_sessions::{
+        SessionSelection, SessionSubject,
+        effects::{Driver, Sequence, Turn},
+    },
     provider_launch::{
         Publication,
         preparation::{PreparationEffect, ProviderPreparation},
@@ -16,8 +19,7 @@ pub use launch::WorkspaceLaunchEffect;
 /// One shell or interactive startup on the original hook authority.
 pub struct WorkspaceStart {
     authority: Arc<()>,
-    key: Arc<()>,
-    mode: Vec<u16>,
+    key: Arc<SessionSelection>,
     epoch: u64,
     retired: bool,
     completion: Completion,
@@ -75,14 +77,14 @@ impl WorkspaceStart {
         self.retired
     }
 
-    pub(super) fn key(&self) -> &Arc<()> {
+    pub(super) fn key(&self) -> &Arc<SessionSelection> {
         &self.key
     }
 
     fn may_prepare(&self, authority: &Authority) -> bool {
         matches!(self.completion, Completion::Launching)
             && self.epoch == authority.epoch
-            && authority.owns_workspace_start(self.key())
+            && authority.workspace_selection_current(self.key())
     }
 
     pub(super) fn preparation_current(&self, authority: &Authority) -> bool {
@@ -97,18 +99,17 @@ impl WorkspaceStart {
 impl Authority {
     pub fn begin_workspace_start(
         &mut self,
-        mode: Vec<u16>,
+        subject: &SessionSubject,
         prepare_provider: bool,
     ) -> Option<WorkspaceStart> {
         if self.active_start.is_some() {
             return None;
         }
-        let key = Arc::new(());
+        let key = Arc::new(subject.select());
         self.active_start = Some(Arc::clone(&key));
         Some(WorkspaceStart {
             authority: Arc::clone(&self.instance),
             key,
-            mode,
             epoch: self.epoch,
             retired: false,
             completion: Completion::Launching,
@@ -122,10 +123,9 @@ impl Authority {
     pub fn configure_workspace_start(
         &self,
         start: &mut WorkspaceStart,
-        mode: &[u16],
         configuration: Configuration,
     ) -> bool {
-        if !self.can_configure_workspace_start(start, mode) {
+        if !self.can_configure_workspace_start(start) {
             return false;
         }
         start.configuration = Some(configuration);
@@ -136,10 +136,9 @@ impl Authority {
     pub fn configure_prepared_workspace_start(
         &mut self,
         start: &mut WorkspaceStart,
-        mode: &[u16],
         workspace: &[u16],
     ) -> bool {
-        if !self.can_configure_workspace_start(start, mode) {
+        if !self.can_configure_workspace_start(start) {
             return false;
         }
         let configuration = self
@@ -149,12 +148,12 @@ impl Authority {
         true
     }
 
-    fn can_configure_workspace_start(&self, start: &WorkspaceStart, mode: &[u16]) -> bool {
-        start.mode == mode && start.may_prepare(self) && start.configuration.is_none()
+    fn can_configure_workspace_start(&self, start: &WorkspaceStart) -> bool {
+        start.may_prepare(self) && start.configuration.is_none()
     }
 
     pub fn workspace_start_configuration(&self, start: &WorkspaceStart) -> Option<Configuration> {
-        self.owns_workspace_start(start.key())
+        self.workspace_selection_current(start.key())
             .then_some(start.configuration)
             .flatten()
     }
@@ -162,9 +161,8 @@ impl Authority {
     pub fn reserve_workspace_preparation(
         &self,
         start: &mut WorkspaceStart,
-        mode: &[u16],
     ) -> Option<Driver<PreparationEffect>> {
-        if start.mode != mode || !start.may_prepare(self) {
+        if !start.may_prepare(self) {
             return None;
         }
         start.preparation.as_mut()?.reserve()
@@ -173,29 +171,26 @@ impl Authority {
     pub fn authorize_workspace_preparation(
         &self,
         start: &mut WorkspaceStart,
-        mode: &[u16],
         turn: &Turn<PreparationEffect>,
         admitted: bool,
     ) -> bool {
-        let current = admitted && start.mode == mode && start.may_prepare(self);
+        let current = admitted && start.may_prepare(self);
         start
             .preparation
             .as_mut()
             .is_some_and(|preparation| preparation.authorize(turn, current))
     }
 
-    pub fn workspace_start_current(
-        &self,
-        start: &WorkspaceStart,
-        mode: &[u16],
-        preparing: bool,
-    ) -> bool {
-        self.owns_workspace_start(start.key())
-            && start.mode == mode
-            && (!preparing || start.epoch == self.epoch)
+    pub fn workspace_start_current(&self, start: &WorkspaceStart, preparing: bool) -> bool {
+        self.workspace_selection_current(start.key()) && (!preparing || start.epoch == self.epoch)
     }
 
-    pub(super) fn owns_workspace_start(&self, key: &Arc<()>) -> bool {
+    pub(super) fn workspace_selection_current(&self, key: &Arc<SessionSelection>) -> bool {
+        key.current() && self.owns_workspace_start(key)
+    }
+
+    // Revocation blocks effects, never the original attempt's abort or release.
+    fn owns_workspace_start(&self, key: &Arc<SessionSelection>) -> bool {
         self.active_start
             .as_ref()
             .is_some_and(|active| Arc::ptr_eq(active, key))
@@ -204,7 +199,6 @@ impl Authority {
     pub fn reserve_workspace_completion(
         &self,
         start: &mut WorkspaceStart,
-        mode: &[u16],
         ticket: Option<&Dispatch>,
         publication: Option<&Publication>,
     ) -> (
@@ -212,7 +206,7 @@ impl Authority {
         Option<Driver<WorkspaceCompletionEffect>>,
     ) {
         use WorkspaceCompletionEffect::{Complete, ObservePane, Publish};
-        let step = self.begin_workspace_completion(start, mode, ticket, publication);
+        let step = self.begin_workspace_completion(start, ticket, publication);
         let effects: &[_] = match step {
             WorkspaceStartStep::ObservePane => &[ObservePane, Publish, Complete],
             WorkspaceStartStep::Publish => &[Publish, Complete],
@@ -227,7 +221,6 @@ impl Authority {
     pub fn authorize_workspace_completion(
         &self,
         start: &mut WorkspaceStart,
-        mode: &[u16],
         ticket: &Dispatch,
         publication: Option<&Publication>,
         turn: &Turn<WorkspaceCompletionEffect>,
@@ -239,7 +232,7 @@ impl Authority {
             return WorkspaceStartStep::Changed;
         }
         let effect = turn.effect();
-        let current = self.workspace_completion_effect_current(start, mode, ticket, effect);
+        let current = self.workspace_completion_effect_current(start, ticket, effect);
         if !start
             .completion_effects
             .as_mut()
@@ -254,7 +247,7 @@ impl Authority {
                 WorkspaceStartStep::Publish
             }
             WorkspaceCompletionEffect::Complete => {
-                self.settle_workspace_completion(start, mode, ticket, publication)
+                self.settle_workspace_completion(start, ticket, publication)
             }
         }
     }
@@ -262,7 +255,6 @@ impl Authority {
     fn workspace_completion_effect_current(
         &self,
         start: &WorkspaceStart,
-        mode: &[u16],
         ticket: &Dispatch,
         effect: WorkspaceCompletionEffect,
     ) -> bool {
@@ -273,13 +265,12 @@ impl Authority {
             (Publish, Completion::Observing(_)) if ticket.pane_observed() => {}
             _ => return false,
         }
-        self.workspace_start_current(start, mode, false) && ticket.current(self)
+        self.workspace_start_current(start, false) && ticket.current(self)
     }
 
     fn begin_workspace_completion(
         &self,
         start: &mut WorkspaceStart,
-        mode: &[u16],
         ticket: Option<&Dispatch>,
         publication: Option<&Publication>,
     ) -> WorkspaceStartStep {
@@ -291,7 +282,7 @@ impl Authority {
                 .launch
                 .as_ref()
                 .is_some_and(|launch| !launch.completed())
-            || !self.workspace_start_current(start, mode, ticket.is_none())
+            || !self.workspace_start_current(start, ticket.is_none())
         {
             return WorkspaceStartStep::Changed;
         }
@@ -321,12 +312,11 @@ impl Authority {
     fn settle_workspace_completion(
         &self,
         start: &mut WorkspaceStart,
-        mode: &[u16],
         ticket: &Dispatch,
         publication: Option<&Publication>,
     ) -> WorkspaceStartStep {
         start.completion = Completion::Finished;
-        if self.workspace_start_current(start, mode, false)
+        if self.workspace_start_current(start, false)
             && ticket.current(self)
             && ticket.succeeded()
             && publication.is_none_or(Publication::returned)
@@ -374,7 +364,8 @@ impl Authority {
     pub fn workspace_start_retirement_current(&self, start: Option<&WorkspaceStart>) -> bool {
         match start {
             Some(start) => {
-                Arc::ptr_eq(&self.instance, &start.authority)
+                start.key.current()
+                    && Arc::ptr_eq(&self.instance, &start.authority)
                     && (self.active_start.is_none() || self.owns_workspace_start(start.key()))
             }
             None => self.active_start.is_none(),

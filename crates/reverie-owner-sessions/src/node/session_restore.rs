@@ -2,8 +2,6 @@
 use super::{
     limit_resume::OfficeResumeSchedule,
     session_environment::{OfficeEnvEntry, OfficeSessionEnvironment, entries},
-    session_identity::OfficeSessionSource,
-    session_runtime::OfficeSessionRuntime,
     session_tab::OfficeSessionTab,
     session_terminal::OfficeSessionTerminal,
     session_usage::describe_restore_error,
@@ -59,8 +57,6 @@ impl OfficeSettingsRestore {
         saved: String,
         target: OfficeRestoreTarget,
         tab: ClassInstance<'_, OfficeSessionTab>,
-        source: &OfficeSessionSource,
-        runtime: ClassInstance<'_, OfficeSessionRuntime>,
         terminal: &OfficeSessionTerminal,
         environment: &OfficeSessionEnvironment,
     ) -> Result<Self> {
@@ -71,9 +67,8 @@ impl OfficeSettingsRestore {
         SettingsRestore::new(
             &record(&saved)?,
             target,
-            &source.shared(),
+            &terminal.subject,
             tab.shared(),
-            runtime.shared(),
             &terminal.terminal,
             environment.state(),
         )

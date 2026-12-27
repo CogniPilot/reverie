@@ -90,11 +90,14 @@ it('keeps a replacement compaction when the original expiry runs late', () => {
 
 it('lets a console process exit while the native compaction expiry is armed', () => {
   const script = `
-    const { OfficeSessionTerminal } = require(process.argv[1]);
-    const terminal = new OfficeSessionTerminal({
+    const { officeCreateSessionTerminal, OfficeSessionIdentity, OfficeSessionRuntime } = require(process.argv[1]);
+    const identity = new OfficeSessionIdentity({
+      id: 'fixture', remote: false, workerAttachOnly: false, historyLimit: 100, createdAt: 1,
+    });
+    const terminal = officeCreateSessionTerminal({
       docker: false, remote: false, workerSocket: false,
       discovered: false, dockerContinuation: false, restoredHold: false,
-    });
+    }, identity.source(), new OfficeSessionRuntime('shell', false));
     if (!terminal.noteCompaction('started', Date.now(), performance.now())) throw Error('Start refused');
     const expiry = terminal.armCompactionExpiry(performance.now());
     if (!expiry) throw Error('Expiry refused');

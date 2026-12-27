@@ -1,8 +1,8 @@
 use super::*;
 use reverie_contracts::js_json::{Value, parse};
 use reverie_core::{
-    live_sessions::{LiveSessions, RegisteredUsage, SessionOrigin},
-    session_terminal::PanePlacement,
+    live_sessions::{LiveSessions, RegisteredUsage, SessionIdentity, SessionOrigin},
+    session_terminal::{PanePlacement, TerminalClientKind},
 };
 
 struct Fixture {
@@ -38,15 +38,18 @@ impl Fixture {
     }
 
     fn plan(&self, wire: &str) -> Result<SettingsRestore, &'static str> {
+        self.plan_for(wire, RestoreTarget::SurvivingPane)
+    }
+
+    fn plan_for(&self, wire: &str, target: RestoreTarget) -> Result<SettingsRestore, &'static str> {
         let Value::Object(saved) = parse(wire, 8).unwrap() else {
             panic!("expected saved object");
         };
         SettingsRestore::new(
             &saved,
-            RestoreTarget::SurvivingPane,
-            &self.session,
+            target,
+            &SessionSubject::new(Rc::clone(&self.session), Rc::clone(&self.runtime)),
             Rc::clone(&self.tab),
-            Rc::clone(&self.runtime),
             &self.terminal,
             &self.environment,
         )
@@ -150,4 +153,43 @@ fn removal_and_cancelled_cleanup_each_revoke_the_original_restore() {
     live.register(Rc::clone(&f.session), false).unwrap();
     assert!(next.complete(&f.terminal, 2.0).is_none());
     assert_eq!(f.usage.borrow().totals().input_tokens, 0.0);
+}
+
+#[test]
+fn launch_cannot_install_model_settings_after_an_early_client_appears() {
+    let mut f = Fixture::new();
+    let mut plan = f.plan_for(MODEL, RestoreTarget::Launch).unwrap();
+    plan.prepare(&f.terminal, &f.environment).unwrap();
+    f.terminal.bind_client(TerminalClientKind::Shell);
+    assert!(!plan.current(&f.terminal, &f.environment));
+    assert!(!plan.confirm_model(&f.terminal, &mut f.environment, vec![(vec![8], vec![9])]));
+    assert!(!f.tab.borrow().image_watcher());
+    assert!(f.runtime.borrow().launch().custom_model().is_none());
+    assert!(f.environment.get(&[8]).is_none());
+}
+
+#[test]
+fn only_the_first_launch_client_can_receive_prepared_history() {
+    let mut f = Fixture::new();
+    let mut old = f.plan_for(HISTORY, RestoreTarget::Launch).unwrap();
+    f.terminal.bind_client(TerminalClientKind::Shell);
+    assert!(old.prepare(&f.terminal, &f.environment).is_none());
+    f.terminal.clear_client();
+    let mut plan = f.plan_for(HISTORY, RestoreTarget::Launch).unwrap();
+    plan.prepare(&f.terminal, &f.environment).unwrap();
+    f.terminal.bind_client(TerminalClientKind::Shell);
+    assert!(plan.current(&f.terminal, &f.environment));
+    f.terminal.bind_client(TerminalClientKind::Shell);
+    assert!(plan.complete(&f.terminal, 1.0).is_none());
+    assert_eq!(f.usage.borrow().totals().input_tokens, 0.0);
+    f.terminal.clear_client();
+    let mut fresh = f.plan_for(HISTORY, RestoreTarget::Launch).unwrap();
+    fresh.prepare(&f.terminal, &f.environment).unwrap();
+    f.terminal.bind_client(TerminalClientKind::Shell);
+    assert!(fresh.complete(&f.terminal, 2.0).is_some());
+    assert!(fresh.current(&f.terminal, &f.environment));
+    assert!(fresh.complete(&f.terminal, 3.0).is_none());
+    assert_eq!(f.usage.borrow().totals().input_tokens, 41.0);
+    f.terminal.bind_client(TerminalClientKind::Shell);
+    assert!(!fresh.current(&f.terminal, &f.environment));
 }

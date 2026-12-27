@@ -1,10 +1,12 @@
 use super::*;
+use crate::{live_sessions::SessionIdentity, session_terminal::runtime::Runtime};
 use crate::{
     live_sessions::test_session,
     session_terminal::{
         PanePlacement, StopClient, StopClientEffect, StopMuxEffect, TerminalClientKind,
     },
 };
+use std::cell::RefCell;
 
 fn terminal() -> SessionTerminal {
     SessionTerminal::new(PanePlacement::Local, false, false, false)
@@ -32,8 +34,7 @@ impl Fixture {
 
     fn select(&self, intent: DeletionIntent) -> Option<SelectedDeletion> {
         self.live.select_deletion(
-            &self.session,
-            Rc::clone(&self.runtime),
+            &SessionSubject::new(Rc::clone(&self.session), Rc::clone(&self.runtime)),
             &self.pane,
             intent,
             true,
@@ -84,8 +85,7 @@ fn active_and_finished_stops_cannot_become_a_deferred_deletion() {
     let mut f = Fixture::new();
     let selected = f.select(DeletionIntent::ReplaceEmployee).unwrap();
     let mut stop = SessionStop::capture(
-        &f.session,
-        Rc::clone(&f.runtime),
+        &SessionSubject::new(Rc::clone(&f.session), Rc::clone(&f.runtime)),
         &f.pane,
         StopTarget::Direct,
     );

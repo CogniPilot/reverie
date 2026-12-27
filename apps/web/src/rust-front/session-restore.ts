@@ -1,8 +1,8 @@
 import { legacyThreadBinding } from '../legacy-thread-binding.js';
 import type { MuxSession } from '../mux-interface.js';
 import {
-  nativeOffice, type NativeEnvEntry, type NativeSessionEnvironment, type NativeSessionRuntime, type NativeSessionTab,
-  type NativeSessionTerminal, type NativeSessionSource, type RestoredSessionAutomation,
+  nativeOffice, type NativeEnvEntry, type NativeSessionEnvironment, type NativeSessionTab,
+  type NativeSessionTerminal, type RestoredSessionAutomation,
 } from '../owner-auth/native-module.js';
 import type { PersistedSessionRestore, SessionRestoreOptions } from '../web/ports/session-port.js';
 import type { Session } from '../session.js';
@@ -33,17 +33,17 @@ export type RestoreModelEnvironment = (
 
 export function sessionRestoreEffects(
   saved: SessionState, options: SessionRestoreOptions, session: {
-    tab: NativeSessionTab; source: NativeSessionSource; runtime: NativeSessionRuntime;
+    tab: NativeSessionTab;
     terminal: NativeSessionTerminal; environment: NativeSessionEnvironment;
   },
   rebuild: RestoreModelEnvironment,
   publish: (effects: RestoredSessionAutomation) => void,
 ): PersistedSessionRestore {
-  const { tab, source, runtime, terminal, environment } = session;
+  const { tab, terminal, environment } = session;
   const { target = 'launch', assertCurrent: assertAdmitted } = options;
   const wire = JSON.stringify(saved);
   assertAdmitted?.();
-  const plan = new (nativeOffice().OfficeSettingsRestore)(wire, target, tab, source, runtime, terminal, environment);
+  const plan = new (nativeOffice().OfficeSettingsRestore)(wire, target, tab, terminal, environment);
   const assertCurrent = () => {
     assertAdmitted?.();
     if (!plan.current(terminal, environment)) throw new Error('The original session changed during restore');

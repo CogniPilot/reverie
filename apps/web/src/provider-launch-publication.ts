@@ -177,10 +177,10 @@ export class ProviderLaunchPublication {
       begin: () => authority.begin(ticket, this.#native),
       settle: (success: boolean, current: boolean, pid?: number, initialSubject?: NativeInitialLaunchSubject) =>
         authority.settle(ticket, success, current, this.#native, pid, initialSubject),
-      reserveCompletion: (start: NativeWorkspaceStart, mode: string) =>
-        authority.reserveWorkspaceCompletion(start, mode, ticket, this.#native),
-      authorizeCompletion: (start: NativeWorkspaceStart, mode: string, turn: NativeWorkspaceCompletionTurn) =>
-        authority.authorizeWorkspaceCompletion(start, mode, ticket, turn, this.#native),
+      reserveCompletion: (start: NativeWorkspaceStart) =>
+        authority.reserveWorkspaceCompletion(start, ticket, this.#native),
+      authorizeCompletion: (start: NativeWorkspaceStart, turn: NativeWorkspaceCompletionTurn) =>
+        authority.authorizeWorkspaceCompletion(start, ticket, turn, this.#native),
       abortCompletion: (start: NativeWorkspaceStart) =>
         authority.abortWorkspaceCompletion(start, ticket, this.#native),
     };

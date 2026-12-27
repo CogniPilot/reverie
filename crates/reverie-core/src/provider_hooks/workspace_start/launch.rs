@@ -32,10 +32,9 @@ impl Authority {
     pub fn reserve_workspace_launch(
         &self,
         start: &mut WorkspaceStart,
-        mode: &[u16],
         route: SessionLaunchRoute,
     ) -> Option<Driver<WorkspaceLaunchEffect>> {
-        if start.launch.is_some() || start.mode != mode || !start.may_prepare(self) {
+        if start.launch.is_some() || !start.may_prepare(self) {
             return None;
         }
         use WorkspaceLaunchEffect::{Complete, Direct, Mux, Prepare, RetainedPane};
@@ -60,7 +59,6 @@ impl Authority {
     pub fn authorize_workspace_launch(
         &self,
         start: &mut WorkspaceStart,
-        mode: &[u16],
         turn: &Turn<WorkspaceLaunchEffect>,
         observed_route: Option<SessionLaunchRoute>,
     ) -> bool {
@@ -73,12 +71,10 @@ impl Authority {
         let current = match effect {
             Complete => {
                 matches!(start.completion, Completion::Launching)
-                    && self.workspace_start_current(start, mode, false)
+                    && self.workspace_start_current(start, false)
             }
-            Mux | Direct => route_current && start.mode == mode && start.preparation_current(self),
-            Prepare | RetainedPane => {
-                route_current && start.mode == mode && start.may_prepare(self)
-            }
+            Mux | Direct => route_current && start.preparation_current(self),
+            Prepare | RetainedPane => route_current && start.may_prepare(self),
         };
         let Some(launch) = &mut start.launch else {
             return false;
@@ -99,13 +95,15 @@ mod tests {
     #[test]
     fn a_changed_transport_cannot_continue_through_the_original_launch_plan() {
         let mut office = Authority::default();
-        let mut start = office.begin_workspace_start(vec![1], true).unwrap();
+        let mut start = office
+            .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), true)
+            .unwrap();
         let driver = office
-            .reserve_workspace_launch(&mut start, &[1], SessionLaunchRoute::Mux)
+            .reserve_workspace_launch(&mut start, SessionLaunchRoute::Mux)
             .unwrap();
         assert!(
             office
-                .reserve_workspace_launch(&mut start, &[1], SessionLaunchRoute::Direct)
+                .reserve_workspace_launch(&mut start, SessionLaunchRoute::Direct)
                 .is_none()
         );
         let mut turns = driver.take_turns().unwrap();
@@ -114,32 +112,27 @@ mod tests {
         let complete = turns.next().unwrap();
         assert!(office.authorize_workspace_launch(
             &mut start,
-            &[1],
             &prepare,
             Some(SessionLaunchRoute::Mux)
         ));
-        let preparation = office
-            .reserve_workspace_preparation(&mut start, &[1])
-            .unwrap();
+        let preparation = office.reserve_workspace_preparation(&mut start).unwrap();
         for turn in preparation.take_turns().unwrap() {
-            assert!(office.authorize_workspace_preparation(&mut start, &[1], &turn, true));
+            assert!(office.authorize_workspace_preparation(&mut start, &turn, true));
         }
         assert!(!office.authorize_workspace_launch(
             &mut start,
-            &[1],
             &mux,
             Some(SessionLaunchRoute::Direct)
         ));
         assert!(!office.authorize_workspace_launch(
             &mut start,
-            &[1],
             &mux,
             Some(SessionLaunchRoute::Mux)
         ));
-        assert!(!office.authorize_workspace_launch(&mut start, &[1], &complete, None));
+        assert!(!office.authorize_workspace_launch(&mut start, &complete, None));
         assert_eq!(
             office
-                .reserve_workspace_completion(&mut start, &[1], None, None)
+                .reserve_workspace_completion(&mut start, None, None)
                 .0,
             WorkspaceStartStep::Changed
         );
@@ -148,9 +141,11 @@ mod tests {
     #[test]
     fn shell_launch_must_finish_its_original_native_sequence_before_settlement() {
         let mut office = Authority::default();
-        let mut start = office.begin_workspace_start(vec![1], false).unwrap();
+        let mut start = office
+            .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
+            .unwrap();
         let driver = office
-            .reserve_workspace_launch(&mut start, &[1], SessionLaunchRoute::Direct)
+            .reserve_workspace_launch(&mut start, SessionLaunchRoute::Direct)
             .unwrap();
         let mut turns = driver.take_turns().unwrap();
         let direct = turns.next().unwrap();
@@ -158,23 +153,22 @@ mod tests {
         assert!(turns.next().is_none());
         assert!(office.authorize_workspace_launch(
             &mut start,
-            &[1],
             &direct,
             Some(SessionLaunchRoute::Direct)
         ));
         assert_eq!(
             office
-                .reserve_workspace_completion(&mut start, &[1], None, None)
+                .reserve_workspace_completion(&mut start, None, None)
                 .0,
             WorkspaceStartStep::Changed
         );
-        assert!(office.authorize_workspace_launch(&mut start, &[1], &complete, None));
+        assert!(office.authorize_workspace_launch(&mut start, &complete, None));
         assert_eq!(
             office
-                .reserve_workspace_completion(&mut start, &[1], None, None)
+                .reserve_workspace_completion(&mut start, None, None)
                 .0,
             WorkspaceStartStep::Complete
         );
-        assert!(!office.authorize_workspace_launch(&mut start, &[1], &complete, None));
+        assert!(!office.authorize_workspace_launch(&mut start, &complete, None));
     }
 }

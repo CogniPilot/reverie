@@ -22,7 +22,7 @@
  */
 import { sessionTerminal } from './helpers/session-terminal.js';
 import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
-import { nativeOffice } from '../src/owner-auth/native-module.js';
+import { sessionTerminalFixture } from './helpers/session-terminal-fixture.js';
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Session } from '../src/session.js';
@@ -70,14 +70,7 @@ describe('native session close admission', () => {
   };
 
   function shouldCloseCleanlyExitedSession(candidate: typeof clean): boolean {
-    const terminal = new (nativeOffice().OfficeSessionTerminal)({
-      docker: false,
-      remote: false,
-      workerSocket: false,
-      discovered: false,
-      dockerContinuation: false,
-      restoredHold: false,
-    });
+    const terminal = sessionTerminalFixture().terminal;
     if (candidate.paneStartedAt) {
       terminal.finishLifecycle(terminal.beginLifecycle()!, candidate.paneStartedAt);
     }

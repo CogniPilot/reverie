@@ -1,5 +1,5 @@
 /** Map-compatible access to native live session registrations. */
-import { nativeOffice, type NativeSessionSource, type NativeSessionRuntime, type NativeSessionTerminal, type NativeSessionStop, type NativeUsageUpdate } from '../owner-auth/native-module.js';
+import { nativeOffice, type NativeSessionSource, type NativeSessionTerminal, type NativeSessionStop, type NativeUsageUpdate } from '../owner-auth/native-module.js';
 import type { Session } from '../session.js';
 import type { NativeSavedPaneRestore, NativeSavedSessions, NativeUsageHistory } from '../state-store.js';
 import { runSessionEffects, type NativeEffectDriver, type NativeEffectTurn, type SessionEffects } from './session-effects.js';
@@ -160,7 +160,7 @@ export interface NativeLiveSessions {
   ): Promise<void>;
   claimCleanup(id: string, killing: boolean): NativeSessionCleanup | null | undefined;
   selectDeletion(
-    session: NativeSessionSource, runtime: NativeSessionRuntime, terminal: NativeSessionTerminal,
+    terminal: NativeSessionTerminal,
     intent: DeletionIntent, multiplexed: boolean,
   ): { selected: NativeSelectedDeletion; killing: boolean } | null | undefined;
   claimDeletion(selected: NativeSelectedDeletion, terminal: NativeSessionTerminal, admitted: boolean):

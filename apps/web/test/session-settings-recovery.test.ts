@@ -14,6 +14,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { Session } from '../src/session.js';
 import { bootSessionConfig, rebootSessionConfig } from '../src/rust-front/session-restore.js';
 import { WebServer } from '../src/web/server.js';
+import { sessionTerminal } from './helpers/session-terminal.js';
 
 describe('restoreMuxSessions() hands back every persisted user setting', () => {
   it('preserves the saved name and name source on either recovery path', () => {
@@ -181,6 +182,44 @@ describe('restoreMuxSessions() hands back every persisted user setting', () => {
     expect(rebuild).not.toHaveBeenCalled();
     expect(session.imageWatcherEnabled).toBe(false);
     expect(session.getEnvOverridesForPersist()).toBeUndefined();
+  });
+
+  it.each(['launch', 'surviving-pane'] as const)(
+    'rejects history after an unrelated client replaces the %s target',
+    async target => {
+      const session = new Session({ workingDir: '/tmp', mode: 'shell' });
+      const server = Object.create(WebServer.prototype) as WebServer;
+      const saved = { ...session.toState(), inputTokens: 12, outputTokens: 3 };
+      const terminal = sessionTerminal(session);
+      const restore = server.preparePersistedSessionRestore(session, saved, { target });
+      await restore.beforeSpawn();
+      if (target === 'launch') {
+        terminal.bindClient('shell');
+        terminal.clearClient();
+      }
+      terminal.bindClient('shell');
+      expect(() => restore.afterSpawn()).toThrow(/original session changed|completion is not available/);
+      expect(session.inputTokens).toBe(0);
+      expect(session.outputTokens).toBe(0);
+
+      const fresh = server.preparePersistedSessionRestore(session, saved, { target: 'surviving-pane' });
+      await fresh.beforeSpawn();
+      fresh.afterSpawn();
+      expect(session.inputTokens).toBe(12);
+      expect(session.outputTokens).toBe(3);
+    },
+  );
+
+  it('rejects launch preparation after a client was installed and cleared during the wait', async () => {
+    const session = new Session({ workingDir: '/tmp', mode: 'shell' });
+    const server = Object.create(WebServer.prototype) as WebServer;
+    const saved = { ...session.toState(), imageWatcherEnabled: true };
+    const terminal = sessionTerminal(session);
+    const restore = server.preparePersistedSessionRestore(session, saved, { target: 'launch' });
+    terminal.bindClient('shell');
+    terminal.clearClient();
+    await expect(restore.beforeSpawn()).rejects.toThrow(/original session changed|preparation was already taken/);
+    expect(session.imageWatcherEnabled).toBe(false);
   });
 
   it('leaves the accepted restore current after a refused replacement', async () => {

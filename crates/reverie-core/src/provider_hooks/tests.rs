@@ -314,23 +314,31 @@ fn a_changed_worker_pane_cannot_be_reobserved_by_the_same_dispatch() {
 fn retirement_releases_only_the_original_workspace_start() {
     let mut office = Authority::default();
     let mut other = Authority::default();
-    let mut original = office.begin_workspace_start(vec![1], false).unwrap();
-    assert!(office.begin_workspace_start(vec![1], false).is_none());
-    assert!(office.workspace_start_current(&original, &[1], true));
-    assert!(!office.workspace_start_current(&original, &[2], true));
+    let mut original = office
+        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
+        .unwrap();
+    assert!(
+        office
+            .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
+            .is_none()
+    );
+    assert!(office.workspace_start_current(&original, true));
+    assert!(!other.workspace_start_current(&original, true));
     assert!(!other.finish_workspace_start(&original));
     assert!(!other.retire_workspace_start(&mut original));
     assert!(!office.workspace_start_retirement_current(None));
     office.fence();
-    assert!(!office.workspace_start_current(&original, &[1], true));
+    assert!(!office.workspace_start_current(&original, true));
     assert!(office.workspace_start_retirement_current(Some(&original)));
     assert!(office.retire_workspace_start(&mut original));
     assert!(original.retired());
 
-    let later = office.begin_workspace_start(vec![1], false).unwrap();
+    let later = office
+        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
+        .unwrap();
     assert!(!office.finish_workspace_start(&original));
     assert!(!office.retire_workspace_start(&mut original));
-    assert!(office.workspace_start_current(&later, &[1], true));
+    assert!(office.workspace_start_current(&later, true));
     assert!(office.finish_workspace_start(&later));
     assert!(office.workspace_start_retirement_current(Some(&later)));
     assert!(office.workspace_start_retirement_current(None));
@@ -341,19 +349,15 @@ fn interactive_dispatch_requires_the_original_provider_preparation() {
     use crate::provider_launch::preparation::PreparationEffect;
 
     let mut office = Authority::default();
-    let mut start = office.begin_workspace_start(vec![1], true).unwrap();
+    let mut start = office
+        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), true)
+        .unwrap();
     let mut ticket = dispatch(&office, "prepared-interactive");
     assert!(!ticket.bind_workspace_start(&office, &start));
-    let driver = office
-        .reserve_workspace_preparation(&mut start, &[1])
-        .unwrap();
-    assert!(
-        office
-            .reserve_workspace_preparation(&mut start, &[1])
-            .is_none()
-    );
+    let driver = office.reserve_workspace_preparation(&mut start).unwrap();
+    assert!(office.reserve_workspace_preparation(&mut start,).is_none());
     for turn in driver.take_turns().unwrap() {
-        assert!(office.authorize_workspace_preparation(&mut start, &[1], &turn, true));
+        assert!(office.authorize_workspace_preparation(&mut start, &turn, true));
         if turn.effect() != PreparationEffect::Complete {
             assert!(!ticket.bind_workspace_start(&office, &start));
         }
@@ -361,20 +365,40 @@ fn interactive_dispatch_requires_the_original_provider_preparation() {
     assert!(ticket.bind_workspace_start(&office, &start));
 
     assert!(office.finish_workspace_start(&start));
-    let mut revoked = office.begin_workspace_start(vec![1], true).unwrap();
-    let driver = office
-        .reserve_workspace_preparation(&mut revoked, &[1])
+    let mut revoked = office
+        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), true)
         .unwrap();
+    let driver = office.reserve_workspace_preparation(&mut revoked).unwrap();
     let first = driver.take_turns().unwrap().next().unwrap();
     office.fence();
-    assert!(!office.authorize_workspace_preparation(&mut revoked, &[1], &first, true));
+    assert!(!office.authorize_workspace_preparation(&mut revoked, &first, true));
     assert!(!dispatch(&office, "revoked-interactive").bind_workspace_start(&office, &revoked));
+}
+
+#[test]
+fn a_bound_ticket_cannot_outlive_its_assignment_even_without_an_epoch_change() {
+    let mut office = Authority::default();
+    let session = crate::live_sessions::test_session(vec![1]);
+    let runtime = crate::session_terminal::runtime::Runtime::new(vec![1], false, None);
+    let subject = crate::live_sessions::SessionSubject::new(
+        session.clone(),
+        std::rc::Rc::new(std::cell::RefCell::new(runtime)),
+    );
+    let start = office.begin_workspace_start(&subject, false).unwrap();
+    let mut ticket = dispatch(&office, "original");
+    assert!(ticket.bind_workspace_start(&office, &start));
+    session.set_owner(Some(vec![2]));
+    session.set_owner(None);
+    assert!(!ticket.current(&office));
+    assert!(office.finish_workspace_start(&start));
 }
 
 #[test]
 fn the_original_workspace_start_remains_required_through_dispatch_settlement() {
     let mut office = Authority::default();
-    let mut start = office.begin_workspace_start(vec![1], false).unwrap();
+    let mut start = office
+        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
+        .unwrap();
     let mut ticket = dispatch(&office, "starting");
     assert!(ticket.bind_workspace_start(&office, &start));
     assert!(!ticket.bind_workspace_start(&office, &start));
@@ -383,24 +407,28 @@ fn the_original_workspace_start_remains_required_through_dispatch_settlement() {
         ticket.begin(&mut office, Some(&launch)),
         Begin::Dispatched { fenced: true }
     ));
-    assert!(!office.workspace_start_current(&start, &[1], true));
-    assert!(office.workspace_start_current(&start, &[1], false));
+    assert!(!office.workspace_start_current(&start, true));
+    assert!(office.workspace_start_current(&start, false));
     assert!(ticket.prepare(&mut office));
     assert!(office.retire_workspace_start(&mut start));
-    let later = office.begin_workspace_start(vec![1], false).unwrap();
+    let later = office
+        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
+        .unwrap();
     assert!(
         !ticket
             .settle(&mut office, true, true, Some(&mut launch), None, None)
             .succeeded
     );
     assert!(!launch.returned());
-    assert!(office.workspace_start_current(&later, &[1], true));
+    assert!(office.workspace_start_current(&later, true));
 }
 
 #[test]
 fn workspace_start_completion_requires_its_worker_observation_and_durable_publication() {
     let mut office = Authority::default();
-    let mut start = office.begin_workspace_start(vec![1], false).unwrap();
+    let mut start = office
+        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
+        .unwrap();
     let mut unrelated = dispatch(&office, "unrelated");
     assert!(unrelated.bind_workspace_start(&office, &start));
     let other_publication = claimed_publication(&mut unrelated);
@@ -412,16 +440,12 @@ fn workspace_start_completion_requires_its_worker_observation_and_durable_public
         Begin::Dispatched { .. }
     ));
     assert!(ticket.prepare(&mut office));
-    let (step, driver) = office.reserve_workspace_completion(
-        &mut start,
-        &[1],
-        Some(&ticket),
-        Some(&other_publication),
-    );
+    let (step, driver) =
+        office.reserve_workspace_completion(&mut start, Some(&ticket), Some(&other_publication));
     assert_eq!(step, WorkspaceStartStep::Changed);
     assert!(driver.is_none());
     let (step, driver) =
-        office.reserve_workspace_completion(&mut start, &[1], Some(&ticket), Some(&launch));
+        office.reserve_workspace_completion(&mut start, Some(&ticket), Some(&launch));
     assert_eq!(step, WorkspaceStartStep::ObservePane);
     let driver = driver.unwrap();
     let mut turns = driver.take_turns().unwrap();
@@ -431,14 +455,13 @@ fn workspace_start_completion_requires_its_worker_observation_and_durable_public
     let complete = turns.next().unwrap();
     assert!(turns.next().is_none());
     assert_eq!(
-        office.authorize_workspace_completion(&mut start, &[1], &ticket, Some(&launch), &publish),
+        office.authorize_workspace_completion(&mut start, &ticket, Some(&launch), &publish),
         WorkspaceStartStep::Changed
     );
     assert!(!publish.admitted());
     assert_eq!(
         office.authorize_workspace_completion(
             &mut start,
-            &[1],
             &unrelated,
             Some(&other_publication),
             &observe,
@@ -447,14 +470,14 @@ fn workspace_start_completion_requires_its_worker_observation_and_durable_public
     );
     assert!(!observe.admitted());
     assert_eq!(
-        office.authorize_workspace_completion(&mut start, &[1], &ticket, Some(&launch), &observe),
+        office.authorize_workspace_completion(&mut start, &ticket, Some(&launch), &observe),
         WorkspaceStartStep::ObservePane
     );
     assert!(observe.admitted());
     assert!(ticket.begin_worker_pane_check(&office, 71., Some(71.)));
     assert!(ticket.observe_worker_pane(&office, Some(71.), true));
     assert_eq!(
-        office.authorize_workspace_completion(&mut start, &[1], &ticket, Some(&launch), &publish),
+        office.authorize_workspace_completion(&mut start, &ticket, Some(&launch), &publish),
         WorkspaceStartStep::Publish
     );
     assert!(publish.admitted());
@@ -464,11 +487,11 @@ fn workspace_start_completion_requires_its_worker_observation_and_durable_public
             .succeeded
     );
     assert_eq!(
-        office.authorize_workspace_completion(&mut start, &[1], &ticket, Some(&launch), &complete),
+        office.authorize_workspace_completion(&mut start, &ticket, Some(&launch), &complete),
         WorkspaceStartStep::Complete
     );
     assert_eq!(
-        office.authorize_workspace_completion(&mut start, &[1], &ticket, Some(&launch), &complete),
+        office.authorize_workspace_completion(&mut start, &ticket, Some(&launch), &complete),
         WorkspaceStartStep::Changed
     );
 }
@@ -476,7 +499,9 @@ fn workspace_start_completion_requires_its_worker_observation_and_durable_public
 #[test]
 fn workspace_start_abandonment_keeps_a_claimed_provider_held_until_original_retirement() {
     let mut office = Authority::default();
-    let mut start = office.begin_workspace_start(vec![1], false).unwrap();
+    let mut start = office
+        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
+        .unwrap();
     let mut ticket = dispatch(&office, "original");
     assert!(ticket.bind_workspace_start(&office, &start));
     let launch = claimed_publication(&mut ticket);
@@ -485,18 +510,18 @@ fn workspace_start_abandonment_keeps_a_claimed_provider_held_until_original_reti
         Begin::Dispatched { .. }
     ));
     let (step, driver) =
-        office.reserve_workspace_completion(&mut start, &[1], Some(&ticket), Some(&launch));
+        office.reserve_workspace_completion(&mut start, Some(&ticket), Some(&launch));
     assert_eq!(step, WorkspaceStartStep::Publish);
     let driver = driver.unwrap();
     let mut turns = driver.take_turns().unwrap();
     let publish = turns.next().unwrap();
     let complete = turns.next().unwrap();
     assert_eq!(
-        office.authorize_workspace_completion(&mut start, &[1], &ticket, Some(&launch), &publish),
+        office.authorize_workspace_completion(&mut start, &ticket, Some(&launch), &publish),
         WorkspaceStartStep::Publish
     );
     assert_eq!(
-        office.authorize_workspace_completion(&mut start, &[1], &ticket, Some(&launch), &complete),
+        office.authorize_workspace_completion(&mut start, &ticket, Some(&launch), &complete),
         WorkspaceStartStep::ProviderUnconfirmed
     );
     assert_eq!(
@@ -504,18 +529,22 @@ fn workspace_start_abandonment_keeps_a_claimed_provider_held_until_original_reti
         WorkspaceStartFailure::ProviderUnconfirmed
     );
     assert!(office.retire_workspace_start(&mut start));
-    let replacement = office.begin_workspace_start(vec![1], false).unwrap();
+    let replacement = office
+        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
+        .unwrap();
     assert_eq!(
         office.abort_workspace_completion(&mut start, Some(&ticket), Some(&launch)),
         WorkspaceStartFailure::Stopped
     );
-    assert!(office.workspace_start_current(&replacement, &[1], true));
+    assert!(office.workspace_start_current(&replacement, true));
 }
 
 #[test]
 fn a_missing_pane_observation_closes_the_completion_driver() {
     let mut office = Authority::default();
-    let mut start = office.begin_workspace_start(vec![1], false).unwrap();
+    let mut start = office
+        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
+        .unwrap();
     let mut ticket = Dispatch::new(&office, Configuration::OptedOut, false, None, true);
     assert!(ticket.bind_workspace_start(&office, &start));
     let launch = claimed_publication(&mut ticket);
@@ -524,31 +553,30 @@ fn a_missing_pane_observation_closes_the_completion_driver() {
         Begin::Dispatched { .. }
     ));
     assert!(ticket.prepare(&mut office));
-    let (_, driver) =
-        office.reserve_workspace_completion(&mut start, &[1], Some(&ticket), Some(&launch));
+    let (_, driver) = office.reserve_workspace_completion(&mut start, Some(&ticket), Some(&launch));
     let driver = driver.unwrap();
     let mut turns = driver.take_turns().unwrap();
     let observe = turns.next().unwrap();
     let publish = turns.next().unwrap();
     let complete = turns.next().unwrap();
     assert_eq!(
-        office.authorize_workspace_completion(&mut start, &[1], &ticket, Some(&launch), &observe),
+        office.authorize_workspace_completion(&mut start, &ticket, Some(&launch), &observe),
         WorkspaceStartStep::ObservePane
     );
     assert_eq!(
-        office.authorize_workspace_completion(&mut start, &[1], &ticket, Some(&launch), &publish),
+        office.authorize_workspace_completion(&mut start, &ticket, Some(&launch), &publish),
         WorkspaceStartStep::Changed
     );
     assert!(!publish.admitted());
     assert!(ticket.begin_worker_pane_check(&office, 71., Some(71.)));
     assert!(ticket.observe_worker_pane(&office, Some(71.), true));
     assert_eq!(
-        office.authorize_workspace_completion(&mut start, &[1], &ticket, Some(&launch), &publish),
+        office.authorize_workspace_completion(&mut start, &ticket, Some(&launch), &publish),
         WorkspaceStartStep::Changed
     );
     assert!(office.retire_workspace_start(&mut start));
     assert_eq!(
-        office.authorize_workspace_completion(&mut start, &[1], &ticket, Some(&launch), &complete),
+        office.authorize_workspace_completion(&mut start, &ticket, Some(&launch), &complete),
         WorkspaceStartStep::Stopped
     );
     assert!(!complete.admitted());
@@ -564,7 +592,9 @@ fn confirmed_workspace_provider_settlement_completes_the_initial_admission() {
     ] {
         let mut office = Authority::default();
         assert!(office.bind_initial_launch(vec![1], Some(vec![2])));
-        let start = office.begin_workspace_start(vec![1], false).unwrap();
+        let start = office
+            .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
+            .unwrap();
         let mut ticket = dispatch(&office, "workspace");
         assert!(ticket.bind_workspace_start(&office, &start));
         let mut launch = claimed_publication(&mut ticket);
@@ -606,21 +636,23 @@ fn confirmed_workspace_provider_settlement_completes_the_initial_admission() {
 fn attaching_a_workspace_viewer_keeps_the_initial_admission_pending() {
     let mut office = Authority::default();
     assert!(office.bind_initial_launch(vec![1], Some(vec![2])));
-    let mut start = office.begin_workspace_start(vec![1], false).unwrap();
+    let mut start = office
+        .begin_workspace_start(&crate::live_sessions::SessionSubject::fixture(), false)
+        .unwrap();
     let mut viewer = Dispatch::new(&office, Configuration::OptedOut, true, None, false);
     assert!(viewer.bind_workspace_start(&office, &start));
     assert!(matches!(
         viewer.begin(&mut office, None),
         Begin::Dispatched { fenced: false }
     ));
-    let (step, driver) = office.reserve_workspace_completion(&mut start, &[1], Some(&viewer), None);
+    let (step, driver) = office.reserve_workspace_completion(&mut start, Some(&viewer), None);
     assert_eq!(step, WorkspaceStartStep::Publish);
     let driver = driver.unwrap();
     let mut turns = driver.take_turns().unwrap();
     let publish = turns.next().unwrap();
     let complete = turns.next().unwrap();
     assert_eq!(
-        office.authorize_workspace_completion(&mut start, &[1], &viewer, None, &publish),
+        office.authorize_workspace_completion(&mut start, &viewer, None, &publish),
         WorkspaceStartStep::Publish
     );
     assert!(
@@ -629,7 +661,7 @@ fn attaching_a_workspace_viewer_keeps_the_initial_admission_pending() {
             .succeeded
     );
     assert_eq!(
-        office.authorize_workspace_completion(&mut start, &[1], &viewer, None, &complete),
+        office.authorize_workspace_completion(&mut start, &viewer, None, &complete),
         WorkspaceStartStep::Complete
     );
     assert!(office.check_initial_launch(&[1], Some(&[2]), true));

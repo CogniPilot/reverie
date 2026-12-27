@@ -1,4 +1,5 @@
 //! Identity and observations of the selected runtime on one Office session.
+use crate::live_sessions::Revision;
 use std::sync::Arc;
 
 pub mod banner;
@@ -48,7 +49,7 @@ struct Selection {
 pub struct Runtime {
     selection: Selection,
     owner: Arc<()>,
-    generation: Arc<()>,
+    generation: Revision,
     priority: Priority,
     banner: banner::CliBanner,
 }
@@ -72,7 +73,14 @@ impl RuntimeSnapshot {
     }
 }
 
-pub struct RuntimeGeneration(Arc<()>);
+#[derive(Clone)]
+pub struct RuntimeGeneration(Revision);
+
+impl RuntimeGeneration {
+    pub(crate) fn current(&self) -> bool {
+        self.0.current()
+    }
+}
 
 pub struct VersionProbe(RuntimeGeneration);
 
@@ -87,7 +95,7 @@ impl Runtime {
                 launch: launch::LaunchSettings::default(),
             },
             owner: Arc::new(()),
-            generation: Arc::new(()),
+            generation: Revision::default(),
             priority: Priority::default(),
             banner: banner::CliBanner::default(),
         }
@@ -130,7 +138,7 @@ impl Runtime {
         self.selection.mode = mode;
         self.selection.accepts_prompts = accepts_prompts;
         self.selection.version = None;
-        self.generation = Arc::new(());
+        self.generation.replace();
     }
 
     pub fn snapshot(&self) -> RuntimeSnapshot {
@@ -145,7 +153,7 @@ impl Runtime {
             return false;
         }
         self.selection = snapshot.selection.clone();
-        self.generation = Arc::new(());
+        self.generation.replace();
         true
     }
 
@@ -158,11 +166,11 @@ impl Runtime {
     }
 
     pub fn generation(&self) -> RuntimeGeneration {
-        RuntimeGeneration(Arc::clone(&self.generation))
+        RuntimeGeneration(self.generation.clone())
     }
 
     pub fn generation_current(&self, generation: &RuntimeGeneration) -> bool {
-        Arc::ptr_eq(&self.generation, &generation.0)
+        self.generation.same(&generation.0)
     }
 
     pub fn version_probe(&self) -> Option<VersionProbe> {

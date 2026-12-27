@@ -1,6 +1,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use super::stop::{StopPlan, StopRequest};
+use crate::live_sessions::{SessionSelection, SessionSubject};
 
 #[derive(Default, Eq, PartialEq)]
 enum Phase {
@@ -13,6 +14,7 @@ enum Phase {
 /// One admitted start, attach or restart on this exact session object.
 #[derive(Clone)]
 pub struct PaneOperation {
+    selection: SessionSelection,
     owner: Arc<()>,
     sequence: u32,
 }
@@ -56,6 +58,7 @@ pub enum TerminalClientKind {
 
 struct TerminalClient {
     identity: Arc<()>,
+    installed_from: Arc<()>,
     kind: TerminalClientKind,
     exiting: bool,
 }
@@ -69,7 +72,9 @@ pub enum RestoreTarget {
 pub struct RestoreTransport {
     owner: Arc<()>,
     target: RestoreTarget,
-    prior_client: Option<Arc<()>>,
+    generation: Arc<()>,
+    sequence: u32,
+    attached: bool,
 }
 
 #[derive(Default)]
@@ -98,9 +103,11 @@ impl Lifecycle {
             self.cancel_startup_clear();
         }
         let identity = Arc::new(());
-        self.transport_generation = Arc::clone(&identity);
+        let installed_from =
+            std::mem::replace(&mut self.transport_generation, Arc::clone(&identity));
         self.client = Some(TerminalClient {
             identity: Arc::clone(&identity),
+            installed_from,
             kind,
             exiting: false,
         });
@@ -177,29 +184,47 @@ impl Lifecycle {
         RestoreTransport {
             owner: Arc::clone(&self.owner),
             target,
-            prior_client: self
-                .client
-                .as_ref()
-                .map(|client| Arc::clone(&client.identity)),
+            generation: Arc::clone(&self.transport_generation),
+            sequence: self.sequence,
+            attached: self.client.is_some(),
         }
     }
 
+    fn owns_restore(&self, restore: &RestoreTransport) -> bool {
+        self.phase == Phase::Live && Arc::ptr_eq(&self.owner, &restore.owner) && !self.in_flight()
+    }
+
+    pub(super) fn restore_transport_original(&self, restore: &RestoreTransport) -> bool {
+        self.owns_restore(restore)
+            && self.sequence == restore.sequence
+            && Arc::ptr_eq(&self.transport_generation, &restore.generation)
+            && self.client.is_some() == restore.attached
+            && self.client.as_ref().is_none_or(|client| !client.exiting)
+    }
+
+    /// A direct PTY binds without a pane permit. A mux launch uses one.
+    /// Only the first client installed from the captured generation can publish
+    /// history, even if it exits before another client takes the same slot.
+    fn restore_launch_ready(&self, restore: &RestoreTransport) -> bool {
+        self.owns_restore(restore)
+            && (self.sequence == restore.sequence
+                || restore.sequence.checked_add(1) == Some(self.sequence))
+            && self.client.as_ref().is_some_and(|client| {
+                !client.exiting && Arc::ptr_eq(&client.installed_from, &restore.generation)
+            })
+    }
+
     pub(super) fn restore_transport_current(&self, restore: &RestoreTransport) -> bool {
-        self.phase == Phase::Live && Arc::ptr_eq(&self.owner, &restore.owner)
+        self.restore_transport_original(restore)
+            || (matches!(restore.target, RestoreTarget::Launch)
+                && self.restore_launch_ready(restore))
     }
 
     pub(super) fn restore_transport_ready(&self, restore: &RestoreTransport) -> bool {
-        self.restore_transport_current(restore)
-            && match restore.target {
-                RestoreTarget::SurvivingPane => true,
-                RestoreTarget::Launch => self.client.as_ref().is_some_and(|client| {
-                    !client.exiting
-                        && restore
-                            .prior_client
-                            .as_ref()
-                            .is_none_or(|prior| !Arc::ptr_eq(prior, &client.identity))
-                }),
-            }
+        match restore.target {
+            RestoreTarget::SurvivingPane => self.restore_transport_original(restore),
+            RestoreTarget::Launch => self.restore_launch_ready(restore),
+        }
     }
 
     pub(super) fn stopped(&self) -> bool {
@@ -313,6 +338,7 @@ impl Lifecycle {
             && Arc::ptr_eq(&self.owner, &operation.owner)
             && self.sequence == operation.sequence
             && self.active.contains(&operation.sequence)
+            && operation.selection.current()
     }
 
     pub(super) fn claim_mux_activation(&mut self, operation: &PaneOperation) -> bool {
@@ -323,13 +349,14 @@ impl Lifecycle {
         true
     }
 
-    pub(super) fn begin(&mut self) -> Option<PaneOperation> {
+    pub(super) fn begin(&mut self, subject: &SessionSubject) -> Option<PaneOperation> {
         if self.phase != Phase::Live {
             return None;
         }
         self.sequence = self.sequence.checked_add(1)?;
         self.active.insert(self.sequence);
         Some(PaneOperation {
+            selection: subject.select(),
             owner: Arc::clone(&self.owner),
             sequence: self.sequence,
         })
@@ -339,7 +366,12 @@ impl Lifecycle {
         if !Arc::ptr_eq(&self.owner, &operation.owner) || !self.active.remove(&operation.sequence) {
             return false;
         }
-        if self.stopped() {
+        // Retire even a superseded permit, but only its original live
+        // selection can publish a start time or trigger a model refresh.
+        if self.phase != Phase::Live
+            || self.sequence != operation.sequence
+            || !operation.selection.current()
+        {
             return false;
         }
         self.started_at = at;
@@ -397,6 +429,7 @@ mod tests {
         assert!(lifecycle.restore_transport_ready(&surviving));
         assert!(!lifecycle.restore_transport_ready(&launch));
         assert!(lifecycle.begin_client_exit(&original));
+        assert!(!lifecycle.restore_transport_ready(&surviving));
         assert_eq!(
             lifecycle.finish_client_exit(&original),
             Some(TerminalClientKind::Interactive)
@@ -404,9 +437,18 @@ mod tests {
         assert!(!lifecycle.restore_transport_ready(&launch));
         let replacement = lifecycle.bind_client(TerminalClientKind::Interactive);
         assert!(lifecycle.restore_transport_ready(&launch));
+        assert!(!lifecycle.restore_transport_original(&launch));
+        assert!(!lifecycle.restore_transport_ready(&surviving));
         assert!(lifecycle.begin_client_exit(&replacement));
         assert!(!lifecycle.restore_transport_ready(&launch));
+        lifecycle.clear_client();
+        lifecycle.bind_client(TerminalClientKind::Shell);
+        assert!(!lifecycle.restore_transport_current(&launch));
+        assert!(!lifecycle.restore_transport_ready(&launch));
+        let fresh = lifecycle.restore_transport(RestoreTarget::SurvivingPane);
+        assert!(lifecycle.restore_transport_ready(&fresh));
         assert!(lifecycle.stop());
+        assert!(!lifecycle.restore_transport_ready(&fresh));
         assert!(!lifecycle.restore_transport_ready(&surviving));
     }
 
@@ -420,7 +462,11 @@ mod tests {
         let original = lifecycle.begin_stop(request).unwrap();
         assert!(lifecycle.stop());
         assert!(lifecycle.begin_stop(request).is_none());
-        assert!(lifecycle.begin().is_none());
+        assert!(
+            lifecycle
+                .begin(&crate::live_sessions::SessionSubject::fixture())
+                .is_none()
+        );
         assert!(!Lifecycle::default().finish_stop(&original));
         assert!(lifecycle.stop_current(&original));
         assert!(lifecycle.finish_stop(&original));

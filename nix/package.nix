@@ -273,6 +273,7 @@ let
       npm test -- test/runtime-behavior-profiles.test.ts
       npm test -- test/frontend-declarations.test.ts
       npm test -- test/workspace-hook-preparation.test.ts test/launch-reservation.test.ts
+      npm test -- test/session-launch-ownership.test.ts test/session-stop-authority.test.ts test/session-custom-model-restart.test.ts
       npm test -- test/owned-process.test.ts
       npm test -- test/operator-viewer-bridge.test.ts test/operator-viewer-native.test.ts test/operator-viewer-native-io.test.ts test/operator-viewer-native-integration.test.ts
       npm test -- test/native-hook-artifact-selection.test.ts test/native-hook-path-budget.test.ts

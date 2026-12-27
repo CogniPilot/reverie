@@ -6,6 +6,7 @@ mod identity;
 mod listeners;
 mod pane_adoption;
 mod removal;
+mod selection;
 pub mod stop;
 mod uploads;
 
@@ -14,6 +15,8 @@ pub use identity::{RestoreClaim, SessionIdentity, SessionOrigin};
 pub use listeners::{ListenerSetup, SessionListeners};
 pub use pane_adoption::{AdoptionEffect, PaneAdoption};
 pub use removal::RemovalEffect;
+pub use selection::SessionSubject;
+pub(crate) use selection::{Revision, SessionSelection};
 pub use uploads::UploadRetirement;
 
 use crate::{runtime_flights::RuntimeFlights, session_usage::SessionUsage};
