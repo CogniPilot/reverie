@@ -2,6 +2,7 @@
 //! Only the Office thread owns mutable session data. Drivers that cross the
 //! executor boundary carry a read-only observation of each revision.
 use super::{RestoreClaim, SessionIdentity};
+use crate::provider_hooks::Authority;
 use crate::session_terminal::runtime::{Runtime, RuntimeGeneration};
 use std::{
     cell::RefCell,
@@ -34,6 +35,7 @@ impl Revision {
 pub struct SessionSubject {
     pub(super) session: Rc<SessionIdentity>,
     runtime: Rc<RefCell<Runtime>>,
+    provider: Rc<RefCell<Revision>>,
 }
 
 #[derive(Clone)]
@@ -44,7 +46,31 @@ pub(crate) struct SessionSelection {
 
 impl SessionSubject {
     pub fn new(session: Rc<SessionIdentity>, runtime: Rc<RefCell<Runtime>>) -> Self {
-        Self { session, runtime }
+        Self {
+            session,
+            runtime,
+            provider: Rc::default(),
+        }
+    }
+
+    /// Construct the only hook authority that can fence this subject.
+    pub fn with_provider(
+        session: Rc<SessionIdentity>,
+        runtime: Rc<RefCell<Runtime>>,
+    ) -> (Self, Authority) {
+        let subject = Self::new(session, runtime);
+        let authority = Authority::new(&subject);
+        (subject, authority)
+    }
+
+    // A provider replacement invalidates pending stops even if its external
+    // generation, assignment and mode are all unchanged.
+    pub(crate) fn provider_revision(&self) -> Revision {
+        self.provider.borrow().clone()
+    }
+
+    pub(crate) fn replace_provider(&self) {
+        self.provider.borrow_mut().replace();
     }
 
     /// The restore claim and the destination runtime come from the same terminal.

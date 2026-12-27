@@ -53,7 +53,7 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
   let mux: TmuxManager;
   let saved: string;
   let savedAt: number;
-  const panes = { 'reverie-alive001': 0, 'reverie-0dd0c0de': 0 };
+  const panes = { 'reverie-a11ce001': 0, 'reverie-0dd0c0de': 0 };
 
   /** A manager as the server builds it: on the lane, with the owner's registry. */
   const manager = () => new TmuxManager(terminalOwner(lane));
@@ -78,8 +78,8 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
     // is gone, and a field this version does not know.
     saved = JSON.stringify(
       [
-        { sessionId: 'alive001', muxName: 'reverie-alive001', pid: 1, createdAt: 5, workingDir: '/w', mode: 'shell', attached: true, futureField: [1, 2.5] },
-        { sessionId: 'gone0001', muxName: 'reverie-gone0001', pid: 2, createdAt: 6, workingDir: '/w', mode: 'claude', attached: false, name: 'Gone' },
+        { sessionId: 'a11ce001', muxName: 'reverie-a11ce001', pid: 1, createdAt: 5, workingDir: '/w', mode: 'shell', attached: true, futureField: [1, 2.5] },
+        { sessionId: 'd0de0001', muxName: 'reverie-d0de0001', pid: 2, createdAt: 6, workingDir: '/w', mode: 'claude', attached: false, name: 'Gone' },
       ],
       null,
       2
@@ -104,7 +104,7 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
 
   it('holds at boot what the file held, and has written, typed and started nothing', () => {
     expect(mux.getSessions()).toEqual(JSON.parse(saved));
-    expect(Object.keys(mux.getSession('alive001')!)).toEqual(Object.keys(JSON.parse(saved)[0]));
+    expect(Object.keys(mux.getSession('a11ce001')!)).toEqual(Object.keys(JSON.parse(saved)[0]));
     expect(readFileSync(file, 'utf8')).toBe(saved);
     expect(statSync(file).mtimeMs).toBe(savedAt);
     for (const [name, pid] of Object.entries(panes)) expect(pane(name)).toBe(pid);
@@ -115,49 +115,49 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
   });
 
   it('gives one object per registered row, to every manager call and across a change', async () => {
-    const session = mux.getSession('alive001')!;
-    expect(mux.getSession('alive001')).toBe(session);
+    const session = mux.getSession('a11ce001')!;
+    expect(mux.getSession('a11ce001')).toBe(session);
     expect(mux.getSessions()[0]).toBe(session);
-    const registration = mux.inputRegistration('alive001', session);
+    const registration = mux.inputRegistration('a11ce001', session);
     expect(registration).toBeDefined();
-    expect(mux.updateSessionName('alive001', 'Named')).toBe(true);
-    expect(mux.getSession('alive001')).toBe(session);
+    expect(mux.updateSessionName('a11ce001', 'Named')).toBe(true);
+    expect(mux.getSession('a11ce001')).toBe(session);
     expect(session.name).toBe('Named');
     await mux.flushSessionMetadata();
     const rows = JSON.parse(readFileSync(file, 'utf8')) as Array<Record<string, unknown>>;
     expect(rows[0]).toEqual({ ...JSON.parse(saved)[0], name: 'Named' });
     expect(Object.keys(rows[0]).at(-1)).toBe('name');
     // A second view of the same registry, as a console restarted behind the same owner would have.
-    expect(manager().getSession('alive001')).toEqual(session);
+    expect(manager().getSession('a11ce001')).toEqual(session);
   });
 
   it('takes a change the owner holds into the same object, and keeps a change made here until it is saved', async () => {
-    const session = mux.getSession('alive001')!;
+    const session = mux.getSession('a11ce001')!;
     // Changed in place and not saved yet, as the manager's callers change rows.
     session.attached = false;
     // The owner takes another change of the same row, here from a second view of the registry.
-    expect(manager().updateSessionName('alive001', 'Theirs')).toBe(true);
-    expect(mux.getSession('alive001')).toBe(session);
+    expect(manager().updateSessionName('a11ce001', 'Theirs')).toBe(true);
+    expect(mux.getSession('a11ce001')).toBe(session);
     expect(session.name).toBe('Theirs');
     expect(session.attached).toBe(false);
-    mux.setAttached('alive001', false);
+    mux.setAttached('a11ce001', false);
     await mux.flushSessionMetadata();
     const [row] = JSON.parse(readFileSync(file, 'utf8')) as Array<Record<string, unknown>>;
     expect(row).toEqual({ ...JSON.parse(saved)[0], attached: false, name: 'Theirs' });
-    expect(manager().getSession('alive001')).toEqual(session);
+    expect(manager().getSession('a11ce001')).toEqual(session);
   });
 
   it('reconciles with tmux: a pane is noted, a dead session leaves, an unknown one is registered', async () => {
-    const alive = mux.getSession('alive001')!;
+    const alive = mux.getSession('a11ce001')!;
     const died: string[] = [];
     mux.on('sessionDied', ({ sessionId }: { sessionId: string }) => died.push(sessionId));
     const result = await mux.reconcileSessions();
-    expect(result).toEqual({ alive: ['alive001'], dead: ['gone0001'], discovered: ['restored-0dd0c0de'] });
-    expect(died).toEqual(['gone0001']);
+    expect(result).toEqual({ alive: ['a11ce001'], dead: ['d0de0001'], discovered: ['restored-0dd0c0de'] });
+    expect(died).toEqual(['d0de0001']);
     // The tracked row is the same object, with the pane tmux has now.
-    expect(mux.getSession('alive001')).toBe(alive);
-    expect(alive.pid).toBe(panes['reverie-alive001']);
-    expect(mux.getSession('gone0001')).toBeUndefined();
+    expect(mux.getSession('a11ce001')).toBe(alive);
+    expect(alive.pid).toBe(panes['reverie-a11ce001']);
+    expect(mux.getSession('d0de0001')).toBeUndefined();
     expect(mux.getSession('restored-0dd0c0de')).toMatchObject({
       sessionId: 'restored-0dd0c0de',
       muxName: 'reverie-0dd0c0de',
@@ -172,26 +172,27 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
     // Reconciling asked tmux and changed nothing there.
     for (const [name, pid] of Object.entries(panes)) expect(pane(name)).toBe(pid);
     // A second reconciliation finds nothing new.
-    expect(await mux.reconcileSessions()).toEqual({ alive: ['alive001', 'restored-0dd0c0de'], dead: [], discovered: [] });
+    expect(await mux.reconcileSessions()).toEqual({ alive: ['a11ce001', 'restored-0dd0c0de'], dead: [], discovered: [] });
   });
 
   it('reports a pane that exited, and forgets it when asked', async () => {
     tmux('set-option', '-g', 'remain-on-exit', 'on');
-    const pid = Number(tmux('new-session', '-d', '-P', '-F', '#{pane_pid}', '-s', 'reverie-exited01', 'exit 3').trim());
-    mux.registerSession(row({ sessionId: 'exited01', muxName: 'reverie-exited01', pid, createdAt: 9, workingDir: '/w', mode: 'shell', attached: false }));
+    const pid = Number(tmux('new-session', '-d', '-P', '-F', '#{pane_pid}', '-s', 'reverie-e817ed01', 'exit 3').trim());
+    mux.registerSession(row({ sessionId: 'e817ed01', muxName: 'reverie-e817ed01', pid, createdAt: 9, workingDir: '/w', mode: 'shell', attached: false }));
     await expect
       .poll(async () => {
         await mux.refreshPaneExits();
-        return mux.getPaneExit('reverie-exited01')?.status;
+        return mux.getPaneExit('reverie-e817ed01')?.status;
       }, { timeout: 20_000 })
       .toBe(3);
-    expect(mux.getPaneExitReadCount('reverie-exited01')).toBeGreaterThanOrEqual(1);
-    expect(mux.getPaneExit('reverie-alive001')).toBeUndefined();
-    mux.clearPaneExit('reverie-exited01');
-    expect(mux.getPaneExit('reverie-exited01')).toBeUndefined();
-    expect(mux.getPaneExitReadCount('reverie-exited01')).toBe(0);
-    expect(await mux.killSession('exited01')).toBe(true);
-    tmux('kill-session', '-t', '=reverie-exited01');
+    expect(mux.getPaneExitReadCount('reverie-e817ed01')).toBeGreaterThanOrEqual(1);
+    expect(mux.getPaneExit('reverie-a11ce001')).toBeUndefined();
+    mux.clearPaneExit('reverie-e817ed01');
+    expect(mux.getPaneExit('reverie-e817ed01')).toBeUndefined();
+    expect(mux.getPaneExitReadCount('reverie-e817ed01')).toBe(0);
+    expect(await mux.killSession('e817ed01')).toBe(true);
+    expect(mux.getSession('e817ed01')).toBeUndefined();
+    expect(tmux('list-sessions', '-F', '#{session_name}').trim().split('\n')).not.toContain('reverie-e817ed01');
   });
 
   it('claims a session id for one create at a time and gives a lost claim back', () => {
@@ -282,7 +283,7 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
     await mux.flushSessionMetadata();
     const screens = Object.keys(panes).map(screen);
     const before = JSON.parse(JSON.stringify(mux.getSessions())) as MuxSession[];
-    expect(before.map((session) => session.sessionId)).toEqual(['alive001', 'restored-0dd0c0de']);
+    expect(before.map((session) => session.sessionId)).toEqual(['a11ce001', 'restored-0dd0c0de']);
     const bytes = readFileSync(file, 'utf8');
     const writtenAt = statSync(file).mtimeMs;
     lane.close();
@@ -293,7 +294,7 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
     expect(readFileSync(file, 'utf8')).toBe(bytes);
     expect(statSync(file).mtimeMs).toBe(writtenAt);
     for (const [name, pid] of Object.entries(panes)) expect(pane(name)).toBe(pid);
-    expect(await mux.reconcileSessions()).toEqual({ alive: ['alive001', 'restored-0dd0c0de'], dead: [], discovered: [] });
+    expect(await mux.reconcileSessions()).toEqual({ alive: ['a11ce001', 'restored-0dd0c0de'], dead: [], discovered: [] });
     // Neither pane was respawned, and no byte was typed into either.
     for (const [name, pid] of Object.entries(panes)) expect(pane(name)).toBe(pid);
     expect(Object.keys(panes).map(screen)).toEqual(screens);
@@ -466,7 +467,7 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
       }
       expect(readFileSync(file, 'utf8')).toBe(expected);
     };
-    for (const session of mux.getSessions()) await mux.killSession(session.sessionId);
+    for (const session of mux.getSessions()) expect(await mux.killSession(session.sessionId)).toBe(true);
     await expectSaved('empty.json');
     const rows = created();
     for (const session of rows) mux.registerSession(session);
@@ -478,9 +479,23 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
     const discovered = rows[2];
     const [, replaced, , again] = changed(rows);
     mux.registerSession(replaced);
-    await mux.killSession(discovered.sessionId);
+    expect(await mux.killSession(discovered.sessionId)).toBe(true);
     mux.registerSession(again);
     await expectSaved('changed.json');
     expect(existsSync(`${file}.tmp`)).toBe(false);
+  });
+
+  it('retains the registration and leaves a pane outside the local naming scheme alone', async () => {
+    const sessionId = 'exited01';
+    const muxName = 'reverie-exited01';
+    const pid = Number(tmux('new-session', '-d', '-P', '-F', '#{pane_pid}', '-s', muxName, 'cat').trim());
+    const session = row({ sessionId, muxName, pid, createdAt: 9, workingDir: '/w', mode: 'shell', attached: false });
+    mux.registerSession(session);
+    expect(await mux.killSession(sessionId)).toBe(false);
+    expect(mux.getSession(sessionId)).toBe(session);
+    expect(manager().getSession(sessionId)).toStrictEqual(session);
+    expect(pane(muxName)).toBe(pid);
+    await mux.flushSessionMetadata();
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toContainEqual(session);
   });
 });

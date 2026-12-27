@@ -14,7 +14,7 @@ describe('native session launch ownership', () => {
       const ticket = hooks.stage(undefined, false, true, false, original);
       const permit = terminal.beginLifecycle()!;
       const started = terminal.startedAt;
-      const stop = new (nativeOffice().OfficeSessionStop)(terminal, 'direct');
+      const stop = new (nativeOffice().OfficeSessionStop)(terminal, true, false);
       identity.assignOwner(undefined);
       expect(terminal.lifecycleCurrent(permit)).toBe(true);
       expect(hooks.current(ticket)).toBe(true);

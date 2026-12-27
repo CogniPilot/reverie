@@ -1,6 +1,6 @@
 //! Ordered effects for stopping the selected console and mux transports.
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StopClient {
     Absent,
     Viewer,
@@ -10,21 +10,23 @@ pub enum StopClient {
 /// A detach cannot signal either process. A candidate cleanup may stop only
 /// its proven original transport and must confirm exit before discarding it.
 #[derive(Clone, Copy)]
-pub enum StopTarget {
+pub(crate) enum StopTarget {
     Detach,
     Direct,
     Mux,
-    CandidateDirect,
-    CandidatePane,
-    CandidateEmpty,
+    CandidateDirect(StopClient),
+    CandidatePane(StopClient),
+    CandidateEmpty(StopClient),
 }
 
 impl StopTarget {
-    pub fn is_candidate(self) -> bool {
-        matches!(
-            self,
-            Self::CandidateDirect | Self::CandidatePane | Self::CandidateEmpty
-        )
+    pub(crate) fn candidate_client(self) -> Option<StopClient> {
+        match self {
+            Self::CandidateDirect(client)
+            | Self::CandidatePane(client)
+            | Self::CandidateEmpty(client) => Some(client),
+            Self::Direct | Self::Mux | Self::Detach => None,
+        }
     }
 }
 
@@ -74,15 +76,17 @@ impl From<StopRequest> for StopPlan {
             StopClient::Absent => StopClientEffect::None,
             StopClient::Viewer => StopClientEffect::EndViewer,
             StopClient::Console if !kill_pane => StopClientEffect::DetachConsole,
-            StopClient::Console if target.is_candidate() => StopClientEffect::RequireConsoleExit,
+            StopClient::Console if target.candidate_client().is_some() => {
+                StopClientEffect::RequireConsoleExit
+            }
             StopClient::Console => StopClientEffect::StopConsole,
         };
         let mux = match target {
             StopTarget::Detach => StopMuxEffect::Detach,
-            StopTarget::Direct | StopTarget::CandidateDirect => StopMuxEffect::None,
+            StopTarget::Direct | StopTarget::CandidateDirect(_) => StopMuxEffect::None,
             StopTarget::Mux => StopMuxEffect::End,
-            StopTarget::CandidatePane => StopMuxEffect::EndCandidate,
-            StopTarget::CandidateEmpty => StopMuxEffect::VerifyEmpty,
+            StopTarget::CandidatePane(_) => StopMuxEffect::EndCandidate,
+            StopTarget::CandidateEmpty(_) => StopMuxEffect::VerifyEmpty,
         };
         Self {
             kill_pane,

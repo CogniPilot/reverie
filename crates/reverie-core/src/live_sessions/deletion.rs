@@ -1,7 +1,7 @@
 //! A deletion selects the registration and transport before any earlier
 //! employee, stop ledger or layout update can delay the request.
 use super::{LiveSessions, SessionCleanup, SessionRegistration, SessionSubject, stop::SessionStop};
-use crate::session_terminal::{SessionTerminal, StopTarget};
+use crate::session_terminal::SessionTerminal;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,16 +22,6 @@ impl DeletionIntent {
             Self::Delete | Self::Detach => "user_delete",
             Self::BulkDelete => "user_bulk_delete",
             Self::ReplaceEmployee => "employee_replaced",
-        }
-    }
-
-    fn target(self, multiplexed: bool) -> StopTarget {
-        if !self.killing() {
-            StopTarget::Detach
-        } else if multiplexed {
-            StopTarget::Mux
-        } else {
-            StopTarget::Direct
         }
     }
 }
@@ -56,7 +46,7 @@ impl LiveSessions {
             return None;
         }
         let registration = self.capture_registration(session.id().to_vec())?;
-        let stop = SessionStop::capture(subject, terminal, intent.target(multiplexed));
+        let stop = SessionStop::capture(subject, terminal, intent.killing(), multiplexed);
         Some(SelectedDeletion {
             registration,
             intent,

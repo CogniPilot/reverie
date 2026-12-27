@@ -371,7 +371,7 @@ export interface TerminalMultiplexer extends EventEmitter {
    */
   killSession(sessionId: string): Promise<boolean>;
   /** Capture the registered row before a stop can wait on its terminal client. */
-  captureSessionEnd?(sessionId: string, original: MuxSession): CapturedMuxEnd;
+  captureSessionEnd(sessionId: string, original: MuxSession): CapturedMuxEnd;
   /** Optional exact-record cleanup capability. Implementations must recheck admission at every effect boundary. */
   killSessionIfCurrent?(sessionId: string, original: MuxSession, admitted: () => boolean): Promise<boolean>;
 

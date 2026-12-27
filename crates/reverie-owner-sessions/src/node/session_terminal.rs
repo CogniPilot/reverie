@@ -21,6 +21,7 @@ use tokio::sync::watch;
 mod attachments;
 mod automation;
 mod boxed_viewer;
+mod candidate;
 mod compaction_expiry;
 mod composer_custody;
 mod launch_settle;
@@ -38,6 +39,10 @@ mod submit_verification;
 mod viewer_probe;
 pub use attachments::{office_external_attachment_id, office_public_attachment_row};
 pub use boxed_viewer::{OfficeBoxedViewerAction, OfficeBoxedViewerProof};
+pub use candidate::{
+    OfficeCandidateClient, OfficeCandidateObservation, OfficeCandidatePane, OfficeCandidateStop,
+    office_select_candidate_stop,
+};
 pub use compaction_expiry::OfficeCompactionExpiry;
 pub use composer_custody::{OfficeCapacityComposerWrite, OfficeComposerHold};
 pub use launch_settle::{OfficeLaunchOutcome, OfficeLaunchSettle};
@@ -60,10 +65,7 @@ pub use provider_checks::OfficeProviderRead;
 pub use startup::{
     OfficeSessionStartDecision, OfficeSessionStartKind, OfficeSessionStartObservation,
 };
-pub use stop::{
-    OfficeSessionStop, OfficeStopClient, OfficeStopClientEffect, OfficeStopMuxEffect,
-    OfficeStopTarget,
-};
+pub use stop::{OfficeSessionStop, OfficeStopClient, OfficeStopClientEffect, OfficeStopMuxEffect};
 pub use submit_verification::OfficeSubmitVerification;
 pub use viewer_probe::{
     OfficeViewerProbe, OfficeViewerProbeConfig, OfficeViewerProbeRetry, OfficeViewerReconnect,
@@ -233,8 +235,8 @@ pub fn office_create_session_controls(
     if config.restored_unconfirmed_input == Some(true) {
         terminal.hold_unconfirmed_input();
     }
-    let subject = SessionSubject::new(source.shared(), runtime.shared());
-    let hooks = super::provider_hooks::OfficeHookAuthority::new(&subject);
+    let (subject, authority) = SessionSubject::with_provider(source.shared(), runtime.shared());
+    let hooks = super::provider_hooks::OfficeHookAuthority { authority };
     let terminal = OfficeSessionTerminal {
         subject,
         terminal,

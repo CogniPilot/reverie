@@ -1,7 +1,7 @@
 import type { CapturedDeletion, DeletionIntent, DeletionTransport, NativeLiveSessions } from './rust-front/live-session-map.js';
 import { sameCopyStep, type CrossAccountCopyDecision } from './cross-account-decision.js';
 import { nativeOffice, type ConversationChange, type HookAdmission, type NativeHookAuthority, type NativeHookDispatch, type NativeManagedPollLease, type NativeCompactionReport, type NativeConsolePty, type NativeInputIdentity, type NativeMuxRestartKind, type NativeMuxStartup, type NativeMuxStartupPane, type NativeMuxStartupRefusal, type NativeMuxWrite, type NativePaneDeadline, type NativePaneOperation, type NativeProviderCheck, type NativeReplayInput, type NativeRuntimeThread, type NativeSessionClock, type NativeSessionIdentity, type NativeSessionContextReset, type NativeSessionConversation, type NativeSessionTab, type NativeSessionTerminal, type NativeTerminalReplay, type NativeTerminalClientKind, type NativeViewerProbe, type NativeWorkspaceStart } from './owner-auth/native-module.js';
-import type { NativeSessionStop, NativeStopTarget, NativePromptLine, NativeSessionRuntime, NativeStopMuxEffect, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
+import type { NativeSessionStop, NativePromptLine, NativeSessionRuntime, NativeStopMuxEffect, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
 import type { NativeLaunchSettle, NativeProviderPreparation, NativeProviderPreparationTurn } from './owner-auth/native-module.js';
 import type { NativeSessionStartKind, NativeSessionStartRoute, NativeStoppedHookPublication, PaneInspectionResult, NativeWorkspaceCompletion, NativeWorkspaceCompletionTurn } from './owner-auth/native-module.js';
 import type { CapacityObservation, NativeCapacityRetry, NativeComposerHold } from './owner-auth/native-module.js';
@@ -6559,27 +6559,27 @@ export class Session extends EventEmitter {
 
   /** Capture original local transport before an asynchronous candidate cleanup starts. */
   captureCleanupStop(stillCurrent: () => boolean): {require: () => void; stop: () => Promise<void>} {
-    const mux = this._mux, record = mux?.getSession(this.id), pty = this.ptyProcess;
-    const owner = this.owner, epoch = this.#hooks.epoch;
-    const plan = this.captureStopPlan(!mux ? 'candidate-direct' : record ? 'candidate-pane' : 'candidate-empty');
+    const selection = nativeOffice().officeSelectCandidateStop(this.terminalState);
+    const mux = this._mux, pty = this.ptyProcess, slot = this._muxSession;
+    const record = mux?.getSession(this.id);
     const directPty = this.#stopAuthority(pty);
     const paneCurrent = record && mux ? captureMuxStopIdentity(mux, this.id, record) : () => !mux?.getSession(this.id);
-    const original = () => stillCurrent() && this._mux === mux && paneCurrent() && plan.current(this.terminalState);
-    // A console wrapper does not prove ownership of the native job behind it.
-    // Preserve that attempt for supported native reconciliation; never stop by SID.
-    if (!this._providerEffectsAdmitted()
-      || (this._muxSession !== null && this._muxSession !== record)
-      || (record && (record !== this._muxSession || record.sessionId !== this.id || record.owner !== owner))
-      || (this._pid !== null && !record && !pty)
-      || this._workerBacked || this._remote || this._docker
-      || (record && !mux?.killSessionIfCurrent))
-      throw new Error('Candidate cleanup required: original provider stop authority is unavailable');
-    if (pty && !(pty instanceof FrontAttachment) && !directPty?.current())
-      throw new Error('Candidate cleanup required: original PTY identity was not verified');
-    if (!original()) throw new Error('Candidate cleanup required: original session changed');
+    const plan = selection.admit(this.terminalState, {
+      admitted: this._providerEffectsAdmitted(),
+      client: !pty ? 'absent' : pty instanceof FrontAttachment ? 'viewer'
+        : directPty?.current() ? 'verified-console' : 'unverified',
+      multiplexed: !!mux,
+      hasSlot: slot !== null,
+      pane: record && {
+        sessionId: record.sessionId, owner: record.owner, sameRecord: record === slot, guarded: !!mux?.killSessionIfCurrent,
+        remote: !!record.remote, docker: !!record.docker, discovered: !!record.discovered,
+      },
+    });
+    const original = () => stillCurrent() && paneCurrent() && this._mux === mux && this._muxSession === slot
+      && plan.current(this.terminalState);
+    if (!original() || this.ptyProcess !== pty) throw new Error('Candidate cleanup required: original session changed');
     const require = () => {
-      if (this.#hooks.epoch !== epoch || this.ptyProcess !== pty || !original()
-        || (directPty && !directPty.current()))
+      if (!this._providerEffectsAdmitted() || (directPty && !directPty.current()) || !original() || this.ptyProcess !== pty)
         throw new Error('Candidate cleanup required: original provider generation or transport changed');
     };
     return {require, stop: () => {
@@ -6588,14 +6588,10 @@ export class Session extends EventEmitter {
     }};
   }
 
-  private captureStopPlan(target: NativeStopTarget): NativeSessionStop {
-    return new (nativeOffice().OfficeSessionStop)(this.terminalState, target);
-  }
-
   private captureStopTransport(killMux: boolean, admitted?: () => boolean): SessionStopOptions {
     const mux = this._mux;
     const pty = this.ptyProcess;
-    const plan = this.captureStopPlan(!killMux ? 'detach' : mux ? 'mux' : 'direct');
+    const plan = new (nativeOffice().OfficeSessionStop)(this.terminalState, killMux, !!mux);
     const endMux = killMux && mux ? this.captureMuxStop(mux) : undefined;
     return { plan, mux, pty, endMux, admitted };
   }
@@ -6618,7 +6614,7 @@ export class Session extends EventEmitter {
       const reserved = () => records.cleanupCurrent(cleanup);
       const transport: DeletionTransport = {
         require: () => {
-          if (!reserved() || !plan.current(this.terminalState) || !original())
+          if (!original() || !reserved() || !plan.current(this.terminalState))
             throw new Error('Session cleanup required: original session changed');
         },
         stop: current => this.stop(killing, { plan, mux, pty, endMux, admitted: () => current() && reserved() }),
@@ -6645,7 +6641,7 @@ export class Session extends EventEmitter {
       throw new Error(`${failure}: original transport changed`);
     if (endMux && !endMux.current()) throw new Error(`${failure}: original mux record changed`);
     const client = originalPty instanceof FrontAttachment ? 'viewer' : originalPty ? 'console' : 'absent';
-    plan.begin(this.terminalState, client);
+    plan.beginWithProvider(this.terminalState, this.#hooks, client);
     try {
       await this.stopClaimed(plan, originalPty, current, endMux, expected);
     } finally {
@@ -6657,16 +6653,9 @@ export class Session extends EventEmitter {
     const original = mux.getSession(this.id);
     if (original && this._muxSession && this._muxSession !== original)
       throw new Error('Session stop required: original mux record changed');
-    if (original && mux.captureSessionEnd) return mux.captureSessionEnd(this.id, original);
-    const same = original && captureMuxStopIdentity(mux, this.id, original);
-    const current = () => !mux.getSession(this.id) || !!same?.();
-    return {
-      current,
-      end: async (admitted) => {
-        if (!admitted() || !current()) throw new Error('Session stop required: original mux record changed');
-        return original && mux.getSession(this.id) === original ? mux.killSession(this.id) : false;
-      },
-    };
+    if (!original) return { current: () => !mux.getSession(this.id), end: async () => false };
+    if (!mux.captureSessionEnd) throw new Error('Session stop required: original mux stop authority is unavailable');
+    return mux.captureSessionEnd(this.id, original);
   }
 
   private async stopClaimed(
@@ -6683,9 +6672,8 @@ export class Session extends EventEmitter {
       if (expected && (!expected.transportCurrent() || (this.ptyProcess !== originalPty && !originalExited)))
         throw new Error('Candidate cleanup required: original transport changed');
     };
+    this._noticeWorkspaceHookFence();
     assertTransport();
-    this.#hooks.retainWorkspacePreparation();
-    this._invalidateWorkspaceHooks();
     // A pane that is gone is watching nothing. Nothing probes a stopped session, so
     // without this the last chip it drew would ride along on its row forever.
     this._paneActivity.clearWatching();

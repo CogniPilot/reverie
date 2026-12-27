@@ -43,7 +43,8 @@ use pane_reads::ScreenReads;
 pub use pane_reads::{
     PaneEndObservation, PaneInspection, PaneInspectionResult, PaneScreenRead, PaneScreenReadStart,
 };
-pub use stop::{StopClient, StopClientEffect, StopMuxEffect, StopTarget};
+pub(crate) use stop::StopTarget;
+pub use stop::{StopClient, StopClientEffect, StopMuxEffect};
 pub(crate) use stop::{StopMuxOutcome, StopRequest};
 pub use submit_verification::SubmitVerification;
 pub use viewer_probe::{
@@ -416,6 +417,10 @@ impl SessionTerminal {
         self.lifecycle.stop_available()
     }
 
+    pub(crate) fn owns_candidate_transport(&self) -> bool {
+        !self.transport_scope() && !self.discovered && !self.unconfirmed_input_held()
+    }
+
     pub(crate) fn capture_stop(&self) -> StopCapture {
         self.lifecycle.capture_stop()
     }
@@ -702,7 +707,7 @@ mod tests {
         let mut pane = terminal(PanePlacement::Worker);
         let request = StopRequest {
             client: StopClient::Viewer,
-            target: StopTarget::CandidatePane,
+            target: StopTarget::CandidatePane(StopClient::Viewer),
         };
         let stop = pane.begin_stop(request).unwrap();
         assert_eq!(pane.settle_stop_mux(&stop, true, false), None);

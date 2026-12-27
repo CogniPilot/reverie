@@ -24,7 +24,7 @@ impl Mux {
             mutation,
         };
         let result = self.end_claimed(&claim.mutation, EndScope::Session).await;
-        matches!(result, Ok(Outcome::Ended(status)) if eligible(EndScope::Session, status))
+        matches!(result, Ok(Outcome::Ended(Ended::Ended)))
             && self.read(Read::MuxEndPublish {
                 mutation: claim.mutation.clone(),
             }) == Some(Ok(Reply::MuxDone))
@@ -51,14 +51,18 @@ impl Mux {
         let status = match effect {
             None => Ended::Unverified,
             Some(effect) => {
+                // Only the compatibility detach command has a boolean reply.
+                let detach = matches!(effect, Effect::Kill { .. });
                 match timeout(END_DEADLINE, self.0.host.end_selected(effect, &current)).await {
                     Ok(Outcome::Ended(status)) => status,
-                    Ok(Outcome::Done(true)) => Ended::Ended,
+                    Ok(Outcome::Done(true)) if detach => Ended::Ended,
                     _ => Ended::Unconfirmed,
                 }
             }
         };
-        if eligible(scope, status) {
+        // Both deletion paths must retain the registration on a lost reply.
+        // The owner already reports a confirmed absent session as ended.
+        if status == Ended::Ended {
             self.registry()
                 .sessions
                 .observe_end(mutation, &original.registration)?;
@@ -104,13 +108,6 @@ fn stop_effect(record: &Record, scope: EndScope) -> Result<Option<Effect>, Ended
                 only: Some(*pid as i32),
             }))
         }
-    }
-}
-
-fn eligible(scope: EndScope, status: Ended) -> bool {
-    match scope {
-        EndScope::Pane => status == Ended::Ended,
-        EndScope::Session => status != Ended::Refused,
     }
 }
 

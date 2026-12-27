@@ -1,4 +1,5 @@
 import { acknowledgeMuxFixture } from './helpers/acknowledged-mux-fixture.js';
+import { registeredMuxAccess } from './helpers/registered-mux-fixture.js';
 /**
  * @fileoverview A session's launch model survives recovery.
  *
@@ -205,8 +206,7 @@ describe('a launch model and an advisor survive recovery together', () => {
       };
       const registered = new Map([[subject.sessionId, subject]]);
       const mux = {
-        getSession: (id: string) => registered.get(id),
-        killSession: async (id: string) => registered.delete(id),
+        ...registeredMuxAccess(registered),
         isAvailable: () => true,
         muxSessionExists: () => true,
         isPaneDead: () => true,

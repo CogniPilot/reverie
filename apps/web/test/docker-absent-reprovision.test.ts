@@ -533,6 +533,7 @@ async function fixture(options: Options = {}) {
   const viewerLaunch = {
     owner: 'none' as 'none' | 'viewer' | 'foreign',
     fail: undefined as undefined | 'stop' | 'layout',
+    observedContainer: undefined as string | undefined,
   };
   const discarded: string[] = [],
     forgotten: string[] = [];
@@ -590,7 +591,7 @@ async function fixture(options: Options = {}) {
         : {
             // Same admission as the server: only once the viewer's own container is positively absent.
             discardView: async (id: string, absent: (containerId: string) => Promise<boolean>) => {
-              if (!live?.container || !(await absent(live.container))) throw Error('synthetic laptop still exists');
+              if (!live?.container || !(await absent(viewerLaunch.observedContainer ?? live.container))) throw Error('synthetic laptop still exists');
               // The server stops the viewer first (which can fail), then releases its launch and
               // forgets it in one step, then publishes the tab layout (which can also fail).
               if (viewerLaunch.fail === 'stop') {
@@ -3505,6 +3506,17 @@ describe('rebuilding the laptop of a session this office process launched', () =
     expect(f.forgotten).toEqual([sid]);
     expect(f.viewerLaunch.owner).toBe('none');
   });
+  it('refuses an absence check for a different laptop during viewer discard', async () => {
+    const f = await launched();
+    f.viewerLaunch.observedContainer = 'f'.repeat(64);
+    await expect(f.service.rebuild(employeeId, await confirmed(f), f.authority)).rejects.toMatchObject({
+      code: 'DOCKER_REBUILD_VIEWER_DISCARD_UNCONFIRMED',
+    });
+    expect(f.forgotten).toEqual([]);
+    expect(f.viewerLaunch.owner).toBe('viewer');
+    expect(f.entry()).toBeUndefined();
+  });
+
   it('completes from a fresh preview after a failure that follows the launch release', async () => {
     const f = await launched();
     f.viewerLaunch.fail = 'layout';

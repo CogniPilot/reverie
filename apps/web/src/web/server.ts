@@ -5543,30 +5543,31 @@ export class WebServer extends EventEmitter {
   ): Promise<void> {
     const session = this.sessions.get(sessionId);
     if (!session) return;
-    const owner = session.owner,
-      docker = session.docker;
-    const current = () =>
-      this.sessions.get(sessionId) === session && session.owner === owner && session.docker === docker;
     const refusal = () => absentLaptopViewRefusal(session, sessionId, this.sessions.cleanupPending(sessionId));
     const reason = refusal();
     if (reason) throw new Error('Laptop viewer discard refused: ' + reason);
-    if (!(await containerAbsent(docker!.containerName)))
+    const docker = session.docker!, container = docker.containerName, owner = session.owner;
+    const current = () => this.sessions.get(sessionId) === session && session.owner === owner &&
+      session.docker === docker && docker.containerName === container;
+    // Bind the original registration, provider and transport before the Engine lookup.
+    const select = this.sessions.selectDeletion(session, 'replace-employee');
+    if (!(await containerAbsent(container)))
       throw new Error('Laptop viewer discard refused: its laptop container still exists');
     const changed = !current() ? 'the session changed' : refusal();
     if (changed) throw new Error('Laptop viewer discard refused: ' + changed);
-    const claim = this.sessions.claimCleanup(sessionId, true);
-    if (!claim) throw new Error('Laptop viewer discard refused: cleanup is already in progress');
+    const selected = select(true);
+    if (!selected) throw new Error('Laptop viewer discard refused: the session changed');
+    const { claim, transport } = selected;
     const requirePublished = () => {
       if (!claim.published()) throw new Error('Laptop viewer discard unconfirmed: removal publication changed');
     };
-    session.markClosing(true);
     try {
-      const stop = session.captureStop(true, () => claim.current() && current());
+      session.markClosing(true);
       await this.tabLayouts.runFailedSessionRollback(
         { id: sessionId, owner },
         async () => {
           if (!claim.current() || !current()) throw new Error('Laptop viewer discard refused: the session changed');
-          await stop();
+          await transport.stop(current);
           if (!claim.current() || !current()) throw new Error('Laptop viewer discard unconfirmed: the session changed');
           // From here to the map entry's removal nothing awaits, and the launch
           // this viewer owned is released first: the state "viewer forgotten,

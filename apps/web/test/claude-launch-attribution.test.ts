@@ -1,4 +1,5 @@
 import { acknowledgeMuxFixture } from './helpers/acknowledged-mux-fixture.js';
+import { registeredMuxAccess } from './helpers/registered-mux-fixture.js';
 import { randomUUID } from 'node:crypto';
 import { StateStore } from '../src/state-store.js';
 /** Owned metadata, inert mux and real API/auth controls; no provider/account access. */
@@ -38,9 +39,9 @@ let authState: ReturnType<typeof registerAuthMiddleware>;
 function mux(dead = true, onRespawn?: () => Promise<void>) {
   const registered = new Map<string, MuxSession>();
   return { isAvailable: () => true, muxSessionExists: () => true, isPaneDead: () => dead,
-    getSession: (id: string) => registered.get(id),
+    ...registeredMuxAccess(registered),
     registerSession: (subject: MuxSession) => { registered.set(subject.sessionId, subject); },
-    setAttached: () => {}, killSession: () => true,
+    setAttached: () => {},
     respawnPane: vi.fn(async (options) => {await acknowledgeMuxFixture(options); generation = options.envOverrides?.REVERIE_HOOK_GENERATION; await onRespawn?.(); return 4242;}),
     createSession: vi.fn(async (options) => {await acknowledgeMuxFixture(options); generation = options.envOverrides?.REVERIE_HOOK_GENERATION;
       const subject: MuxSession = {muxName: 'owned-fixture', sessionId: options.sessionId, owner: options.owner,

@@ -1484,15 +1484,22 @@ export class DockerAbsentReprovision {
     const sessionId = scope.employee.sessionId,
       live = this.sessions.live(sessionId);
     if (!live) return;
-    const absent = async (id: string) => /^[a-f0-9]{64}$/.test(id) && !(await this.#containers(['id=' + id])).length;
+    if (live.container !== scope.live?.container) refuse('DOCKER_REPROVISION_SESSION_VIEW_FOREIGN');
     try {
       if (live.container !== undefined) {
         if (!this.sessions.discardView) refuse('DOCKER_REBUILD_VIEWER_DISCARD_UNAVAILABLE');
         // Only a viewer of one of this employee's own, now absent, laptops.
-        if (!scope.own.includes(live.container)) refuse('DOCKER_REPROVISION_SESSION_VIEW_FOREIGN');
-        if (!(await absent(live.container))) refuse('DOCKER_REBUILD_VIEWER_DISCARD_UNCONFIRMED');
+        const original = live.container;
+        if (!scope.own.includes(original)) refuse('DOCKER_REPROVISION_SESSION_VIEW_FOREIGN');
         scope.current();
-        await this.sessions.discardView!(sessionId, absent);
+        // Enter the viewer's selection synchronously. The Engine answer applies
+        // only to the container in the confirmed rebuild scope.
+        await this.sessions.discardView!(sessionId, async id => {
+          if (id !== original || !/^[a-f0-9]{64}$/.test(id)) return false;
+          const absent = !(await this.#containers(['id=' + id])).length;
+          scope.current();
+          return absent;
+        });
       } else if (live.inert) await this.sessions.discard(sessionId);
       else refuse('DOCKER_REPROVISION_SESSION_ACTIVE');
     } catch (cause) {

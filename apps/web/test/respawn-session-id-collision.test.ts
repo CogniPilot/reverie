@@ -1,4 +1,5 @@
 import { acknowledgeMuxFixture } from './helpers/acknowledged-mux-fixture.js';
+import { registeredMuxAccess } from './helpers/registered-mux-fixture.js';
 /**
  * @fileoverview Relaunching a pane must resume its conversation, not collide
  * with it, and must not resume somebody else's.
@@ -46,8 +47,7 @@ function recordingMux() {
   const calls: RespawnPaneOptions[] = [];
   const registered = new Map<string, MuxSession>();
   const mux = {
-    getSession: (id: string) => registered.get(id),
-    killSession: async (id: string) => registered.delete(id),
+    ...registeredMuxAccess(registered),
     registerSession: (subject: MuxSession) => { registered.set(subject.sessionId, subject); },
     isAvailable: () => true,
     muxSessionExists: () => true,
@@ -77,8 +77,7 @@ function failingRespawnMux() {
   const calls: CreateSessionOptions[] = [];
   const registered = new Map<string, MuxSession>();
   const mux = {
-    getSession: (id: string) => registered.get(id),
-    killSession: async (id: string) => registered.delete(id),
+    ...registeredMuxAccess(registered),
     registerSession: (subject: MuxSession) => { registered.set(subject.sessionId, subject); },
     isAvailable: () => true,
     muxSessionExists: () => true,
@@ -109,8 +108,7 @@ function vanishedSessionMux() {
   const respawns: RespawnPaneOptions[] = [];
   const registered = new Map<string, MuxSession>();
   const mux = {
-    getSession: (id: string) => registered.get(id),
-    killSession: async (id: string) => registered.delete(id),
+    ...registeredMuxAccess(registered),
     registerSession: (subject: MuxSession) => { registered.set(subject.sessionId, subject); },
     isAvailable: () => true,
     muxSessionExists: () => false,

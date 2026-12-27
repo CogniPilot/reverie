@@ -1,22 +1,57 @@
-//! A captured teardown may affect only the same assignment, runtime and client.
-//! The client can exit naturally. Binding even a short-lived replacement revokes
-//! the capture, as does another start or stop on the terminal.
-use super::{SessionIdentity, SessionSelection, SessionSubject};
+//! A stop belongs to the original assignment, runtime, provider and transport.
+//! Natural exit is allowed. Replacing even a short-lived client or provider
+//! revokes both pending and active stops.
+use super::{Revision, SessionIdentity, SessionSelection, SessionSubject};
+use crate::provider_hooks::Authority;
 use crate::session_terminal::{
     PaneStop, SessionTerminal, StopCapture, StopClient, StopClientEffect, StopMuxEffect,
     StopMuxOutcome, StopRequest, StopTarget,
 };
 use std::rc::Rc;
 
+mod candidate;
+pub use candidate::{CandidateClient, CandidateError, CandidateMux};
+
 enum Phase {
-    Captured(StopCapture),
+    Captured,
     Active(PaneStop),
     Released,
 }
 
-pub struct SessionStop {
+/// Capture before asking a transport adapter for observations. Any callback
+/// that replaces the provider during that lookup revokes this selection.
+pub struct StopSelection {
     session: Rc<SessionIdentity>,
     selection: SessionSelection,
+    provider: Revision,
+    transport: StopCapture,
+}
+
+impl StopSelection {
+    pub fn capture(subject: &SessionSubject, terminal: &SessionTerminal) -> Self {
+        Self {
+            session: Rc::clone(&subject.session),
+            selection: subject.select(),
+            provider: subject.provider_revision(),
+            transport: terminal.capture_stop(),
+        }
+    }
+
+    fn current(&self) -> bool {
+        self.selection.current() && self.provider.current()
+    }
+
+    fn into_stop(self, target: StopTarget) -> SessionStop {
+        SessionStop {
+            original: self,
+            target,
+            phase: Phase::Captured,
+        }
+    }
+}
+
+pub struct SessionStop {
+    original: StopSelection,
     target: StopTarget,
     phase: Phase,
 }
@@ -34,24 +69,28 @@ impl SessionStop {
     pub fn capture(
         subject: &SessionSubject,
         terminal: &SessionTerminal,
-        target: StopTarget,
+        killing: bool,
+        multiplexed: bool,
     ) -> Self {
-        Self {
-            session: Rc::clone(&subject.session),
-            selection: subject.select(),
-            target,
-            phase: Phase::Captured(terminal.capture_stop()),
-        }
+        let target = if !killing {
+            StopTarget::Detach
+        } else if multiplexed {
+            StopTarget::Mux
+        } else {
+            StopTarget::Direct
+        };
+        StopSelection::capture(subject, terminal).into_stop(target)
     }
 
     pub fn is_candidate(&self) -> bool {
-        self.target.is_candidate()
+        self.target.candidate_client().is_some()
     }
 
     pub fn current(&self, terminal: &SessionTerminal) -> bool {
-        self.selection.current()
+        self.original.current()
+            && (!self.is_candidate() || terminal.owns_candidate_transport())
             && match &self.phase {
-                Phase::Captured(capture) => terminal.capture_current(capture),
+                Phase::Captured => terminal.capture_current(&self.original.transport),
                 Phase::Active(claim) => terminal.stop_current(claim),
                 Phase::Released => false,
             }
@@ -60,12 +99,19 @@ impl SessionStop {
     pub fn begin(
         &mut self,
         terminal: &mut SessionTerminal,
+        hooks: &mut Authority,
         client: StopClient,
     ) -> Result<(), StopError> {
-        if !self.current(terminal) {
+        if !self.current(terminal)
+            || !self.original.provider.same(&hooks.provider_revision())
+            || self
+                .target
+                .candidate_client()
+                .is_some_and(|original| original != client)
+        {
             return Err(StopError::SessionChanged);
         }
-        if !matches!(self.phase, Phase::Captured(_)) {
+        if !matches!(self.phase, Phase::Captured) {
             return Err(StopError::InProgress);
         }
         let request = StopRequest {
@@ -73,6 +119,9 @@ impl SessionStop {
             target: self.target,
         };
         let claim = terminal.begin_stop(request).ok_or(StopError::InProgress)?;
+        // Retire the selected provider without crossing a callback boundary.
+        // Only this stop may follow the fence it just established.
+        self.original.provider = hooks.fence_for_stop();
         self.phase = Phase::Active(claim);
         Ok(())
     }
@@ -116,7 +165,7 @@ impl SessionStop {
         let claim = self.active(terminal)?;
         match terminal.settle_stop_mux(claim, killed, registered) {
             Some(StopMuxOutcome::Confirmed) => {
-                self.session.clear_children();
+                self.original.session.clear_children();
                 Ok(())
             }
             Some(StopMuxOutcome::CandidateRemains) => Err(StopError::CandidateRemains),

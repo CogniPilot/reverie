@@ -10,10 +10,7 @@ use napi::{
 };
 use napi_derive::napi;
 use reverie_core::{
-    live_sessions::{
-        SessionSubject,
-        effects::{Driver, Turn},
-    },
+    live_sessions::effects::{Driver, Turn},
     provider_hooks::{
         Admission, Approval, Authority, Begin, Capability, Configuration, Dispatch, Generation,
         ManagedPollAdmission, ManagedPollLease, Publication, PublicationScope, Settlement,
@@ -57,7 +54,7 @@ impl OfficeHookCredential {
 
 #[napi]
 pub struct OfficeHookAuthority {
-    authority: Authority,
+    pub(super) authority: Authority,
 }
 
 #[napi]
@@ -277,14 +274,6 @@ impl OfficeHookApproval {
     #[napi]
     pub fn same_epoch(&self, other: &OfficeHookApproval) -> bool {
         self.0.same_epoch(&other.0)
-    }
-}
-
-impl OfficeHookAuthority {
-    pub(super) fn new(subject: &SessionSubject) -> Self {
-        Self {
-            authority: Authority::new(subject),
-        }
     }
 }
 

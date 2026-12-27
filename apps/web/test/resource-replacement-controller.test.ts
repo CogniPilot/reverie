@@ -1,4 +1,5 @@
 import { acknowledgeMuxFixture } from './helpers/acknowledged-mux-fixture.js';
+import { registeredMuxAccess } from './helpers/registered-mux-fixture.js';
 /** Actual owner/Company/PlanMoves/Session stores and private IPC.
  * The host/kernel boundary is an owned controlled wire fixture, NOT a native
  * receipt or installed-authority proof. No provider or engine is contacted.
@@ -76,10 +77,9 @@ beforeEach(async () => {
     // Leave optional local tmux facilities absent, as an adapter may do.
     capturePaneTextAsync: undefined,
     captureRegisteredPaneRead: undefined,
-    captureSessionEnd: undefined,
     inputRegistration: undefined,
     clearLocalProviderHooks: undefined,
-    getSession: (id: string) => options.get(id),
+    ...registeredMuxAccess(options),
     capturePaneRegistration: (id: string, original: MuxSession) => {
       if (options.get(id) !== original) return undefined;
       const { muxName, pid } = original;
@@ -124,7 +124,6 @@ beforeEach(async () => {
       await Promise.resolve(); composerBodies.set(id, ''); handoffScreens.push(codexPane(''));
       return true;
     },
-    killSession: async (id: string) => {options.delete(id); return true;},
     setAttached: () => {}, getPaneCurrentCommand: () => 'codex', getSessionName: () => 'owned-pane',
   }, {get(target, name) {if (name in target) return target[name as keyof typeof target];
     return () => {throw new Error('UNDECLARED_NATIVE_MUX_PORT:' + String(name));};}}) as unknown as TerminalMultiplexer;

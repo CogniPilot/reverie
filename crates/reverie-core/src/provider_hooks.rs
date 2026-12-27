@@ -9,7 +9,7 @@ mod workspace_preparation;
 mod workspace_start;
 
 use crate::{
-    live_sessions::{SessionSelection, SessionSubject},
+    live_sessions::{Revision, SessionSelection, SessionSubject},
     session_waits::Signal,
 };
 pub use dispatch::{Begin, Dispatch, Settlement};
@@ -141,7 +141,7 @@ impl Default for Authority {
 }
 
 impl Authority {
-    pub fn new(subject: &SessionSubject) -> Self {
+    pub(crate) fn new(subject: &SessionSubject) -> Self {
         Self {
             subject: subject.clone(),
             epoch: 0,
@@ -211,11 +211,22 @@ impl Authority {
         self.publish(generation.map_or(Evidence::OptedOut, Evidence::Prepared));
     }
 
+    pub(crate) fn provider_revision(&self) -> Revision {
+        self.subject.provider_revision()
+    }
+
+    pub(crate) fn fence_for_stop(&mut self) -> Revision {
+        self.retain_workspace_preparation(None);
+        self.fence();
+        self.provider_revision()
+    }
+
     pub fn fence(&mut self) {
         self.epoch = self
             .epoch
             .checked_add(1)
             .expect("provider hook epoch exhausted");
+        self.subject.replace_provider();
         self.publish(Evidence::Fenced);
         self.stopped_publication = None;
     }

@@ -137,7 +137,6 @@ describe('the sweep on a real server', () => {
     const mux = {
       ...registry,
       isAvailable: () => true,
-      killSession: async (sessionId: string) => registry.sessions.delete(sessionId),
     } as unknown as TerminalMultiplexer;
     const session = new Session({
       id,

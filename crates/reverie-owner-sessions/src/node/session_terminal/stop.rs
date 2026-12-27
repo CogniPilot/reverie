@@ -1,10 +1,11 @@
 //! Project the native session stop to the console's transport callbacks.
 use super::OfficeSessionTerminal;
+use crate::node::provider_hooks::OfficeHookAuthority;
 use napi::{Error, Result};
 use napi_derive::napi;
 use reverie_core::{
     live_sessions::stop::{SessionStop, StopError},
-    session_terminal::{StopClient, StopClientEffect, StopMuxEffect, StopTarget},
+    session_terminal::{StopClient, StopClientEffect, StopMuxEffect},
 };
 
 #[napi(string_enum = "lowercase")]
@@ -12,16 +13,6 @@ pub enum OfficeStopClient {
     Absent,
     Viewer,
     Console,
-}
-
-#[napi(string_enum = "kebab-case")]
-pub enum OfficeStopTarget {
-    Detach,
-    Direct,
-    Mux,
-    CandidateDirect,
-    CandidatePane,
-    CandidateEmpty,
 }
 
 #[napi(string_enum = "kebab-case")]
@@ -61,19 +52,12 @@ impl OfficeSessionStop {
 #[napi]
 impl OfficeSessionStop {
     #[napi(constructor)]
-    pub fn new(terminal: &OfficeSessionTerminal, target: OfficeStopTarget) -> Self {
-        let target = match target {
-            OfficeStopTarget::Detach => StopTarget::Detach,
-            OfficeStopTarget::Direct => StopTarget::Direct,
-            OfficeStopTarget::Mux => StopTarget::Mux,
-            OfficeStopTarget::CandidateDirect => StopTarget::CandidateDirect,
-            OfficeStopTarget::CandidatePane => StopTarget::CandidatePane,
-            OfficeStopTarget::CandidateEmpty => StopTarget::CandidateEmpty,
-        };
+    pub fn new(terminal: &OfficeSessionTerminal, killing: bool, multiplexed: bool) -> Self {
         Self(SessionStop::capture(
             &terminal.subject,
             &terminal.terminal,
-            target,
+            killing,
+            multiplexed,
         ))
     }
 
@@ -92,9 +76,10 @@ impl OfficeSessionStop {
     }
 
     #[napi]
-    pub fn begin(
+    pub fn begin_with_provider(
         &mut self,
         terminal: &mut OfficeSessionTerminal,
+        hooks: &mut OfficeHookAuthority,
         client: OfficeStopClient,
     ) -> Result<()> {
         let client = match client {
@@ -103,7 +88,7 @@ impl OfficeSessionStop {
             OfficeStopClient::Console => StopClient::Console,
         };
         self.0
-            .begin(&mut terminal.terminal, client)
+            .begin(&mut terminal.terminal, &mut hooks.authority, client)
             .map_err(|error| self.error(error))?;
         terminal.launch_timer = None;
         terminal.compaction_timer = None;

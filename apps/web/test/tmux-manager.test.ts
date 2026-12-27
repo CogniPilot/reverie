@@ -915,6 +915,28 @@ describe('TmuxManager (unit)', () => {
       }
     });
 
+    it.each(['unconfirmed', 'unverified'] as const)('preserves the original session and child links on an %s stop', async status => {
+      const instance = new TmuxManager();
+      const record: MuxSession = {sessionId: 'uncertain-stop', muxName: 'reverie-abcd5678', pid: 12345,
+        createdAt: Date.now(), workingDir: '/tmp', mode: 'claude', attached: true};
+      instance.registerSession(record);
+      const { session } = await sessionOwner({id: record.sessionId, mode: 'claude', workingDir: '/tmp',
+        useMux: true, mux: instance, muxSession: record});
+      session.addChildAgentId('child');
+      const killed = vi.fn();
+      instance.on('sessionKilled', killed);
+      endPane.mockResolvedValue(status);
+      try {
+        const stop = session.captureStop(true, () => true);
+        await expect(stop()).rejects.toThrow(/Session stop required/);
+        await expect(stop()).rejects.toThrow(/original session changed/);
+        expect(endPane).toHaveBeenCalledOnce();
+        expect(instance.getSession(record.sessionId)).toBe(record);
+        expect(session.childAgentIds).toEqual(['child']);
+        expect(killed).not.toHaveBeenCalled();
+      } finally {instance.destroy();}
+    });
+
     it('preserves the session when its mux registration changes before cleanup starts', async () => {
       const instance = new TmuxManager();
       const record: MuxSession = {sessionId: 'deferred-stop', muxName: 'reverie-abcd5678', pid: 12345,

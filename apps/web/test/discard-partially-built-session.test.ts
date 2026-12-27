@@ -222,6 +222,51 @@ describe('discarding a session whose pane never started', () => {
     }
   });
 
+  it.each(['provider', 'container', 'registration'] as const)(
+    'keeps a replacement laptop viewer when the %s changes during the Engine lookup',
+    async change => {
+      const containerName = 'a'.repeat(64);
+      const viewer = new Session({
+        id: SESSION_ID, workingDir: WORKSPACE, mode: 'shell', useMux: false,
+        docker: {
+          hostId: 'boxed-runtime', label: 'Fixture', engine: 'docker', image: 'fixture', containerName,
+          hostWorkspacePath: WORKSPACE, containerWorkdir: '/workspace', network: 'none', owned: false,
+          mountCredentials: false, hooksEnabled: false, resumeOnStart: false,
+          continuation: {
+            employeeId: 'employee', operationId: 'original', sessionGeneration: 1,
+            clientManifestDigest: 'c'.repeat(64), apiUrl: 'https://office.invalid',
+          },
+        },
+      });
+      await internals.registerSessionWithLayout(viewer);
+      await internals.setupSessionListeners(viewer);
+      const refs = internals.sessionListenerRefs.get(SESSION_ID);
+      const stop = vi.spyOn(viewer, 'stop');
+      const absent = async (id: string) => {
+        expect(id).toBe(containerName);
+        if (change === 'provider') viewer['_invalidateWorkspaceHooks']();
+        if (change === 'container') viewer.docker!.containerName = 'b'.repeat(64);
+        if (change === 'registration') {
+          internals.sessions.delete(SESSION_ID);
+          internals.sessions.set(SESSION_ID, viewer);
+        }
+        return true;
+      };
+      try {
+        await expect(server.discardAbsentLaptopView(SESSION_ID, absent)).rejects.toThrow(/session changed/);
+        expect(stop).not.toHaveBeenCalled();
+        expect(internals.sessions.get(SESSION_ID)).toBe(viewer);
+        expect(internals.sessionListenerRefs.get(SESSION_ID)).toBe(refs);
+        viewer.docker!.containerName = containerName;
+        await server.discardAbsentLaptopView(SESSION_ID, async id => id === containerName);
+        expect(internals.sessions.has(SESSION_ID)).toBe(false);
+      } finally {
+        stop.mockRestore();
+        if (internals.sessions.get(SESSION_ID) === viewer) await internals.cleanupSession(SESSION_ID, false);
+      }
+    }
+  );
+
   it('retains a native attempt and its observers when generic cleanup has no original stop authority', async () => {
     vi.stubEnv('REVERIE_WORKER_SOCKET', '/run/synthetic-discard-worker.sock');
     const session = buildSession();

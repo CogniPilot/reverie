@@ -920,13 +920,25 @@ export interface NativeViewerProbeRetry {
   wait(): Promise<boolean>;
 }
 
-export type NativeStopTarget = 'detach' | 'direct' | 'mux' | 'candidate-direct' | 'candidate-pane' | 'candidate-empty';
+interface NativeCandidateStop {
+  admit(terminal: NativeSessionTerminal, observed: {
+    admitted: boolean;
+    client: 'absent' | 'viewer' | 'verified-console' | 'unverified';
+    multiplexed: boolean;
+    hasSlot: boolean;
+    pane?: {
+      sessionId: string; owner?: string; sameRecord: boolean; guarded: boolean;
+      remote: boolean; docker: boolean; discovered: boolean;
+    };
+  }): NativeSessionStop;
+}
+
 export type NativeStopMuxEffect = 'none' | 'detach' | 'end' | 'end-candidate' | 'verify-empty';
 
 export interface NativeSessionStop {
   readonly failure: string;
   current(terminal: NativeSessionTerminal): boolean;
-  begin(terminal: NativeSessionTerminal, client: 'absent' | 'viewer' | 'console'): void;
+  beginWithProvider(terminal: NativeSessionTerminal, hooks: NativeHookAuthority, client: 'absent' | 'viewer' | 'console'): void;
   takeClient(terminal: NativeSessionTerminal): 'none' | 'end-viewer' | 'stop-console' | 'require-console-exit' | 'detach-console';
   settleClient(terminal: NativeSessionTerminal): NativeStopMuxEffect;
   settleMux(terminal: NativeSessionTerminal, killed: boolean, registered: boolean): void;
@@ -2376,8 +2388,9 @@ interface OfficeModule {
   ) => NativeTerminalReplay;
   OfficeSessionTab: new (name: string, source?: SessionNameSource) => NativeSessionTab;
   officeDeleteSelected(count: number, remove: (index: number) => Promise<boolean>): Promise<number>;
+  officeSelectCandidateStop(terminal: NativeSessionTerminal): NativeCandidateStop;
   OfficeSessionStop: new (
-    terminal: NativeSessionTerminal, target: NativeStopTarget,
+    terminal: NativeSessionTerminal, killing: boolean, multiplexed: boolean,
   ) => NativeSessionStop;
   OfficeSettingsRestore: new (
     saved: string, target: NativeRestoreTarget, tab: NativeSessionTab,
@@ -3261,7 +3274,7 @@ export function nativeOffice(): OfficeModule {
     'officeInspectSubagentFile', 'officeListSubagentFiles',
     'officeScanSubagentProcesses',
     'officeWatchSubagentDirectory',
-    'OfficeSessionTab', 'OfficeSessionStop', 'officeDeleteSelected', 'OfficeSettingsRestore', 'OfficeSessionArtifacts', 'OfficeSessionConversation', 'OfficeSessionRuntime',
+    'OfficeSessionTab', 'OfficeSessionStop', 'officeSelectCandidateStop', 'officeDeleteSelected', 'OfficeSettingsRestore', 'OfficeSessionArtifacts', 'OfficeSessionConversation', 'OfficeSessionRuntime',
     'officeSessionMode', 'officeDecodeRecoveryRequest', 'officeDecodeRuntimeRequest', 'officeDecodeInteractiveStart',
     'officeRunOwnerRestart',
     'OfficeSubmittedPromptTracker', 'officeDeriveSessionTitle',

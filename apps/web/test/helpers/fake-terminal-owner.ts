@@ -110,7 +110,7 @@ function memoryRegistry(
       const status = row.remote
         ? (await effects.kill(row.muxName) ? 'ended' : 'unconfirmed')
         : await effects.end(row.muxName, scope === 'pane' ? row.pid : null);
-      if (current() && (scope === 'pane' ? status === 'ended' : status !== 'refused')) stopped.set(claim, row);
+      if (current() && status === 'ended') stopped.set(claim, row);
       return status;
     },
     publishEnd: (claim) => {

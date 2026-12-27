@@ -65,6 +65,10 @@ impl Host for Arc<FakeHost> {
 
     fn tmux(&self, effect: Effect) -> Effecting<'_> {
         Box::pin(async move {
+            let default = match effect {
+                Effect::End { .. } => Outcome::Ended(Ended::Ended),
+                _ => Outcome::Done(true),
+            };
             self.effects.lock().unwrap().push(effect);
             if let Some(during) = self.during_effect.lock().unwrap().take() {
                 during();
@@ -72,11 +76,7 @@ impl Host for Arc<FakeHost> {
             if let Some(outcome) = self.outcomes.lock().unwrap().pop_front() {
                 return outcome;
             }
-            self.outcome
-                .lock()
-                .unwrap()
-                .take()
-                .unwrap_or(Outcome::Done(true))
+            self.outcome.lock().unwrap().take().unwrap_or(default)
         })
     }
 
@@ -676,6 +676,52 @@ async fn claimed_end_cannot_retire_a_replacement_after_dispatch() {
     let published = fixture.mux.published().unwrap();
     assert!(published.ended.is_empty());
     assert!(fixture.row(LOCAL).contains(r#""pid":7222"#));
+}
+
+#[tokio::test]
+async fn uncertain_session_end_never_publishes_or_erases_the_original_registration() {
+    use reverie_contracts::terminal_lane_v1::EndScope;
+    for status in [Ended::Unverified, Ended::Unconfirmed] {
+        let fixture = fixture(Some(CREATED));
+        let original = fixture.registration(LOCAL);
+        let ends = fixture.mux.ends();
+        let mutation = fixture.begin(LOCAL).unwrap();
+        let stop = || Effect::EndClaimed {
+            mutation: mutation.clone(),
+            scope: EndScope::Session,
+        };
+        *fixture.host.outcome.lock().unwrap() = Some(Outcome::Ended(status));
+        assert_eq!(fixture.mux.tmux(stop()).await, Ok(Outcome::Ended(status)));
+        assert_eq!(
+            fixture.read(Read::MuxEndPublish {
+                mutation: mutation.clone()
+            }),
+            Err(Refusal::REPLACED)
+        );
+        assert_eq!(fixture.mux.tmux(stop()).await, Err(Refusal::REPLACED));
+        assert_eq!(fixture.host.effects.lock().unwrap().len(), 1);
+        fixture.read(Read::MuxRelease { mutation }).unwrap();
+        assert_eq!(fixture.registration(LOCAL), original);
+        assert!(fixture.mux.published().unwrap().ended.is_empty());
+        assert!(!ends.has_changed().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn front_deletion_requires_an_end_reply_for_a_local_session() {
+    for answer in [
+        Outcome::Done(false),
+        Outcome::Done(true),
+        Outcome::Ended(Ended::Unconfirmed),
+    ] {
+        let fixture = fixture(Some(CREATED));
+        let original = fixture.registration(LOCAL);
+        *fixture.host.outcome.lock().unwrap() = Some(answer);
+        assert!(!fixture.mux.end(&SessionId::parse(LOCAL).unwrap()).await);
+        assert_eq!(fixture.registration(LOCAL), original);
+        assert!(fixture.mux.published().unwrap().ended.is_empty());
+        assert!(fixture.saved().await.contains(LOCAL));
+    }
 }
 
 #[tokio::test]

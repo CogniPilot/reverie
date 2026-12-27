@@ -1743,12 +1743,12 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
         return false;
       }
       if (ended === 'refused') return false;
-      if (paneOnly && ended === 'unverified')
-        throw new Error('Candidate cleanup required: original live pane identity was not verified');
-      if (paneOnly && ended !== 'ended')
-        throw new Error('Candidate cleanup required: original process exit was not confirmed');
-      if (ended === 'unconfirmed') {
-        console.error(`[TmuxManager] Warning: Some processes may still be alive for session ${session.muxName}`);
+      if (ended !== 'ended') {
+        const reason = ended === 'unverified'
+          ? 'original live pane identity was not verified' : 'original process exit was not confirmed';
+        if (target) throw new Error(`${failure}: ${reason}`);
+        console.error(`[TmuxManager] Retaining session ${session.muxName}: ${reason}`);
+        return false;
       }
       const removed = this.sessions.publishEnd(claim);
       if (target && !removed)
