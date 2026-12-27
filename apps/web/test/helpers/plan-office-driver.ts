@@ -53,8 +53,8 @@ import {
 import { dockerEmployeeProviderSourceDigest } from '../../src/docker-employee-store.js';
 import { PROVIDER_LAUNCH_DISK_KEY } from '../../src/provider-launch-publication.js';
 import { EmployeeSchema } from '../../src/company-types.js';
-import { planFixtureEmptyComposer, planFixtureTurnBarrier } from './boxed-plan-provider.js';
-import type { PlanOfficeStartupCheckpoint } from './plan-office-startup-diagnostic.js';
+import { planFixtureEmptyComposer, planFixtureInputWritable, planFixturePromptWait, planFixtureTurnBarrier } from './boxed-plan-provider.js';
+import type { PlanOfficeStartupCheckpoint, PlanOfficeStartupStage } from './plan-office-startup-diagnostic.js';
 import {
   openPlanOfficeControlTransport,
   planOfficeControlTarget,
@@ -812,17 +812,23 @@ async function terminalNotRestoredYet(response: Response): Promise<boolean> {
 export async function originalTerminalRecovered(
   request: (path: string) => Promise<Response>,
   sessionId: string,
-  barrier: string
+  barrier: string,
+  entered?: PlanOfficeStartupCheckpoint
 ) {
+  const waiting = (stage: PlanOfficeStartupStage) => {
+    entered?.(stage);
+    return false;
+  };
   const route = '/api/sessions/' + sessionId;
   const response = await request(route);
-  if (await terminalNotRestoredYet(response)) return false;
+  if (await terminalNotRestoredYet(response)) return waiting('team-await-session');
   const session = await planOfficeSession(response, sessionId);
-  if (session.dockerProviderViewCurrent !== true || session.providerInputHeld !== false ||
-      session.viewerInputHeld !== false || session.isWorking !== false || session.status !== 'idle') return false;
+  if (session.dockerProviderViewCurrent !== true) return waiting('team-await-view');
+  if (!planFixtureInputWritable(session)) return waiting('team-await-writable');
+  if (session.isWorking !== false || session.status !== 'idle') return waiting('team-await-idle');
   const terminal = await request(route + '/terminal');
-  if (await terminalNotRestoredYet(terminal)) return false;
-  return (await planOfficeTerminal(terminal)).includes(barrier);
+  if (await terminalNotRestoredYet(terminal)) return waiting('team-await-terminal');
+  return (await planOfficeTerminal(terminal)).includes(barrier) || waiting('team-await-original-turn');
 }
 export async function planOfficeOriginalStatus(response: Response, operationId: string) {
   const selection = await data(response);
@@ -1353,7 +1359,7 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
           );
           if (
             valid &&
-            freshSession.providerInputHeld === false &&
+            planFixtureInputWritable(freshSession) &&
             freshSession.isWorking === false &&
             freshSession.status === 'idle' &&
             output.includes(barrier)
@@ -1462,9 +1468,11 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
           )
         ).native;
       };
+      entered('team-initial-native');
       const originalCallerNative = await verifyNative(caller),
         originalTargetNative = await verifyNative(target);
       evidence.save('team-initial-native', { caller: originalCallerNative, target: originalTargetNative });
+      entered('team-before-restart');
       const workersBeforeRestart = epoch();
       const turnReceipts = () => [callerHome, targetHome].map((home) => {
         const directory = path.join(home, '.fixture');
@@ -1474,6 +1482,7 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
       const turnsBeforeRestart = turnReceipts();
       assert.ok(turnsBeforeRestart.every((turns) => turns.length > 0));
       current();
+      entered('team-control-restart');
       evidence.save('team-control-restart-issued', { control, startedAt: controlEpoch.StartedAt });
       await transport.close();
       current();
@@ -1482,10 +1491,12 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
       assert.equal(restarted.Running, true);
       assert.notEqual(restarted.StartedAt, controlEpoch.StartedAt);
       controlEpoch = restarted;
+      entered('team-owner-reconnect');
       transport = await driver.controlTransport(control);
       await waitForControlOwner(transport);
       owner = await authenticateRestartedPlanOfficeOwner(transport.endpoint, path.join(evidence.root, 'auth'), control);
       for (const [expert, native] of [[caller, originalCallerNative], [target, originalTargetNative]] as const) {
+        entered('team-select-original-turn');
         const originalTurn = turnsBeforeRestart.flat().map(([, value]) => value as Json).find(
           (turn) => turn.sessionId === expert.sessionId && turn.providerThread === expert.nativeThreadId &&
             turn.namespacePid === native.panePid && turn.state === 'idle' && turn.requestId === null
@@ -1497,18 +1508,21 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
           requestId: null,
           state: 'idle',
         });
+        entered('team-await-session');
         let connected = false;
         for (let attempt = 0; attempt < 120; attempt++) {
           current();
-          if (await originalTerminalRecovered(owner.request, expert.sessionId, barrier)) {
+          if (await originalTerminalRecovered(owner.request, expert.sessionId, barrier, entered)) {
             connected = true;
             break;
           }
           await wait(250);
         }
         assert.ok(connected, 'Original employee terminal did not recover after the control restart');
+        entered('team-verify-original-native');
         assert.deepEqual(await verifyNative(expert), native);
       }
+      entered('team-verify-restart');
       assert.deepEqual(epoch(), workersBeforeRestart);
       assert.deepEqual(turnReceipts(), turnsBeforeRestart);
       evidence.save('team-control-restart-recovered', {
@@ -1517,6 +1531,7 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
       const originalCaller = epoch()[0];
       const completed = await runPlanOfficeTeamSequence({
         grant: async (enabled) => {
+          entered(enabled ? 'team-grant' : 'team-revoke');
           const p = '/api/company/employees/' + caller.employeeId;
           await data(await owner.request(p, 'PUT', { permissions: { managePlans: enabled } }));
           const readback = await data(await owner.request(p + '/permissions'));
@@ -1533,6 +1548,7 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
           });
         },
         probe: async (scope) => {
+          entered(scope === 'team-request' ? 'team-probe-request' : 'team-probe-pending');
           const id = randomUUID();
           const callerRow = employee(caller.employeeId).row,
             targetRow = employee(target.employeeId).row;
@@ -1556,6 +1572,7 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
           } finally {
             fixture.close();
           }
+          entered('team-probe-input');
           // One ordinary owner input, consumed by the existing caller SDK process.
           await data(
             await owner.request(
@@ -1564,11 +1581,13 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
               planOfficePermissionProbeInput(id)
             )
           );
+          entered('team-probe-await-receipt');
           const receiptFile = path.join(callerHome, '.fixture', 'plan-permission-returned-' + id + '.json');
           let receipt: z.infer<typeof PlanOfficePermissionReceipt> | undefined;
           for (let index = 0; index < 100; index++) {
             current();
             if (fs.existsSync(receiptFile)) {
+              entered('team-probe-read-receipt');
               const value = PlanOfficePermissionReceipt.parse(readPrivate(receiptFile));
               const session = await planOfficeSession(
                 await owner.request('/api/sessions/' + callerRow.request.sessionId),
@@ -1577,20 +1596,17 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
               const output = await planOfficeTerminal(
                 await owner.request('/api/sessions/' + callerRow.request.sessionId + '/terminal')
               );
-              if (
-                session.status === 'idle' &&
-                session.isWorking === false &&
-                session.providerInputHeld === false &&
-                output.includes('BCPLAN_PERMISSION_RETURNED_' + id) &&
-                planFixtureEmptyComposer(output)
-              ) {
+              const missing = planFixturePromptWait(session, output, 'BCPLAN_PERMISSION_RETURNED_' + id);
+              if (!missing) {
                 receipt = value;
                 break;
               }
+              entered(`team-probe-await-${missing}`);
             }
             await wait(250);
           }
           assert.ok(receipt, 'Permission transport/idle outcome unknown; never issue another request');
+          entered('team-probe-validate');
           for (const key of ['id', 'scope', 'callerEmployeeId', 'callerSessionId', 'employeeId', 'sessionId'] as const)
             assert.equal(receipt[key], input[key]);
           assert.equal(
@@ -1598,8 +1614,10 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
             originalCallerNative.panePid,
             'Probe must run in the physically observed original SDK process'
           );
+          entered('team-probe-native');
           assert.deepEqual(await verifyNative(caller), originalCallerNative);
           assert.deepEqual(await verifyNative(target), originalTargetNative);
+          entered('team-probe-journals');
           assert.deepEqual(epoch(), before.epoch);
           assert.deepEqual(
             journals(),
@@ -1611,9 +1629,11 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
             unchangedNativeAndJournals: true,
             actualSdkProcess: true,
           });
+          entered('team-probe-result');
           return receipt;
         },
         move: async (permissionReceipts) => {
+          entered('team-move');
           const result = await runPlanOfficeMoveLeg(
             entered,
             input,
@@ -1631,6 +1651,7 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
               forbiddenIds: permissionReceipts.map((receipt) => receipt.id),
             }
           );
+          entered('team-caller-preserved');
           assert.deepEqual(epoch()[0], originalCaller, 'A team move must preserve its separate caller worker');
           assert.deepEqual(await verifyNative(caller), originalCallerNative);
           return result;
@@ -1651,6 +1672,7 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
         capsulePositive: true,
         callerPreserved: true,
       });
+      entered('team-viewer-repair');
       await runPlanOfficeTeamViewerRepair({
         input,
         evidence,
@@ -1970,8 +1992,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
           await owner.request('/api/sessions/' + row.request.sessionId),
           row.request.sessionId
         );
-        assert.equal(session.providerInputHeld, false);
-        assert.equal(session.viewerInputHeld, false);
+        assert.ok(planFixtureInputWritable(session));
         const viewCurrent = z.boolean().parse(session.dockerProviderViewCurrent);
         if (who === 'target' && requirePublishedView)
           assert.equal(
@@ -2122,11 +2143,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
         );
         if (
           turn &&
-          terminal.includes('BCVIEW_RETURNED_' + id) &&
-          planFixtureEmptyComposer(terminal) &&
-          session.isWorking === false &&
-          session.providerInputHeld === false &&
-          session.status === 'idle'
+          !planFixturePromptWait(session, terminal, 'BCVIEW_RETURNED_' + id)
         ) {
           receipt = result;
           break;
@@ -2997,7 +3014,7 @@ async function runPlanOfficeReadyMove(
     );
     assert.equal(session.isWorking, false);
     assert.equal(session.status, 'idle');
-    assert.equal(session.providerInputHeld, false);
+    assert.ok(planFixtureInputWritable(session));
     const terminal = await planOfficeTerminal(await owner.request('/api/sessions/' + employee.sessionId + '/terminal'));
     const home = path.join(root, 'workers', employee.employeeId, 'home');
     privateDirectory(home);

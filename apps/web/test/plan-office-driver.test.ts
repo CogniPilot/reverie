@@ -67,6 +67,8 @@ it('requires a current usable view and the original turn on the authenticated te
   for (const [state, terminal, expected] of [
     [ready, 'original-turn', true],
     [ready, 'other-turn', false],
+    [{ ...ready, terminalInputHeld: true }, 'original-turn', false],
+    [{ ...ready, terminalInputHeld: 'false' }, 'original-turn', false],
     [{ ...ready, viewerInputHeld: true }, 'original-turn', false],
     [{ ...ready, dockerProviderViewCurrent: false }, 'original-turn', false],
   ] as const) {
@@ -91,6 +93,27 @@ it('requires a current usable view and the original turn on the authenticated te
     await expect(
       originalTerminalRecovered(async () => Response.json(other, { status: 404 }), sid, 'turn')
     ).rejects.toThrow();
+});
+it('limits restart diagnostics to the first missing fact and keeps the terminal private', async () => {
+  const ready = { id: sid, status: 'idle', isWorking: false, dockerProviderViewCurrent: true,
+    providerInputHeld: false, viewerInputHeld: false };
+  for (const [state, reason] of [
+    [{ ...ready, dockerProviderViewCurrent: false }, 'team-await-view'],
+    [{ ...ready, viewerInputHeld: true }, 'team-await-writable'],
+    [{ ...ready, terminalInputHeld: true }, 'team-await-writable'],
+    [{ ...ready, isWorking: true }, 'team-await-idle'],
+    [ready, 'team-await-original-turn'],
+  ] as const) {
+    const entered = vi.fn();
+    const get = async (url: string) => Response.json({ success: true,
+      data: url.endsWith('/terminal') ? { terminalBuffer: 'private screen' } : state });
+    expect(await originalTerminalRecovered(get, sid, 'original-turn', entered)).toBe(false);
+    expect(entered.mock.calls).toEqual([[reason]]);
+  }
+  const entered = vi.fn();
+  const unavailable = async () => new Response(null, { status: 503 });
+  expect(await originalTerminalRecovered(unavailable, sid, 'original-turn', entered)).toBe(false);
+  expect(entered.mock.calls).toEqual([['team-await-session']]);
 });
 const employee = {
   employeeId: eid,

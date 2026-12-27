@@ -20,7 +20,7 @@ import {
   dockerProviderRuntimeArguments,
   dockerProviderSocketLabel,
 } from '../../src/docker-employee-provider-view-native.js';
-import { planFixtureEmptyComposer, planFixtureTurnBarrier, type PlanProviderFixtureReport } from './boxed-plan-provider.js';
+import { planFixtureEmptyComposer, planFixtureInputWritable, planFixtureTurnBarrier, type PlanProviderFixtureReport } from './boxed-plan-provider.js';
 import { PlanOfficeMoveScenario } from './plan-office-move-driver.js';
 import { planOfficeSession } from './plan-office-driver.js';
 import type { PlanOfficeStartupCheckpoint } from './plan-office-startup-diagnostic.js';
@@ -490,7 +490,7 @@ export async function verifyPlanOfficeMovedProvider(
     ports.entered?.('recovery-verify-session');
     const session = await planOfficeSession(await ports.ownerGet('/api/sessions/' + newSession), newSession);
     current();
-    assert.equal(session.providerInputHeld, false);
+    assert.ok(planFixtureInputWritable(session), 'Moved session input still held');
     assert.equal(session.isWorking, false);
     assert.equal(session.status, 'idle');
     assert.equal(session.claudeSessionId, currentThread);

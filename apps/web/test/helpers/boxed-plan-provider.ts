@@ -109,6 +109,13 @@ const Plans = z
   )
   .max(128);
 
+/** The public session always reports the provider and viewer holds. It omits
+ * the terminal hold when no earlier input has an uncertain outcome. */
+export function planFixtureInputWritable(session: Record<string, unknown>): boolean {
+  return session.providerInputHeld === false && session.viewerInputHeld === false &&
+    (session.terminalInputHeld === undefined || session.terminalInputHeld === false);
+}
+
 /** Native capture prints rows, while the Office replay addresses each row and
  * restores the cursor after the fixture's "❯ " prompt. Only accept the final
  * prompt row and its own cursor. Stripping arbitrary escapes can hide a draft. */
@@ -122,6 +129,19 @@ export function planFixtureEmptyComposer(output: string): boolean {
   const prompt = '\x1b[' + cursor[1] + ';1H❯';
   const rows = screen.slice(0, lastEscape);
   return rows.endsWith(prompt) || rows.endsWith(prompt + ' ');
+}
+
+/** Evidence required before an isolated owner can issue the next input. */
+export function planFixturePromptWait(
+  session: Record<string, unknown>,
+  output: string,
+  marker: string
+): 'writable' | 'idle' | 'marker' | 'prompt' | undefined {
+  if (!planFixtureInputWritable(session)) return 'writable';
+  if (session.isWorking !== false || session.status !== 'idle') return 'idle';
+  if (!output.includes(marker)) return 'marker';
+  if (!planFixtureEmptyComposer(output)) return 'prompt';
+  return undefined;
 }
 
 /** A readable receipt alone cannot prove its writer consumed all closes. */

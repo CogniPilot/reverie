@@ -312,6 +312,7 @@ async function fixture() {
   const session = {
     id: f.targetSid,
     providerInputHeld: false,
+    viewerInputHeld: false,
     isWorking: false,
     status: 'idle',
     claudeSessionId: thread,
@@ -427,6 +428,14 @@ it('performs only fixed actual read protocols and correlates the production inst
     handoffTurnId: f.handoff.turnId,
     actualCallbacksAndConsumingCloses: true,
   });
+});
+it('withholds physical move acceptance while the viewer or an earlier input is held', async () => {
+  for (const key of ['viewerInputHeld', 'terminalInputHeld']) {
+    const f = await fixture();
+    Object.assign(f.session, { [key]: true });
+    await expect(verifyPlanOfficeMovedProvider(f.before, f.completed, f.ports)).rejects.toThrow('input still held');
+    expect(f.ports.record).not.toHaveBeenCalled();
+  }
 });
 it('refuses changed canonical/private auth and an original helper failure instead of inferring principal identity or completion', async () => {
   for (const mutate of [

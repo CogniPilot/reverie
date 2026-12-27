@@ -249,13 +249,18 @@ it('never dispatches after missing protected identity, changed SDK context durin
 });
 it('requires explicit writable idle state, the original preparation marker and an empty composer before execution', () => {
   const { id } = fixture().input;
-  const session = { providerInputHeld: false, isWorking: false, status: 'idle' };
+  const session = { providerInputHeld: false, viewerInputHeld: false, isWorking: false, status: 'idle' };
   const output = 'BCPLAN_FORCE_PREPARED_' + id + '\n❯ ';
   const wait = (changes: Record<string, unknown>, terminal = output) =>
     planOfficeForcePreparationWait(id, { ...session, ...changes }, terminal);
   expect(wait({})).toBeUndefined();
   for (const providerInputHeld of [true, undefined, null, 0])
     expect(wait({ providerInputHeld })).toBe('agent-force-await-writable');
+  for (const viewerInputHeld of [true, undefined, null, 0])
+    expect(wait({ viewerInputHeld })).toBe('agent-force-await-writable');
+  for (const terminalInputHeld of [true, null, 0, 'false'])
+    expect(wait({ terminalInputHeld })).toBe('agent-force-await-writable');
+  expect(wait({ terminalInputHeld: false })).toBeUndefined();
   for (const isWorking of [true, undefined, null, 0]) expect(wait({ isWorking })).toBe('agent-force-await-idle');
   expect(wait({ status: 'busy' })).toBe('agent-force-await-idle');
   expect(wait({}, output.replace(id, 'foreign'))).toBe('agent-force-await-marker');
@@ -265,7 +270,7 @@ it('requires explicit writable idle state, the original preparation marker and a
 
 it('recognizes the final cursor address of a visible Office replay without hiding drafts or stale prompts', () => {
   const { id } = fixture().input;
-  const session = { providerInputHeld: false, isWorking: false, status: 'idle' };
+  const session = { providerInputHeld: false, viewerInputHeld: false, isWorking: false, status: 'idle' };
   const marker = 'BCPLAN_FORCE_PREPARED_' + id;
   const frame = '\x1b[9;1H' + marker + '\x1b[10;1H⏵⏵ shift+tab to cycle permissions\x1b[11;1H❯';
   const cursor = '\x1b[11;3H';
