@@ -2,6 +2,7 @@
 import { randomBytes } from 'node:crypto';
 import { constants, promises as fs, type Stats } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { INPUT_PROTOCOL, INPUT_PROTOCOL_HEADER } from '../../src/web/browser-input-protocol.js';
 import { loadCanaryFixtureContract, type CanaryFixture } from '../fixtures/boxed-canary-fixture-contract.mjs';
 
 export const CANARY_EMPLOYEE = '11111111-1111-4111-8111-111111111111';
@@ -164,7 +165,12 @@ function scopedOfficeOwner(
         next.hash
       )
         throw Error('Only this disposable office API may receive its owner credential');
-      return send(path, method, body, { cookie: owner.cookie });
+      // This client sends Origin, so the ordinary browser input fence applies.
+      // The caller still proves delivery from the original prompt's receipt.
+      const headers: Record<string, string> = { cookie: owner.cookie };
+      if (method === 'POST' && /^\/api\/sessions\/[^/]+\/input$/.test(next.pathname))
+        headers[INPUT_PROTOCOL_HEADER] = INPUT_PROTOCOL;
+      return send(path, method, body, headers);
     },
   };
 }

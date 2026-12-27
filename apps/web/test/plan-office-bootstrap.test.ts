@@ -9,6 +9,7 @@ import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
 import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { OWNER_COOKIE } from '../src/owner-auth/policy.js';
+import { browserInputNeedsReload, INPUT_PROTOCOL_HEADER } from '../src/web/browser-input-protocol.js';
 import { PlanOfficeBootstrap, seedPlanOffice } from './helpers/plan-office-bootstrap.js';
 import {
   authenticateRestartedPlanOfficeOwner,
@@ -87,8 +88,19 @@ describe('isolated plan-office bootstrap boundaries', () => {
       let calls = 0;
       app.get('/api/fixture/owner', (request, reply) => {
         calls++;
+        expect(request.headers[INPUT_PROTOCOL_HEADER]).toBeUndefined();
         if (!service.session(request.cookies[OWNER_COOKIE])) return reply.code(403).send({ success: false });
         return { success: true, data: { actualOwner: true } };
+      });
+      const inputRoute = '/api/sessions/' + contract.employees[0]!.sessionId + '/input';
+      const inputs: unknown[] = [];
+      app.post(inputRoute, (request, reply) => {
+        if (!service.session(request.cookies[OWNER_COOKIE])) return reply.code(403).send({ success: false });
+        if (request.headers.origin !== 'http://' + request.headers.host) return reply.code(403).send({ success: false });
+        if (browserInputNeedsReload(request, request.headers[INPUT_PROTOCOL_HEADER]))
+          return reply.code(409).send({ success: false, reloadRequired: true });
+        inputs.push(request.body);
+        return { success: true, data: { pending: true } };
       });
       await app.listen({ port: 0, host: '127.0.0.1' });
       const address = app.server.address();
@@ -114,10 +126,17 @@ describe('isolated plan-office bootstrap boundaries', () => {
         '/api/owner/status',
         '/api/fixture/owner',
       ]);
+      const prompt = { input: 'prepare\r', useMux: true };
+      const prepared = await owner.request(inputRoute, 'POST', prompt);
+      expect(prepared.status).toBe(200);
+      expect(await prepared.json()).toEqual({ success: true, data: { pending: true } });
       const resumed = await resumeIsolatedPlanOfficeOwner(endpoint, directory);
       expect(resumed.requests().map((r) => r.path)).toEqual(['/api/owner/status']);
       expect((await resumed.request('/api/fixture/owner')).status).toBe(200);
       await expect(resumed.request('//foreign.invalid/api/fixture/owner')).rejects.toThrow('Only this disposable');
+      const draft = { input: 'draft', useMux: true };
+      expect((await resumed.request(inputRoute, 'POST', draft)).status).toBe(200);
+      expect(inputs).toEqual([prompt, draft]);
       await resumed.request('/api/owner/logout', 'POST', {});
       await expect(resumeIsolatedPlanOfficeOwner(endpoint, directory)).rejects.toThrow('Current actual owner login');
       await expect(enrollIsolatedPlanOfficeOwner(endpoint, directory)).rejects.toThrow('not pristine');
