@@ -324,16 +324,10 @@ impl Office {
             return Err(CHANGED);
         }
         let subject = receipt_subject(&selected, Some(&pane));
-        let lookup = id.clone();
-        let owner = self.input_owner.clone();
-        let admitted = self
-            .reader
-            .read_from(move |root| {
-                owner.check(root).map_err(|_| ())?;
-                terminal_receipts::reserve(root, &lookup, tag, subject).map_err(|_| ())
-            })
-            .await
-            .map_err(|_| BUSY)?;
+        let admitted = receipts::reserve(&self.reader, &self.input_owner, &id, move |root, id| {
+            terminal_receipts::reserve(root, id, tag, subject)
+        })
+        .await?;
         let reservation = match admitted {
             Admission::Confirmed => {
                 return self
@@ -516,14 +510,7 @@ impl Office {
         reservation: Reservation,
         effect: SettledEffect,
     ) -> Result<(), Problem> {
-        let owner = self.input_owner.clone();
-        self.reader
-            .read_from(move |root| {
-                owner.check(root).map_err(|_| ())?;
-                terminal_receipts::settle_effect(root, &id, &reservation, effect).map_err(|_| ())
-            })
-            .await
-            .map_err(|_| HELD)
+        receipts::settle(&self.reader, &self.input_owner, id, reservation, effect).await
     }
 
     async fn read_terminal_input(
@@ -657,5 +644,6 @@ impl StagedInput {
 }
 
 mod composer;
+mod receipts;
 mod recovery;
 mod wait;

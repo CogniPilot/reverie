@@ -65,6 +65,7 @@ delivery blocks rollout. Record timing misses and investigate regressions.
 | Start a plain terminal with optional integrations disabled, then delay or fail those services | A user can still type, paste, interrupt, read and resize |
 | Keep a numbered output stream and an unfinished edit open, then close a tab, change networks and reconnect from desktop and phone | The same process and edit survive, and output resumes without duplicate commands |
 | Lose the reply after a command with a counted effect, then reconnect | The effect occurs once, typing recovers when proven safe, and a second terminal stays usable |
+| Delay storage before and during input reservation | Expired input never reaches the terminal. An undispatched reservation clears without releasing an earlier uncertain command |
 | Change the owner, generation or grant during reconnect | No input, output or recovery effect reaches a replacement or a revoked viewer |
 | Upgrade and roll back with a long-running job and an unrelated external agent | The original job continues and the external agent's state stays unchanged |
 | Repeat typing and switching with busy agents and high output | Report visible feedback, confirmed delivery and completion against the same baseline |

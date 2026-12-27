@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
-const READ_TIMEOUT: Duration = Duration::from_millis(750);
+pub(crate) const READ_TIMEOUT: Duration = Duration::from_millis(750);
 
 mod setup;
 mod status;
@@ -95,18 +95,36 @@ impl Reader {
         &self,
         read: impl FnOnce(&Path) -> Result<T, ()> + Send + 'static,
     ) -> Result<T, ()> {
-        let root = self.root.clone().ok_or(())?;
-        tokio::time::timeout(READ_TIMEOUT, async {
-            // Use the same deadline for admission and work. Concurrent receipt
-            // reads must not turn a healthy authorization check into a refusal.
-            let permit = self.slot.clone().acquire_owned().await.map_err(|_| ())?;
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let root = root.canonicalize().map_err(|_| ())?;
-                read(&root)
-            })
+        // Admission and the read share a single deadline.
+        tokio::time::timeout(READ_TIMEOUT, self.commit_to(None, read))
             .await
             .map_err(|_| ())?
+    }
+
+    /// Once admitted, join a mutation under the caller's input flight. Dropping
+    /// the blocking task's handle cannot cancel a disk write. Settlement of a
+    /// known outcome must also survive queueing behind another operation.
+    pub(crate) async fn commit_to<T: Send + 'static>(
+        &self,
+        admit_by: Option<tokio::time::Instant>,
+        operation: impl FnOnce(&Path) -> Result<T, ()> + Send + 'static,
+    ) -> Result<T, ()> {
+        let root = self.root.clone().ok_or(())?;
+        let slot = self.slot.clone().acquire_owned();
+        let permit = match admit_by {
+            Some(deadline) => tokio::time::timeout_at(deadline, slot)
+                .await
+                .map_err(|_| ())?,
+            None => slot.await,
+        }
+        .map_err(|_| ())?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let root = root.canonicalize().map_err(|_| ())?;
+            if admit_by.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                return Err(());
+            }
+            operation(&root)
         })
         .await
         .map_err(|_| ())?
