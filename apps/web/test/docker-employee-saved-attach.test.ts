@@ -1395,9 +1395,15 @@ describe('in-place Docker existing-view renewal', () => {
     });
     await watcher.tick();
     expect(moveGuard).not.toHaveBeenCalled();
+    expect(watcher.status(eid, f.employee)).toMatchObject({ state: 'blocked', reason: 'native-health-unavailable' });
     healthy = true;
+    expect(watcher.status(eid, f.employee)).toMatchObject({ state: 'blocked', reason: 'not-attempted' });
     await watcher.tick();
     await watcher.tick();
+    // A delayed manual request after automatic recovery must leave the new
+    // viewer alone. Check the same binding, client count and provider journal.
+    expect(watcher.status(eid, f.employee)).toMatchObject({ state: 'connected', reason: 'connected' });
+    expect(await watcher.reconnect(eid, f.employee, f.employee.owner)).toBe('unavailable');
     expect(moveGuard).toHaveBeenCalledOnce();
     expect(revalidate).toHaveBeenCalled();
     expect(publish).toHaveBeenCalledExactlyOnceWith(f.session);
@@ -1678,6 +1684,7 @@ describe('in-place Docker existing-view renewal', () => {
           ),
       });
       registerWorkerViewerReconnect(app, controller, () => false);
+      expect(await controller.diagnostics(eid, f.employee)).toMatchObject({ state: 'blocked', reason: 'not-attempted' });
       await app.listen({ host: '127.0.0.1', port: 0 });
       // The server's fixed configuration and the employee CLI have different
       // process environments in production. Preserve that boundary here as well.
@@ -1750,6 +1757,7 @@ describe('in-place Docker existing-view renewal', () => {
         return;
       }
       expect(JSON.parse(result.stdout)).toMatchObject({ state: 'viewer-connected' });
+      expect(await controller.diagnostics(eid, f.employee)).toMatchObject({ state: 'connected', reason: 'connected' });
       expect(f.session.dockerContinuationViewCurrent).toBe(true); // Controller finally already closed move/claim leases.
       expect(JSON.parse(JSON.stringify(f.session.toState())).dockerProviderViewCurrent).toBe(true);
       expect((await readWire()).dockerProviderViewCurrent).toBe(true);
