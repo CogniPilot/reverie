@@ -9,6 +9,7 @@ import {
   preparePlanOfficeAgentForce,
   executePlanOfficeAgentForce,
   planOfficeForceEnvironment,
+  planOfficeForcePreparationWait,
   planOfficeForceHandoff,
   planOfficeForceHandoffFile,
   planOfficeForceDigest,
@@ -246,6 +247,21 @@ it('never dispatches after missing protected identity, changed SDK context durin
   ).rejects.toThrow('close');
   expect(closed.cli.mock.calls.some(([args]) => args[2] === 'force')).toBe(false);
 });
+it('requires explicit writable idle state, the original preparation marker and an empty composer before execution', () => {
+  const { id } = fixture().input;
+  const session = { providerInputHeld: false, isWorking: false, status: 'idle' };
+  const output = 'BCPLAN_FORCE_PREPARED_' + id + '\n❯ ';
+  const wait = (changes: Record<string, unknown>, terminal = output) =>
+    planOfficeForcePreparationWait(id, { ...session, ...changes }, terminal);
+  expect(wait({})).toBeUndefined();
+  for (const providerInputHeld of [true, undefined, null, 0])
+    expect(wait({ providerInputHeld })).toBe('agent-force-await-writable');
+  for (const isWorking of [true, undefined, null, 0]) expect(wait({ isWorking })).toBe('agent-force-await-idle');
+  expect(wait({ status: 'busy' })).toBe('agent-force-await-idle');
+  expect(wait({}, output.replace(id, 'foreign'))).toBe('agent-force-await-marker');
+  expect(wait({}, output + 'private draft')).toBe('agent-force-await-prompt');
+});
+
 it('requires the actual packaged Node stage and stable child PID/SDK parent/birth with unique matching sanitized environment', () => {
   const f = fixture(),
     pid = 43,
@@ -280,6 +296,13 @@ it('requires the actual packaged Node stage and stable child PID/SDK parent/birt
     'LC_ALL=C.UTF-8',
   ];
   const bytes = (values: string[]) => Buffer.from(values.join('\0') + '\0');
+  // Pin the worker-client entry independently of the observer that consumes these bytes.
+  const argv = [
+    '/opt/reverie-worker-client/bin/node',
+    '--no-global-search-paths',
+    '/opt/reverie-worker-client/bin/reverie.mjs',
+    ...args,
+  ];
   const value = {
     pid,
     parent,
@@ -287,11 +310,15 @@ it('requires the actual packaged Node stage and stable child PID/SDK parent/birt
     after: stat(),
     exeBefore: '/opt/reverie-worker-client/bin/node',
     exeAfter: '/opt/reverie-worker-client/bin/node',
-    command: bytes(planOfficeForceChildArgs(args)),
+    command: bytes(argv),
     environment: bytes(entries),
-    commandAfter: bytes(planOfficeForceChildArgs(args)),
+    commandAfter: bytes(argv),
     environmentAfter: bytes(entries),
   };
+  const stale = bytes([...argv.slice(0, 2), '--no-addons', ...argv.slice(2)]);
+  expect(
+    parsePlanOfficeForceChild({ ...value, command: stale, commandAfter: stale }, args, f.env, '1234')
+  ).toBeUndefined();
   const observed = parsePlanOfficeForceChild(value, args, f.env, '1234');
   expect(observed).toMatchObject({
     childPid: pid,

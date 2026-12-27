@@ -4,15 +4,14 @@ import fs from 'node:fs';
 import { setTimeout as pause } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { WORKER_CLIENT_PREFIX } from '../../src/worker-client-manifest.js';
-const node = WORKER_CLIENT_PREFIX + '/bin/node',
-  script = WORKER_CLIENT_PREFIX + '/bin/reverie.mjs';
+import { planOfficeClientNode as node, planOfficeForceChildArgs } from './plan-office-client-argv.js';
+export { planOfficeForceChildArgs };
 export const PlanOfficeForceChild = z
   .object({
     childPid: z.number().int().min(2),
     parentPid: z.number().int().min(2),
     childBirthTicks: z.string().regex(/^[1-9][0-9]{0,19}$/),
-    nodeStage: z.literal('/opt/reverie-worker-client/bin/node'),
+    nodeStage: z.literal(node),
     argsDigest: z.string().regex(/^[a-f0-9]{64}$/),
     sessionId: z.string().uuid(),
     identityFileDigest: z.string().regex(/^[a-f0-9]{64}$/),
@@ -41,9 +40,6 @@ function strings(bytes: Buffer) {
   const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   assert.ok(text.endsWith('\0'));
   return text.slice(0, -1).split('\0');
-}
-export function planOfficeForceChildArgs(args: readonly string[]) {
-  return [node, '--no-global-search-paths', '--no-addons', script, ...args];
 }
 /** Pure parser used by the same actual /proc observer. Tests supply bytes only,
  * never fabricate a runtime acceptance or weaken process observability. */

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import type { PlanOfficeStartupStage } from './plan-office-startup-diagnostic.js';
 import { resolveAgentContext } from '../../src/cli-agent.js';
 import { planOfficeMoveRecord } from './plan-office-move-driver.js';
 import { PlanOfficeForceChild, planOfficeForceChildArgs } from './plan-office-force-child.js';
@@ -47,6 +48,19 @@ export const PlanOfficeAgentForceClosed = z
   })
   .strict();
 export const planOfficeForceDigest = (text: string) => createHash('sha256').update(text).digest('hex');
+/** Only an explicitly idle, writable composer with this receipt's marker can
+ * receive the single execute input. Diagnostic stages carry no terminal bytes. */
+export function planOfficeForcePreparationWait(
+  id: string,
+  session: Record<string, unknown>,
+  output: string
+): PlanOfficeStartupStage | undefined {
+  if (session.providerInputHeld !== false) return 'agent-force-await-writable';
+  if (session.isWorking !== false || session.status !== 'idle') return 'agent-force-await-idle';
+  if (!output.includes('BCPLAN_FORCE_PREPARED_' + id)) return 'agent-force-await-marker';
+  if (!output.trimEnd().endsWith('❯')) return 'agent-force-await-prompt';
+  return undefined;
+}
 export function planOfficeForceEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const inherited = { ...env };
   delete inherited.REVERIE_MUX;

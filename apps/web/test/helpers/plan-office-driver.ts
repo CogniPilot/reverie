@@ -68,6 +68,7 @@ import {
   planOfficeForceDigest,
   planOfficeForceHandoff,
   planOfficeAgentForceArgs,
+  planOfficeForcePreparationWait,
 } from './plan-office-agent-force.js';
 import { planOfficeForceChildArgs } from './plan-office-force-child.js';
 import { DockerPlanMoveJournalState, dockerPlanMoveHandoffDigest } from '../../src/docker-plan-move-data.js';
@@ -1614,6 +1615,7 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
         },
         move: async (permissionReceipts) => {
           const result = await runPlanOfficeMoveLeg(
+            entered,
             input,
             evidence,
             driver,
@@ -1696,7 +1698,7 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
         sameControl();
         return { previous, restarted: restarted.StartedAt, owner };
       };
-      const recovery = acceptance === 'self-provider-recovery' ? { restart: restartControl, entered } : undefined;
+      const recovery = acceptance === 'self-provider-recovery' ? { restart: restartControl } : undefined;
       if (recovery) {
         const settings = await data(await owner.request('/api/company/settings', 'PUT', {
           crossAccountResume: 'ask', supervisorEnabled: true, supervisorAutoRepair: true,
@@ -1707,6 +1709,7 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
       const completed = await runPlanOfficeSelfSequence(acceptance, async (leg, previous) => {
         sameControl();
         const result = await runPlanOfficeMoveLeg(
+          entered,
           input,
           evidence,
           driver,
@@ -2326,6 +2329,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
 }
 
 async function runPlanOfficeMoveLeg(
+  entered: PlanOfficeStartupCheckpoint,
   input: Input,
   evidence: Evidence,
   driver: Driver,
@@ -2342,7 +2346,6 @@ async function runPlanOfficeMoveLeg(
       restarted: unknown;
       owner: Pick<Awaited<ReturnType<typeof enrollIsolatedPlanOfficeOwner>>, 'request'>;
     }>;
-    entered: PlanOfficeStartupCheckpoint;
   }
 ) {
   const direction = planOfficeSelfDirection(leg);
@@ -2507,6 +2510,7 @@ async function runPlanOfficeMoveLeg(
     | { prepared: z.infer<typeof PlanOfficeAgentForceReceipt>; native: { panePid: number; paneStartTicks: string } }
     | undefined;
   const sdkForce = async () => {
+    entered('agent-force-input');
     assert.equal(kind, 'agent-force');
     currentSource();
     // Only the actual SDK will select its inherited identity and create the handoff.
@@ -2531,6 +2535,7 @@ async function runPlanOfficeMoveLeg(
       context: 'actual-sdk-inherited-minus-only-mux',
       noRetry: true,
     });
+    entered('agent-force-prepare');
     await data(
       await owner.request(
         '/api/sessions/' + input.sessionId + '/input',
@@ -2538,37 +2543,37 @@ async function runPlanOfficeMoveLeg(
         planOfficeAgentForcePrompt(input.id, 'PREPARE')
       )
     );
+    entered('agent-force-await-receipt');
     const receiptFile = path.join(home, '.fixture', 'plan-agent-force-prepared-' + input.id + '.json');
     let prepared: z.infer<typeof PlanOfficeAgentForceReceipt> | undefined;
     for (let index = 0; index < 100; index++) {
       currentSource();
       if (fs.existsSync(receiptFile)) {
+        entered('agent-force-read-receipt');
         const candidate = PlanOfficeAgentForceReceipt.parse(readPrivate(receiptFile));
         const session = await planOfficeSession(
           await owner.request('/api/sessions/' + input.sessionId),
           input.sessionId
         );
         const output = await planOfficeTerminal(await owner.request('/api/sessions/' + input.sessionId + '/terminal'));
-        if (
-          !session.isWorking &&
-          !session.providerInputHeld &&
-          session.status === 'idle' &&
-          output.includes('BCPLAN_FORCE_PREPARED_' + input.id) &&
-          output.trimEnd().endsWith('❯')
-        ) {
+        const waiting = planOfficeForcePreparationWait(input.id, session, output);
+        if (!waiting) {
           prepared = candidate;
           break;
         }
+        entered(waiting);
       }
       await wait(250);
     }
     assert.ok(prepared, 'SDK preparation outcome unknown; no execute input may follow');
+    entered('agent-force-validate-receipt');
     assert.equal(prepared.kind, 'prepared');
     assert.deepEqual(PlanOfficeAgentForceInput.strip().parse(prepared), input);
     assert.equal(prepared.identityFileDigest, planOfficeForceDigest(planOfficeSelfIdentityFile(row)));
     assert.equal(prepared.handoffDigest, planOfficeForceDigest(planOfficeForceHandoff(input)));
     const age = Date.now() - prepared.capabilitiesCheckedAt;
     assert.ok(age >= 0 && age <= 35000);
+    entered('agent-force-verify-native');
     const reportNames = fs
       .readdirSync(path.join(home, '.fixture'))
       .filter((name) => name.startsWith('plan-turn-' + row.request.sessionId + '-'));
@@ -2587,6 +2592,7 @@ async function runPlanOfficeMoveLeg(
     ).native;
     assert.equal(prepared.namespacePid, native.panePid);
     assert.equal(prepared.nativeBirthTicks, native.paneStartTicks);
+    entered('agent-force-verify-binding');
     const employee = snapshot().employee;
     assert.equal(employee.sessionId, scenario.sessionId);
     assert.equal(employee.sessionGeneration, scenario.sessionGeneration);
@@ -2598,6 +2604,7 @@ async function runPlanOfficeMoveLeg(
     sdkProof = { prepared, native };
     evidence.save('agent-force-sdk-preflight-' + input.id, { ...sdkProof, inheritedMinusOnlyMux: true });
     currentSource();
+    entered('agent-force-execute');
     evidence.save('agent-force-execute-' + input.id + '-intent', { id: input.id, noRetry: true });
     await data(
       await owner.request(
@@ -2606,6 +2613,7 @@ async function runPlanOfficeMoveLeg(
         planOfficeAgentForcePrompt(input.id, 'EXECUTE')
       )
     );
+    entered('agent-force-observe-original');
   };
   const requestStarted = performance.now();
   const moveStore = new PlanMoveStore(path.join(evidence.root, 'data/plan-moves.json'));
@@ -2639,7 +2647,7 @@ async function runPlanOfficeMoveLeg(
     if (journal.sourceReader) assert.equal(journal.sourceReader.phase, 'closed');
     const attempt = readRecovery(paid.sessionId, paid.operationId);
     if (!attempt || attempt.phase === 'reserved') return;
-    recovery.entered('recovery-interrupt-office');
+    entered('recovery-interrupt-office');
     assert.ok(recoveryInFlight(attempt), 'The Office must be interrupted during the issued recovery');
     const observedForMs = Math.floor(performance.now() - requestStarted);
     assert.ok(observedForMs >= 15 * 60_000, 'Recovery ran before the production observation interval');
@@ -2647,13 +2655,13 @@ async function runPlanOfficeMoveLeg(
     current();
     const worker = workerIncarnation(paid.containerId);
     const restarted = await recovery.restart(() => {
-      recovery.entered('recovery-confirm-stopped');
+      entered('recovery-confirm-stopped');
       const stopped = readRecovery(attempt.session, attempt.continuation);
       assert.ok(stopped && recoveryInFlight(stopped), 'The disposed Office must leave an unfinished recovery');
       assert.equal(stopped.freshConversation, attempt.freshConversation);
       interruptedRecovery = { row: stopped, paid, worker };
     });
-    recovery.entered('recovery-confirm-restarted');
+    entered('recovery-confirm-restarted');
     owner = restarted.owner;
     controlEpoch = driver.owned(control, 'control').State as Json;
     assert.equal(controlEpoch.StartedAt, restarted.restarted);
@@ -2664,15 +2672,15 @@ async function runPlanOfficeMoveLeg(
     });
   });
   const verifyRecovery = recovery && (async (record: Json) => {
-    recovery.entered('recovery-require-restart');
+    entered('recovery-require-restart');
     const stopped = interruptedRecovery;
     assert.ok(stopped, 'The Office restart was never witnessed during provider recovery');
     assert.equal(record.newSession, stopped.row.session);
-    recovery.entered('recovery-verify-provider-journal');
+    entered('recovery-verify-provider-journal');
     const finished = readRecovery(stopped.row.session, stopped.row.continuation);
     assert.ok(finished);
     const replacement = verifyRecoveredProvider(stopped.row, finished);
-    recovery.entered('recovery-verify-move-journal');
+    entered('recovery-verify-move-journal');
     const move = await moveStore.dockerRecord(scenario.id);
     assert.equal(move.phase, 'completed');
     const journal = DockerPlanMoveJournalState.parse(move.dockerReplacement);
@@ -2683,7 +2691,7 @@ async function runPlanOfficeMoveLeg(
     assert.equal(journal.handoff?.phase, 'submitted');
     assert.equal(journal.handoff.digest, dockerPlanMoveHandoffDigest(journal.seed.handoff));
     assert.deepEqual(workerIncarnation(stopped.paid.containerId), stopped.worker);
-    recovery.entered('recovery-verify-conversation-chain');
+    entered('recovery-verify-conversation-chain');
     const state = readPrivate(path.join(evidence.root, 'data/state.json')) as Json;
     const saved = (state.sessions as Record<string, Json>)[finished.session];
     const chain = z.array(z.string()).parse(saved?.claudeSessionChain);
@@ -2744,10 +2752,10 @@ async function runPlanOfficeMoveLeg(
         ownerGet,
         metadata: async (args) => driver.docker([...args]),
         record: (name, value) => evidence.save(name, value),
-        entered: recovery?.entered,
+        entered: recovery ? entered : undefined,
       }, recovered);
       if (recovered) {
-        recovery?.entered('recovery-publish-receipts');
+        entered('recovery-publish-receipts');
         evidence.save('provider-recovery-completed', {
           id: scenario.id, employeeId: scenario.employeeId, sessionId: record.newSession,
           control, originalConversation: nativeThreadId, freshConversation: recovered.conversation,
@@ -3051,6 +3059,7 @@ async function runPlanOfficeReadyMove(
       noSetupOrRecoveryReplay: true,
     });
     const completed = await runPlanOfficeMoveLeg(
+      entered,
       input,
       evidence,
       driver,

@@ -652,6 +652,10 @@ it('projects only complete correlated startup stages/classes/codes and never hos
   const frame = PLAN_OFFICE_STARTUP_PREFIX + JSON.stringify(value) + '\n';
   expect(readPlanOfficeStartupDiagnostic(frame, instance)).toEqual(value);
   const publicReport = planOfficeCiFailureDiagnostic({ status: 1, signal: null, startup: value }, [], instance);
+  const pending = planOfficeStartupDiagnostic('agent-force-await-receipt', instance, error);
+  const frameWithOperation = planOfficeCiFailureDiagnostic({ status: 1, signal: null, startup: pending }, [], instance);
+  expect(frameWithOperation.startup?.stage).toBe('agent-force-await-receipt');
+  expect(JSON.stringify(frameWithOperation)).not.toContain(token);
   expect(publicReport).toMatchObject({
     observation: 'last-known-entered-stage',
     startup: { stage: 'driver-image-helper', errorClass: 'AssertionError', errorCode: 'ERR_ASSERTION' },
@@ -1361,7 +1365,6 @@ it('requires separate team API denial/revocation, positive capsule and physical 
         JSON.stringify([
           '/opt/reverie-worker-client/bin/node',
           '--no-global-search-paths',
-          '--no-addons',
           '/opt/reverie-worker-client/bin/reverie.mjs',
           'agent',
           command,

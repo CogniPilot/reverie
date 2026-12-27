@@ -1,6 +1,7 @@
 /** Hosted receipt consumer only. These observations never grant product authority. */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { planOfficeClientNode, planOfficeForceChildArgs } from '../test/helpers/plan-office-client-argv.ts';
 
 type Json = Record<string, unknown>;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -77,17 +78,9 @@ function command(value: unknown, index: number, scope: Json, caller: Json, ids: 
   assert.notEqual(child.childPid, caller.panePid);
   assert.equal(child.parentPid, caller.panePid);
   match(child.childBirthTicks, birth);
-  assert.equal(child.nodeStage, '/opt/reverie-worker-client/bin/node');
-  const argv = [
-    child.nodeStage,
-    '--no-global-search-paths',
-    '--no-addons',
-    '/opt/reverie-worker-client/bin/reverie.mjs',
-    'agent',
-    v.command,
-    scope.employeeId,
-    '--json',
-  ];
+  assert.equal(child.nodeStage, planOfficeClientNode);
+  match(scope.employeeId, uuid);
+  const argv = planOfficeForceChildArgs(['agent', v.command, scope.employeeId, '--json']);
   assert.equal(child.argsDigest, digest(JSON.stringify(argv)));
   assert.equal(child.sessionId, scope.callerSessionId);
   match(child.identityFileDigest, hash);
