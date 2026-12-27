@@ -263,6 +263,12 @@ export class LiveSessionMap implements Map<string, Session> {
     this.records.stopTranscriptWatches();
   }
 
+  async observeWakeTerminal(id: string) {
+    const session = this.get(id);
+    if (!session) return () => 'changed' as const;
+    return session.observeWakeTerminal(this.captureRegistration(session));
+  }
+
   captureRegistration(session: Session): () => boolean {
     const registration = this.registrationOf(session);
     return () => registration != null && this.records.registrationCurrent(registration);

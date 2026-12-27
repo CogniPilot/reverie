@@ -1,4 +1,4 @@
-import { captureMuxStopIdentity, type MuxSession, type TerminalMultiplexer } from '../../src/mux-interface.js';
+import { captureMuxPaneIdentity, type MuxSession, type TerminalMultiplexer } from '../../src/mux-interface.js';
 
 /** Give test transports the same record-bound handoff as the Office mux. */
 export function registeredMuxAccess(sessions: Map<string, MuxSession>): Pick<TerminalMultiplexer, 'getSession' | 'captureSessionEnd'> {
@@ -6,7 +6,7 @@ export function registeredMuxAccess(sessions: Map<string, MuxSession>): Pick<Ter
   return {
     getSession,
     captureSessionEnd(id, original) {
-      const same = captureMuxStopIdentity({ getSession }, id, original);
+      const same = captureMuxPaneIdentity({ getSession }, id, original);
       return {
         current: () => !getSession(id) || same(),
         end: async admitted => admitted() && same() && sessions.delete(id),

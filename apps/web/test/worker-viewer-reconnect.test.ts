@@ -3,7 +3,7 @@ import { useFakeSubmitTimers, useRealSubmitTimers } from './helpers/submit-verif
 import { acknowledgeMuxFixture } from './helpers/acknowledged-mux-fixture.js';
 import { getStore } from '../src/state-store.js';
 import {WorkerProviderHealth} from '../src/worker-provider-health.js';
-import Fastify from 'fastify';
+import Fastify, { type FastifyReply } from 'fastify';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
@@ -32,6 +32,24 @@ import { spawn as spawnPty, type IPty } from 'node-pty';
 import { nativeOffice } from '../src/owner-auth/native-module.js';
 
 const cleanups: Array<() => Promise<unknown>> = [];
+
+function viewerServer(session: Session) {
+  const web = new WebServer(0, false, true);
+  cleanups.push(() => web.stop());
+  web['sessions'].set(session.id, session);
+  const frames: string[] = [];
+  const reply = { raw: { write: (frame: string) => { frames.push(frame); return true; } } };
+  web['sse'].addClient(reply as unknown as FastifyReply, null, false);
+  return { web, frames };
+}
+
+const preparations = ['applyFullAccessDefault', '_prepareSelectedClaudeProfile',
+  '_prepareManagedCodexTrust', '_prepareCodexHookTrust'] as const;
+type LaunchMethods = typeof preparations[number] | '_scheduleFullAccessCheck' | '_buildRespawnPaneOptionsWithResumePin';
+function launchMethods(session: Session) {
+  return session as unknown as { [K in LaunchMethods]: Session[K] };
+}
+
 afterEach(async () => { useRealSubmitTimers(); vi.unstubAllEnvs(); vi.restoreAllMocks();
   for (const clean of cleanups.splice(0).reverse()) await clean(); });
 async function fixture() {
@@ -51,7 +69,7 @@ async function fixture() {
   registered.set(id,subject);
   Object.assign(session, { ptyProcess: { pid: 123 }, _pid: 123 });
   cleanups.push(async () => {
-    const client = (session as any).ptyProcess;
+    const client = session['ptyProcess'];
     if (client?.kill) await new Promise<void>((resolve,reject) => {
       const timer=setTimeout(()=>reject(new Error('Owned inert PTY did not settle')),2_000);
       client.onExit(()=>{clearTimeout(timer);resolve();});client.kill();
@@ -355,8 +373,7 @@ it('keeps an unready new pane held, then confirms that same incarnation without 
   expect(f.mux.respawnPane).toHaveBeenCalledOnce(); expect(f.session.paneExit).toBeUndefined();
 });
 
-it('keeps input held if the registered pane is replaced and restored during plan readback', async () => {
-  const f = await fixture();
+function trackPaneRegistration(f: Awaited<ReturnType<typeof fixture>>) {
   const original = f.registered.get(f.session.id)!;
   const registry = new (nativeOffice().OfficeMuxRegistry)();
   registry.set(f.session.id, original);
@@ -366,6 +383,28 @@ it('keeps input held if the registered pane is replaced and restored during plan
       return receipt && (() => registry.current(receipt, pane.muxName, pane.pid));
     },
   });
+  return () => {
+    registry.set(original.sessionId, { ...original });
+    registry.set(original.sessionId, original);
+  };
+}
+
+it('discards a viewer reading if the registered pane is replaced and restored during inspection', async () => {
+  const f = await fixture();
+  const replace = trackPaneRegistration(f);
+  f.mux.readPaneLiveness.mockImplementationOnce(async () => {
+    replace();
+    return { state: 'live', pid: 41 };
+  });
+  expect(await f.session.inspectWorkerViewer(() => true, async () => true)).toBe('viewer-subject-changed');
+  expect(f.mux.readPaneLiveness).toHaveBeenCalledOnce();
+  expect(f.mux.respawnPane).not.toHaveBeenCalled();
+});
+
+it('keeps input held if the registered pane is replaced and restored during plan readback', async () => {
+  const f = await fixture();
+  const replace = trackPaneRegistration(f);
+  const original = f.registered.get(f.session.id)!;
   const respawn = f.mux.respawnPane.getMockImplementation()!;
   f.mux.respawnPane.mockImplementation(async options => {
     const pid = await respawn(options);
@@ -374,8 +413,7 @@ it('keeps input held if the registered pane is replaced and restored during plan
   });
   f.deps.moveGuard.mockResolvedValue(Object.assign(() => true, {
     async revalidate() {
-      registry.set(original.sessionId, {...original});
-      registry.set(original.sessionId, original);
+      replace();
       return true;
     },
   }));
@@ -555,10 +593,12 @@ it.each(['off', 'vacation', 'generation', 'owner', 'recipe', 'move', 'drain', 'm
 it('does not leave a failed viewer reconnect in attach-only mode when the owner really restarts', async () => {
   const f = await fixture(); f.mux.respawnPane.mockResolvedValueOnce(null as never);
   expect(await f.controller.reconnect(f.employee.id, f.expected, undefined)).toBe('unavailable');
-  vi.spyOn(f.session, 'applyFullAccessDefault').mockResolvedValue([]);
-  for (const key of ['_prepareSelectedClaudeProfile', '_prepareManagedCodexTrust', '_scheduleFullAccessCheck'])
-    vi.spyOn(f.session as any, key).mockResolvedValue(undefined);
-  vi.spyOn(f.session as any, '_buildRespawnPaneOptionsWithResumePin').mockResolvedValue({ sessionId: f.session.id, workingDir: f.dir, mode: 'opencode' });
+  const methods = launchMethods(f.session);
+  vi.spyOn(methods, 'applyFullAccessDefault').mockResolvedValue(false);
+  vi.spyOn(methods, '_scheduleFullAccessCheck').mockResolvedValue([]);
+  for (const key of ['_prepareSelectedClaudeProfile', '_prepareManagedCodexTrust'] as const)
+    vi.spyOn(methods, key).mockResolvedValue(undefined);
+  vi.spyOn(methods, '_buildRespawnPaneOptionsWithResumePin').mockResolvedValue({ sessionId: f.session.id, workingDir: f.dir, mode: 'opencode' });
   // Avoid the Codex hook installer: the saved runtime is unchanged by reconnect.
   vi.spyOn(f.session, 'mode', 'get').mockReturnValue('opencode');
   f.mux.respawnPane.mockImplementationOnce(async options => {
@@ -645,8 +685,8 @@ it('runs the real recovery observation and persistence when full session updates
 });
 
 it.each(['idle','busy'] as const)('carries a repaired %s viewer through persistence and SSE without claiming unproven provider health', async status => {
-  const f = await fixture(); Object.assign(f.session,{_status:status}); const web = new WebServer(0, false, true) as any;
-  cleanups.push(() => web.stop()); web.sessions.set(f.session.id, f.session);
+  const f = await fixture(); Object.assign(f.session,{_status:status});
+  const { web, frames } = viewerServer(f.session);
   const h = await createHarness({ loadShell: false, sessions: [f.session.toState()],
     company: { canManage: true, employees: [{ ...f.employee, runtimeHealth: 'disconnected', runtimeHealthScope: 'terminal', available: true }] },
     rooms: [room('r1', 'Office', [member(f.session.id, 'Alex')])] });
@@ -657,20 +697,18 @@ it.each(['idle','busy'] as const)('carries a repaired %s viewer through persiste
   const shell = await h.startShell(); await h.flush(120); shell.humanSelf = { role: 'owner' }; shell.phoneStatus = { self: 'owner', canSetOwn: true };
   const memberRow = () => h.document.querySelector(`[data-key="member:${f.session.id}"]`)!;
   shell.renderMembers(); expect(memberRow().textContent).toContain('Viewer unavailable');
-  const frames: string[] = []; const reply = { raw: { write: (frame: string) => { frames.push(frame); return true; } } };
-  web.sse.addClient(reply, null, false);
   f.deps.publish.mockImplementation(session => {
-    web._persistSessionStateNow(session);
-    web.broadcast(SseEvent.SessionUpdated, { session: web.getSessionStateWithRespawn(session) });
+    web['_persistSessionStateNow'](session);
+    web['broadcast'](SseEvent.SessionUpdated, { session: web['getSessionStateWithRespawn'](session) });
   });
-  web.workerViewerReconnect = f.controller;
-  web.mux.getPaneExit = () => ({ status: 1, at: 123 });
-  web.mux.emit('paneExitsUpdated');
+  web['workerViewerReconnect'] = f.controller;
+  web['mux'].getPaneExit = () => ({ status: 1, at: 123 });
+  web['mux'].emit('paneExitsUpdated');
   await vi.waitFor(() => expect(f.deps.publish).toHaveBeenCalledOnce());
   const frame = frames.find(s => s.startsWith('event: session:updated\n'))!;
   expect(frame).toBeDefined(); const data = JSON.parse(frame.split('\ndata: ')[1].split('\n\n')[0]);
   expect(data.session.runtimeHealth).toBe('unknown'); expect(data.session).not.toHaveProperty('paneExit');
-  expect(web.store.getSession(f.session.id).paneExit).toBeUndefined();
+  expect(web['store'].getSession(f.session.id)!.paneExit).toBeUndefined();
   h.app._onSessionUpdated(data); await h.flush();
   expect(h.app.sessions.get(f.session.id).paneExit).toBeUndefined();
   expect(memberRow().textContent).not.toContain('Disconnected');
@@ -715,22 +753,21 @@ it('recognizes a live busy CLI without waiting for an idle-only shortcut footer'
 
 it('carries independent native health through the real server SSE projection and browser handler without releasing a failed viewer hold',async()=>{
  const f=await fixture();Object.assign(f.session,{_pid:null,ptyProcess:null,_status:'idle'});sessionTerminal(f.session).holdViewer();
- const web=new WebServer(0,false,true)as any;cleanups.push(()=>web.stop());web.sessions.set(f.session.id,f.session);
- const frames:string[]=[];web.sse.addClient({raw:{write:(frame:string)=>{frames.push(frame);return true;}}},null,false);
+ const { web, frames } = viewerServer(f.session);
  const employee=f.company.registeredEmployees()[0];
  const observedBinding=JSON.parse(JSON.stringify([employee.id,employee.owner,employee.sessionId,employee.sessionGeneration,employee.desiredRunning,employee.onVacation,employee.bindingMigration,employee.runtimeRecipe,employee.permissions]));
  const row={observedBinding,employeeId:f.employee.id,sessionId:f.session.id,sessionGeneration:f.employee.sessionGeneration,state:'healthy',
   observedAtEpochMs:Date.now(),reason:'LIVE_NATIVE_COMMAND',proofKind:'live-container',containerId:'a'.repeat(64),initPID:101,initStartTick:202};
  const health=new WorkerProviderHealth({employees:()=>f.company.registeredEmployees(),query:async()=>({providerHealth:{version:1,purpose:'worker-provider-health-v1',providers:[row]}}),
-  changed:()=>web.broadcast(SseEvent.SessionUpdated,{session:web.getSessionStateWithRespawn(f.session)})});web.workerProviderHealth=health;
- (f.company as any).deps.providerHealth=(employee:CompanyEmployee)=>health.read(employee);
+  changed:()=>web['broadcast'](SseEvent.SessionUpdated,{session:web['getSessionStateWithRespawn'](f.session)})});web['workerProviderHealth']=health;
+ f.company['deps'].providerHealth=(employee:CompanyEmployee)=>health.read(employee);
  const h=await createHarness({loadShell:false,sessions:[f.session.toState()],company:{canManage:true,...f.company.view()},
   rooms:[room('r1','Office',[member(f.session.id,'Alex',{alive:false,pendingDeliveries:3})])]});cleanups.push(async()=>h.dom.window.close());
  await installSessionUpdateCapabilities(h);
  Object.assign(h.app,{renderSessionTabs(){},updateCost(){},updateSubagentParentNames(){},recheckOrphanSubagents(){},updateConnectionLines(){}});
  const shell=await h.startShell();await h.flush(80);shell.renderMembers();
  expect(h.document.querySelector('.ca-member').textContent).toContain('Viewer unavailable');
- h.app._chatEls.input.value='retained unsent draft';web._persistSessionStateNow(f.session);await health.refresh();
+ h.app._chatEls.input.value='retained unsent draft';web['_persistSessionStateNow'](f.session);await health.refresh();
  const frame=frames.find(s=>s.startsWith('event: session:updated\n'))!;expect(frame).toBeDefined();
  const data=JSON.parse(frame.split('\ndata: ')[1].split('\n\n')[0]);expect(data.session.providerHealth.state).toBe('healthy');
  expect(data.session.viewerHealth).toBe('disconnected');expect(data.session.paneExit).toEqual({status:1,at:123});
@@ -739,12 +776,12 @@ it('carries independent native health through the real server SSE projection and
  expect(memberRow.classList.contains('is-online')).toBe(true);expect(memberRow.querySelector('.ca-viewer-warning')).not.toBeNull();
  expect(shell.room.members[0].alive).toBe(false);expect(shell.room.members[0].pendingDeliveries).toBe(3);
  expect(h.app._chatEls.input.value).toBe('retained unsent draft');expect(f.session.canAcceptChatInput()).toBe(false);
- expect(web.store.getSession(f.session.id).providerHealth).toBeUndefined();expect(f.mux.sendInput).not.toHaveBeenCalled();
+ expect(web['store'].getSession(f.session.id)!.providerHealth).toBeUndefined();expect(f.mux.sendInput).not.toHaveBeenCalled();
  expect(f.company.view().employees[0].providerHealth?.state).toBe('healthy');
  // The same production projection must show a confirmed stopped laptop red,
  // without changing the transport/input state or inventing an init process.
  frames.length=0;Object.assign(row,{state:'dead',reason:'CONTAINER_STOPPED',proofKind:'stopped-container',observedAtEpochMs:Date.now()+1});
- delete (row as any).initPID;delete (row as any).initStartTick;
+ Reflect.deleteProperty(row, 'initPID'); Reflect.deleteProperty(row, 'initStartTick');
  await new Promise(resolve=>setTimeout(resolve,5));await health.refresh();
  const stopped=frames.find(s=>s.startsWith('event: session:updated\n'))!;
  h.app._onSessionUpdated(JSON.parse(stopped.split('\ndata: ')[1].split('\n\n')[0]));await h.flush();
@@ -947,18 +984,18 @@ it.each(['current','revoked','moved'] as const)('sanitizes a failed repair with 
   expect(f.mux.respawnPane).not.toHaveBeenCalled();expect(f.mux.sendInput).not.toHaveBeenCalled();
 });
 
-it.each(['applyFullAccessDefault','_prepareSelectedClaudeProfile','_prepareManagedCodexTrust','_prepareCodexHookTrust'])(
+it.each(preparations)(
   'delegated interactive start rechecks authority after awaited %s preparation before any mux or PTY effect',async preparation=>{
     const f=await fixture();Object.assign(f.session,{ptyProcess:null,_pid:null});let allowed=true;
-    for(const method of ['applyFullAccessDefault','_prepareSelectedClaudeProfile','_prepareManagedCodexTrust','_prepareCodexHookTrust'])
-      vi.spyOn(f.session as any,method).mockImplementation(async()=>{if(method===preparation)allowed=false;});
+    for(const method of preparations)
+      vi.spyOn(launchMethods(f.session),method).mockImplementation(async()=>{if(method===preparation)allowed=false;});
     await expect(f.session.startInteractive(()=>allowed)).rejects.toThrow('authorization changed');
     expect(f.mux.respawnPane).not.toHaveBeenCalled();expect(f.mux.sendInput).not.toHaveBeenCalled();expect(f.session.pid).toBeNull();
   });
 it('delegated admission survives mux setup awaits and a revocation cannot fall back to a direct provider',async()=>{
   const f=await fixture();Object.assign(f.session,{ptyProcess:null,_pid:null});let allowed=true;
-  for(const method of ['applyFullAccessDefault','_prepareSelectedClaudeProfile','_prepareManagedCodexTrust','_prepareCodexHookTrust'])
-    vi.spyOn(f.session as any,method).mockResolvedValue(undefined);
+  for(const method of preparations)
+    vi.spyOn(launchMethods(f.session),method).mockResolvedValue(undefined);
   f.mux.respawnPane.mockImplementationOnce(async options=>{allowed=false;expect(options.admitted!()).toBe(false);return null as never;});
   await expect(f.session.startInteractive(()=>allowed)).rejects.toThrow('authorization changed');
   expect(f.mux.respawnPane).toHaveBeenCalledOnce();expect(f.session.pid).toBeNull();expect(f.mux.sendInput).not.toHaveBeenCalled();

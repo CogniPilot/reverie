@@ -1,6 +1,7 @@
 /** Recover only the owner-selected crash expert. Never hires or changes identities. */
 import type { CompanyEmployee, CompanyState } from './company-types.js';
 import type { SessionState } from './types.js';
+import type { WakeTerminalRead } from './session.js';
 import { planRebootRestore, type RebootRestoreEntry } from './reboot-restore.js';
 import { nativeOffice } from './owner-auth/native-module.js';
 
@@ -19,12 +20,10 @@ export interface CompanyWakeDeps {
   wake(entry: RebootRestoreEntry, allowed: () => boolean): Promise<boolean>;
   /** Exclusive explicit backend. Its refusal never invokes local/native restore. */
   dockerWake?(employee: CompanyEmployee, allowed: () => boolean): Promise<DockerWakeOutcome>;
-  /**
-   * The office's own terminal of this session was read just now and its pane has ended (`Session.terminalPaneEnded`).
-   * A laptop's terminal ends with the agent inside it while the office still holds it as attached, so a wake that
-   * "attached" to it reached no agent: it is reported as skipped (`terminal-ended`), never as awakened.
-   */
-  terminalEnded?(sessionId: string): Promise<boolean>;
+  /** Settle once, after the last await. Only a dead command means ended.
+   * Missing or revoked proof means the attachment cannot be confirmed. */
+  observeTerminal?(sessionId: string): Promise<WakeTerminalRead>;
+  resumeDelivery?(sessionId: string): void;
   now?(): number;
   kickoff?(employee: CompanyEmployee, allowed: () => boolean): Promise<void>;
   /** How long one pass may run before later passes stop waiting for it (WAKE_PASS_DEADLINE_MS by default). */
@@ -116,15 +115,6 @@ export class CompanyWake {
     return this.fly((current, progress) =>
       this.run(employeeId, options.explicitStart === true, () => current() && asked(), progress)
     );
-  }
-
-  /** Did the terminal a wake attached to turn out to have ended? A read that fails says nothing, which is no. */
-  private async endedTerminal(sessionId: string): Promise<boolean> {
-    try {
-      return (await this.deps.terminalEnded?.(sessionId)) === true;
-    } catch {
-      return false;
-    }
   }
 
   private async run(
@@ -246,17 +236,19 @@ export class CompanyWake {
           continue;
         }
         if (woke === true || woke === 'attached') {
-          const ended = await this.endedTerminal(employee.sessionId);
-          // A terminal observation may outlive the binding or the wake pass.
-          if (!allowed()) {
+          const terminal = this.deps.observeTerminal
+            ? (await this.deps.observeTerminal(employee.sessionId))()
+            : 'attached';
+          if (terminal === 'changed' || !allowed()) {
             skip('start-unconfirmed');
             continue;
           }
-          if (ended) {
+          if (terminal === 'ended') {
             skip('terminal-ended');
             continue;
           }
           report.awakened.push(employee.id);
+          this.deps.resumeDelivery?.(employee.sessionId);
           if (!manualId && allowed()) {
             try {
               await this.deps.kickoff?.(employee, allowed);

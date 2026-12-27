@@ -114,7 +114,7 @@ import { locateClaudeTranscript } from './claude-delivery-evidence.js';
 import { resumeAlias } from './web/resume-guard.js';
 import { probeDockerCliVersion } from './docker-hosts.js';
 import type { CapturedMuxEnd, ProviderLaunchOptions, TerminalMultiplexer, MuxSession } from './mux-interface.js';
-import { captureMuxStopIdentity, muxNameForSession, MuxMutationRefusedError, REMOTE_SSH_SESSIONS_RETIRED } from './mux-interface.js';
+import { captureMuxPaneIdentity, muxNameForSession, MuxMutationRefusedError, REMOTE_SSH_SESSIONS_RETIRED } from './mux-interface.js';
 import type { BackgroundTask, BackgroundTaskStats } from './types/tools.js';
 import {
   nativeScreenOptions,
@@ -173,6 +173,7 @@ import { launchModelFor, type ReportedModelSource } from './session-display-mode
 export type { BackgroundTask } from './types/tools.js';
 export type { ActiveBashTool } from './types.js';
 
+export type WakeTerminalRead = () => 'changed' | 'ended' | 'attached';
 export type ResizeViewportType = 'mobile' | 'tablet' | 'desktop';
 
 // ============================================================================
@@ -3546,13 +3547,14 @@ export class Session extends EventEmitter {
 
   /** Keep observations on the original website-side pane and provider epoch. */
   private _captureMuxPaneObservation(stillCurrent: () => boolean = () => true) {
-    const identity = this._captureMuxSessionIdentity();
-    if (!identity) return undefined;
-    const pid = identity.subject.pid;
+    const { _mux: mux, _muxSession: subject, owner, id } = this;
+    if (!mux || !subject || subject.owner !== owner || mux.getSession?.(id) !== subject) return undefined;
+    const registered = captureMuxPaneIdentity(mux, id, subject);
     const lease = this.#hooks.capturePublication(false);
     const current = () => this.#hooks.publicationCurrent(lease,
-      stillCurrent() && identity.current() && !this._isStopped && identity.subject.pid === pid);
-    return { ...identity, current, pid };
+      stillCurrent() && !this._isStopped && this.owner === owner && this._mux === mux &&
+      this._muxSession === subject && registered());
+    return { mux, subject, current, pid: subject.pid };
   }
 
   private _capturePaneRead(mux: TerminalMultiplexer, pane: MuxSession): (() => Promise<PaneLiveness>) | undefined {
@@ -3566,8 +3568,7 @@ export class Session extends EventEmitter {
   private async _confirmWorkerLaunchPane(ticket: NativeHookDispatch, stillCurrent: () => boolean, returnedPid?: number): Promise<() => boolean> {
     const original = this._captureMuxPaneObservation();
     if (!original) throw new Error('Original worker launch pane is unconfirmed');
-    const registration = original.mux.capturePaneRegistration?.(this.id, original.subject);
-    const current = () => original.current() && (!original.mux.capturePaneRegistration || registration?.() === true);
+    const { current } = original;
     if (!current() || !stillCurrent() || !this.#hooks.beginWorkerPaneCheck(ticket, original.pid, returnedPid))
       throw new Error('Original worker launch pane is unconfirmed');
     const observed = await this._capturePaneRead(original.mux, original.subject)?.();
@@ -3602,53 +3603,52 @@ export class Session extends EventEmitter {
       seen.state === 'live' ? seen.pid : undefined);
   }
 
-  /**
-   * The office's own pane of this session was read just now and its command has ended, so this terminal shows no
-   * agent. For a laptop that is so once the agent inside has exited: the pane ends with it, while the office's
-   * terminal object keeps its pid and reports no exit (`paneExitApplies` leaves a laptop out). Only that positive
-   * reading counts. No pane to read, a read that failed or was unclear, and a start or attach in flight are false.
-   */
-  async terminalPaneEnded(): Promise<boolean> {
-    const mux = this._mux,
-      pane = this._muxSession;
-    if (!mux || !pane) return false;
+  private _capturePaneEndObservation(stillCurrent: () => boolean) {
+    const original = this._captureMuxPaneObservation(stillCurrent);
+    if (!original) return undefined;
+    const read = this._capturePaneRead(original.mux, original.subject);
     const terminal = this.terminalState;
     const observation = terminal.beginPaneEndObservation();
-    if (!observation) return false;
-    const { pid, muxName } = pane;
+    if (!read || !observation) return undefined;
+    const current = () => original.current() && terminal.paneEndObservationCurrent(observation);
+    if (!current()) return undefined;
+    const finish = (state: PaneLiveness['state']) => {
+      const valid = current();
+      const ended = terminal.finishPaneEndObservation(observation, valid, state);
+      if (!valid) return 'changed';
+      return ended ? 'ended' : 'attached';
+    };
+    return { current, read, observation, finish };
+  }
+
+  /** Settle the original pane at publication. An unreadable command supplies no exit
+   * evidence. Losing the registration invalidates the attachment itself. */
+  async observeWakeTerminal(stillCurrent: () => boolean): Promise<WakeTerminalRead> {
+    const pane = this._capturePaneEndObservation(stillCurrent);
+    if (!pane) return () => 'changed';
+    let state: PaneLiveness['state'];
     try {
-      const read = this._capturePaneRead(mux, pane);
-      if (!read) return false;
-      const seen = await read();
-      const current = this._mux === mux && this._muxSession === pane && pane.pid === pid && pane.muxName === muxName;
-      return terminal.finishPaneEndObservation(observation, current, seen.state);
+      state = (await pane.read()).state;
     } catch {
-      return false;
+      state = 'unreadable';
     }
+    return () => pane.finish(state);
   }
 
   /** Retain the pane that an owner-approved stop is about to target. */
   captureOwnerStopPane(stillCurrent: () => boolean) {
-    const original = this._captureMuxPaneObservation(stillCurrent);
-    if (!original) return undefined;
-    const { mux, subject } = original;
-    const read = this._capturePaneRead(mux, subject);
-    const registration = mux.capturePaneRegistration?.(this.id, subject);
-    const terminal = this.terminalState;
-    const observation = terminal.beginPaneEndObservation();
-    if (!read || !observation) return undefined;
-    const current = () => original.current() && (!mux.capturePaneRegistration || registration?.() === true) &&
-      terminal.paneEndObservationCurrent(observation);
-    if (!current()) return undefined;
+    const pane = this._capturePaneEndObservation(stillCurrent);
+    if (!pane) return undefined;
+    const { current, read, observation, finish } = pane;
     return {
       current,
       async wait(budgetMs: number): Promise<boolean> {
         const confirmed = await observation.waitForExit(budgetMs, async () => {
           if (!current()) return undefined;
-          const pane = await read().catch(() => undefined);
-          return current() ? pane?.state === 'dead' : undefined;
+          const seen = await read().catch(() => undefined);
+          return current() ? seen?.state === 'dead' : undefined;
         }).catch(() => false);
-        return confirmed && terminal.finishPaneEndObservation(observation, current(), 'dead');
+        return confirmed && finish('dead') === 'ended';
       },
     };
   }
@@ -6571,7 +6571,7 @@ export class Session extends EventEmitter {
     const mux = this._mux, pty = this.ptyProcess, slot = this._muxSession;
     const record = mux?.getSession(this.id);
     const directPty = this.#stopAuthority(pty);
-    const paneCurrent = record && mux ? captureMuxStopIdentity(mux, this.id, record) : () => !mux?.getSession(this.id);
+    const paneCurrent = record && mux ? captureMuxPaneIdentity(mux, this.id, record) : () => !mux?.getSession(this.id);
     const plan = selection.admit(this.terminalState, {
       admitted: this._providerEffectsAdmitted(),
       client: !pty ? 'absent' : pty instanceof FrontAttachment ? 'viewer'

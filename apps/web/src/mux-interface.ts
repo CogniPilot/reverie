@@ -279,8 +279,8 @@ export interface PaneCaptureOptions {
   capturedAlternateOn?: boolean;
 }
 
-/** Retain the registration as well as the OS and placement evidence used to stop this pane. */
-export function captureMuxStopIdentity(
+/** Retain the registration as well as the OS and placement evidence of the original pane across asynchronous operations. */
+export function captureMuxPaneIdentity(
   mux: Pick<TerminalMultiplexer, 'capturePaneRegistration' | 'getSession'>, sessionId: string, original: MuxSession,
 ): () => boolean {
   const registration = mux.capturePaneRegistration?.(sessionId, original);

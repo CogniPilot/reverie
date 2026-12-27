@@ -4,6 +4,8 @@ import { CompanyStateSchema, EmployeeSchema, CompanySettingsSchema } from '../sr
 import { Session } from '../src/session.js';
 import type { PaneLiveness } from '../src/signal-target.js';
 import type { SessionState } from '../src/types.js';
+import { LiveSessionMap } from '../src/rust-front/live-session-map.js';
+import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
 
 function fixture() {
   const employee = (id: string, reportsTo?: string, position = 'Expert') =>
@@ -91,9 +93,9 @@ describe('company crash recovery selection', () => {
       ...f.deps,
       begin: () => ({ current: () => true, finish }),
       dockerWake: async () => 'attached',
-      terminalEnded: async () => {
+      observeTerminal: async () => {
         f.root.sessionGeneration++;
-        return false;
+        return () => 'attached';
       },
     });
     expect(await recovery.tick()).toEqual({
@@ -429,52 +431,91 @@ describe('exclusive Docker-bound wake',()=>{
   it('does not report an employee awakened whose terminal has ended, and sends no recovery prompt', async () => {
     const f = fixture();
     const dockerWake = vi.fn(async () => 'attached' as const);
-    const terminalEnded = vi.fn(async () => true);
-    const wake = new CompanyWake({ ...f.deps, dockerWake, terminalEnded });
+    const observeTerminal = vi.fn(async () => () => 'ended' as const);
+    const resumeDelivery = vi.fn();
+    const wake = new CompanyWake({ ...f.deps, dockerWake, observeTerminal, resumeDelivery });
     expect(await wake.wakeOne(f.root.id)).toEqual({
       awakened: [],
       skipped: [{ employeeId: f.root.id, reason: 'terminal-ended' }],
     });
-    expect(terminalEnded).toHaveBeenCalledWith(f.root.sessionId);
+    expect(observeTerminal).toHaveBeenCalledWith(f.root.sessionId);
+    expect(resumeDelivery).not.toHaveBeenCalled();
     expect((await wake.tick()).awakened).toEqual([]);
     expect(f.deps.kickoff).not.toHaveBeenCalled();
     expect(f.deps.wake).not.toHaveBeenCalled();
   });
-  it('reports an attach as awakened when the terminal is live, or when the read of it fails', async () => {
-    for (const terminalEnded of [async () => false, async () => Promise.reject(new Error('tmux did not answer'))]) {
-      const f = fixture();
-      const wake = new CompanyWake({ ...f.deps, dockerWake: async () => 'attached', terminalEnded });
-      expect(await wake.wakeOne(f.root.id)).toEqual({ awakened: [f.root.id], skipped: [] });
-    }
-  });
   it('does not read the terminal of an employee the laptop runtime did not attach', async () => {
     const f = fixture();
-    const terminalEnded = vi.fn(async () => true);
-    const report = await new CompanyWake({ ...f.deps, dockerWake: async () => 'unconfirmed', terminalEnded }).wakeOne(f.root.id);
+    const observeTerminal = vi.fn(async () => () => 'ended' as const);
+    const report = await new CompanyWake({ ...f.deps, dockerWake: async () => 'unconfirmed', observeTerminal }).wakeOne(f.root.id);
     expect(report.skipped).toEqual([{ employeeId: f.root.id, reason: 'wake-failed' }]);
-    expect(terminalEnded).not.toHaveBeenCalled();
+    expect(observeTerminal).not.toHaveBeenCalled();
   });
 });
 
 describe('what the office terminal says of its own pane', () => {
   type Options = NonNullable<ConstructorParameters<typeof Session>[0]>;
-  function terminal(read: () => Promise<PaneLiveness>) {
-    const mux = { isAvailable: () => true, readPaneLiveness: vi.fn(read) } as unknown as Options['mux'];
-    return new Session({
-      workingDir: '/tmp',
-      mode: 'claude',
-      mux,
-      muxSession: { muxName: 'reverie-test', sessionId: 'test', createdAt: Date.now() },
-    } as Options);
+  function terminal(sessionId: string, read: () => Promise<PaneLiveness>) {
+    const { subject, getSession } = registeredMuxFixture({
+      sessionId, muxName: 'reverie-test', pid: 42, mode: 'claude',
+    });
+    const mux = { isAvailable: () => true, getSession, readPaneLiveness: vi.fn(read) } as unknown as Options['mux'];
+    return new Session({ id: sessionId, workingDir: '/tmp', mode: 'claude', mux, muxSession: subject });
   }
 
-  it('has ended only when the pane was read and its command is dead', async () => {
-    expect(await terminal(async () => ({ state: 'dead' })).terminalPaneEnded()).toBe(true);
-    // Anything else is no such reading: a live pane, a pane that could not be read, a read that failed.
-    for (const seen of [{ state: 'live', pid: 42 }, { state: 'unreadable' }, { state: 'ambiguous' }, { state: 'missing' }] as const)
-      expect(await terminal(async () => seen).terminalPaneEnded(), seen.state).toBe(false);
-    expect(await terminal(async () => Promise.reject(new Error('tmux did not answer'))).terminalPaneEnded()).toBe(false);
+  it('reports only confirmed death as ended and resumes delivery for an unchanged attachment', async () => {
+    for (const state of ['live', 'unreadable', 'ambiguous', 'missing', 'rejected', 'dead'] as const) {
+      const f = fixture(), id = f.root.sessionId;
+      const session = terminal(id, async () => {
+        if (state === 'rejected') throw Error('tmux did not answer');
+        return state === 'live' ? { state, pid: 42 } : { state };
+      });
+      const sessions = new LiveSessionMap().set(id, session);
+      const resumeDelivery = vi.fn();
+      const wake = new CompanyWake({
+        ...f.deps, dockerWake: async () => 'attached', resumeDelivery,
+        observeTerminal: key => sessions.observeWakeTerminal(key),
+      });
+      const expected = state === 'dead'
+        ? { awakened: [], skipped: [{ employeeId: f.root.id, reason: 'terminal-ended' }] }
+        : { awakened: [f.root.id], skipped: [] };
+      expect(await wake.wakeOne(f.root.id), state).toEqual(expected);
+      expect(resumeDelivery.mock.calls, state).toEqual(state === 'dead' ? [] : [[id]]);
+    }
   });
+
+  it.each(['before read', 'during read', 'before publication'] as const)(
+    'withholds the prompt and delivery on lost session registration %s', async when => {
+      const f = fixture(), id = f.root.sessionId;
+      const sessions = new LiveSessionMap();
+      const resumeDelivery = vi.fn(), finish = vi.fn();
+      const replace = () => {
+        sessions.set(id, terminal(id, async () => ({ state: 'dead' })));
+        sessions.set(id, original);
+      };
+      const original = terminal(id, async () => {
+        if (when === 'during read') replace();
+        return { state: 'unreadable' };
+      });
+      if (when !== 'before read') sessions.set(id, original);
+      const wake = new CompanyWake({
+        ...f.deps, dockerWake: async () => 'attached', resumeDelivery,
+        begin: () => ({ current: () => true, finish }),
+        observeTerminal: async key => {
+          const settle = await sessions.observeWakeTerminal(key);
+          if (when === 'before publication') replace();
+          return settle;
+        },
+      });
+      expect(await wake.tick()).toEqual({
+        awakened: [], skipped: [{ employeeId: f.root.id, reason: 'start-unconfirmed' }],
+      });
+      expect(resumeDelivery).not.toHaveBeenCalled();
+      expect(f.deps.kickoff).not.toHaveBeenCalled();
+      expect(f.deps.wake).not.toHaveBeenCalled();
+      expect(finish).toHaveBeenCalledOnce();
+    },
+  );
 });
 
 describe('crash wake pass deadline', () => {

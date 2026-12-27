@@ -54,7 +54,7 @@ import { pastesInsteadOfKeys, typeAndSubmit, writeGateActive, writeGateOpen, wri
 import { EventEmitter } from 'node:events';
 import { parseLivePane, type PaneLiveness } from './signal-target.js';
 import { workerLaunchCommand, WorkerViewerEndpoint, WorkerViewerEndpointCustodyError } from './worker-execution.js';
-import { captureMuxStopIdentity, muxNameForSession, MuxMutationRefusedError, REMOTE_SSH_SESSIONS_RETIRED } from './mux-interface.js';
+import { captureMuxPaneIdentity, muxNameForSession, MuxMutationRefusedError, REMOTE_SSH_SESSIONS_RETIRED } from './mux-interface.js';
 
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -1692,12 +1692,12 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
    * descendants of the live pane, the pane's own process group, the session by name and the pane process.
    */
   async killSessionIfCurrent(sessionId: string, original: MuxSession, admitted: () => boolean): Promise<boolean> {
-    const current = captureMuxStopIdentity(this, sessionId, original);
+    const current = captureMuxPaneIdentity(this, sessionId, original);
     return this.endSession(sessionId, 'pane', { original, admitted: () => admitted() && current() });
   }
 
   captureSessionEnd(sessionId: string, original: MuxSession): CapturedMuxEnd {
-    const sameRegistration = captureMuxStopIdentity(this, sessionId, original);
+    const sameRegistration = captureMuxPaneIdentity(this, sessionId, original);
     if (!sameRegistration()) throw new Error('Original mux registration changed before stop');
     return {
       current: () => !this.sessions.get(sessionId) || sameRegistration(),

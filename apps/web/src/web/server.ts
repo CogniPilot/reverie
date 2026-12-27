@@ -1923,13 +1923,12 @@ export class WebServer extends EventEmitter {
       saved: (id) => this.store.getSession(id) ?? undefined,
       // A terminal attached by a wake (the supervisor's reconnect after a restore gave up) also resumes the chat that
       // waited for it, as the restore's own attach does.
-      ...(dockerRuntime ? { dockerWake: async (employee: CompanyEmployee, allowed: () => boolean) => {
-        const outcome = await dockerRuntime.attachExistingEmployee(employee, allowed);
-        if (outcome === 'attached') void this.chatroomService.resumeDelivery(employee.sessionId).catch(() => undefined);
-        return outcome;
-      },
-      // A laptop's terminal ends with the agent inside it, and the office still holds it as attached.
-      terminalEnded: async (id: string) => (await this.sessions.get(id)?.terminalPaneEnded()) === true } : {}),
+      ...(dockerRuntime ? {
+        dockerWake: (employee: CompanyEmployee, allowed: () => boolean) =>
+          dockerRuntime.attachExistingEmployee(employee, allowed),
+        observeTerminal: (id: string) => this.sessions.observeWakeTerminal(id),
+        resumeDelivery: (id: string) => { void this.chatroomService.resumeDelivery(id).catch(() => undefined); },
+      } : {}),
       ...(process.env.REVERIE_WORKER_SOCKET ? { nativeHealth: (id: string) => {
         const employee=this.companyService.registeredEmployees().find(e=>e.sessionId===id);
         return employee ? this.workerProviderHealth?.read(employee)?.state ?? 'unknown' as const : 'unknown' as const;
@@ -1980,6 +1979,7 @@ export class WebServer extends EventEmitter {
       kickoff: async (employee, allowed) => {
         const session = this.sessions.get(employee.sessionId);
         if (!session) return;
+        const registered = this.sessions.captureRegistration(session);
         const roster = companyStore
           .snapshot()
           .employees.filter((e) => e.owner === employee.owner)
@@ -1998,7 +1998,7 @@ export class WebServer extends EventEmitter {
           employeeMemoryContext(employee, journalHighlights(employee)) + ' ' +
           'Crash recovery: you are the owner-selected recovery expert. Continue with your existing memory and conversation. Wake all eligible desired-running experts in organization order; managers may delegate downward. Preserve deliberately stopped, paused and retired experts, skip already-live agents, and report failures. Stable agent IDs identify experts independently of their runtime sessions or models. With an explicit owner-granted recoverEmployees permission, call POST /api/company/employees/:id/wake through the authenticated console API; selection alone grants no permission. If permission is absent, ask the owner. Organization: ' +
             JSON.stringify(roster),
-          () => allowed() && this.sessions.get(employee.sessionId) === session
+          () => allowed() && registered()
         );
       },
     });

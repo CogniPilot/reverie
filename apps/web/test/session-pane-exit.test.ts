@@ -44,19 +44,18 @@ import { nativeOffice } from '../src/owner-auth/native-module.js';
 
 const EXIT: PaneExit = { status: 0, at: 1_700_000_000_000 };
 
-it.each(['lifecycle', 'close', 'pane name'] as const)('requires a new ended-pane probe after a change in %s', async (change) => {
+it.each(['lifecycle', 'close', 'pane name', 'mux replacement', 'provider epoch'] as const)('requires a new ended-pane probe after a change in %s', async (change) => {
   let reportDead!: (result: { state: 'dead' }) => void;
   const oldReport = new Promise<{ state: 'dead' }>(resolve => { reportDead = resolve; });
-  const mux = { readPaneLiveness: () => oldReport } as unknown as TerminalMultiplexer;
-  const muxSession = { muxName: 'reverie-fixture', pid: 42 } as MuxSession;
+  const { subject, sessions, getSession } = registeredMuxFixture({
+    sessionId: 'fixture', muxName: 'reverie-fixture', pid: 42, mode: 'claude',
+  });
+  const mux = { getSession, readPaneLiveness: () => oldReport } as unknown as TerminalMultiplexer;
   const session = new Session({
-    workingDir: '/tmp',
-    useMux: true,
-    mux,
-    muxSession,
+    id: subject.sessionId, workingDir: '/tmp', useMux: true, mux, muxSession: subject,
   });
 
-  const pending = session.terminalPaneEnded();
+  const pending = session.observeWakeTerminal(() => true);
   switch (change) {
     case 'lifecycle': {
       const terminal = sessionTerminal(session);
@@ -68,12 +67,21 @@ it.each(['lifecycle', 'close', 'pane name'] as const)('requires a new ended-pane
       session.markClosing(false);
       break;
     case 'pane name':
-      muxSession.muxName = 'reverie-replacement';
+      subject.muxName = 'reverie-replacement';
+      break;
+    case 'mux replacement':
+      sessions.set(session.id, { ...subject });
+      break;
+    case 'provider epoch':
+      (session as unknown as { _invalidateWorkspaceHooks(): void })._invalidateWorkspaceHooks();
       break;
   }
   reportDead({ state: 'dead' });
-  expect(await pending).toBe(false);
-  expect(await session.terminalPaneEnded()).toBe(true);
+  expect((await pending)()).toBe('changed');
+  sessions.set(session.id, subject);
+  const fresh = await session.observeWakeTerminal(() => true);
+  expect(fresh()).toBe('ended');
+  expect(fresh()).toBe('changed');
 });
 
 it('a stopped session cannot start another process on the retired object', async () => {
