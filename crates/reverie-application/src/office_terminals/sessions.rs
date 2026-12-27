@@ -158,7 +158,16 @@ enum Phase {
     Revoked,
 }
 
+/// Only a claim issued to the console can be recovered by the console
+/// after a lost lane reply. The front keeps its own release guard.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Claimant {
+    Console,
+    Front,
+}
+
 struct Claim {
+    claimant: Claimant,
     serial: u64,
     phase: Phase,
 }
@@ -339,11 +348,16 @@ impl Sessions {
     /// Claim `id` for one create or respawn. `None` while another claim holds it, whatever
     /// became of that claim: only its holder gives it back.
     pub fn begin(&mut self, id: SessionId) -> Option<Mutation> {
+        self.begin_for(id, Claimant::Console)
+    }
+
+    pub(super) fn begin_for(&mut self, id: SessionId, claimant: Claimant) -> Option<Mutation> {
         if self.claims.contains_key(&id) {
             return None;
         }
         self.serial = self.serial.checked_add(1)?;
         let claim = Claim {
+            claimant,
             serial: self.serial,
             phase: Phase::Reserved,
         };
@@ -555,7 +569,14 @@ impl Sessions {
     pub(super) fn remove_ended(
         &mut self,
         mutation: &Mutation,
+        claimant: Claimant,
     ) -> Result<(Registration, Record), Refusal> {
+        if self
+            .claim(mutation)
+            .is_none_or(|claim| claim.claimant != claimant)
+        {
+            return Err(Refusal::REPLACED);
+        }
         let original = self
             .get(&mutation.session_id)
             .ok_or(Refusal::REPLACED)?
@@ -565,14 +586,30 @@ impl Sessions {
         self.remove(&original).map(|record| (original, record))
     }
 
-    /// Give the claim back. A claim that is not this one is left alone.
-    pub(super) fn release(&mut self, mutation: &Mutation) -> Option<RespawnPane> {
-        self.claim(mutation)?;
-        self.abandon(&mutation.session_id)
+    /// Release only the original claimant's exact ticket.
+    pub(super) fn release(
+        &mut self,
+        mutation: &Mutation,
+        claimant: Claimant,
+    ) -> Option<RespawnPane> {
+        self.claim(mutation)
+            .filter(|claim| claim.claimant == claimant)?;
+        self.take_claim(&mutation.session_id)
     }
 
-    /// Give back whatever claim is held on `id`.
-    pub(super) fn abandon(&mut self, id: &SessionId) -> Option<RespawnPane> {
+    /// Only the paired console can lose a claim reply on its lane.
+    pub(super) fn abandon(&mut self, id: &SessionId) -> Result<Option<RespawnPane>, Refusal> {
+        if self
+            .claims
+            .get(id)
+            .is_some_and(|claim| claim.claimant != Claimant::Console)
+        {
+            return Err(Refusal::OWNED);
+        }
+        Ok(self.take_claim(id))
+    }
+
+    fn take_claim(&mut self, id: &SessionId) -> Option<RespawnPane> {
         match self.claims.remove(id)?.phase {
             Phase::Prepared(pane) => Some(pane),
             _ => None,

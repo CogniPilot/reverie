@@ -16,7 +16,7 @@ import { nativeOffice, type NativeMuxRegistration } from '../owner-auth/native-m
 import { TerminalLaneFault } from './terminal-lane-fault.js';
 import { terminalReads } from './terminal-reads.js';
 import { terminalState, type OwnerMux, type OwnerPaneExit, type OwnerState } from './terminal-state.js';
-import type { Ended, EndScope, PaneLaunch, TmuxEffects, ViewerRegistration } from './tmux-effects.js';
+import type { Ended, EndScope, PaneLaunch, PaneRestart, TmuxEffects, ViewerRegistration } from './tmux-effects.js';
 
 /** The exclusive claim one create or respawn holds on a session id. */
 export type MuxClaim = object;
@@ -31,7 +31,6 @@ export interface MuxRegistry {
   has(id: string): boolean;
   get(id: string): MuxSession | undefined;
   set(id: string, row: MuxSession): void;
-  delete(id: string): boolean;
   keys(): string[];
   values(): MuxSession[];
   observe(id: string, name: string | undefined, pid: number | undefined): NativeMuxRegistration | null;
@@ -46,7 +45,7 @@ export interface MuxRegistry {
   launchCreated(claim: MuxClaim, row: MuxCreation, launch: PaneLaunch, current: () => boolean): Promise<boolean>;
   publishCreated(claim: MuxClaim): MuxSession | undefined;
   /** Restart the claimed pane and read the original row with its confirmed replacement PID. */
-  respawn(claim: MuxClaim, launch: PaneLaunch, current: () => boolean): Promise<number | null>;
+  respawn(claim: MuxClaim, launch: PaneRestart, current: () => boolean): Promise<number | null>;
   endClaimed(claim: MuxClaim, scope: EndScope, current: () => boolean): Promise<Ended>;
   publishEnd(claim: MuxClaim): boolean;
   releaseMutation(claim: MuxClaim): void;
@@ -114,8 +113,6 @@ export class LaneRegistry implements MuxRegistry {
   private readonly mirror = new (nativeOffice().OfficeMuxRegistry)();
   private vanishedListener?: (sessionId: string) => void;
   private endedListener?: (sessionId: string, row: MuxSession) => void;
-  /** Rows this console is removing: their disappearance is its own doing, not news. */
-  private readonly removing = new Set<string>();
 
   constructor(private readonly effects: TmuxEffects) {}
 
@@ -169,7 +166,7 @@ export class LaneRegistry implements MuxRegistry {
       }
       next.set(id, entry);
     }
-    const gone = [...this.entries].filter(([id]) => !next.has(id) && !this.removing.has(id));
+    const gone = [...this.entries].filter(([id]) => !next.has(id));
     for (const id of this.entries.keys()) if (!next.has(id)) this.mirror.delete(id);
     this.entries = next;
     this.seen = state;
@@ -231,40 +228,6 @@ export class LaneRegistry implements MuxRegistry {
     this.mirror.set(id, row);
   }
 
-  delete(id: string): boolean {
-    this.removing.add(id);
-    try {
-      return this.remove(id);
-    } finally {
-      this.removing.delete(id);
-    }
-  }
-
-  private remove(id: string): boolean {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      this.sync();
-      const entry = this.entries.get(id);
-      if (!entry) return false;
-      try {
-        terminalReads().request({ muxRemove: { registration: { sessionId: id, generation: entry.generation } } });
-        this.entries.delete(id);
-        this.mirror.delete(id);
-        return true;
-      } catch (error) {
-        if (unknownOutcome(error)) {
-          // The removal may have happened. The published registry says whether the row is still there.
-          this.seen = undefined;
-          if (!this.has(id)) return true;
-          throw error;
-        }
-        if (!refused(error, 409)) throw error;
-        // The registration moved under this view. Read it again and remove what is there now.
-        this.seen = undefined;
-      }
-    }
-    return false;
-  }
-
   observe(id: string, name: string | undefined, pid: number | undefined): NativeMuxRegistration | null {
     this.sync();
     return this.entries.has(id) ? this.mirror.observe(id, name, pid) : null;
@@ -296,9 +259,15 @@ export class LaneRegistry implements MuxRegistry {
         return claim;
       } catch (error) {
         if (!refused(error, 409)) throw error;
-        // This console is the only claimant and holds no claim on the id: the owner's claim belongs to a request
-        // whose answer never arrived. Give it back and claim again.
-        terminalReads().request({ muxAbandon: { sessionId: id } });
+        if (attempt !== 0) return null;
+        // Only the original console claim can be recovered here. The front
+        // may still be waiting for its own deletion to finish.
+        try {
+          if (terminalReads().request({ muxAbandon: { sessionId: id } }) !== 'muxDone') return null;
+        } catch (abandon) {
+          if (refused(abandon, 409)) return null;
+          throw abandon;
+        }
       }
     }
     return null;
@@ -350,12 +319,14 @@ export class LaneRegistry implements MuxRegistry {
     }
   }
 
-  async respawn(claim: MuxClaim, launch: PaneLaunch, current: () => boolean): Promise<number | null> {
+  async respawn(claim: MuxClaim, launch: PaneRestart, current: () => boolean): Promise<number | null> {
     const held = this.held(claim);
     if (!held || !this.ownsMutation(claim) || !current()) return null;
-    const original = this.entries.get(held.sessionId)?.row;
-    if (!original) return null;
-    const reply = await this.effects.respawn(held, launch);
+    const selected = this.entries.get(held.sessionId);
+    if (!selected || selected.row.owner !== launch.owner) return null;
+    const original = selected.row;
+    const registration = { sessionId: held.sessionId, generation: selected.generation };
+    const reply = await this.effects.respawn(held, registration, launch);
     if (!reply || !this.ownsMutation(claim)) return null;
     const entry = this.entries.get(held.sessionId);
     return entry?.row === original && entry.generation === reply.registration.generation &&

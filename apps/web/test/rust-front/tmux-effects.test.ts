@@ -3,7 +3,9 @@
  * what a failed lane comes to. The last test carries real effects out on a private tmux socket through the native module.
  */
 import { execFileSync } from 'node:child_process';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { TerminalLaneFault } from '../../src/rust-front/terminal-lane-fault.js';
+import { terminalReads } from '../../src/rust-front/terminal-reads.js';
 import { TmuxEffects, type Effect, type EffectTransport } from '../../src/rust-front/tmux-effects.js';
 import { LaneRegistry } from '../../src/rust-front/mux-registry.js';
 import { expectMouseModeForLayout, frontTmuxEffects, type FrontTmuxEffects } from '../helpers/front-tmux-effects.js';
@@ -155,6 +157,34 @@ describe.runIf(process.platform === 'linux' && tmuxPresent)('tmux effects of a f
     }
   }, 60_000);
 
+  it('leaves a front deletion busy when the owner refuses to give its claim back', () => {
+    const registry = new LaneRegistry(front.effects);
+    const sessionId = 'occupied';
+    const reads = vi.spyOn(terminalReads(), 'request').mockImplementation(() => {
+      throw new TerminalLaneFault(409, 'Another operation owns this terminal');
+    });
+    try {
+      expect(registry.beginMutation(sessionId)).toBeNull();
+      expect(reads.mock.calls).toEqual([[{ muxBegin: { sessionId } }], [{ muxAbandon: { sessionId } }]]);
+      expect(registry.hasMutations).toBe(false);
+    } finally {
+      reads.mockRestore();
+    }
+  });
+
+  it('recovers the original console claim when its reply went missing', () => {
+    const registry = new LaneRegistry(front.effects);
+    const id = 'lost-claim';
+    expect(terminalReads().request({ muxBegin: { sessionId: id } })).toHaveProperty('muxBegun');
+    const recovered = registry.beginMutation(id)!;
+    try {
+      expect(registry.ownsMutation(recovered)).toBe(true);
+    } finally {
+      registry.releaseMutation(recovered);
+    }
+    expect(registry.hasMutations).toBe(false);
+  });
+
   it('carries real effects out on a private socket', async () => {
     const effects = front.effects;
     const registry = new LaneRegistry(effects);
@@ -175,7 +205,10 @@ describe.runIf(process.platform === 'linux' && tmuxPresent)('tmux effects of a f
     });
     expect(shown.trim()).toBe('REVERIE_TEST=value;');
     const previousPid = await effects.panePid(name);
-    const draft = { sessionId: id, muxName: name, pid: null, createdAt: null, mode: 'shell' as const, attached: false, workingDir: '/tmp' };
+    const draft = {
+      sessionId: id, muxName: name, pid: null, createdAt: null, mode: 'shell' as const,
+      owner: 'original', attached: false, workingDir: '/tmp',
+    };
     expect(await registry.launchCreated(claim, draft, {
       program: 'exec bash --noprofile --norc -i', onlyIfDead: false, boxed: false, environment,
     }, () => registry.ownsMutation(claim))).toBe(true);
@@ -204,6 +237,24 @@ describe.runIf(process.platform === 'linux' && tmuxPresent)('tmux effects of a f
     }
     expect(screen).toContain('effect-42');
     expect(tmux('list-panes', '-t', target, '-F', '#{pane_pid}')).toBe(String(pid));
+
+    const restart = registry.beginMutation(id)!;
+    expect(restart).toBeTruthy();
+    try {
+      const current = () => registry.ownsMutation(restart);
+      const launch = { program: 'exec sleep 30', boxed: false, owner: draft.owner, environment };
+      expect(await registry.respawn(restart, { ...launch, owner: 'other', mode: 'force' }, current)).toBeNull();
+      expect(await registry.respawn(restart, { ...launch, mode: 'workerViewer' }, current)).toBeNull();
+      expect(await effects.panePid(name)).toBe(pid);
+      const replaced = await registry.respawn(restart, { ...launch, mode: 'force' }, current);
+      expect(replaced).toBeGreaterThan(1);
+      expect(replaced).not.toBe(pid);
+      expect(registry.get(id)).toBe(created);
+      expect(created?.pid).toBe(replaced);
+      expect(await effects.panePid(name)).toBe(replaced);
+    } finally {
+      registry.releaseMutation(restart);
+    }
     expect(await effects.kill(name)).toBe(true);
     expect(effects.exists(name)).toBe(false);
   });

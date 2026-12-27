@@ -46,7 +46,8 @@ pub use attachment::{
 };
 pub use effects::{
     Effect, Effected, EndScope, Ended, Geometry, Held, History, Keys, LaunchCreated, MAX_PART,
-    Newline, Outcome, PaneLiveness, Part, Process, Respawn, Respawned, Text, Viewer, split,
+    Newline, Outcome, PaneLiveness, Part, Process, Respawn, RespawnMode, Respawned, Text, Viewer,
+    split,
 };
 pub use framing::{ASK, Deframer, FRAME_DEADLINE, MARK, Taken};
 pub use mux::{Document, Exit, Flushed, Metadata, Mutation, Mux, Published, Reconciled, Repaired};
@@ -252,8 +253,8 @@ pub enum Read {
     MuxRemove {
         registration: Registration,
     },
-    /// Give back whatever claim is held on a session id. The console is the only claimant, so
-    /// a claim it does not know belongs to a request whose answer it never received.
+    /// Give back a paired console claim whose reply was lost. A front-owned deletion
+    /// keeps its claim until its own guard releases it.
     MuxAbandon {
         session_id: SessionId,
     },

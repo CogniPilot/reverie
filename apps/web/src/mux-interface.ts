@@ -151,8 +151,8 @@ export interface ProviderLaunchOptions {
   advisorModel?: string;
 }
 
-/** Options for creating a new multiplexer session. */
-export interface CreateSessionOptions extends ProviderLaunchOptions {
+/** The same launch identity, provider and dispatch callbacks apply to a new or restarted pane. */
+interface PaneOptions extends ProviderLaunchOptions {
   /** Actual private first-provider owner; never persisted or accepted over HTTP. */
   dockerContinuationLaunch?:DockerEmployeeProviderLaunch;
   dockerContinuationView?:DockerEmployeeProviderView;
@@ -171,8 +171,6 @@ export interface CreateSessionOptions extends ProviderLaunchOptions {
   /** Actual original acknowledged writer owner, never supplied by a request DTO. */
   providerLaunch?: ProviderLaunchPublication;
   providerSubject?: Session;
-  /** Process-local fixed resource actor join, never a persisted/wire option. */
-  workerResourceLaunch?: ResourceWorkerLaunch;
   sessionId: string;
   workingDir: string;
   mode: SessionMode;
@@ -197,52 +195,20 @@ export interface CreateSessionOptions extends ProviderLaunchOptions {
   remote?: SessionRemote;
   /** Docker execution metadata for local tmux sessions wrapping `docker exec` */
   docker?: SessionDocker;
-  /** Owning username in multi-user mode; persisted for recovery. */
+  /** The launching owner must match any existing registration. */
   owner?: string;
 }
 
-/** Options for respawning a dead pane. */
-export interface RespawnPaneOptions extends ProviderLaunchOptions {
-  /** Actual private first-provider owner; never persisted or accepted over HTTP. */
-  dockerContinuationLaunch?:DockerEmployeeProviderLaunch;
-  dockerContinuationView?:DockerEmployeeProviderView;
-  /** Reconnect an existing worker viewer only; the broker refuses any cold start. */
-  workerAttachOnly?: boolean;
-  /** Process-local final admission (an owner stop holds the pane), checked with stillCurrent right before the launch. */
-  admitted?: () => boolean;
-  /** Private, at-most-once boundary after final admission, immediately before the actual command. */
-  onProviderDispatch?: () => void;
-  /** Actual read-only viewer transport dispatch; never a provider receipt. */
-  onViewerDispatch?: () => void;
-  /** Actual original acknowledged writer owner, never supplied by a request DTO. */
-  providerLaunch?: ProviderLaunchPublication;
-  providerSubject?: Session;
-  /** Internal, launch-only exact workspace trust for managed Codex. */
-  codexTrustWorkspace?: string;
-  /** Internal, launch-only trust for Reverie's own Codex hooks (shell-escaped --config value). */
-  codexHookTrust?: string;
-  sessionId: string;
-  workingDir: string;
-  mode: SessionMode;
-  /** Refuse if the pane is running at respawn time; never kill a process that won a recovery race. */
+export interface CreateSessionOptions extends PaneOptions {
+  /** Process-local fixed resource actor join, never a persisted/wire option. */
+  workerResourceLaunch?: ResourceWorkerLaunch;
+}
+
+export interface RespawnPaneOptions extends PaneOptions {
+  /** A worker viewer always uses this restriction, including when omitted here. */
   onlyIfDead?: boolean;
   /** Internal current-owner/binding guard, checked after awaited preparation. */
   stillCurrent?: () => boolean;
-  /** Session display name (tab name). */
-  name?: string;
-  /**
-   * Name pinned on a respawned claude as `--name` (version-gated, sanitized, local only).
-   * Deliberately NOT `name`: `--name` owns the prompt-box label, the `/resume` picker
-   * entry and the terminal title, and a pinned title stops Claude generating its own,
-   * so only a user-chosen name belongs here (see `Session.cliPinnedName`).
-   */
-  cliName?: string;
-  niceConfig?: NiceConfig;
-  /** Resume a previous Claude conversation when respawning */
-  resumeSessionId?: string;
-  claudeResumeCandidates?: readonly string[];
-  /** Extra env vars exported before launching the CLI (preserved across respawns). */
-  envOverrides?: Record<string, string>;
   /**
    * Env vars to REMOVE from the tmux session (`setenv -u`) before `envOverrides` is
    * applied. `setenv` persists at the tmux-session level and is inherited by
@@ -250,14 +216,6 @@ export interface RespawnPaneOptions extends ProviderLaunchOptions {
    * for the relaunched CLI; clearing a custom-model selection has to name it.
    */
   unsetEnvKeys?: string[];
-  /** Original tmux history-limit retained for config parity; respawn cannot resize the existing pane. */
-  historyLimit?: number;
-  /** Remote execution metadata for local tmux sessions wrapping SSH */
-  remote?: SessionRemote;
-  /** Docker execution metadata for local tmux sessions wrapping `docker exec` */
-  docker?: SessionDocker;
-  /** Owning username (multi-user); redundant on respawn since the Session object survives, kept for shape parity. */
-  owner?: string;
 }
 
 /** Options for pane buffer capture (COD-47 full-history mode). */

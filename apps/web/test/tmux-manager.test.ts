@@ -1648,6 +1648,39 @@ process.exit(result.status === null ? 1 : result.status);`);
       } finally { nonTestManager.destroy(); }
     });
 
+    it('does not restart a registered pane with a provider owned by someone else', async () => {
+      const instance = new TmuxManager();
+      const sessionId = 'ea053a32';
+      const pane = {
+        sessionId, muxName: 'reverie-ea053a32', owner: 'original', pid: 1000,
+        createdAt: Date.now(), workingDir: '/tmp', mode: 'shell' as const, attached: true,
+      };
+      try {
+        instance.registerSession(pane);
+        const options: RespawnPaneOptions = await publicationOptions({ sessionId, workingDir: '/tmp', mode: 'shell', owner: 'other' });
+        const prepare = vi.spyOn(options.providerLaunch!, 'prepare');
+        expect(await instance.respawnPane(options)).toBeNull();
+        expect(prepare).not.toHaveBeenCalled();
+        expect(startPane).not.toHaveBeenCalled();
+        expect(instance.getSession(sessionId)).toBe(pane);
+        expect(pane.pid).toBe(1000);
+      } finally { instance.destroy(); }
+    });
+
+    it('does not let an attach-only worker viewer force a live pane to restart', async () => {
+      vi.stubEnv('REVERIE_WORKER_SOCKET', '/run/fixture/worker.sock');
+      const instance = new TmuxManager();
+      const viewer = {
+        sessionId: '12345678-1234-4123-8123-123456789abc', workingDir: '/tmp', mode: 'shell' as const, workerAttachOnly: true,
+      };
+      try {
+        await instance.createSession(viewer);
+        startPane.mockClear();
+        expect(await instance.respawnPane(viewer)).toBe(4242);
+        expect(startPane.mock.lastCall![2].onlyIfDead).toBe(true);
+      } finally { instance.destroy(); }
+    });
+
     it('returns failure without retrying forcefully when tmux refuses a pane that became live', async () => {
       const nonTestManager = new TmuxManager();
       nonTestManager.registerSession({

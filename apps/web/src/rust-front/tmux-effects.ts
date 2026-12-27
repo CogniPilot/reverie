@@ -70,6 +70,12 @@ export interface PaneLaunch {
   environment: NodeJS.ProcessEnv;
 }
 
+/** A viewer reconnect has no option to force a live pane to restart. */
+export type PaneRestart = Omit<PaneLaunch, 'onlyIfDead'> & {
+  owner: string | undefined;
+  mode: 'workerViewer' | 'deadOnly' | 'force';
+};
+
 type LaunchWire = Omit<PaneLaunch, 'program' | 'environment'> & {
   program: Text;
   environment: Record<string, string>;
@@ -104,7 +110,9 @@ export type Effect =
   | { survivors: { processes: TreeProcess[] } }
   | { launch: LaunchWire & { name: string } }
   | { launchCreated: Omit<LaunchWire, 'onlyIfDead'> & { mutation: OwnerMuxMutation; row: Text } }
-  | { respawn: LaunchWire & { mutation: OwnerMuxMutation } }
+  | { respawn: Omit<LaunchWire, 'onlyIfDead'> & {
+      mutation: OwnerMuxMutation; registration: OwnerRegistration; owner?: string; mode: PaneRestart['mode'];
+    } }
   | { input: { name: string; pid: number; keys: MuxKeys } }
   | { teammateInput: { name: string; pane: string; text: Text } }
   | { capture: { name: string; pane: string | null; escapes: boolean } }
@@ -468,8 +476,13 @@ export class TmuxEffects {
     })));
   }
 
-  async respawn(mutation: OwnerMuxMutation, launch: PaneLaunch) {
-    const outcome = await this.ask(() => ({ respawn: { mutation, ...this.launchWire(launch) } }));
+  async respawn(mutation: OwnerMuxMutation, registration: OwnerRegistration, launch: PaneRestart) {
+    const outcome = await this.ask(() => ({
+      respawn: {
+        mutation, registration, owner: launch.owner, mode: launch.mode,
+        program: this.text(launch.program), boxed: launch.boxed, environment: defined(launch.environment),
+      },
+    }));
     const reply = outcome && 'respawned' in outcome ? outcome.respawned : null;
     if (!reply || !counter(reply.pid) || reply.pid <= 1 || reply.registration?.sessionId !== mutation.sessionId ||
       !counter(reply.registration.generation)) return null;

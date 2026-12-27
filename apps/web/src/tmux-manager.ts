@@ -19,6 +19,7 @@ import {
   type Effected,
   type EndScope,
   type PaneLaunch,
+  type PaneRestart,
   type TreeProcess,
   type ViewerClient,
 } from './rust-front/tmux-effects.js';
@@ -194,13 +195,12 @@ function muxProviderExecution(
 type PaneEnvironment = Pick<TmuxEffects, 'setEnvironment'>;
 
 interface PaneMutation {
-  readonly registration: MuxSession | undefined;
   current(): boolean;
   prepareCreation(name: string, historyLimit: number, environment: NodeJS.ProcessEnv): Promise<boolean>;
   readonly environment: PaneEnvironment;
   launchCreated(row: MuxCreation, launch: PaneLaunch): Promise<boolean>;
   publishCreated(): MuxSession;
-  respawn(subject: MuxSession, launch: PaneLaunch): Promise<number | null>;
+  respawn(subject: MuxSession, launch: PaneRestart): Promise<number | null>;
   release(): void;
 }
 
@@ -1193,10 +1193,12 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
   }
 
   /** One private owner excludes competing creation/respawn and publishes its own metadata only once. */
-  private _beginPaneMutation(sessionId: string): PaneMutation | undefined {
-    if (this.sessions.mutating(sessionId)) return undefined;
+  private _beginPaneMutation(options: CreateSessionOptions | RespawnPaneOptions, original?: MuxSession): PaneMutation | undefined {
+    const { sessionId, owner } = options;
+    if (this.sessions.mutating(sessionId)) throw new MuxMutationRefusedError('busy');
     const registration = this.sessions.get(sessionId);
-    if (registration) this.#dockerViewerPanes.delete(registration);
+    if (original && registration !== original) return undefined;
+    if (registration && (registration.sessionId !== sessionId || registration.owner !== owner)) return undefined;
     const fingerprint = (subject: MuxSession | undefined) => subject && JSON.stringify([
       subject.sessionId, subject.owner, subject.muxName, subject.pid, subject.workingDir, subject.mode, subject.remote, subject.docker,
     ]);
@@ -1205,11 +1207,12 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
         state: 'original', subject: registration, snapshot: fingerprint(registration),
       };
     const token = this.sessions.beginMutation(sessionId);
-    if (!token) return undefined;
+    if (!token) throw new MuxMutationRefusedError('busy');
+    if (registration) this.#dockerViewerPanes.delete(registration);
     const current = () => this.sessions.ownsMutation(token)
       && this.sessions.get(sessionId) === selection.subject && fingerprint(selection.subject) === selection.snapshot;
     return Object.freeze({
-      registration, current,
+      current,
       prepareCreation: (name: string, historyLimit: number, environment: NodeJS.ProcessEnv) =>
         this.sessions.prepareCreation(token, name, historyLimit, environment),
       environment: Object.freeze({
@@ -1224,7 +1227,7 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
         selection = {state: 'created', subject, snapshot: fingerprint(subject)!};
         return subject;
       },
-      respawn: async (subject: MuxSession, launch: PaneLaunch) => {
+      respawn: async (subject: MuxSession, launch: PaneRestart) => {
         if (selection.state !== 'original' || selection.subject !== subject || !current()) return null;
         const originalPid = subject.pid;
         const pid = await this.sessions.respawn(token, launch, current);
@@ -1242,8 +1245,8 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
   async createSession(options: CreateSessionOptions): Promise<MuxSession> {
     options = captureLaunchOptions(options);
     if (options.remote || this.sessions.get(options.sessionId)?.remote) throw new Error(REMOTE_SSH_SESSIONS_RETIRED);
-    const mutation = this._beginPaneMutation(options.sessionId);
-    if (!mutation) throw new MuxMutationRefusedError('busy');
+    const mutation = this._beginPaneMutation(options);
+    if (!mutation) throw new MuxMutationRefusedError('changed');
     try {return await this._createSession(options, mutation);}
     finally {mutation.release();}
   }
@@ -1280,8 +1283,6 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
       if (!mutation.current()) throw new MuxMutationRefusedError('changed');
       if (options.admitted && !options.admitted()) throw new Error('Session launch is no longer admitted');
     };
-    if (mutation.registration && (mutation.registration.sessionId !== sessionId || mutation.registration.owner !== owner))
-      throw new MuxMutationRefusedError('changed');
 
     if (!isValidMuxName(muxName)) {
       throw new Error('Invalid session name: contains unsafe characters');
@@ -1558,8 +1559,8 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
     } = options;
     const session = this.sessions.get(sessionId);
     if (!session || session.remote) return null;
-    const mutation = this._beginPaneMutation(sessionId);
-    if (!mutation) throw new MuxMutationRefusedError('busy');
+    const mutation = this._beginPaneMutation(options, session);
+    if (!mutation) return null;
     try {
       const muxName = session.muxName;
       const attachOnly = options.workerAttachOnly === true;
@@ -1666,7 +1667,8 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
         if (!dispatchCurrent()) return null;
         publication?.takeMuxDispatch(options.providerSubject, execution);
         const pid = await mutation.respawn(session, {
-          program: execution.command, onlyIfDead: options.onlyIfDead === true,
+          program: execution.command, owner: options.owner,
+          mode: attachOnly ? 'workerViewer' : options.onlyIfDead ? 'deadOnly' : 'force',
           boxed: Boolean(docker?.continuation), environment: launchEnvironment,
         });
         if (!pid) return null;

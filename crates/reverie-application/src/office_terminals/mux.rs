@@ -12,7 +12,7 @@ use super::sessions::Session;
 use super::{
     effects::{Effecting, HeldTexts, Installed},
     metadata::{MetadataPublisher, Unreconciled, Unsaved},
-    sessions::{LOCAL_HOOKS, Record, Sessions},
+    sessions::{Claimant, LOCAL_HOOKS, Record, Sessions},
     viewer::{Evidence as ViewerEvidence, Proofs},
 };
 use reverie_contracts::docker_viewer::Observation;
@@ -480,6 +480,10 @@ impl Mux {
     /// Answer one synchronous registry request from memory. `None` when `read` is not a
     /// registry request.
     pub fn read(&self, read: Read) -> Option<Result<Reply, Refusal>> {
+        self.read_for(Claimant::Console, read)
+    }
+
+    fn read_for(&self, claimant: Claimant, read: Read) -> Option<Result<Reply, Refusal>> {
         let ends_session = matches!(read, Read::MuxEndPublish { .. });
         let mut registry = self.registry();
         let (answer, saved) = match read {
@@ -496,13 +500,15 @@ impl Mux {
             | Read::CountConnections { .. } => {
                 return None;
             }
-            Read::MuxBegin { session_id } => (begin(&mut registry, session_id), false),
+            Read::MuxBegin { session_id } => (begin(&mut registry, session_id, claimant), false),
             Read::MuxCreatePublish { mutation } => {
                 (create::publish(&mut registry, &mutation), true)
             }
-            Read::MuxEndPublish { mutation } => (end::publish(&mut registry, &mutation), true),
+            Read::MuxEndPublish { mutation } => {
+                (end::publish(&mut registry, &mutation, claimant), true)
+            }
             Read::MuxRelease { mutation } => {
-                self.discard_placeholder(registry.sessions.release(&mutation));
+                self.discard_placeholder(registry.sessions.release(&mutation, claimant));
                 (Ok(Reply::MuxDone), false)
             }
             Read::MuxRegister { row } => (register(&mut registry, &row), true),
@@ -514,10 +520,13 @@ impl Mux {
                     .map(|_| Reply::MuxDone),
                 true,
             ),
-            Read::MuxAbandon { session_id } => {
-                self.discard_placeholder(registry.sessions.abandon(&session_id));
-                (Ok(Reply::MuxDone), false)
-            }
+            Read::MuxAbandon { session_id } => (
+                registry.sessions.abandon(&session_id).map(|pane| {
+                    self.discard_placeholder(pane);
+                    Reply::MuxDone
+                }),
+                false,
+            ),
             Read::PaneExitClear { mux_name } => {
                 registry.exits.clear(&mux_name);
                 (Ok(Reply::MuxDone), false)
@@ -1185,8 +1194,15 @@ impl Drop for ExitRead<'_> {
     }
 }
 
-fn begin(registry: &mut Registry, session_id: SessionId) -> Result<Reply, Refusal> {
-    let mutation = registry.sessions.begin(session_id).ok_or(Refusal::OWNED)?;
+fn begin(
+    registry: &mut Registry,
+    session_id: SessionId,
+    claimant: Claimant,
+) -> Result<Reply, Refusal> {
+    let mutation = registry
+        .sessions
+        .begin_for(session_id, claimant)
+        .ok_or(Refusal::OWNED)?;
     // A pane is about to be replaced: a read that began before must not record its exit.
     registry.exits.invalidate_read();
     Ok(Reply::MuxBegun { mutation })

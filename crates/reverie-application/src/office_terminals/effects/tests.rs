@@ -86,7 +86,7 @@ async fn pane_pid(installed: &Installed, socket: &str) -> i32 {
 #[tokio::test]
 async fn claimed_respawn_observes_and_publishes_the_replacement_once() {
     use crate::office_terminals::mux::{Mux, OfficeMux};
-    use reverie_contracts::terminal_lane_v1::{Document, Read, Reply, SessionId};
+    use reverie_contracts::terminal_lane_v1::{Document, Read, Reply, RespawnMode, SessionId};
 
     let Some(server) = Socket::new() else {
         return;
@@ -100,7 +100,7 @@ async fn claimed_respawn_observes_and_publishes_the_replacement_once() {
     let saved = state.join("mux-sessions.json");
     let mux = Mux::restore(&saved, OfficeMux::named(server.0.clone()), || {}).unwrap();
     let row = Document::parse(format!(
-        r#"{{"sessionId":"fixture","muxName":"{NAME}","pid":{original_pid},"mode":"claude"}}"#
+        r#"{{"sessionId":"fixture","muxName":"{NAME}","pid":{original_pid},"mode":"claude","owner":"original"}}"#
     ))
     .unwrap();
     let Some(Ok(Reply::MuxRegistered { registration })) = mux.read(Read::MuxRegister { row })
@@ -112,18 +112,37 @@ async fn claimed_respawn_observes_and_publishes_the_replacement_once() {
     }) else {
         panic!("fixture mutation refused");
     };
-    let restart = |only_if_dead| {
+    let restart = |mode, owner: Option<&str>, selected| {
         Effect::Respawn(Respawn {
             mutation: mutation.clone(),
+            registration: selected,
+            owner: owner.map(str::to_owned),
             program: Text::Inline(r#"printf '%s\n' 'native; $opaque'; exec sleep 30"#.into()),
-            only_if_dead,
+            mode,
             boxed: false,
             environment: environment(),
         })
     };
-    assert_eq!(mux.tmux(restart(true)).await, Ok(Outcome::Respawned(None)));
+    let owner = Some("original");
+    for denied in [None, Some("other")] {
+        let wrong = restart(RespawnMode::Force, denied, registration.clone());
+        assert_eq!(mux.tmux(wrong).await, Err(Refusal::REPLACED));
+    }
+    let mut foreign = registration.clone();
+    foreign.session_id = SessionId::parse("another").unwrap();
+    assert_eq!(
+        mux.tmux(restart(RespawnMode::Force, owner, foreign)).await,
+        Err(Refusal::REPLACED)
+    );
+    for mode in [RespawnMode::DeadOnly, RespawnMode::WorkerViewer] {
+        assert_eq!(
+            mux.tmux(restart(mode, owner, registration.clone())).await,
+            Ok(Outcome::Respawned(None))
+        );
+    }
+    let force = || restart(RespawnMode::Force, owner, registration.clone());
     assert_eq!(pane_pid(&installed, socket).await, original_pid);
-    let Ok(Outcome::Respawned(Some(replacement))) = mux.tmux(restart(false)).await else {
+    let Ok(Outcome::Respawned(Some(replacement))) = mux.tmux(force()).await else {
         panic!("the original claim did not publish its replacement");
     };
     let new_pid = pane_pid(&installed, socket).await;
@@ -138,7 +157,7 @@ async fn claimed_respawn_observes_and_publishes_the_replacement_once() {
             .await
             .contains("native; $opaque")
     );
-    assert_eq!(mux.tmux(restart(false)).await, Err(Refusal::REPLACED));
+    assert_eq!(mux.tmux(force()).await, Err(Refusal::REPLACED));
     assert_eq!(
         mux.read(Read::MuxRemove { registration }),
         Some(Err(Refusal::REPLACED))

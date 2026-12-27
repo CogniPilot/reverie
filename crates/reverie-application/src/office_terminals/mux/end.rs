@@ -1,5 +1,5 @@
 //! End the exact registration and publish only an eligible original result.
-use super::{MAX_ENDED, Mux, Record, Registry, truthy};
+use super::{Claimant, MAX_ENDED, Mux, Record, Registry, truthy};
 use reverie_contracts::{
     js_json::Value,
     terminal_lane_v1::{
@@ -14,9 +14,12 @@ const END_DEADLINE: Duration = Duration::from_secs(11);
 impl Mux {
     /// The front's session deletion uses the same native claim as a console request.
     pub async fn end(&self, id: &SessionId) -> bool {
-        let Some(Ok(Reply::MuxBegun { mutation })) = self.read(Read::MuxBegin {
-            session_id: id.clone(),
-        }) else {
+        let Some(Ok(Reply::MuxBegun { mutation })) = self.read_for(
+            Claimant::Front,
+            Read::MuxBegin {
+                session_id: id.clone(),
+            },
+        ) else {
             return false;
         };
         let claim = EndClaim {
@@ -25,9 +28,12 @@ impl Mux {
         };
         let result = self.end_claimed(&claim.mutation, EndScope::Session).await;
         matches!(result, Ok(Outcome::Ended(Ended::Ended)))
-            && self.read(Read::MuxEndPublish {
-                mutation: claim.mutation.clone(),
-            }) == Some(Ok(Reply::MuxDone))
+            && self.read_for(
+                Claimant::Front,
+                Read::MuxEndPublish {
+                    mutation: claim.mutation.clone(),
+                },
+            ) == Some(Ok(Reply::MuxDone))
     }
 
     pub(super) async fn end_claimed(
@@ -78,9 +84,12 @@ struct EndClaim<'a> {
 
 impl Drop for EndClaim<'_> {
     fn drop(&mut self) {
-        self.owner.read(Read::MuxRelease {
-            mutation: self.mutation.clone(),
-        });
+        self.owner.read_for(
+            Claimant::Front,
+            Read::MuxRelease {
+                mutation: self.mutation.clone(),
+            },
+        );
     }
 }
 
@@ -111,8 +120,12 @@ fn stop_effect(record: &Record, scope: EndScope) -> Result<Option<Effect>, Ended
     }
 }
 
-pub(super) fn publish(registry: &mut Registry, mutation: &Mutation) -> Result<Reply, Refusal> {
-    let (registration, record) = registry.sessions.remove_ended(mutation)?;
+pub(super) fn publish(
+    registry: &mut Registry,
+    mutation: &Mutation,
+    claimant: Claimant,
+) -> Result<Reply, Refusal> {
+    let (registration, record) = registry.sessions.remove_ended(mutation, claimant)?;
     if let Some(name) = record.text("muxName") {
         registry.exits.clear(&name);
     }

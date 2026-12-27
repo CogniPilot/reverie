@@ -417,12 +417,24 @@ pub enum Outcome {
     Processes(Vec<Process>),
 }
 
+/// A worker viewer may only reconnect to a dead outer pane, even when
+/// the calling session normally permits a forced provider restart.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RespawnMode {
+    WorkerViewer,
+    DeadOnly,
+    Force,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Respawn {
     pub mutation: Mutation,
+    pub registration: Registration,
+    pub owner: Option<String>,
     pub program: Text,
-    pub only_if_dead: bool,
+    pub mode: RespawnMode,
     pub boxed: bool,
     pub environment: BTreeMap<String, String>,
 }

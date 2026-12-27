@@ -463,9 +463,14 @@ Landed:
   its `Registration` and the generation it was registered at (`born`), the
   claims held, the pane exits seen, and the publication status of the saved
   file. The console reads all of it in place.
-- Registry requests on the synchronous lane: `muxBegin`, `muxCreated`,
-  `muxRespawned`, `muxRelease`, `muxAbandon`, `muxRegister`, `muxPut`,
-  `muxRemove` and `paneExitClear`. A row crosses as the console's own JSON
+- The front and the paired console share Rust mutation claims. Each claim
+  records its claimant. A console recovering a lost reply can only give back
+  its own claim. A front deletion keeps its guard until it finishes, including
+  while it waits for tmux. Rust checks the selected registration and launching
+  owner before a restart. A worker viewer can only replace a dead pane.
+- The console uses `muxBegin`, `muxCreatePublish`, `muxEndPublish`,
+  `muxRelease`, `muxAbandon`, `muxRegister`, `muxPut` and `paneExitClear`
+  on the synchronous lane. A row crosses as the console's own JSON
   text, so its property order is the console's. The console writes a request
   again after either side lost its place, so the front keeps the last answer
   of the lane and repeats it: a request is carried out once.

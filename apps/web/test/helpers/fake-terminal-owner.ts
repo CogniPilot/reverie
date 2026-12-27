@@ -43,7 +43,6 @@ function memoryRegistry(
     has: (id) => registry.has(id),
     get: (id) => registry.get(id),
     set: (id, row) => registry.set(id, row),
-    delete: (id) => registry.delete(id),
     keys: () => registry.keys(),
     values: () => registry.values(),
     observe: (id, name, pid) => registry.observe(id, name, pid),
@@ -96,7 +95,9 @@ function memoryRegistry(
     },
     respawn: async (claim, launch, current) => {
       const row = registry.get(claimed.get(claim) ?? '');
-      if (!row || !current() || await effects.launch(row.muxName, launch) !== 'applied' || !current()) return null;
+      if (!row || row.owner !== launch.owner || !current()) return null;
+      const pane = { ...launch, onlyIfDead: launch.mode !== 'force' };
+      if (await effects.launch(row.muxName, pane) !== 'applied' || !current()) return null;
       const pid = await effects.panePid(row.muxName);
       if (!pid || !current() || !registry.publishRespawned(claim as Claim)) return null;
       clearExit(row.muxName);

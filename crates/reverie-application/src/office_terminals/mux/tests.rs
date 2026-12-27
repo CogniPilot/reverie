@@ -708,6 +708,41 @@ async fn uncertain_session_end_never_publishes_or_erases_the_original_registrati
 }
 
 #[tokio::test]
+async fn console_recovery_cannot_abandon_an_in_flight_front_end() {
+    let fixture = fixture(Some(CREATED));
+    let id = SessionId::parse(LOCAL).unwrap();
+    let registration = fixture.registration(LOCAL);
+    let mux = fixture.mux.clone();
+    let session_id = id.clone();
+    *fixture.host.during_effect.lock().unwrap() = Some(Box::new(move || {
+        let begin = || {
+            mux.read(Read::MuxBegin {
+                session_id: session_id.clone(),
+            })
+        };
+        assert_eq!(begin(), Some(Err(Refusal::OWNED)));
+        // The console got a conflict without a local ticket and assumes its
+        // original begin reply was lost. The front is still awaiting tmux.
+        let abandoned = mux.read(Read::MuxAbandon {
+            session_id: session_id.clone(),
+        });
+        assert_eq!(begin(), Some(Err(Refusal::OWNED)));
+        assert_eq!(abandoned, Some(Err(Refusal::OWNED)));
+        let mutation = mux.published().unwrap().mutations[0].clone();
+        assert_eq!(
+            mux.read(Read::MuxRelease { mutation }),
+            Some(Ok(Reply::MuxDone))
+        );
+        assert_eq!(begin(), Some(Err(Refusal::OWNED)));
+    }));
+    assert!(fixture.mux.end(&id).await);
+    assert_eq!(fixture.host.effects.lock().unwrap().len(), 1);
+    assert_eq!(fixture.mux.published().unwrap().ended, [registration]);
+    assert!(!fixture.saved().await.contains(LOCAL));
+    assert!(fixture.begin(LOCAL).is_ok());
+}
+
+#[tokio::test]
 async fn front_deletion_requires_an_end_reply_for_a_local_session() {
     for answer in [
         Outcome::Done(false),
