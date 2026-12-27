@@ -29,7 +29,8 @@ import { captureLaunchProtocolAdmission } from './initial-launch-admission.js';
 import {EmployeeRecoveryAttempt} from './employee-recovery-attempt.js';
 import { legacySubscriptionThreadKey, legacyThreadBinding } from './legacy-thread-binding.js';
 import {inputObjectIdentity, issueInputAdmission, TerminalInputUnconfirmedError, TerminalPaneRefusedError} from './terminal-input-outcome.js';
-import {issueSessionProviderLease, type SessionProviderLease} from './session-provider-lease.js';
+import type { ProviderHookReport } from './provider-hook-report.js';
+import {acceptProviderReport, issueSessionProviderLease, type SessionProviderLease} from './session-provider-lease.js';
 import {prepareWorkspaceHooks, workspaceHookPolicy, type WorkspaceHookPreparation, type WorkspaceHookConfiguration} from './workspace-hook-policy.js';
 import { prepareWorkspaceSummaryHooks } from './workspace-summary-hooks.js';
 import { cliConfigContent } from './cli-config-content.js';
@@ -921,6 +922,10 @@ export class Session extends EventEmitter {
   admitHookReport(value: unknown): HookAdmission {
     return this.#hooks.admit(this.providerHooksObservable, getCli(this.mode)?.capabilities.hooks,
       typeof value === 'string' ? value : undefined);
+  }
+
+  acceptHookReport(report: ProviderHookReport, presented: unknown, currentOwner: () => boolean) {
+    return acceptProviderReport(this, this.#hooks, report, presented, () => currentOwner() && this.providerHooksObservable);
   }
 
   admitManagedHookPoll(generation: unknown) {

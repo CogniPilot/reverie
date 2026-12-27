@@ -783,6 +783,60 @@ async function hookHarness(session: Session, principal?: () => AuthUser) {
     headers: token ? {'x-reverie-hook-generation': token} : {},
     payload: {event, sessionId: session.id, data: {session_id: 'untrusted-predecessor', transcript_path: '/tmp/synthetic-transcript'}}})};
 }
+it('keeps supervised retries with their original live session even when a replacement reuses the ID', async () => {
+  const original = new Session({workingDir: workspace, mode: 'deepseek'});
+  const replacement = new Session({workingDir: workspace, mode: 'deepseek', id: original.id});
+  sessions.push(original, replacement);
+  const {app, ctx} = await hookHarness(original);
+  const report = (seq: number) => app.inject({method: 'POST', url: '/api/hook-event',
+    payload: {event: 'stop', sessionId: original.id, data: {source: 'dsh-status-shim', seq}}});
+  try {
+    for (const seq of [8, 8, 7]) expect((await report(seq)).statusCode).toBe(200);
+    expect(ctx.broadcast).toHaveBeenCalledTimes(1);
+    ctx.sessions.set(original.id, replacement as never);
+    for (const seq of [1, 1, 2]) expect((await report(seq)).statusCode).toBe(200);
+    expect(ctx.broadcast).toHaveBeenCalledTimes(3);
+  } finally {await app.close();}
+});
+
+it('drops a disabled supervised report before any callback effects', async () => {
+  const session = new Session({workingDir: workspace, mode: 'deepseek', deepSeekConfig: {statusReporting: false}});
+  sessions.push(session);
+  const {app, ctx, post} = await hookHarness(session);
+  const observe = vi.spyOn(session, 'observeProviderHookConversation');
+  try {
+    expect((await post(undefined)).statusCode).toBe(200);
+    for (const effect of [observe, ctx.startTranscriptWatcher, ctx.broadcast, ctx.sendPushNotifications])
+      expect(effect).not.toHaveBeenCalled();
+  } finally {await app.close();}
+});
+
+it('withholds a compacting update when persistence loses the original session', async () => {
+  const session = new Session({workingDir: workspace, mode: 'deepseek'});
+  sessions.push(session);
+  const {app, ctx, post} = await hookHarness(session);
+  ctx.persistSessionState.mockImplementationOnce(() => {ctx.sessions.delete(session.id);});
+  try {
+    expect((await post(undefined, 'compact_started')).statusCode).toBe(200);
+    expect(ctx.persistSessionState).toHaveBeenCalledTimes(1);
+    expect(ctx.broadcast).not.toHaveBeenCalled();
+    expect(ctx.startTranscriptWatcher).not.toHaveBeenCalled();
+  } finally {await app.close();}
+});
+
+it('stops publishing when a hook broadcast loses the original session', async () => {
+  const session = new Session({workingDir: workspace, mode: 'deepseek'});
+  sessions.push(session);
+  const {app, ctx, post} = await hookHarness(session);
+  ctx.broadcast.mockImplementationOnce(() => {ctx.sessions.delete(session.id);});
+  try {
+    expect((await post(undefined)).statusCode).toBe(200);
+    expect(ctx.broadcast).toHaveBeenCalledTimes(1);
+    expect(ctx.broadcastSessionStateDebounced).not.toHaveBeenCalled();
+    expect(ctx.sendPushNotifications).not.toHaveBeenCalled();
+  } finally {await app.close();}
+});
+
 it.each(['success', 'failure', 'stop'] as const)('rejects all predecessor mutations during controlled start and after %s', async outcome => {
   const start = await controlledMuxStart();
   const {app, ctx, post} = await hookHarness(start.session);

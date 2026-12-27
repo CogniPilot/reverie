@@ -22,3 +22,32 @@ export function readProviderHookReport(value: unknown): ProviderHookReport | str
   if (error) return error;
   return { event, sessionId, data } as ProviderHookReport;
 }
+
+export interface HookCapabilityOptions {
+  /** Absent only when querying the CLI catalog. */
+  workspaceHookConfiguration?: 'prepared' | 'opted-out' | 'unknown';
+  /** The supervisor bridge is enabled by default for local sessions. */
+  deepSeekStatusReporting?: boolean;
+  deepSeekBridgeUnreachable?: boolean;
+}
+
+/** Wait eligibility and report processing use the same session observations. */
+export function sessionHookOptions(session: {
+  deepSeekStatusReporting?: boolean;
+  docker?: unknown;
+  remote?: unknown;
+  workspaceHookConfiguration?: 'prepared' | 'opted-out' | 'unknown';
+}): HookCapabilityOptions {
+  return {
+    workspaceHookConfiguration: session.workspaceHookConfiguration ?? 'unknown',
+    deepSeekStatusReporting: session.deepSeekStatusReporting,
+    deepSeekBridgeUnreachable: Boolean(session.docker || session.remote),
+  };
+}
+
+export function supervisorContext(options: HookCapabilityOptions) {
+  return {
+    reporting: options.deepSeekStatusReporting !== false,
+    reachable: options.deepSeekBridgeUnreachable !== true,
+  };
+}

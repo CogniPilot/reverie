@@ -1,7 +1,8 @@
 import { sessionTerminalFixture } from '../helpers/session-terminal-fixture.js';
 import {issueInputAdmission, TerminalInputUnconfirmedError} from '../../src/terminal-input-outcome.js';
 import {nativeOffice, type NativeInputSubject} from '../../src/owner-auth/native-module.js';
-import {issueSessionProviderLease, type SessionProviderLease} from '../../src/session-provider-lease.js';
+import type { ProviderHookReport } from '../../src/provider-hook-report.js';
+import {acceptProviderReport, issueSessionProviderLease, type SessionProviderLease} from '../../src/session-provider-lease.js';
 /**
  * Shared MockSession for tests that need terminal simulation.
  * Used by route and subagent tests.
@@ -352,18 +353,26 @@ export class MockSession extends EventEmitter {
     return issueInputAdmission(this.inputSubject.token, () => !this.providerInputHeld && !this.terminalInputHeld && (!caller || caller()) && identity());
   }
   private providerEpoch = 0;
-  captureApprovalProviderLease(currentOwner: () => boolean = () => true): SessionProviderLease {
-    const epoch = this.providerEpoch;
-    const mode = this.mode;
-    const originalOwner = this.owner;
+  private currentProvider(currentOwner: () => boolean) {
+    const {providerEpoch, mode, owner} = this;
     const { identity, hooks } = this.hookFixture;
-    if ((identity.owner ?? undefined) !== originalOwner) {
-      identity.assignOwner(originalOwner);
+    if ((identity.owner ?? undefined) !== owner) {
+      identity.assignOwner(owner);
       hooks.restoreAttachment();
     }
+    return {hooks, current: () => currentOwner() && this.providerEpoch === providerEpoch
+      && this.mode === mode && this.owner === owner};
+  }
+
+  acceptHookReport(report: ProviderHookReport, presented: unknown, currentOwner: () => boolean) {
+    const {hooks, current} = this.currentProvider(currentOwner);
+    return acceptProviderReport(this, hooks, report, presented, current);
+  }
+
+  captureApprovalProviderLease(currentOwner: () => boolean = () => true): SessionProviderLease {
+    const {hooks, current} = this.currentProvider(currentOwner);
     const approval = hooks.captureApproval(true, 'always')!;
-    return issueSessionProviderLease(this, () => currentOwner() && this.providerEpoch === epoch
-      && this.mode === mode && this.owner === originalOwner && hooks.approvalCurrent(approval, true, 'always'), approval);
+    return issueSessionProviderLease(this, () => current() && hooks.approvalCurrent(approval, true, 'always'), approval);
   }
 
   /** Mirrors Session.setMode (POST /api/sessions/:id/mode). */

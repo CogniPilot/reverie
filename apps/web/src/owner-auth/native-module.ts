@@ -1966,6 +1966,23 @@ export interface NativeHookAuthority {
   restoreAttachment(): void;
   attachVerifiedWorker(generation?: string): void;
   admit(live: boolean, capability: HookCapability | undefined, presented?: string): HookAdmission;
+  acceptReport(input: {
+    live: boolean;
+    modeCapability?: HookCapability;
+    presented?: string;
+    event: string;
+    source?: string;
+    sequence?: number;
+    reporting: boolean;
+    reachable: boolean;
+  }): {
+    approval: NativeHookApproval;
+    answerInTerminal: boolean;
+    signal?: 'stop' | 'blocked' | null;
+    prompt?: 'permission' | 'question' | 'idle' | null;
+    clearsPrompt: boolean;
+    compaction?: NativeCompactionReport | null;
+  } | null | undefined;
   captureApproval(live: boolean, capability?: HookCapability): NativeHookApproval | null | undefined;
   approvalCurrent(approval: NativeHookApproval, live: boolean, capability?: HookCapability): boolean;
   admitManagedPoll(live: boolean, capability: HookCapability | undefined, presented?: string): NativeManagedPollAdmission;
@@ -2268,7 +2285,7 @@ interface OfficeModule {
     [Symbol.hasInstance](value: unknown): boolean;
     withoutPublication(workspace: string, optedOut: boolean): NativeWorkspaceHookPreparation;
   };
-  OfficeSupervisedHookReports: new () => { admit(session: string, seq: number, nowMs: number): boolean };
+  officeHooksAvailable(reporting: boolean, reachable: boolean, capability?: HookCapability, workspace?: HookConfiguration): boolean;
   officeBoxedClaudeHookSettings(): string;
   officeClaudeHookRecipe(context: NativeHookContextScripts, scripts: {
     subagentStop: string;
@@ -2291,12 +2308,6 @@ interface OfficeModule {
   officePrepareSelectedClaudeProfile(profile: string, workingDir: string, bypassAlreadySelected: boolean): Promise<void>;
   officePrepareClaudeWorkspaceHooks(workspace: string, install: boolean,
     recipe: NativeClaudeWorkspaceHookRecipe): Promise<NativeWorkspaceSettingsResult>;
-  officeProviderHookEffects(admission: HookAdmission, event: string, hooksAvailable: boolean): {
-    signal?: 'stop' | 'blocked' | null;
-    prompt?: 'permission' | 'question' | 'idle' | null;
-    clearsPrompt: boolean;
-    compaction?: NativeCompactionReport | null;
-  };
   officeProviderHookDisplay(payload: string): string;
   OfficeApprovalInbox: new () => NativeApprovalInbox;
   officeApprovalCapture(raw: string): string | null | undefined;
@@ -3250,12 +3261,12 @@ export function nativeOffice(): OfficeModule {
     'OfficePasteSettle', 'officePasteSettleBudget', 'officeOpenCodePasteFloor', 'officeTerminalDeliverySleep',
     'officeGuardOpenCodeText', 'officeOpenCodeShellFooter', 'OfficeOpenCodeShellGuard',
     'OfficeSubmitFlow', 'officePastesInsteadOfKeys',
-    'OfficeHookAuthority', 'OfficeWorkspaceHookPreparation', 'OfficeHookCredential', 'OfficeSupervisedHookReports', 'officeBoxedClaudeHookSettings',
+    'OfficeHookAuthority', 'OfficeWorkspaceHookPreparation', 'OfficeHookCredential', 'officeBoxedClaudeHookSettings',
     'officeClaudeHookRecipe', 'officeCodexHookRecipe', 'officeEditWorkspaceSettings',
     'officeReadCodexWorkspaceHooks', 'officeClassifyCodexHookTrust', 'officeCodexHookTrustArgument',
     'officeCodexWorkspaceTrustArgument',
     'officeClaudeWorkspaceHookRecipe', 'officePrepareClaudeWorkspaceHooks', 'officePrepareSelectedClaudeProfile',
-    'officeProviderHookEffects', 'officeProviderHookDisplay', 'officeProviderCallbackError', 'officeStatusTelemetryReport',
+    'officeHooksAvailable', 'officeProviderHookDisplay', 'officeProviderCallbackError', 'officeStatusTelemetryReport',
     'OfficeApprovalInbox', 'officeApprovalCapture', 'officeApprovalChoices', 'officeInspectApprovalCapture',
     'OfficeBoxedProviderObservation', 'officeBoxedLaptopWork', 'officeBoxedProviderExit',
     'officeBoxedProviderEnvironment', 'officeBoxedProviderArguments', 'officeBoxedContainerIncarnation', 'officeBoxedRecoveryPending',

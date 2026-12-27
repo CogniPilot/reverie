@@ -13,8 +13,8 @@ use crate::{
     session_waits::Signal,
 };
 pub use dispatch::{Begin, Dispatch, Settlement};
-pub use effects::{Effects, Prompt};
-use indexmap::IndexMap;
+use effects::SupervisedSequence;
+pub use effects::{Effects, Prompt, Report, Supervisor};
 pub use managed_poll::{ManagedPollAdmission, ManagedPollLease};
 pub use publication::{Approval, Publication, PublicationScope, StoppedPublication};
 use std::sync::Arc;
@@ -131,6 +131,7 @@ pub struct Authority {
     active_start: Option<Arc<SessionSelection>>,
     workspace_preparation: Option<WorkspacePreparation>,
     initial_launch: initial_launch::InitialLaunch,
+    supervised: SupervisedSequence,
 }
 
 #[cfg(test)]
@@ -154,6 +155,7 @@ impl Authority {
             active_start: None,
             workspace_preparation: None,
             initial_launch: initial_launch::InitialLaunch::default(),
+            supervised: SupervisedSequence::default(),
         }
     }
 
@@ -256,26 +258,5 @@ impl Authority {
     pub fn permits_observation(&self, live: bool, capability: Capability) -> bool {
         live && (matches!(self.evidence(), Evidence::Legacy | Evidence::Prepared(_))
             || capability == Capability::Supervised)
-    }
-}
-
-const SEQUENCE_WINDOW_MS: f64 = 60_000.0;
-const SEQUENCE_SESSIONS: usize = 500;
-
-/// Supervised reporters may reset their counter after a quiet period.
-#[derive(Default)]
-pub struct SupervisedReports(IndexMap<String, (f64, f64)>);
-
-impl SupervisedReports {
-    pub fn admit(&mut self, session: String, sequence: f64, now_ms: f64) -> bool {
-        if let Some(&(previous, at)) = self.0.get(&session) {
-            if sequence <= previous && now_ms - at < SEQUENCE_WINDOW_MS {
-                return false;
-            }
-        } else if self.0.len() >= SEQUENCE_SESSIONS {
-            self.0.shift_remove_index(0);
-        }
-        self.0.insert(session, (sequence, now_ms));
-        true
     }
 }

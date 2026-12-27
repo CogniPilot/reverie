@@ -476,9 +476,16 @@ export function isPlainPromptInput(input: string): boolean {
  * Persist session state and broadcast a SessionUpdated event.
  * Replaces the repeated two-line pattern across route handlers.
  */
-export function persistAndBroadcastSession(ctx: SessionPort & EventPort, session: Session): void {
+export function persistAndBroadcastSession(
+  ctx: SessionPort & EventPort,
+  session: Session,
+  current: () => boolean = () => true
+): void {
+  if (!current()) return;
   ctx.persistSessionState(session);
-  ctx.broadcast(SseEvent.SessionUpdated, ctx.getSessionStateWithRespawn(session));
+  if (!current()) return;
+  const state = ctx.getSessionStateWithRespawn(session);
+  if (current()) ctx.broadcast(SseEvent.SessionUpdated, state);
 }
 
 /**

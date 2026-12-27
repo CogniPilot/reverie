@@ -1143,6 +1143,13 @@ SessionStart context after the Office rechecks the room and company setting.
 This callback uses a bounded read and never submits terminal input. The paired
 Office still consumes the report for its existing runtime supervisor.
 
+The Rust session owner accepts each provider report against the current launch
+and returns its effects with the matching provider lease. Wait requests and
+report handling use the same hook availability rules. Each live session tracks
+the ordering of supervised retries independently. The console authenticates
+requests and checks the original lease between updates to transcripts, saved
+state, approvals and notifications.
+
 Rust renders the boxed Claude hook settings for both the capsule build and the
 Office launcher. The managed startup hook reads the scoped journal brief when
 Claude starts, resumes, clears, or forks a conversation. On compaction the

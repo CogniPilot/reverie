@@ -9,6 +9,8 @@ import {
 } from '../config/agent-wait.js';
 import type { SessionMode, SessionStatus } from '../types.js';
 import { getCli } from '../config/cli-registry/registry.js';
+import { supervisorContext, type HookCapabilityOptions } from '../provider-hook-report.js';
+export { sessionHookOptions, type HookCapabilityOptions } from '../provider-hook-report.js';
 
 // ─── Signals ─────────────────────────────────────────────────────────────────
 
@@ -91,29 +93,6 @@ export function signalForStatus(status: SessionStatus): WaitSignal | null {
   }
 }
 
-/** Per-session facts that can turn a mode's hook capability OFF for one session. */
-export interface HookCapabilityOptions {
-  /** Private current-start configuration evidence; omitted only for a pure capability query. */
-  workspaceHookConfiguration?: 'prepared' | 'opted-out' | 'unknown';
-  /**
-   * `deepSeekConfig.statusReporting`, verbatim (so `undefined` means "not sent",
-   * i.e. ON). `false` is the per-session opt-out that stops `_configureCliEnv()`
-   * exporting the `HERDR_*` triple, which is the ONLY thing that makes a dsh
-   * session emit hook events at all.
-   */
-  deepSeekStatusReporting?: boolean;
-  /**
-   * True when the pane's harness runs somewhere the status bridge cannot reach:
-   * a docker case (`docker exec` does not carry the local tmux env into the
-   * container, and the loopback-bound API is unreachable from it) or a
-   * remote-SSH case (the `HERDR_*` triple is set on the LOCAL ssh process, not
-   * the remote shell). Such a session never posts a hook event however the
-   * statusReporting flag is set, so `until=stop` on it would burn its whole
-   * timeout on every turn.
-   */
-  deepSeekBridgeUnreachable?: boolean;
-}
-
 /**
  * Whether this session ever POSTs Reverie hook events, and therefore whether
  * `stop` / `blocked` can ever fire for it.
@@ -146,48 +125,13 @@ export interface HookCapabilityOptions {
  * function only about hook SIGNALS.
  */
 export function hooksAvailableForMode(mode: SessionMode, options: HookCapabilityOptions = {}): boolean {
-  // A TRI-state capability, not a boolean, because the three answers are genuinely
-  // different questions — see CliCapabilities.hooks.
-  switch (getCli(mode)?.capabilities.hooks) {
-    case 'always':
-      // Mode capability alone is a pure catalog question. A live Session must
-      // additionally own current-start configuration evidence.
-      return options.workspaceHookConfiguration === undefined || options.workspaceHookConfiguration === 'prepared';
-    case 'supervised':
-      // The CLI REPORTS its own state to a supervisor and Reverie is that supervisor
-      // (deepseek, via deepseek-status-shim.ts) — definitive signals rather than inferred
-      // ones, which is what earns it a yes. But the user can disarm the bridge, and a
-      // docker/remote session cannot reach it at all; in either case nothing on the box
-      // will ever post one, so the answer has to come from the SESSION, not the mode.
-      return options.deepSeekStatusReporting !== false && options.deepSeekBridgeUnreachable !== true;
-    default:
-      // 'none', and an unregistered mode. Every other CLI's idle is output-stabilization
-      // guesswork, and must keep failing the ask rather than promising a signal that never
-      // arrives.
-      return false;
-  }
-}
-
-/**
- * Lift the per-session hook facts off a live session.
- *
- * Structurally typed on purpose: this module is pure and deliberately imports no
- * `Session` (importing it would drag node-pty and the session layer into every
- * consumer). One helper rather than an inline object literal at each of the four
- * call sites, so a future per-session fact is added in one place instead of
- * being forgotten at three of them.
- */
-export function sessionHookOptions(session: {
-  deepSeekStatusReporting?: boolean;
-  docker?: unknown;
-  remote?: unknown;
-  workspaceHookConfiguration?: 'prepared' | 'opted-out' | 'unknown';
-}): HookCapabilityOptions {
-  return {
-    workspaceHookConfiguration: session.workspaceHookConfiguration ?? 'unknown',
-    deepSeekStatusReporting: session.deepSeekStatusReporting,
-    deepSeekBridgeUnreachable: Boolean(session.docker || session.remote),
-  };
+  const bridge = supervisorContext(options);
+  return nativeOffice().officeHooksAvailable(
+    bridge.reporting,
+    bridge.reachable,
+    getCli(mode)?.capabilities.hooks,
+    options.workspaceHookConfiguration
+  );
 }
 
 /** Outcome of resolving a caller-supplied wait target against a session's mode. */

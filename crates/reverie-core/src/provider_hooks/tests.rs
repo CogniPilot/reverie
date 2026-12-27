@@ -136,12 +136,6 @@ fn viewer_activation_and_report_retries_do_not_prove_a_new_start() {
     let attachment = authority.admit(true, Capability::Always, None);
     assert_eq!(attachment, Admission::LegacyAttachment);
     assert_eq!(attachment.signal("stop", true), None);
-
-    let mut reports = SupervisedReports::default();
-    assert!(reports.admit("first".into(), 7.0, 10.0));
-    assert!(!reports.admit("first".into(), 7.0, 20.0));
-    assert!(reports.admit("other".into(), 1.0, 20.0));
-    assert!(reports.admit("first".into(), 1.0, 60_010.0));
 }
 
 #[test]

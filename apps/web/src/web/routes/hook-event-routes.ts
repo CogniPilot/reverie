@@ -1,4 +1,4 @@
-import {sessionProviderLeaseCurrent} from '../../session-provider-lease.js';
+import { sessionProviderLeaseCurrent } from '../../session-provider-lease.js';
 /**
  * @fileoverview Hook event route.
  * Receives Claude Code hook events and broadcasts to SSE clients.
@@ -18,26 +18,9 @@ import { sanitizeHookData, invalidBody, persistAndBroadcastSession } from '../ro
 import { readProviderHookReport } from '../../provider-hook-report.js';
 import { persistDockerCaseClaudeSessionId } from '../../docker-hosts.js';
 import { getDataDir } from '../../config/instance.js';
-import { getCli } from '../../config/cli-registry/registry.js';
-import { nativeOffice } from '../../owner-auth/native-module.js';
-import { sessionWaits, hooksAvailableForMode, sessionHookOptions } from '../session-wait-registry.js';
+import { sessionWaits } from '../session-wait-registry.js';
 import { approvalInbox } from '../approval-inbox.js';
 import type { SessionPort, EventPort, ConfigPort, InfraPort } from '../ports/index.js';
-
-/**
- * Last DeepSeek status-bridge sequence number seen per session.
- *
- * The Herdr contract the dsh TUI speaks stamps every report with `--seq <n>`
- * and RETRIES failed deliveries with backoff — so a stale report can land
- * AFTER a newer one, and applying it in arrival order resolves an approval
- * with a retried `working` while the harness sits blocked, or releases a wait
- * with a retried `idle` mid-turn. A report whose seq is not newer than the
- * last accepted one is dropped, but only inside a short window: the TUI's
- * retry backoff is seconds, so a LOWER seq arriving after the window is a
- * restarted TUI's fresh numbering (same pane, new generation), not a stale
- * retry, and must be accepted. Insertion-order eviction bounds the map.
- */
-let supervisedReports: InstanceType<ReturnType<typeof nativeOffice>['OfficeSupervisedHookReports']> | undefined;
 
 const CALLBACK_OUTCOME = 'x-reverie-provider-callback';
 type HookWake = Awaited<ReturnType<ChatroomDelivery['waitForHookWake']>>;
@@ -57,42 +40,24 @@ export function registerHookEventRoutes(
     const report = readProviderHookReport(req.body);
     if (typeof report === 'string') invalidBody(report);
     const { event, sessionId, data } = report;
-    if (!ctx.sessions.has(sessionId)) {
-      return createErrorResponse(ApiErrorCode.NOT_FOUND, 'Session not found');
-    }
-
-    const waitSession = ctx.sessions.get(sessionId)!;
+    const session = ctx.sessions.get(sessionId);
+    if (!session) return createErrorResponse(ApiErrorCode.NOT_FOUND, 'Session not found');
+    const current = () => ctx.sessions.get(sessionId) === session;
     if (event === 'chat_wake')
-      return acknowledge(req, reply,
-        await chatWake(req, reply, waitSession, () => ctx.sessions.get(sessionId) === waitSession, delivery?.()));
-    const admission = waitSession.admitHookReport(req.headers['x-reverie-hook-generation']);
-    // Matching reports received before start settlement are deliberately dropped.
-    // They cannot prove loaded configuration, readiness, or completion. In
-    // particular, fenced/failed/stopped starts never fall back to legacy effects.
-    if (admission === 'refused' || admission === 'preparing') return acknowledge(req, reply);
-    const originalProviderLease = waitSession.captureApprovalProviderLease(() => ctx.sessions.get(sessionId) === waitSession);
-    const currentReport = () => sessionProviderLeaseCurrent(originalProviderLease, waitSession);
+      return acknowledge(req, reply, await chatWake(req, reply, session, current, delivery?.()));
+
+    // A refused, preparing or retried report is acknowledged without effects.
+    const accepted = session.acceptHookReport(report, req.headers['x-reverie-hook-generation'], current);
+    if (!accepted) return acknowledge(req, reply);
+    const { lease, effects } = accepted;
+    const currentReport = () => sessionProviderLeaseCurrent(lease, session);
     if (!currentReport()) return acknowledge(req, reply);
-    const reportHooksAvailable = admission === 'legacy-attachment'
-      ? hooksAvailableForMode(waitSession.mode)
-      : hooksAvailableForMode(waitSession.mode, sessionHookOptions(waitSession));
-
-    // DeepSeek status-bridge ordering: drop a stale retried report. Success
-    // rather than an error, so the shim exits 0
-    // and the TUI does not keep retrying a report that will stay stale.
-    if (data && data.source === 'dsh-status-shim' && typeof data.seq === 'number') {
-      supervisedReports ??= new (nativeOffice().OfficeSupervisedHookReports)();
-      if (!supervisedReports.admit(sessionId, data.seq, Date.now())) return acknowledge(req, reply);
-    }
-
-    // Native effect selection and current-start evidence gate wait signals.
-    // The attachment lane also checks which terminal may publish the report.
-    const effects = nativeOffice().officeProviderHookEffects(admission, event, reportHooksAvailable);
     const signal = effects.signal;
-    if ((signal === 'stop' || signal === 'blocked') && currentReport() && !waitSession.notifyAttachedHook(signal))
+    if (signal && !session.notifyAttachedHook(signal) && currentReport())
       sessionWaits.notifySignal(sessionId, signal);
-    if (effects.compaction && waitSession.noteCompaction(effects.compaction)) {
-      persistAndBroadcastSession(ctx, waitSession);
+    if (!currentReport()) return acknowledge(req, reply);
+    if (effects.compaction && session.noteCompaction(effects.compaction)) {
+      persistAndBroadcastSession(ctx, session, currentReport);
     }
 
     if (!currentReport()) return acknowledge(req, reply);
@@ -106,12 +71,13 @@ export function registerHookEventRoutes(
 
     if (!currentReport()) return acknowledge(req, reply);
     const conversationId = typeof data?.session_id === 'string' ? data.session_id : undefined;
-    const conversation = waitSession.observeProviderHookConversation(event, conversationId);
-    if (conversation.recordChanged) ctx.persistSessionState(waitSession);
-    if (waitSession.docker && conversationId && conversation.idChanged) {
+    const conversation = session.observeProviderHookConversation(event, conversationId);
+    if (!currentReport()) return acknowledge(req, reply);
+    if (conversation.recordChanged) ctx.persistSessionState(session);
+    if (currentReport() && session.docker && conversationId && conversation.idChanged) {
       void persistDockerCaseClaudeSessionId(
         getDataDir(),
-        waitSession.docker.containerName,
+        session.docker.containerName,
         conversationId,
       ).catch(() => {});
     }
@@ -119,8 +85,7 @@ export function registerHookEventRoutes(
     if (!currentReport()) return acknowledge(req, reply);
     // Sanitize forwarded data: only include known safe fields, limit size
     const safeData = sanitizeHookData(data);
-    const session = ctx.sessions.get(sessionId);
-    const sessionName = session?.name ?? sessionId.slice(0, 8);
+    const sessionName = session.name ?? sessionId.slice(0, 8);
 
     // Approvals Inbox: prompt events open an item, dialog-closed/stop events
     // clear it. Mode-gated like the wait signals above (hook events carry no
@@ -134,48 +99,47 @@ export function registerHookEventRoutes(
     // is worth even less on a phone than in a tab.
     let acknowledgedReason: string | undefined;
     const approvalKind = effects.prompt;
-    if (session && reportHooksAvailable) {
-      if (approvalKind) {
-        const toolInput =
-          safeData.tool_input && typeof safeData.tool_input === 'object'
-            ? (safeData.tool_input as Record<string, unknown>)
-            : undefined;
-        const toolSummary = toolInput
-          ? [toolInput.command, toolInput.file_path, toolInput.description].find((v) => typeof v === 'string')
+    if (approvalKind) {
+      const toolInput =
+        safeData.tool_input && typeof safeData.tool_input === 'object'
+          ? (safeData.tool_input as Record<string, unknown>)
           : undefined;
-        const item = approvalInbox.notePrompt({
-          providerLease: originalProviderLease,
-          sessionId,
-          sessionName,
-          kind: approvalKind,
-          toolName: typeof safeData.tool_name === 'string' ? safeData.tool_name : undefined,
-          toolSummary: typeof toolSummary === 'string' ? toolSummary : undefined,
-          message: typeof safeData.message === 'string' ? safeData.message : undefined,
-          cwd: typeof safeData.cwd === 'string' ? safeData.cwd : undefined,
-          // Supervised-hook CLIs (DeepSeek Harness): dialog keystrokes are unverifiable,
-          // so the item is an alert — answer in the terminal. Capability-gated, not by
-          // mode id, so a future supervised CLI inherits the same shape.
-          answerInTerminal: getCli(session.mode)?.capabilities.hooks === 'supervised',
-          // What the pane says is still running in the background. An idle prompt from a
-          // session that is watching its own work opens acknowledged, so it never arms an
-          // alert nobody can answer; notePrompt() carries the whole reasoning.
-          watching: session.watching,
-          // Visible tmux frame first (it IS the dialog); raw byte-buffer tail as
-          // the fallback for direct-PTY sessions and the no-op test mux.
-          capture: () => {
-            const muxName = session.muxName;
-            const frame = muxName ? ctx.mux.capturePaneText?.(muxName) : null;
-            return frame ?? session.terminalBuffer.slice(-8192) ?? null;
-          },
-        });
-        if (!item) return acknowledge(req, reply);
-        approvalId = item.id;
-        acknowledgedReason = item.acknowledgedReason;
-      } else if (effects.clearsPrompt) {
-        approvalInbox.resolveForSession(sessionId, 'resolved_in_terminal');
-      }
+      const toolSummary = toolInput
+        ? [toolInput.command, toolInput.file_path, toolInput.description].find((v) => typeof v === 'string')
+        : undefined;
+      const item = approvalInbox.notePrompt({
+        providerLease: lease,
+        sessionId,
+        sessionName,
+        kind: approvalKind,
+        toolName: typeof safeData.tool_name === 'string' ? safeData.tool_name : undefined,
+        toolSummary: typeof toolSummary === 'string' ? toolSummary : undefined,
+        message: typeof safeData.message === 'string' ? safeData.message : undefined,
+        cwd: typeof safeData.cwd === 'string' ? safeData.cwd : undefined,
+        // Supervised-hook CLIs (DeepSeek Harness): dialog keystrokes are unverifiable,
+        // so the item is an alert — answer in the terminal. Capability-gated, not by
+        // mode id, so a future supervised CLI inherits the same shape.
+        answerInTerminal: effects.answerInTerminal,
+        // What the pane says is still running in the background. An idle prompt from a
+        // session that is watching its own work opens acknowledged, so it never arms an
+        // alert nobody can answer; notePrompt() carries the whole reasoning.
+        watching: session.watching,
+        // Visible tmux frame first (it IS the dialog); raw byte-buffer tail as
+        // the fallback for direct-PTY sessions and the no-op test mux.
+        capture: () => {
+          const muxName = session.muxName;
+          const frame = muxName ? ctx.mux.capturePaneText?.(muxName) : null;
+          return frame ?? session.terminalBuffer.slice(-8192) ?? null;
+        },
+      });
+      if (!item) return acknowledge(req, reply);
+      approvalId = item.id;
+      acknowledgedReason = item.acknowledgedReason;
+    } else if (effects.clearsPrompt) {
+      approvalInbox.resolveForSession(sessionId, 'resolved_in_terminal');
     }
 
+    if (!currentReport()) return acknowledge(req, reply);
     ctx.broadcast(`hook:${event}`, {
       sessionId,
       timestamp: Date.now(),
@@ -187,6 +151,7 @@ export function registerHookEventRoutes(
     // screens rank the blocked group on lastActivityAt, and without this a
     // permission prompt raised after page load kept ranking by whatever stamp
     // the browser loaded with. Debounced, so a hook burst costs one broadcast.
+    if (!currentReport()) return acknowledge(req, reply);
     ctx.broadcastSessionStateDebounced(sessionId);
 
     // Send push notifications for hook events. Push Approve/Deny actions ride
@@ -196,18 +161,18 @@ export function registerHookEventRoutes(
     // Nothing to push for a prompt that opened acknowledged: the agent is waiting for its
     // own monitor or backgrounded shell, and a phone buzzing about it is the same false
     // alarm as the tab alert, delivered where it is hardest to ignore.
-    if (!acknowledgedReason) {
+    if (!acknowledgedReason && currentReport()) {
       ctx.sendPushNotifications(`hook:${event}`, {
         sessionId,
         sessionName,
         ...safeData,
         // Supervised-hook CLIs answer in the terminal: omit approvalId so push
         // cannot offer Approve/Deny that the answer route would refuse.
-        ...(approvalId && session && getCli(session.mode)?.capabilities.hooks !== 'supervised' && { approvalId }),
+        ...(approvalId && !effects.answerInTerminal && { approvalId }),
       });
     }
 
-    if (conversation.recordSummary) {
+    if (conversation.recordSummary && currentReport()) {
       ctx.runSummaryTrackers.get(sessionId)?.recordHookEvent(event, safeData);
     }
 

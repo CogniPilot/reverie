@@ -1,4 +1,40 @@
-import type { NativeHookApproval } from './owner-auth/native-module.js';
+import type { NativeHookApproval, NativeHookAuthority } from './owner-auth/native-module.js';
+import { sessionHookOptions, supervisorContext, type ProviderHookReport } from './provider-hook-report.js';
+import { getCli } from './config/cli-registry/registry.js';
+
+type ReportingSession = {
+  id: string;
+  mode: string;
+  deepSeekStatusReporting?: boolean;
+  docker?: unknown;
+  remote?: unknown;
+};
+
+/** Keep the private provider evidence with the exact effects selected by the session owner. */
+export function acceptProviderReport(
+  owner: ReportingSession,
+  hooks: NativeHookAuthority,
+  report: ProviderHookReport,
+  presented: unknown,
+  current: () => boolean
+) {
+  if (report.sessionId !== owner.id) return;
+  const capability = () => getCli(owner.mode)?.capabilities.hooks;
+  const { event, data } = report;
+  const accepted = hooks.acceptReport({
+    event,
+    live: current(),
+    modeCapability: capability(),
+    presented: typeof presented === 'string' ? presented : undefined,
+    source: typeof data?.source === 'string' ? data.source : undefined,
+    sequence: typeof data?.seq === 'number' ? data.seq : undefined,
+    ...supervisorContext(sessionHookOptions(owner)),
+  });
+  if (!accepted) return;
+  const { approval, ...effects } = accepted;
+  const lease = issueSessionProviderLease(owner, () => hooks.approvalCurrent(approval, current(), capability()), approval);
+  return { lease, effects };
+}
 
 /** In-process provider-epoch evidence. Neither JSON nor a matching SID can create a lease. */
 class ProviderLease {

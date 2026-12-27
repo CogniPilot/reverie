@@ -13,8 +13,8 @@ use reverie_core::{
     live_sessions::effects::{Driver, Turn},
     provider_hooks::{
         Admission, Approval, Authority, Begin, Capability, Configuration, Dispatch, Generation,
-        ManagedPollAdmission, ManagedPollLease, Publication, PublicationScope, Settlement,
-        StoppedPublication, SupervisedReports, WorkspaceCompletionEffect, WorkspaceLaunchEffect,
+        ManagedPollAdmission, ManagedPollLease, Publication, PublicationScope, Report, Settlement,
+        StoppedPublication, Supervisor, WorkspaceCompletionEffect, WorkspaceLaunchEffect,
         WorkspacePreparation, WorkspaceStart, WorkspaceStartFailure, WorkspaceStartStep,
     },
 };
@@ -793,48 +793,72 @@ impl OfficeHookDispatch {
     }
 }
 
-#[napi]
-#[derive(Default)]
-pub struct OfficeSupervisedHookReports {
-    reports: SupervisedReports,
+#[napi(object, object_to_js = false)]
+pub struct OfficeProviderHookReport {
+    pub live: bool,
+    pub mode_capability: Option<String>,
+    pub presented: Option<String>,
+    pub reporting: bool,
+    pub reachable: bool,
+    pub event: String,
+    pub source: Option<String>,
+    pub sequence: Option<f64>,
 }
 
 #[napi]
-impl OfficeSupervisedHookReports {
-    #[napi(constructor)]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
+impl OfficeHookAuthority {
     #[napi]
-    pub fn admit(&mut self, session: String, sequence: f64, now_ms: f64) -> bool {
-        self.reports.admit(session, sequence, now_ms)
+    pub fn accept_report(
+        &mut self,
+        input: OfficeProviderHookReport,
+    ) -> Option<OfficeProviderHookEffects> {
+        let report = Report {
+            live: input.live,
+            capability: capability(input.mode_capability.as_deref()),
+            presented: input.presented.as_deref(),
+            supervisor: Supervisor {
+                reporting: input.reporting,
+                reachable: input.reachable,
+            },
+            event: &input.event,
+            source: input.source.as_deref(),
+            sequence: input.sequence,
+        };
+        let effects = self
+            .authority
+            .accept_report(report, std::time::Instant::now())?;
+        Some(OfficeProviderHookEffects {
+            approval: OfficeHookApproval(effects.approval),
+            answer_in_terminal: effects.answer_in_terminal,
+            signal: effects.signal.map(|signal| signal.label().to_owned()),
+            prompt: effects.prompt.map(|prompt| prompt.label().to_owned()),
+            clears_prompt: effects.clears_prompt,
+            compaction: effects.compaction.map(|report| report.label().to_owned()),
+        })
     }
 }
 
 #[napi]
-pub fn office_provider_hook_effects(
-    admission: String,
-    event: String,
-    hooks_available: bool,
-) -> OfficeProviderHookEffects {
-    let admission = match admission.as_str() {
-        "current" => Admission::Current,
-        "supervised" => Admission::Supervised,
-        "legacy-attachment" => Admission::LegacyAttachment,
-        _ => Admission::Refused,
-    };
-    let effects = admission.effects(&event, hooks_available);
-    OfficeProviderHookEffects {
-        signal: effects.signal.map(|signal| signal.label().to_owned()),
-        prompt: effects.prompt.map(|prompt| prompt.label().to_owned()),
-        clears_prompt: effects.clears_prompt,
-        compaction: effects.compaction.map(|report| report.label().to_owned()),
-    }
+pub fn office_hooks_available(
+    reporting: bool,
+    reachable: bool,
+    mode_capability: Option<String>,
+    workspace: Option<String>,
+) -> napi::Result<bool> {
+    let configuration = workspace.as_deref().map(parse_configuration).transpose()?;
+    Ok(capability(mode_capability.as_deref()).available(
+        configuration,
+        Supervisor {
+            reporting,
+            reachable,
+        },
+    ))
 }
 
 #[napi(object, object_from_js = false)]
 pub struct OfficeProviderHookEffects {
+    pub approval: OfficeHookApproval,
+    pub answer_in_terminal: bool,
     pub signal: Option<String>,
     pub prompt: Option<String>,
     pub clears_prompt: bool,
