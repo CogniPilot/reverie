@@ -8,7 +8,7 @@ import type {CompanyState} from './company-types.js';
 import type {SessionState} from './types.js';
 import type {CompanyWakeReport} from './company-wake.js';
 import {RuntimeRecipeSchema} from './expert-runtime-recipe.js';
-import {nativeCodexThread,nativeOpenCodeThread,resolveResumeConversationId} from './reboot-restore.js';
+import {nativeResumeThread,resolveResumeConversationId} from './reboot-restore.js';
 import {isCleanPaneExit} from './pane-exit-sweep.js';
 
 const PURPOSE='host-worker-resume-v1', MAX=8192;
@@ -96,7 +96,7 @@ export function savedResumeDigest(saved:SessionState|undefined):string {
     subscriptionProfile:saved.subscriptionProfile,runtimeThreads:saved.runtimeThreads,configs,
     customModel:custom?{endpointId:custom.endpointId,modelId:custom.modelId}:undefined});
   return resumeDigest({id:saved.id,owner:saved.owner??null,recipe,advisorModel:saved.advisorModel??null,
-    resume:nativeCodexThread(saved)??nativeOpenCodeThread(saved)??resolveResumeConversationId(saved),
+    resume:nativeResumeThread(saved)??resolveResumeConversationId(saved),
     intentionallyStopped:saved.status==='stopped',cleanPaneExit:isCleanPaneExit(saved.paneExit),
     respawnBlocked:saved.respawnBlocked===true,remoteOrDocker:!!(saved.remote||saved.docker)});
 }

@@ -222,8 +222,8 @@ export function initStartedAtFromProc(
  */
 export function rejectAlreadyLive(
   entries: readonly RebootRestoreEntry[],
-  liveSessionIds: ReadonlySet<string>,
-  liveConversationIds: ReadonlySet<string>
+  liveSessionIds: Iterable<string>,
+  liveConversationIds: Iterable<string>
 ): RebootRestorePlan {
   const restore: RebootRestoreEntry[] = [];
   const skipped: RebootRestoreRejection[] = [];
@@ -247,6 +247,13 @@ export function newestPersistedActivity(persisted: Readonly<Record<string, Sessi
   }
   // Legacy strings still participate in the original selection; reboot evidence needs a number.
   return Number(newest);
+}
+
+/** A registered launch and a saved record must identify the same native thread. */
+export function nativeResumeThread(
+  state: Pick<SessionState, 'id' | 'mode' | 'openCodeConfig' | 'codexConfig' | 'resumeSessionId'>
+): string | undefined {
+  return nativeCodexThread(state) ?? nativeOpenCodeThread(state);
 }
 
 /** Codex owns its rollout UUID; a Reverie session id is never a Codex resume target. */

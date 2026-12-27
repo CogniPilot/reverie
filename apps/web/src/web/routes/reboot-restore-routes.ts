@@ -37,8 +37,7 @@ import {
 } from '../route-helpers.js';
 import { rebootRestoreRegistry, type RebootRestoreFlight } from '../reboot-restore-registry.js';
 import {
-  nativeOpenCodeThread,
-  nativeCodexThread,
+  nativeResumeThread,
   rejectAlreadyLive,
   type RebootObservations,
   type RebootRestoreEntry,
@@ -122,6 +121,23 @@ export function registerRebootRestoreRoutes(
   });
 }
 
+// The live registration can precede its saved record. Include both until
+// publication catches up and exclude only this attempt's exact registration.
+function liveRebootPanes(ctx: RebootRestoreCtx, own?: Session) {
+  const sessions: string[] = [];
+  const conversations: string[] = [];
+  for (const [id, session] of ctx.sessions) {
+    if (own === session && id === own.id) continue;
+    sessions.push(id);
+    const record = ctx.store.getSession(id);
+    const saved = record ? nativeResumeThread(record) : undefined;
+    for (const thread of [session.claudeSessionId, session.nativeResumeThread, saved]) {
+      if (thread) conversations.push(thread);
+    }
+  }
+  return { sessions, conversations };
+}
+
 /**
  * Rebuild `taken` entries with their saved ids. Shared by the Restore click and the
  * boot-time auto-restore of pinned sessions, so both apply the same checks: already
@@ -134,30 +150,10 @@ export async function spendRebootRestore(
   shouldRestore: (sessionId: string) => boolean,
   options: { attachOnly?: boolean; flight?: RebootRestoreFlight } = {}
 ): Promise<{ restored: ReturnType<typeof toBannerItem>[]; skipped: RebootRestoreRejection[] }> {
-  // The plan was built at boot and the board has moved on since. A conversation
-  // the user resumed by hand from the Resume list is already on screen, and a
-  // second pane on it would fight the first for the same transcript. This one
-  // is never re-offered: unlike a missing workspace, it cannot stop being true.
-  // Read fresh each time rather than snapshotted once: the loop below awaits a
-  // real `startInteractive()` per entry, so by the tenth entry a snapshot taken
-  // here is tens of seconds old, and a conversation the user resumed by hand in
-  // that window would be invisible to it.
-  const liveSessionIds = () => new Set(ctx.sessions.keys());
-  // A conversation already open in a live pane, as a Claude conversation id or an
-  // OpenCode native thread: restoring it again would put two panes on one history.
-  const liveConversationIds = () =>
-    new Set(
-      [...ctx.sessions.values()]
-        .flatMap((session) => {
-          const record = ctx.store.getSession(session.id);
-          return [
-            session.claudeSessionId,
-            record ? (nativeOpenCodeThread(record) ?? nativeCodexThread(record)) : undefined,
-          ];
-        })
-        .filter((id): id is string => !!id)
-    );
-  const { restore, skipped } = rejectAlreadyLive(taken, liveSessionIds(), liveConversationIds());
+  // Drop conversations already on screen even if the following settings
+  // lookup fails. Each later admission gets a fresh observation.
+  const live = liveRebootPanes(ctx);
+  const { restore, skipped } = rejectAlreadyLive(taken, live.sessions, live.conversations);
   const flight = options.flight;
   for (const entry of skipped) flight?.consume(entry.sessionId);
 
@@ -168,17 +164,13 @@ export async function spendRebootRestore(
   for (const entry of restore) {
     const ownerCurrent = () => shouldRestore(entry.sessionId);
     const offerCurrent = () => flight?.current(entry.sessionId) ?? true;
-    const selected = () => ownerCurrent() && offerCurrent();
     const admit = (observations: RebootObservations) => flight
       ? flight.admitRebuild(entry.sessionId, observations)
       : nativeOffice().officeAdmitRebootRequest(JSON.stringify(entry), observations);
     const owner = ownerCurrent();
     let admission = admit({ ownerCurrent: owner });
     if (admission === 'ready') {
-      admission = admit({
-        ownerCurrent: owner,
-        live: { sessions: [...liveSessionIds()], conversations: [...liveConversationIds()] },
-      });
+      admission = admit({ ownerCurrent: owner, live: liveRebootPanes(ctx) });
     }
     if (admission === 'ready') {
       admission = nativeOffice().officeRebootWorkspaceAdmission(
@@ -195,6 +187,16 @@ export async function spendRebootRestore(
       failures.push({ sessionId: entry.sessionId, reason: 'rebuild-failed' });
       continue;
     }
+    // A vacancy protects only this id. Another session may open the same
+    // conversation during any await, including transport preparation.
+    let refusal: RebootRestoreRejection['reason'] | undefined;
+    const available = (own?: Session) => {
+      if (refusal) return false;
+      const result = admit({ ownerCurrent: ownerCurrent(), live: liveRebootPanes(ctx, own) });
+      if (result === 'ready') return true;
+      refusal = result;
+      return false;
+    };
     try {
       // The saved owner's workspace grant still applies when another user spends the offer.
       if (!(await isWorkingDirAllowedForUsername(entry.owner, entry.workingDir))) {
@@ -209,7 +211,7 @@ export async function spendRebootRestore(
       // Revalidate the current protocol after awaited grant/config checks and
       // before constructing a session. The retained offer is not launch authority.
       const launch = rebootRestoreLaunchConfig(saved, entry.resumeConversationId);
-      if (!selected() || !vacancy.current())
+      if (!vacancy.current() || !available())
         throw new Error('Recovery canceled or the original session vacancy changed');
       const session = new Session({
         ...rebootSessionConfig(saved),
@@ -222,7 +224,19 @@ export async function spendRebootRestore(
         envOverrides,
       });
 
+      const selected = () => available(vacancy.published() ? session : undefined);
       const current = () => vacancy.rebuildCurrent(ownerCurrent(), offerCurrent());
+      const mayDispatch = () => {
+        try {
+          return current() && available(session);
+        } catch (err) {
+          // The writer needs an explicit refusal before it publishes any intent.
+          // Leave the offer intact if another session cannot be inspected.
+          console.warn(`[reboot-restore] launch check failed: ${getErrorMessage(err)}`);
+          refusal = 'rebuild-failed';
+          return false;
+        }
+      };
       const assertCurrent = () => {
         if (!current())
           throw new Error('Recovery canceled by current owner intent or session replacement');
@@ -238,7 +252,8 @@ export async function spendRebootRestore(
         },
         listen: () => ctx.setupSessionListeners(session),
         async start() {
-          await session.startInteractive(current);
+          if (!mayDispatch()) throw new Error('Recovery launch is no longer available');
+          await session.startInteractive(current, mayDispatch);
         },
         'restore-history'() {
           if (!restore) throw new Error('Session rebuild preparation is unavailable');
@@ -286,7 +301,7 @@ export async function spendRebootRestore(
       // it cannot enter the workspace, so neither of the two obvious "freshly
       // booted machine" failures throws. What is left is the mux layer itself
       // failing, which is why this path is defended rather than expected.
-      console.error(`[reboot-restore] failed to rebuild ${entry.sessionId}:`, err);
+      if (!refusal) console.error(`[reboot-restore] failed to rebuild ${entry.sessionId}:`, err);
       // Not cleanupSession(): that is the user-initiated delete, and it would
       // count this session's historical tokens into the lifetime totals, demote
       // a pinned record to `stopped` (which this pass reads as an intentional
@@ -299,8 +314,8 @@ export async function spendRebootRestore(
           .catch((discardErr: unknown) =>
             console.error(`[reboot-restore] discarding a failed rebuild failed: ${getErrorMessage(discardErr)}`)
           );
-      failures.push({ sessionId: entry.sessionId, reason: 'rebuild-failed' });
-      // Left on offer: the user can put the binary back and click again.
+      // Native admission consumes a live conflict. Other failures stay on offer for retry.
+      failures.push({ sessionId: entry.sessionId, reason: refusal ?? 'rebuild-failed' });
       continue;
     } finally {
       vacancy.release();

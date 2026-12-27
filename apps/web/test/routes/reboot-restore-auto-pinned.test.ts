@@ -116,6 +116,28 @@ describe('autoRestorePinnedSessions', () => {
     expect(rebootRestoreRegistry.list(() => true).map((e) => e.sessionId)).toEqual(['worker-c']);
   });
 
+  it.each(['live', 'saved'])('rejects a pinned restore if a native thread opens during listener setup (%s)', async (source) => {
+    const ctx = createMockRebootRestoreContext();
+    const thread = { continueSession: 'ses_reopened' };
+    offer([record({ id: 'saved', pinned: true, mode: 'opencode', openCodeConfig: thread })]);
+    ctx.setupSessionListeners.mockImplementationOnce(async () => {
+      if (source === 'live') {
+        Object.assign(ctx._session, { mode: 'opencode', nativeResumeThread: thread.continueSession });
+      } else {
+        ctx.store.getSession.mockImplementation((id: string) =>
+          id === ctx._session.id ? record({ id, mode: 'opencode', openCodeConfig: thread }) : undefined
+        );
+      }
+    });
+    const result = await autoRestorePinnedSessions(ctx as never, () => true);
+    expect(result).toEqual({ restored: [], skipped: [{ sessionId: 'saved', reason: 'already-live' }] });
+    expect(ctx.sessions.get(ctx._session.id)).toBe(ctx._session);
+    expect(ctx.sessions.has('saved')).toBe(false);
+    expect(ctx.discardPartiallyBuiltSession).toHaveBeenCalledWith('saved');
+    expect(ctx.persistSessionState).not.toHaveBeenCalled();
+    expect(rebootRestoreRegistry.list(() => true)).toEqual([]);
+  });
+
   it('never duplicates: a live id or a live OpenCode thread is skipped, not rebuilt', async () => {
     const ctx = createMockRebootRestoreContext();
     ctx.sessions.set('agent-a', { id: 'agent-a', claudeSessionId: null } as never);

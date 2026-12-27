@@ -25,6 +25,7 @@ import {DockerEmployeeProviderLaunch} from './docker-employee-provider-launch.js
 import type { DockerEmployeeBinding } from './docker-employee-continuation-data.js';
 import { getStore, type StateStore } from './state-store.js';
 import { ProviderLaunchPublication, type DirectPtyExecution, type ProviderLaunchExecution, type ProviderLaunchTransport } from './provider-launch-publication.js';
+import { nativeResumeThread } from './reboot-restore.js';
 import { captureLaunchProtocolAdmission } from './initial-launch-admission.js';
 import {EmployeeRecoveryAttempt} from './employee-recovery-attempt.js';
 import { legacySubscriptionThreadKey, legacyThreadBinding } from './legacy-thread-binding.js';
@@ -396,6 +397,7 @@ interface HookProviderDispatch {
   envOverrides: Record<string, string>;
   onDispatch(): void;
   adoptCreatedMuxSession(subject: MuxSession): void;
+  staged(): boolean;
   attempted(): boolean;
   providerAttempted(): boolean;
   current(): boolean;
@@ -422,6 +424,7 @@ interface MuxStartupRespawn {
 
 interface HookStartAttempt {
   lease: NativeWorkspaceStart;
+  beforeDispatch?: () => boolean;
   operation?: HookProviderDispatch;
 }
 
@@ -1015,8 +1018,14 @@ export class Session extends EventEmitter {
       && this._workerResourceLaunch === resourceLaunch && socket === process.env.REVERIE_WORKER_SOCKET;
     const transport: ProviderLaunchTransport = this._workerResourceLaunch ? 'protected-resource' :
       this._remote ? 'remote' : this._docker ? 'docker' : socket ? 'native-ordinary' : this._useMux ? 'local-mux' : 'local-pty';
+    const admitEffect = () => {
+      if (current() && eligible()) return true;
+      ticket.refuse();
+      return false;
+    };
     const publication = viewerOnly ? undefined : this.#providerLaunchStore.stageProviderLaunch(this, {
       transport, brokerSocket: socket,
+      admitWrite: start && this.#hookStartAttempt?.beforeDispatch ? admitEffect : undefined,
       current: () => current() && configurationCurrent(),
       snapshot: () => this.toPersistedState(),
     });
@@ -1030,7 +1039,7 @@ export class Session extends EventEmitter {
       envOverrides: {...this._environmentOverrides(), REVERIE_HOOK_GENERATION: ticket.generation ?? ''},
       onDispatch: () => {
         if (!ticket.staged) throw new Error('Session launch dispatch was already settled');
-        if (!current() || !eligible()) {ticket.refuse(); throw new Error('Session launch generation changed');}
+        if (!admitEffect()) throw new Error('Session launch generation changed');
         publication?.claim();
         if (publication) this.#lastProviderLaunch = publication;
         const fenced = hooks ? hooks.begin() : this.#hooks.begin(ticket);
@@ -1056,6 +1065,7 @@ export class Session extends EventEmitter {
       attempted: () => ticket.attempted(publication?.fenced === true, false),
       providerAttempted: () => ticket.attempted(publication?.fenced === true, true),
       current,
+      staged: () => ticket.staged,
       confirmPane,
       startup: start ? {
         reserve: () => hooks ? hooks.reserveCompletion(start)
@@ -1088,7 +1098,8 @@ export class Session extends EventEmitter {
     const viewerOnly = this.#identity.workerAttachOnly || this._remote?.owned === false || (!!this._docker?.continuation && !this._dockerContinuationLaunch);
     const operation = this._stageProviderHookDispatch(undefined,
       () => this.#hooks.workspaceStartCurrent(attempt.lease, false) && (!this.#dockerContinuationView || this.dockerContinuationViewCurrent),
-      undefined, viewerOnly ? 'viewer' : 'provider', attempt.lease);
+      attempt.beforeDispatch && (() => attempt.beforeDispatch?.() ?? false),
+      viewerOnly ? 'viewer' : 'provider', attempt.lease);
     attempt.operation = operation;
     return operation;
   }
@@ -1123,6 +1134,7 @@ export class Session extends EventEmitter {
 
   private async _withWorkspaceHookStart(
     prepareProvider: boolean, start: () => Promise<void | 'retained-pane-restarted'>,
+    beforeDispatch?: () => boolean,
   ): Promise<void> {
     if (this._isStopped) throw new Error('Session is stopped');
     if (!this.initialLaunchAdmitted()) throw new Error('Initial launch protocol changed; no new provider was admitted');
@@ -1145,7 +1157,7 @@ export class Session extends EventEmitter {
       if (!configured) {
         throw new Error('Session launch authorization changed');
       }
-      attempt = { lease };
+      attempt = { lease, beforeDispatch };
       this.#hookStartAttempt = attempt;
       if (await start() === 'retained-pane-restarted') {
         // The mux restart has already published its provider and advanced the hook epoch.
@@ -1169,6 +1181,7 @@ export class Session extends EventEmitter {
       if (!this.#dockerContinuationView) this._assertProviderEffectAdmission();
       throw error;
     } finally {
+      if (attempt) attempt.beforeDispatch = undefined;
       this.#hooks.finishWorkspaceStart(lease);
       if (this.#hookStartAttempt?.lease === lease) this.#hookStartAttempt = undefined;
     }
@@ -2736,6 +2749,17 @@ export class Session extends EventEmitter {
     return this._status === 'busy';
   }
 
+  /** The selected native thread can be visible here before the first saved snapshot. */
+  get nativeResumeThread(): string | undefined {
+    return nativeResumeThread({
+      id: this.id,
+      mode: this.mode,
+      openCodeConfig: this._openCodeConfig,
+      codexConfig: this._codexConfig,
+      resumeSessionId: this._resumeSessionId,
+    });
+  }
+
   /** The OpenCode thread the next start resumes (`--session`), if any. */
   get openCodeThread(): string | undefined {
     const thread = this._openCodeConfig?.continueSession;
@@ -3159,7 +3183,8 @@ export class Session extends EventEmitter {
 
   private async _fallbackAfterMuxCreation(error: unknown, plan: NativeMuxStartup,
     dispatch: HookProviderDispatch, mux: TerminalMultiplexer, current: () => boolean): Promise<void> {
-    if (error instanceof MuxMutationRefusedError || dispatch.attempted()) throw error;
+    // A refused launch has no authority to fall back to a different transport.
+    if (error instanceof MuxMutationRefusedError || !dispatch.staged() || dispatch.attempted()) throw error;
     if (!current()) throw new MuxMutationRefusedError('changed');
     const target = muxNameForSession(this.id);
     const original = this._muxSession?.muxName;
@@ -4083,10 +4108,11 @@ export class Session extends EventEmitter {
     this.emit('output', data);
   }
 
-  async startInteractive(admitted?: () => boolean): Promise<void> {
+  /** Admission spans the launch. Check availability before writing the intent and claiming the effect. */
+  async startInteractive(admitted?: () => boolean, beforeDispatch?: () => boolean): Promise<void> {
     if (this._remote) throw new Error(REMOTE_SSH_SESSIONS_RETIRED);
     return this._withWorkspaceHookStart(true, () => this._runWorkspaceLaunch('interactive', admitted,
-      (mux, assertAdmission) => this._launchInteractive(mux, assertAdmission, admitted)));
+      (mux, assertAdmission) => this._launchInteractive(mux, assertAdmission, admitted)), beforeDispatch);
   }
 
   private _workspaceLaunchRoute(kind: NativeSessionStartKind, admitted: boolean): NativeSessionStartRoute {

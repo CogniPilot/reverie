@@ -23,6 +23,7 @@ import fastifyCookie from '@fastify/cookie';
 
 /** Set per test: whether the mocked `startInteractive()` rejects. */
 let startShouldThrow = false;
+let beforeDispatch: (() => void) | undefined;
 /** Ordering log, so a test can assert what ran before the pane spawned. */
 const callOrder: string[] = [];
 
@@ -41,7 +42,9 @@ vi.mock('../../src/session.js', () => ({
       this.workingDir = config.workingDir;
       this.owner = config.owner;
     }
-    async startInteractive() {
+    async startInteractive(admitted?: () => boolean, mayDispatch?: () => boolean) {
+      beforeDispatch?.();
+      if (admitted?.() === false || mayDispatch?.() === false) throw new Error('Launch authorization changed');
       callOrder.push('startInteractive');
       if (startShouldThrow) throw new Error('spawn claude ENOENT');
     }
@@ -110,6 +113,7 @@ async function createHarness(ctx: ReturnType<typeof createMockRebootRestoreConte
 
 beforeEach(() => {
   startShouldThrow = false;
+  beforeDispatch = undefined;
   callOrder.length = 0;
 });
 
@@ -177,6 +181,85 @@ describe('a rebuild that fails after the session is registered', () => {
       expect(ctx.addSession).not.toHaveBeenCalled();
       expect((await request()).json().data.restored).toMatchObject([{ id: 'a' }]);
       expect(ctx.addSession).toHaveBeenCalledOnce();
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe('a conversation resumed while a restore is running', () => {
+  it.each(['configuration', 'listeners', 'launch'] as const)(
+    'protects the other pane when it opens during %s',
+    async (phase) => {
+      const entry = offerEntry('saved');
+      rebootRestoreRegistry.set([entry]);
+      const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
+      const resume = () => { ctx._session.claudeSessionId = entry.resumeConversationId; };
+      if (phase === 'configuration') {
+        ctx.getClaudeModeConfig.mockImplementationOnce(async () => { resume(); return {}; });
+      } else if (phase === 'listeners') {
+        ctx.setupSessionListeners.mockImplementationOnce(async () => { resume(); });
+      } else {
+        beforeDispatch = resume;
+      }
+      const app = await createHarness(ctx);
+      try {
+        const reply = await app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} });
+        expect(reply.json().data).toEqual({
+          restored: [],
+          skipped: [{ sessionId: entry.sessionId, reason: 'already-live' }],
+        });
+        expect(callOrder).not.toContain('startInteractive');
+        expect(ctx.persistSessionState).not.toHaveBeenCalled();
+        expect(ctx.cleanupSession).not.toHaveBeenCalled();
+        expect(ctx.sessions.get(ctx._session.id)).toBe(ctx._session);
+        expect(ctx.sessions.has(entry.sessionId)).toBe(false);
+        if (phase === 'configuration') {
+          expect(ctx.addSession).not.toHaveBeenCalled();
+          expect(ctx.discardPartiallyBuiltSession).not.toHaveBeenCalled();
+        } else {
+          expect(ctx.discardPartiallyBuiltSession).toHaveBeenCalledWith(entry.sessionId);
+        }
+        expect(rebootRestoreRegistry.list(() => true)).toEqual([]);
+      } finally {
+        await app.close();
+      }
+    },
+  );
+
+  it('refuses dispatch and keeps the offer if the live observation fails', async () => {
+    rebootRestoreRegistry.set([offerEntry('saved')]);
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
+    const app = await createHarness(ctx);
+    try {
+      beforeDispatch = () => {
+        ctx.store.getSession.mockImplementationOnce(() => { throw new Error('Observation lost'); });
+      };
+      const request = () => app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} });
+      expect((await request()).json().data.skipped).toEqual([{ sessionId: 'saved', reason: 'rebuild-failed' }]);
+      expect(callOrder).toEqual([]);
+      expect(ctx.sessions.has('saved')).toBe(false);
+      beforeDispatch = undefined;
+      expect((await request()).json().data.restored).toMatchObject([{ id: 'saved' }]);
+      expect(callOrder).toEqual(['startInteractive']);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('keeps the exact registration it just published eligible to resume its own conversation', async () => {
+    const entry = offerEntry('saved');
+    rebootRestoreRegistry.set([entry]);
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
+    ctx.setupSessionListeners.mockImplementationOnce(async () => {
+      ctx.sessions.get(entry.sessionId)!.claudeSessionId = entry.resumeConversationId;
+    });
+    const app = await createHarness(ctx);
+    try {
+      const reply = await app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} });
+      expect(reply.json().data.restored).toMatchObject([{ id: entry.sessionId }]);
+      expect(callOrder).toEqual(['startInteractive']);
+      expect(ctx.discardPartiallyBuiltSession).not.toHaveBeenCalled();
     } finally {
       await app.close();
     }

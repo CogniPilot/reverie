@@ -1323,9 +1323,10 @@ authorized effects.
 Rust sequences reboot rebuilds against their original vacant session slot.
 It admits registration, preparation, listener setup, and launch before
 issuing saved history, persistence, and completion effects. The console
-supplies current owner intent and applies those effects. A dismissed offer can
-cancel launch. After the pane starts, the original registration and current
-owner intent still govern completion.
+supplies current owner intent, registered conversations and saved threads.
+Rust rejects a competing resume even during registration or transport
+preparation. The last conflict check precedes dispatch. After the pane
+starts, the original registration and current owner intent govern completion.
 
 Rust selects a wake effect from one observation before the attempt claim and
 one after it. A healthy provider keeps its session. Unknown native health

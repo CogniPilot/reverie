@@ -273,6 +273,62 @@ it('viewer-only attachment does not acquire a provider-launch hold from this set
   finally {mux.destroy();}
 });
 
+it('observes native resume targets before persistence and ignores unrelated or forking configurations', () => {
+  const openCodeConfig = { continueSession: 'ses_target' };
+  const codexConfig = { resumeSessionId: 'rollout' };
+  const selected = (mode: 'claude' | 'opencode' | 'codex', forkSession = false) => {
+    const session = new Session({ workingDir: workspace, mode, openCodeConfig: { ...openCodeConfig, forkSession }, codexConfig });
+    sessions.push(session);
+    return session.nativeResumeThread;
+  };
+  expect(selected('opencode')).toBe('ses_target');
+  expect(selected('codex')).toBe('rollout');
+  expect(selected('claude')).toBeUndefined();
+  expect(selected('opencode', true)).toBeUndefined();
+});
+
+it('checks availability at the writer and dispatch and never during settlement', async () => {
+  vi.stubEnv('REVERIE_WORKER_SOCKET', '/synthetic/worker.sock');
+  const { mux, reader, create } = workerLaunchTransport();
+  const session = new Session({ workingDir: workspace, useMux: true, mux });
+  sessions.push(session);
+  const beforeDispatch = vi.fn().mockReturnValueOnce(false)
+    .mockReturnValueOnce(true).mockReturnValueOnce(true).mockReturnValue(false);
+  try {
+    await expect(session.startInteractive(() => true, beforeDispatch)).rejects.toThrow();
+    expect(beforeDispatch).toHaveBeenCalledOnce();
+    expect(reader).not.toHaveBeenCalled();
+    expect(session.providerDispatchHeld).toBe(false);
+    expect(spawnPty).not.toHaveBeenCalled();
+    await session.startInteractive(() => true, beforeDispatch);
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(beforeDispatch).toHaveBeenCalledTimes(3);
+    expect(reader).toHaveBeenCalledOnce();
+    expect(session.providerDispatchHeld).toBe(false);
+  } finally {
+    mux.destroy();
+  }
+});
+
+it('retains the durable intent when availability changes between writing and dispatch', async () => {
+  vi.stubEnv('REVERIE_WORKER_SOCKET', '/synthetic/worker.sock');
+  const { mux, reader, create } = workerLaunchTransport();
+  const session = new Session({ workingDir: workspace, useMux: true, mux });
+  sessions.push(session);
+  const beforeDispatch = vi.fn().mockReturnValueOnce(true).mockReturnValue(false);
+  try {
+    await expect(session.startInteractive(() => true, beforeDispatch)).rejects.toBeInstanceOf(ProviderDispatchUnconfirmedError);
+    expect(beforeDispatch).toHaveBeenCalledTimes(2);
+    expect(reader).not.toHaveBeenCalled();
+    expect(session.providerDispatchHeld).toBe(true);
+    expect(spawnPty).not.toHaveBeenCalled();
+    await expect(session.startInteractive()).rejects.toThrow();
+    expect(create).toHaveBeenCalledOnce();
+  } finally {
+    mux.destroy();
+  }
+});
+
 it('releases the workspace start after a worker refusal before dispatch', async () => {
   vi.stubEnv('REVERIE_WORKER_SOCKET','/synthetic/worker.sock');
   const {mux,reader,create} = workerLaunchTransport();

@@ -50,6 +50,7 @@ export interface ProviderLaunchSource {
   readonly transport: ProviderLaunchTransport;
   readonly brokerSocket?: string;
   current(): boolean;
+  admitWrite?(): boolean;
   snapshot(): import('./types.js').SessionState;
 }
 export type ProviderLaunchExecution = Readonly<{
@@ -132,8 +133,9 @@ export class ProviderLaunchPublication {
 
   /** The canonical writer calls this at the head of its queue, before publishing. */
   admitWriter(subject: object, row: ProviderLaunchIntent): void {
-    this.#native.admitWriter(this.owns(subject) && this.#row === row,
-      operations.has(this) && this.#source.current());
+    const bound = this.owns(subject) && this.#row === row;
+    const current = bound && operations.has(this) && this.#source.current();
+    this.#native.admitWriter(bound, current && (!this.#source.admitWrite || this.#source.admitWrite()));
   }
 
   /** Synchronous one-use claim immediately followed by the original physical effect. */
