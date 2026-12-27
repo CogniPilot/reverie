@@ -13,6 +13,7 @@ import { viewerRecoveryStatus } from '../../src/cli-agent-viewer.js';
 import { dockerProviderProbeArguments } from '../../src/docker-employee-provider-view-native.js';
 import { LEGACY as boxedCanary } from '../fixtures/boxed-canary-fixture-contract.mjs';
 import { PlanOfficeForceChild, planOfficeForceChildArgs } from './plan-office-force-child.js';
+import type { PlanOfficeStartupCheckpoint } from './plan-office-startup-diagnostic.js';
 
 /** The raw readonly facts of one file, as the hosted observer reads them. */
 export interface DockerViewerFileStat {
@@ -303,6 +304,7 @@ export async function runPlanOfficeViewerCommand(
 /** Ordering port for the mandatory hosted team tail. Tests of this coordinator
  * are source contract checks; only the Driver supplies actual Engine/API ports. */
 export interface PlanOfficeViewerRepairPorts {
+  entered?: PlanOfficeStartupCheckpoint;
   current(): void;
   grant(enabled: boolean): Promise<void>;
   snapshot(): Promise<unknown>;
@@ -328,12 +330,22 @@ export async function runPlanOfficeViewerRepair(ports: PlanOfficeViewerRepairPor
   await ports.detach(); // exactly one owned website client; never a pane/provider stop
   ports.current();
   const status = await ports.command('viewer-status', 'allowed', randomUUID());
+  ports.entered?.('team-viewer-before-repair');
   assert.ok(status.reconnect);
-  assert.equal(status.reconnect?.state, 'blocked');
+  // An automatic repair can race the delegated command. A connected
+  // observation alone cannot qualify the manual repair or justify a retry.
+  if (status.reconnect.state === 'connecting') ports.entered?.('team-viewer-already-connecting');
+  if (status.reconnect.state === 'connected') ports.entered?.('team-viewer-already-connected');
+  assert.equal(status.reconnect.state, 'blocked');
+  if (status.reconnect.reason === 'native-health-unavailable') ports.entered?.('team-viewer-await-health');
+  if (status.reconnect.reason === 'pane-observation-unconfirmed')
+    ports.entered?.('team-viewer-observation-unconfirmed');
   assert.equal(status.reconnect.reason, 'not-attempted');
   const repaired = await ports.command('reconnect-viewer', 'allowed', randomUUID());
+  ports.entered?.('team-viewer-check-repair');
   assert.equal(repaired.reconnect?.state, 'connected');
   const connected = await ports.command('viewer-status', 'allowed', randomUUID());
+  ports.entered?.('team-viewer-after-repair');
   assert.equal(connected.reconnect?.state, 'connected');
   ports.current();
   const after = await ports.snapshot();
@@ -341,6 +353,7 @@ export async function runPlanOfficeViewerRepair(ports: PlanOfficeViewerRepairPor
   await ports.grant(false);
   ports.current();
   const denied = await ports.command('viewer-status', 'denied', randomUUID());
+  ports.entered?.('team-viewer-check-denial');
   assert.equal(denied.exitCode, 4);
   const revoked = await ports.snapshot();
   ports.verify(after, revoked, 'same'); // caller grant lifetime never owns target view lifetime

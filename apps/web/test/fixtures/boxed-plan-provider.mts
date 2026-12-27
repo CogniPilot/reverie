@@ -315,7 +315,7 @@ export async function planProviderMain(args = process.argv.slice(2)) {
     void fake.waitForChatWake(pending.signal).then((offered) => {
       if (wake !== pending || pending.signal.aborted || stopped) return;
       wake = undefined;
-      if (offered) enqueue(async () => !!(await fake.turn(undefined, true)));
+      if (offered) enqueue(async () => !!(await fake.turn({ kind: 'chat-wake' })));
     }).catch(() => {
       if (!pending.signal.aborted) refuse('Synthetic plan wake unconfirmed');
     });
@@ -354,7 +354,7 @@ export async function planProviderMain(args = process.argv.slice(2)) {
           const input = files.viewerCommand(viewer[1]!);
           await runPlanOfficeViewerCommand(input, contract.employeeId, files, planFixtureCli);
           process.stdout.write('BCVIEW_RETURNED_' + input.id + '\n');
-          return !!(await fake.turn()); // real Stop and consuming-close barrier; never caller-supplied CLI arguments
+          return !!(await fake.turn({ kind: 'viewer-returned', id: input.id }));
         }
         const force = /^BOXED_PLAN_FORCE_(PREPARE|EXECUTE)_([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(line);
         if (force) {

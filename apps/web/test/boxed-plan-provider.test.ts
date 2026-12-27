@@ -4,6 +4,7 @@ import {
   BoxedPlanProviderFixture,
   PlanProviderFixtureContract,
   planFixtureTurnBarrier,
+  planFixtureViewerWait,
   requirePlanFixtureHooks,
   type FixtureCliReply,
   type PlanProviderFixturePorts,
@@ -138,6 +139,48 @@ it('boots with real CLI identity and Stop but defers account reads until the bou
   expect(f.output[0]).toMatch(/^BCPLAN_[a-f0-9]{64}\nBCPLAN_TURN_[a-f0-9]{64}\n⏵⏵ shift\+tab to cycle permissions\n❯ $/);
   expect(f.output[0]).toContain(planFixtureTurnBarrier(f.reports[0]!) + '\n');
 });
+it('closes the exact viewer command without inspecting or approving an unrelated pending move', async () => {
+  const f = fixture();
+  const id = '44444444-4444-4444-8444-444444444444';
+  const report = await f.provider.turn({ kind: 'viewer-returned', id });
+  expect(f.calls.map((args) => args.join(' '))).toEqual([
+    'worker-callback hook-event --event prompt_submitted',
+    'worker-callback chat-context UserPromptSubmit',
+    'worker-callback hook-event --event stop',
+  ]);
+  expect(f.latches.size).toBe(0);
+  expect(report).toMatchObject({ state: 'idle', requestId: null, turnId: id, sessionId: sid });
+  expect(f.trace.slice(-2)).toEqual(['receipt-close', 'stdout']);
+  expect(f.output[0]).toContain(planFixtureTurnBarrier(f.reports[0]!));
+  expect((await f.provider.turn())?.state).toBe('approval-returned');
+});
+it('leaves a viewer command unconfirmed on receipt close failure', async () => {
+  const f = fixture();
+  f.failClose();
+  await expect(f.provider.turn({ kind: 'viewer-returned', id: sid })).rejects.toThrow('Close unknown');
+  expect(f.output).toHaveLength(0);
+  expect(f.latches.size).toBe(0);
+});
+it('requires the matching viewer turn, successful Stop and ordered terminal evidence', async () => {
+  const f = fixture();
+  const id = '44444444-4444-4444-8444-444444444444';
+  const turn = (await f.provider.turn({ kind: 'viewer-returned', id }))!;
+  const other = (await f.provider.turn({ kind: 'chat-wake' }))!;
+  const session = { status: 'idle', isWorking: false, viewerInputHeld: false, providerInputHeld: false };
+  const marker = 'BCVIEW_RETURNED_' + id;
+  const output = marker + '\n' + f.output[0];
+  const check = (reports: PlanProviderFixtureReport[], text = output) =>
+    planFixtureViewerWait(session, text, reports, turn);
+  expect(check([other, turn])).toBeUndefined();
+  expect(check([other], marker + '\n' + f.output[1])).toBe('turn');
+  expect(check([turn, turn])).toBe('turn');
+  expect(check([{ ...turn, namespacePid: turn.namespacePid + 1 }])).toBe('turn');
+  expect(check([{ ...turn, probes: turn.probes.slice(0, -1) }])).toBe('stop');
+  expect(check([turn], planFixtureTurnBarrier(turn) + '\n' + marker + '\n❯ ')).toBe('stop');
+  expect(check([turn], f.output[0])).toBe('marker');
+  expect(check([turn], output + 'draft')).toBe('prompt');
+  expect(planFixtureViewerWait({ ...session, terminalInputHeld: true }, output, [turn], turn)).toBe('writable');
+});
 it('keeps the recovering fixture alive across an admission refusal before its only Stop hook', async () => {
   const f = fixture();
   let holdObserved = false;
@@ -222,13 +265,13 @@ it('honors the managed Stop wake and reads native prompt context before approvin
     stderr: 'Reverie: new chat messages are waiting. Read them with reverie agent chat read.\n',
   });
   expect(await f.provider.waitForChatWake(signal)).toBe(true);
-  expect((await f.provider.turn(undefined, true))?.state).toBe('idle');
+  expect((await f.provider.turn({ kind: 'chat-wake' }))?.state).toBe('idle');
   expect(f.calls.some((args) => args[2] === 'approve')).toBe(false);
   f.setChatContext(reply({
     hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: 'Synthetic received chat' },
   }));
   expect(await f.provider.waitForChatWake(signal)).toBe(true);
-  expect((await f.provider.turn(undefined, true))?.state).toBe('approval-returned');
+  expect((await f.provider.turn({ kind: 'chat-wake' }))?.state).toBe('approval-returned');
   expect(f.calls.filter((args) => args[2] === 'approve')).toHaveLength(1);
   expect(f.trace.lastIndexOf('worker-callback chat-context UserPromptSubmit')).toBeLessThan(
     f.trace.indexOf('agent plan-move list --json')

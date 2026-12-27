@@ -159,6 +159,32 @@ export function planFixtureTurnBarrier(
     digest(report.turnId + '\0' + report.sessionId + '\0' + (report.requestId ?? '') + '\0' + report.state)
   );
 }
+/** A concurrent wake can also publish an idle turn. Only the command's own
+ * Stop and checked-close barrier, after its return marker, settle the turn. */
+export function planFixtureViewerWait(
+  session: Record<string, unknown>,
+  terminal: string,
+  reports: readonly PlanProviderFixtureReport[],
+  expected: Pick<PlanProviderFixtureReport,
+    'turnId' | 'sessionId' | 'employeeId' | 'providerThread' | 'hookGenerationSha256' | 'namespacePid'>
+) {
+  const matching = reports.filter((report) => report.turnId === expected.turnId);
+  const turn = matching[0];
+  if (matching.length !== 1 || !turn || turn.state !== 'idle' || turn.requestId !== null ||
+      turn.sessionId !== expected.sessionId || turn.employeeId !== expected.employeeId ||
+      turn.providerThread !== expected.providerThread || turn.hookGenerationSha256 !== expected.hookGenerationSha256 ||
+      turn.namespacePid !== expected.namespacePid) return 'turn' as const;
+  const stop = ['worker-callback', 'hook-event', '--event', 'stop'];
+  if (!turn.probes.some((probe) => probe.exitCode === 0 && JSON.stringify(probe.args) === JSON.stringify(stop)))
+    return 'stop' as const;
+  const marker = 'BCVIEW_RETURNED_' + expected.turnId;
+  const missing = planFixturePromptWait(session, terminal, marker);
+  if (missing) return missing;
+  if (!terminal.includes(planFixtureTurnBarrier(turn), terminal.indexOf(marker) + marker.length))
+    return 'stop' as const;
+  return undefined;
+}
+
 /** Only the ordinary generated managed callbacks may be represented by this SDK fake. */
 export function requirePlanFixtureHooks(value: unknown): void {
   const hook = (callback: string, asyncRewake?: true) => z.object({
@@ -287,17 +313,22 @@ export class BoxedPlanProviderFixture {
     throw Error('Fixture chat wake unconfirmed');
   }
 
-  async turn(input?: string, fromChatWake = false) {
+  async turn(input?: string | { kind: 'chat-wake' } | { kind: 'viewer-returned'; id: string }) {
     if (this.#busy) return undefined;
-    this.#busy = true;
     const report = this.#report();
-    if (this.contract.resumeDecision && input !== undefined) report.inputSha256 = digest(input);
+    if (this.contract.resumeDecision && typeof input === 'string') report.inputSha256 = digest(input);
+    const trigger = typeof input === 'string' ? undefined : input;
+    if (trigger?.kind === 'viewer-returned') report.turnId = uuid.parse(trigger.id);
+    this.#busy = true;
     try {
       const payload = JSON.stringify({ session_id: this.identity.providerThread, source: 'synthetic-plan-provider' });
       await this.#probe(report, ['worker-callback', 'hook-event', '--event', 'prompt_submitted'], payload);
       const context = await this.#probe(report, ['worker-callback', 'chat-context', 'UserPromptSubmit'], payload);
       if (context !== '') PromptContext.parse(json(context));
-      if (fromChatWake && context === '') return await this.#idle(report);
+      // The SDK has already run this viewer command. Keep the real prompt and
+      // Stop hooks, but never turn a viewer read into a pending plan approval.
+      if (trigger?.kind === 'viewer-returned' || (trigger?.kind === 'chat-wake' && context === ''))
+        return await this.#idle(report);
       const account = await this.#identity(report);
       if (this.contract.refreshAccountId === account) await this.ports.refreshAuthOnce(account);
       if (!this.contract.autoApprove || this.contract.exhausted) {

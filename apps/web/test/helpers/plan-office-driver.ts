@@ -56,7 +56,13 @@ import {
 import { dockerEmployeeProviderSourceDigest } from '../../src/docker-employee-store.js';
 import { PROVIDER_LAUNCH_DISK_KEY } from '../../src/provider-launch-publication.js';
 import { EmployeeSchema } from '../../src/company-types.js';
-import { planFixtureEmptyComposer, planFixtureInputWritable, planFixturePromptWait, planFixtureTurnBarrier } from './boxed-plan-provider.js';
+import {
+  planFixtureEmptyComposer,
+  planFixtureInputWritable,
+  planFixturePromptWait,
+  planFixtureTurnBarrier,
+  planFixtureViewerWait,
+} from './boxed-plan-provider.js';
 import type { PlanOfficeStartupCheckpoint, PlanOfficeStartupStage } from './plan-office-startup-diagnostic.js';
 import {
   openPlanOfficeControlTransport,
@@ -2168,12 +2174,16 @@ async function runPlanOfficeTeamViewerRepair(p: {
         .readdirSync(path.join(p.callerHome, '.fixture'))
         .filter((name) => name.startsWith('plan-turn-' + callerSid + '-'))
     );
+    p.entered('team-viewer-input');
     await data(await owner.request('/api/sessions/' + callerSid + '/input', 'POST', planOfficeViewerPrompt(id)));
+    const issuedFile = path.join(p.callerHome, '.fixture', 'viewer-command-issued-' + id + '.json');
     const receiptFile = path.join(p.callerHome, '.fixture', 'viewer-command-returned-' + id + '.json');
     let receipt: z.infer<typeof PlanOfficeViewerCommandReceipt> | undefined;
     for (let attempt = 0; attempt < 100; attempt++) {
       current();
       if (fs.existsSync(receiptFile)) {
+        p.entered('team-viewer-read-receipt');
+        assert.deepEqual(PlanOfficeViewerCommandInput.parse(readPrivate(issuedFile)), value);
         const result = PlanOfficeViewerCommandReceipt.parse(readPrivate(receiptFile));
         const session = await planOfficeSession(await owner.request('/api/sessions/' + callerSid), callerSid);
         const terminal = await planOfficeTerminal(await owner.request('/api/sessions/' + callerSid + '/terminal'));
@@ -2186,33 +2196,26 @@ async function runPlanOfficeTeamViewerRepair(p: {
                 path.join(p.callerHome, '.fixture', name)
               ) as import('./boxed-plan-provider.js').PlanProviderFixtureReport
           );
-        const turn = reports.find(
-          (report) =>
-            report.state === 'idle' &&
-            report.requestId === null &&
-            report.sessionId === callerSid &&
-            report.employeeId === caller.employeeId &&
-            report.providerThread === caller.nativeThreadId &&
-            report.hookGenerationSha256 === planOfficeViewerDigest(callerNative.hooks.generation) &&
-            report.probes.some(
-              (probe) =>
-                probe.exitCode === 0 &&
-                JSON.stringify(probe.args) === JSON.stringify(['worker-callback', 'hook-event', '--event', 'stop'])
-            ) &&
-            terminal.includes(planFixtureTurnBarrier(report)) &&
-            report.namespacePid === callerNative.panePid
-        );
-        if (
-          turn &&
-          !planFixturePromptWait(session, terminal, 'BCVIEW_RETURNED_' + id)
-        ) {
+        const missing = planFixtureViewerWait(session, terminal, reports, {
+          turnId: id,
+          sessionId: callerSid,
+          employeeId: caller.employeeId,
+          providerThread: caller.nativeThreadId,
+          hookGenerationSha256: planOfficeViewerDigest(callerNative.hooks.generation),
+          namespacePid: callerNative.panePid,
+        });
+        if (!missing) {
           receipt = result;
           break;
         }
+        p.entered(`team-viewer-await-${missing}`);
+      } else {
+        p.entered(fs.existsSync(issuedFile) ? 'team-viewer-await-receipt' : 'team-viewer-await-issue');
       }
       await wait(250);
     }
     assert.ok(receipt, 'SDK viewer command/consuming-close outcome unknown; never issue another command');
+    p.entered('team-viewer-validate');
     for (const key of [
       'id',
       'command',
@@ -2235,6 +2238,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
       receipt.child.identityFileDigest,
       planOfficeViewerDigest(planOfficeSelfIdentityFile(chosen.caller.row))
     );
+    p.entered('team-viewer-native');
     assert.deepEqual(observeProvider(chosen.caller.row), callerNative);
     assert.deepEqual(observeProvider(chosen.target.row), targetNative);
     if (kind === 'reconnect-viewer') requirePublishedView = true;
@@ -2245,6 +2249,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
     return receipt;
   };
   const result = await runPlanOfficeViewerRepair({
+    entered: p.entered,
     current,
     grant: async (enabled) => {
       p.entered(enabled ? 'team-viewer-grant' : 'team-viewer-revoke');

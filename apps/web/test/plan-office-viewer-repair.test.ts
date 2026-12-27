@@ -563,6 +563,35 @@ it('requires the actual one-detach/status/repair/status/revoke/refusal sequence 
   expect(new Set(ids).size).toBe(4);
   expect(ids).not.toContain(value.id);
 });
+it.each([
+  ['connecting', 'in-progress', 'team-viewer-already-connecting'],
+  ['connected', 'connected', 'team-viewer-already-connected'],
+  ['blocked', 'native-health-unavailable', 'team-viewer-await-health'],
+  ['blocked', 'pane-observation-unconfirmed', 'team-viewer-observation-unconfirmed'],
+] as const)('never races an unqualified initial viewer status %s/%s with another repair', async (state, reason, stage) => {
+  const stages: string[] = [];
+  const command = vi.fn(async (cmd, expected, id) => {
+    const value = receipt(cmd, expected, id, false);
+    return { ...value, reconnect: { state, reason, attempts: 0, retryAfterMs: 0 } };
+  });
+  const detach = vi.fn(async () => {});
+  const record = vi.fn();
+  await expect(runPlanOfficeViewerRepair({
+    entered: (stage) => stages.push(stage),
+    current: () => {},
+    grant: async () => {},
+    draft: async () => {},
+    snapshot: async () => ({}),
+    detach,
+    command,
+    verify: () => {},
+    record,
+  })).rejects.toThrow();
+  expect(stages.at(-1)).toBe(stage);
+  expect(detach).toHaveBeenCalledOnce();
+  expect(command).toHaveBeenCalledExactlyOnceWith('viewer-status', 'allowed', expect.any(String));
+  expect(record).toHaveBeenCalledOnce();
+});
 it.each(['detach', 'repair', 'verify', 'revoke-verification'] as const)(
   'unknown %s never relaunches or claims completion',
   async (fault) => {
