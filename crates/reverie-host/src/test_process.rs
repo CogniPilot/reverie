@@ -37,6 +37,19 @@ pub(crate) fn isolate_cold_namespace(name: &str) -> bool {
         assert_cold_child_scope(name);
         return false;
     }
+    // Set up the ELF in an exact-test process. A parallel fork in the
+    // harness could otherwise retain its writer until exec and cause ETXTBSY.
+    if retained_mount_case(name) {
+        // Keep the three full binary copies, syncs and child builds from
+        // competing with one another during bounded storage observations.
+        static MOUNTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = MOUNTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if isolate_case(name) {
+            return true;
+        }
+    }
     let nonce = reverie_store::worker_storage::instruction_temporary_name().unwrap();
     let root = cold_fixture_root(name, &nonce);
     std::fs::DirBuilder::new()

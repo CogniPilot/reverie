@@ -89,6 +89,11 @@ pub(super) fn isolate(case: &str) -> bool {
         checked_command(&tool("ip"), &["link", "set", "dev", "lo", "up"]);
         return false;
     }
+    // No other test may fork while this process holds the ELF open for
+    // writing. An inherited writer can outlive fs::copy and block exec.
+    if crate::test_process::isolate_case(&name) {
+        return true;
+    }
     let current_uid = uid();
     let home = fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
     assert!(!home.starts_with("/tmp") && fs::metadata(&home).unwrap().uid() == current_uid);
