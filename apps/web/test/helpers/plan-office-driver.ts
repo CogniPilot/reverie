@@ -16,6 +16,7 @@ import {
 } from './plan-office-move-verifier.js';
 export { verifyPlanOfficeMovedProvider, planOfficeCanonicalAuthDigest };
 import assert from 'node:assert/strict';
+import { isDeepStrictEqual } from 'node:util';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
@@ -809,6 +810,42 @@ async function terminalNotRestoredYet(response: Response): Promise<boolean> {
   if (value.success !== false || value.errorCode !== 'NOT_FOUND') throw new OwnerApiRefusal(response.status, value);
   return true;
 }
+
+/** Compare every inspected field by its unique mount destination. Never
+ * reorder the engine's original observation or the container configuration. */
+export function planOfficeWorkerMounts(mounts: DockerEmployeeInspect['Mounts']) {
+  const ordered = [...mounts].sort((a, b) => a.Destination < b.Destination ? -1 : a.Destination > b.Destination ? 1 : 0);
+  assert.equal(new Set(ordered.map(m => m.Destination)).size, ordered.length, 'Duplicate worker mount destination');
+  return ordered;
+}
+
+type PlanOfficeWorkerSnapshot = {
+  dockerBinding: unknown;
+  row: Json;
+  native: Json;
+};
+
+export function requirePlanOfficeRestartWorkers(
+  actual: readonly PlanOfficeWorkerSnapshot[],
+  original: readonly PlanOfficeWorkerSnapshot[],
+  entered: PlanOfficeStartupCheckpoint
+): void {
+  // Classify a difference without exposing either worker's private state.
+  // The complete comparison below also covers new or unexpected fields.
+  const differs = (select: (worker: PlanOfficeWorkerSnapshot) => unknown) =>
+    !isDeepStrictEqual(actual.map(select), original.map(select));
+  if (actual.length !== original.length) entered('team-restart-identity');
+  else if (differs(worker => worker.dockerBinding)) entered('team-restart-binding');
+  else if (differs(worker => worker.row.tasks)) entered('team-restart-tasks');
+  else if (differs(worker => worker.row.ephemeralRestoration)) entered('team-restart-storage');
+  else if (differs(worker => worker.row)) entered('team-restart-continuation');
+  else if (differs(worker => worker.native.mounts)) entered('team-restart-mounts');
+  else if (differs(worker => worker.native.config)) entered('team-restart-config');
+  else if (differs(worker => worker.native)) entered('team-restart-process');
+  else entered('team-restart-identity');
+  assert.deepEqual(actual, original);
+}
+
 export async function originalTerminalRecovered(
   request: (path: string) => Promise<Response>,
   sessionId: string,
@@ -1435,7 +1472,7 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
               pid: inspect.State.Pid,
               startedAt: inspect.State.StartedAt,
               config: inspect.Config,
-              mounts: inspect.Mounts,
+              mounts: planOfficeWorkerMounts(inspect.Mounts),
             },
           };
         });
@@ -1523,8 +1560,14 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
         assert.deepEqual(await verifyNative(expert), native);
       }
       entered('team-verify-restart');
-      assert.deepEqual(epoch(), workersBeforeRestart);
-      assert.deepEqual(turnReceipts(), turnsBeforeRestart);
+      requirePlanOfficeRestartWorkers(epoch(), workersBeforeRestart, entered);
+      entered('team-restart-turn-files');
+      const turnsAfterRestart = turnReceipts();
+      const names = (turns: ReturnType<typeof turnReceipts>) => turns.map(rows => rows.map(([name]) => name));
+      assert.deepEqual(names(turnsAfterRestart), names(turnsBeforeRestart));
+      entered('team-restart-turn-contents');
+      assert.deepEqual(turnsAfterRestart, turnsBeforeRestart);
+      entered('team-restart-receipt');
       evidence.save('team-control-restart-recovered', {
         control, startedAt: restarted.StartedAt, sessions: [caller.sessionId, target.sessionId],
       });
@@ -2019,7 +2062,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
               state: actual.State,
               config: actual.Config,
               host: actual.HostConfig,
-              mounts: actual.Mounts,
+              mounts: planOfficeWorkerMounts(actual.Mounts),
             },
             native: view,
             kernel: limits,

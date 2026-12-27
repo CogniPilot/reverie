@@ -46,6 +46,8 @@ import {
   planOfficeInternalHostPreflight,
   planOfficeSession,
   originalTerminalRecovered,
+  planOfficeWorkerMounts,
+  requirePlanOfficeRestartWorkers,
   planOfficeOriginalStatus,
   planOfficeSelfIdentityFile,
   planOfficePermissionProbeInput,
@@ -59,6 +61,53 @@ const sha = 'sha256:' + 'a'.repeat(64),
   eid = '22222222-2222-4222-8222-222222222222',
   thread = '33333333-3333-4333-8333-333333333333',
   oid = '44444444-4444-4444-8444-444444444444';
+const inputMount = { Type: 'bind' as const, Destination: '/inputs', Source: '/private/inputs', RW: false };
+const workMount = { Type: 'volume' as const, Destination: '/work', Source: '/private/work', RW: true };
+it('compares the same mounts by their destinations without changing either observation', () => {
+  const observed = [workMount, inputMount];
+  expect(planOfficeWorkerMounts(observed)).toEqual(planOfficeWorkerMounts([inputMount, workMount]));
+  expect(observed).toEqual([workMount, inputMount]);
+  expect(() => planOfficeWorkerMounts([inputMount, { ...inputMount, RW: true }])).toThrow();
+});
+it('keeps every mount fact and rejects ambiguous destinations', () => {
+  const mounts = planOfficeWorkerMounts([inputMount, workMount]);
+  for (const change of [{ RW: true }, { Source: '/other' }, { Destination: '/other' }, { Mode: 'ro' },
+    { Propagation: 'shared' }, { Type: 'volume' as const }, { extraField: 'different' }]) {
+    expect(planOfficeWorkerMounts([workMount, { ...inputMount, ...change }])).not.toEqual(mounts);
+  }
+  expect(planOfficeWorkerMounts([inputMount])).not.toEqual(mounts);
+  expect(() => planOfficeWorkerMounts([workMount, workMount])).toThrow();
+});
+
+it('pinpoints worker drift after control restart while keeping the complete comparison', () => {
+  const native = { id: 'one', pid: 123, config: { Env: ['A=one', 'B=two'] }, mounts: [inputMount] };
+  const original = {
+    sessionGeneration: 1,
+    dockerBinding: { generation: 1 },
+    row: { phase: 'ready' } as Record<string, unknown>,
+    native,
+  };
+  const next = (changes: Partial<typeof original>) => [{ ...original, ...changes }];
+  const stages: string[] = [];
+  const check = (current: typeof original[]) => requirePlanOfficeRestartWorkers(current, [original], s => stages.push(s));
+  check(next({}));
+  for (const [changes, stage] of [
+    [{ dockerBinding: { generation: 2 } }, 'team-restart-binding'],
+    [{ row: { phase: 'issued' } }, 'team-restart-continuation'],
+    [{ row: { phase: 'ready', tasks: [] } }, 'team-restart-tasks'],
+    [{ row: { phase: 'ready', ephemeralRestoration: {} } }, 'team-restart-storage'],
+    [{ native: { ...native, pid: 124 } }, 'team-restart-process'],
+    [{ native: { ...native, config: { Env: ['B=two', 'A=one'] } } }, 'team-restart-config'],
+    [{ native: { ...native, mounts: [] } }, 'team-restart-mounts'],
+    [{ sessionGeneration: 2 }, 'team-restart-identity'],
+  ] satisfies [Partial<typeof original>, string][]) {
+    expect(() => check(next(changes))).toThrow();
+    expect(stages.at(-1)).toBe(stage);
+  }
+  expect(() => check([])).toThrow();
+  expect(() => check([{ ...original, ...{ unexpected: true } }])).toThrow();
+});
+
 it('requires a current usable view and the original turn on the authenticated terminal after restart', async () => {
   const ready = { id: sid, status: 'idle', isWorking: false, dockerProviderViewCurrent: true,
     providerInputHeld: false, viewerInputHeld: false };
