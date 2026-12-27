@@ -1273,10 +1273,12 @@ same registration before publishing a name or attachment after an async read.
 
 The Rust session lifecycle admits one transport stop at a time. It selects
 the client action and issues the mux action only after the client settles.
-The shutdown path detaches and preserves the mux pane. Candidate cleanup
-requires a confirmed stop of any original mux record and an empty slot. The
-console supplies the original registration, applies the selected effects and
-rechecks its authority before ending the tmux session.
+The shutdown path detaches and preserves the mux pane. A selected empty
+slot must still be empty at completion. After a stop command, Rust requires
+both an acknowledgement and an empty slot before clearing the child links.
+A refusal stays unconfirmed even if the row disappears. The console supplies
+the original registration and checks its authority again after reading the
+slot, including when the stop was acknowledged.
 
 Session deletion sequences transport stop, observer cleanup, and saved-row
 retirement under the original Rust cleanup claim. A guarded candidate stops

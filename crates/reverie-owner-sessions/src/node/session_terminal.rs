@@ -65,7 +65,10 @@ pub use provider_checks::OfficeProviderRead;
 pub use startup::{
     OfficeSessionStartDecision, OfficeSessionStartKind, OfficeSessionStartObservation,
 };
-pub use stop::{OfficeSessionStop, OfficeStopClient, OfficeStopClientEffect, OfficeStopMuxEffect};
+pub use stop::{
+    OfficeMuxEndReply, OfficeSessionStop, OfficeStopClient, OfficeStopClientEffect,
+    OfficeStopMuxEffect,
+};
 pub use submit_verification::OfficeSubmitVerification;
 pub use viewer_probe::{
     OfficeViewerProbe, OfficeViewerProbeConfig, OfficeViewerProbeRetry, OfficeViewerReconnect,

@@ -1,7 +1,7 @@
 import type { CapturedDeletion, DeletionIntent, DeletionTransport, NativeLiveSessions } from './rust-front/live-session-map.js';
 import { sameCopyStep, type CrossAccountCopyDecision } from './cross-account-decision.js';
 import { nativeOffice, type ConversationChange, type HookAdmission, type NativeHookAuthority, type NativeHookDispatch, type NativeManagedPollLease, type NativeCompactionReport, type NativeConsolePty, type NativeInputIdentity, type NativeMuxRestartKind, type NativeMuxStartup, type NativeMuxStartupPane, type NativeMuxStartupRefusal, type NativeMuxWrite, type NativePaneDeadline, type NativePaneOperation, type NativeProviderCheck, type NativeReplayInput, type NativeRuntimeThread, type NativeSessionClock, type NativeSessionIdentity, type NativeSessionContextReset, type NativeSessionConversation, type NativeSessionTab, type NativeSessionTerminal, type NativeTerminalReplay, type NativeTerminalClientKind, type NativeViewerProbe, type NativeWorkspaceStart } from './owner-auth/native-module.js';
-import type { NativeSessionStop, NativePromptLine, NativeSessionRuntime, NativeStopMuxEffect, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
+import type { NativeSessionStop, NativePromptLine, NativeSessionRuntime, NativeStopMuxEffect, NativeMuxEndReply, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
 import type { NativeLaunchSettle, NativeProviderPreparation, NativeProviderPreparationTurn } from './owner-auth/native-module.js';
 import type { NativeSessionStartKind, NativeSessionStartRoute, NativeStoppedHookPublication, PaneInspectionResult, NativeWorkspaceCompletion, NativeWorkspaceCompletionTurn } from './owner-auth/native-module.js';
 import type { CapacityObservation, NativeCapacityRetry, NativeComposerHold } from './owner-auth/native-module.js';
@@ -437,9 +437,12 @@ interface StopBinding {
   admitted?: () => boolean;
 }
 
+// An empty slot selected before the first await has no command to send.
+type SelectedMuxEnd = CapturedMuxEnd | { current(): boolean; end: null };
+
 type SessionStopOptions = StopBinding & (
   | { expected: CandidateStop; endMux?: never }
-  | { expected?: never; endMux?: CapturedMuxEnd }
+  | { expected?: never; endMux?: SelectedMuxEnd }
 );
 
 function attachedDisplayPolicy(mode: SessionMode): AttachmentPolicy {
@@ -6649,18 +6652,18 @@ export class Session extends EventEmitter {
     }
   }
 
-  private captureMuxStop(mux: TerminalMultiplexer): CapturedMuxEnd {
+  private captureMuxStop(mux: TerminalMultiplexer): SelectedMuxEnd {
     const original = mux.getSession(this.id);
     if (original && this._muxSession && this._muxSession !== original)
       throw new Error('Session stop required: original mux record changed');
-    if (!original) return { current: () => !mux.getSession(this.id), end: async () => false };
+    if (!original) return { current: () => !mux.getSession(this.id), end: null };
     if (!mux.captureSessionEnd) throw new Error('Session stop required: original mux stop authority is unavailable');
     return mux.captureSessionEnd(this.id, original);
   }
 
   private async stopClaimed(
     plan: NativeSessionStop, originalPty: SessionClient | null, current: () => boolean,
-    endMux: CapturedMuxEnd | undefined, expected: CandidateStop | undefined
+    endMux: SelectedMuxEnd | undefined, expected: CandidateStop | undefined
   ): Promise<void> {
     const directPty = this.#stopAuthority(originalPty);
     const { failure } = plan;
@@ -6720,7 +6723,7 @@ export class Session extends EventEmitter {
 
   private async applyMuxStop(
     plan: NativeSessionStop, effect: NativeStopMuxEffect, current: () => boolean,
-    endMux: CapturedMuxEnd | undefined, expected: CandidateStop | undefined
+    endMux: SelectedMuxEnd | undefined, expected: CandidateStop | undefined
   ): Promise<void> {
     const mux = this._mux;
     const { failure } = plan;
@@ -6728,25 +6731,26 @@ export class Session extends EventEmitter {
       if (!current()) throw new Error(`${failure}: original session changed`);
     };
     assertCurrent();
-    let killed = false;
-    let registered = false;
+    let reply: NativeMuxEndReply = 'not-issued';
+    const recordReply = (acknowledged: boolean): NativeMuxEndReply => acknowledged === true ? 'acknowledged' : 'refused';
     if (effect === 'end-candidate') {
       if (!expected?.record || !mux?.killSessionIfCurrent)
         throw new Error(`${failure}: original mux record changed`);
-      killed = await mux.killSessionIfCurrent(this.id, expected.record, () => current() && expected.transportCurrent());
-      assertCurrent();
-      registered = killed && mux.getSession(this.id) !== undefined;
+      reply = recordReply(await mux.killSessionIfCurrent(this.id, expected.record, () => current() && expected.transportCurrent()));
     } else if (effect === 'end') {
       if (!endMux || !mux) throw new Error(`${failure}: original mux record changed`);
-      killed = await endMux.end(current);
-      assertCurrent();
-      registered = !killed && mux.getSession(this.id) !== undefined;
-    } else if (effect === 'verify-empty') {
-      registered = Boolean(mux?.getSession(this.id));
+      if (endMux.end !== null) reply = recordReply(await endMux.end(current));
     }
 
-    plan.settleMux(this.terminalState, killed, registered);
-    if (killed) console.log('[Session] Killed mux session for:', this.id);
+    let registered = false;
+    if (effect !== 'none' && effect !== 'detach') {
+      if (!mux) throw new Error(`${failure}: original mux record changed`);
+      assertCurrent();
+      registered = mux.getSession(this.id) !== undefined;
+      assertCurrent();
+    }
+    plan.settleRegistration(this.terminalState, reply, registered);
+    if (reply === 'acknowledged') console.log('[Session] Killed mux session for:', this.id);
     if (effect === 'detach' && this._muxSession) {
       console.log('[Session] Keeping mux session alive:', this._muxSession.muxName);
     }

@@ -44,7 +44,7 @@ pub use pane_reads::{
     PaneEndObservation, PaneInspection, PaneInspectionResult, PaneScreenRead, PaneScreenReadStart,
 };
 pub(crate) use stop::StopTarget;
-pub use stop::{StopClient, StopClientEffect, StopMuxEffect};
+pub use stop::{StopClient, StopClientEffect, StopMuxEffect, StopMuxObservation};
 pub(crate) use stop::{StopMuxOutcome, StopRequest};
 pub use submit_verification::SubmitVerification;
 pub use viewer_probe::{
@@ -458,13 +458,12 @@ impl SessionTerminal {
     pub(crate) fn settle_stop_mux(
         &mut self,
         claim: &PaneStop,
-        killed: bool,
-        registered: bool,
+        observation: StopMuxObservation,
     ) -> Option<StopMuxOutcome> {
         let plan = self
             .lifecycle
             .advance_stop(claim, StopStage::Mux, StopStage::Settled)?;
-        Some(plan.mux.settled(killed, registered))
+        Some(plan.mux.settled(observation))
     }
 
     pub(crate) fn finish_stop(&mut self, claim: &PaneStop) -> bool {
@@ -692,7 +691,7 @@ mod tests {
         assert_eq!(pane.settle_stop_client(&stop), Some(StopMuxEffect::Detach));
         assert_eq!(pane.settle_stop_client(&stop), None);
         assert_eq!(
-            pane.settle_stop_mux(&stop, false, true),
+            pane.settle_stop_mux(&stop, StopMuxObservation::NotIssued { registered: true }),
             Some(StopMuxOutcome::Confirmed)
         );
         assert!(pane.finish_stop(&stop));
@@ -710,7 +709,13 @@ mod tests {
             target: StopTarget::CandidatePane(StopClient::Viewer),
         };
         let stop = pane.begin_stop(request).unwrap();
-        assert_eq!(pane.settle_stop_mux(&stop, true, false), None);
+        assert_eq!(
+            pane.settle_stop_mux(
+                &stop,
+                StopMuxObservation::Acknowledged { registered: false }
+            ),
+            None
+        );
         assert_eq!(
             pane.take_stop_client(&stop),
             Some(StopClientEffect::EndViewer)
@@ -720,10 +725,16 @@ mod tests {
             Some(StopMuxEffect::EndCandidate)
         );
         assert_eq!(
-            pane.settle_stop_mux(&stop, true, true),
+            pane.settle_stop_mux(&stop, StopMuxObservation::Acknowledged { registered: true }),
             Some(StopMuxOutcome::CandidateRemains)
         );
-        assert_eq!(pane.settle_stop_mux(&stop, true, false), None);
+        assert_eq!(
+            pane.settle_stop_mux(
+                &stop,
+                StopMuxObservation::Acknowledged { registered: false }
+            ),
+            None
+        );
         assert!(pane.finish_stop(&stop));
         let retry = pane.begin_stop(request).unwrap();
         assert_eq!(pane.take_stop_client(&stop), None);
@@ -736,7 +747,7 @@ mod tests {
             Some(StopMuxEffect::EndCandidate)
         );
         assert_eq!(
-            pane.settle_stop_mux(&retry, false, false),
+            pane.settle_stop_mux(&retry, StopMuxObservation::Refused),
             Some(StopMuxOutcome::Unconfirmed)
         );
     }

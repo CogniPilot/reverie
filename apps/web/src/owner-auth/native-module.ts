@@ -935,13 +935,15 @@ interface NativeCandidateStop {
 
 export type NativeStopMuxEffect = 'none' | 'detach' | 'end' | 'end-candidate' | 'verify-empty';
 
+export type NativeMuxEndReply = 'not-issued' | 'acknowledged' | 'refused';
+
 export interface NativeSessionStop {
   readonly failure: string;
   current(terminal: NativeSessionTerminal): boolean;
   beginWithProvider(terminal: NativeSessionTerminal, hooks: NativeHookAuthority, client: 'absent' | 'viewer' | 'console'): void;
   takeClient(terminal: NativeSessionTerminal): 'none' | 'end-viewer' | 'stop-console' | 'require-console-exit' | 'detach-console';
   settleClient(terminal: NativeSessionTerminal): NativeStopMuxEffect;
-  settleMux(terminal: NativeSessionTerminal, killed: boolean, registered: boolean): void;
+  settleRegistration(terminal: NativeSessionTerminal, reply: NativeMuxEndReply, registered: boolean): void;
   finish(terminal: NativeSessionTerminal): boolean;
 }
 
@@ -2389,9 +2391,10 @@ interface OfficeModule {
   OfficeSessionTab: new (name: string, source?: SessionNameSource) => NativeSessionTab;
   officeDeleteSelected(count: number, remove: (index: number) => Promise<boolean>): Promise<number>;
   officeSelectCandidateStop(terminal: NativeSessionTerminal): NativeCandidateStop;
-  OfficeSessionStop: new (
-    terminal: NativeSessionTerminal, killing: boolean, multiplexed: boolean,
-  ) => NativeSessionStop;
+  OfficeSessionStop: {
+    new (terminal: NativeSessionTerminal, killing: boolean, multiplexed: boolean): NativeSessionStop;
+    readonly prototype: NativeSessionStop;
+  };
   OfficeSettingsRestore: new (
     saved: string, target: NativeRestoreTarget, tab: NativeSessionTab,
     terminal: NativeSessionTerminal, environment: NativeSessionEnvironment
@@ -3354,6 +3357,8 @@ export function nativeOffice(): OfficeModule {
   ] as const) {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');
   }
+  if (typeof candidate.OfficeSessionStop?.prototype?.settleRegistration !== 'function')
+    throw new Error('Invalid native Office authority module');
   binding = candidate as OfficeModule;
   return binding;
 }

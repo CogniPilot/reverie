@@ -5,7 +5,7 @@ use super::{Revision, SessionIdentity, SessionSelection, SessionSubject};
 use crate::provider_hooks::Authority;
 use crate::session_terminal::{
     PaneStop, SessionTerminal, StopCapture, StopClient, StopClientEffect, StopMuxEffect,
-    StopMuxOutcome, StopRequest, StopTarget,
+    StopMuxObservation, StopMuxOutcome, StopRequest, StopTarget,
 };
 use std::rc::Rc;
 
@@ -159,11 +159,10 @@ impl SessionStop {
     pub fn settle_mux(
         &self,
         terminal: &mut SessionTerminal,
-        killed: bool,
-        registered: bool,
+        observation: StopMuxObservation,
     ) -> Result<(), StopError> {
         let claim = self.active(terminal)?;
-        match terminal.settle_stop_mux(claim, killed, registered) {
+        match terminal.settle_stop_mux(claim, observation) {
             Some(StopMuxOutcome::Confirmed) => {
                 self.original.session.clear_children();
                 Ok(())

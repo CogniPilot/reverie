@@ -5,7 +5,7 @@ use napi::{Error, Result};
 use napi_derive::napi;
 use reverie_core::{
     live_sessions::stop::{SessionStop, StopError},
-    session_terminal::{StopClient, StopClientEffect, StopMuxEffect},
+    session_terminal::{StopClient, StopClientEffect, StopMuxEffect, StopMuxObservation},
 };
 
 #[napi(string_enum = "lowercase")]
@@ -31,6 +31,13 @@ pub enum OfficeStopMuxEffect {
     End,
     EndCandidate,
     VerifyEmpty,
+}
+
+#[napi(string_enum = "kebab-case")]
+pub enum OfficeMuxEndReply {
+    NotIssued,
+    Acknowledged,
+    Refused,
 }
 
 #[napi]
@@ -132,14 +139,19 @@ impl OfficeSessionStop {
     }
 
     #[napi]
-    pub fn settle_mux(
+    pub fn settle_registration(
         &self,
         terminal: &mut OfficeSessionTerminal,
-        killed: bool,
+        reply: OfficeMuxEndReply,
         registered: bool,
     ) -> Result<()> {
+        let observation = match reply {
+            OfficeMuxEndReply::NotIssued => StopMuxObservation::NotIssued { registered },
+            OfficeMuxEndReply::Acknowledged => StopMuxObservation::Acknowledged { registered },
+            OfficeMuxEndReply::Refused => StopMuxObservation::Refused,
+        };
         self.0
-            .settle_mux(&mut terminal.terminal, killed, registered)
+            .settle_mux(&mut terminal.terminal, observation)
             .map_err(|error| self.error(error))
     }
 

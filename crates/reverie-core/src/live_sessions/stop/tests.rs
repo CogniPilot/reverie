@@ -93,7 +93,13 @@ fn only_the_active_capture_can_drive_or_release_the_original_terminal() {
         Ok(StopClientEffect::DetachConsole)
     );
     assert_eq!(stop.settle_client(&mut f.pane), Ok(StopMuxEffect::Detach));
-    assert_eq!(stop.settle_mux(&mut f.pane, false, true), Ok(()));
+    assert_eq!(
+        stop.settle_mux(
+            &mut f.pane,
+            StopMuxObservation::NotIssued { registered: true }
+        ),
+        Ok(())
+    );
     assert!(stop.finish(&mut f.pane));
     assert!(!stop.current(&f.pane));
     assert!(!concurrent.current(&f.pane));
@@ -129,6 +135,35 @@ fn a_replacement_that_has_already_exited_revokes_both_pending_and_active_stops()
 }
 
 #[test]
+fn only_an_undispatched_empty_slot_or_a_confirmed_removal_can_settle_a_mux_stop() {
+    use StopMuxObservation::{Acknowledged, NotIssued, Refused};
+    for (observation, confirmed) in [
+        (NotIssued { registered: false }, true),
+        (NotIssued { registered: true }, false),
+        (Acknowledged { registered: false }, true),
+        (Acknowledged { registered: true }, false),
+        (Refused, false),
+    ] {
+        let mut f = Fixture::new();
+        let mut stop = f.active(StopTarget::Mux);
+        stop.take_client(&mut f.pane).unwrap();
+        assert_eq!(stop.settle_client(&mut f.pane), Ok(StopMuxEffect::End));
+        let expected = if confirmed {
+            Ok(())
+        } else {
+            Err(StopError::Unconfirmed)
+        };
+        assert_eq!(stop.settle_mux(&mut f.pane, observation), expected);
+        assert_eq!(f.session.child_agents().is_empty(), confirmed);
+        assert_eq!(
+            stop.settle_mux(&mut f.pane, Acknowledged { registered: false }),
+            Err(StopError::OutOfOrder)
+        );
+        assert!(stop.finish(&mut f.pane));
+    }
+}
+
+#[test]
 fn original_exit_can_settle_but_an_unconfirmed_stop_keeps_the_child_links() {
     let mut f = Fixture::new();
     let client = f.pane.bind_client(TerminalClientKind::Shell);
@@ -148,11 +183,14 @@ fn original_exit_can_settle_but_an_unconfirmed_stop_keeps_the_child_links() {
         Ok(StopMuxEffect::EndCandidate)
     );
     assert_eq!(
-        stop.settle_mux(&mut f.pane, false, false),
+        stop.settle_mux(&mut f.pane, StopMuxObservation::Refused),
         Err(StopError::Unconfirmed)
     );
     assert_eq!(
-        stop.settle_mux(&mut f.pane, true, false),
+        stop.settle_mux(
+            &mut f.pane,
+            StopMuxObservation::Acknowledged { registered: false }
+        ),
         Err(StopError::OutOfOrder)
     );
     assert_eq!(f.session.child_agents(), vec![vec![4]]);
@@ -163,7 +201,13 @@ fn original_exit_can_settle_but_an_unconfirmed_stop_keeps_the_child_links() {
         retry.settle_client(&mut f.pane),
         Ok(StopMuxEffect::VerifyEmpty)
     );
-    assert_eq!(retry.settle_mux(&mut f.pane, false, false), Ok(()));
+    assert_eq!(
+        retry.settle_mux(
+            &mut f.pane,
+            StopMuxObservation::NotIssued { registered: false }
+        ),
+        Ok(())
+    );
     assert!(f.session.child_agents().is_empty());
     assert!(retry.finish(&mut f.pane));
 }
@@ -176,7 +220,10 @@ fn revocation_before_settlement_does_not_publish_an_obsolete_result() {
     stop.settle_client(&mut f.pane).unwrap();
     f.session.set_owner(Some(vec![9]));
     assert_eq!(
-        stop.settle_mux(&mut f.pane, true, false),
+        stop.settle_mux(
+            &mut f.pane,
+            StopMuxObservation::Acknowledged { registered: false }
+        ),
         Err(StopError::SessionChanged)
     );
     assert_eq!(f.session.child_agents(), vec![vec![4]]);
@@ -204,7 +251,10 @@ fn only_the_original_provider_can_be_fenced_and_only_its_own_stop_can_follow_it(
     stop.settle_client(&mut f.pane).unwrap();
     f.hooks.attach_verified_worker(None);
     assert_eq!(
-        stop.settle_mux(&mut f.pane, true, false),
+        stop.settle_mux(
+            &mut f.pane,
+            StopMuxObservation::Acknowledged { registered: false }
+        ),
         Err(StopError::SessionChanged)
     );
     assert_eq!(f.session.child_agents(), vec![vec![4]]);

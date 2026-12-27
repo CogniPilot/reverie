@@ -126,7 +126,7 @@ describe('session stop authority', () => {
     expect(accepted.takeClient(terminal)).toBe('none');
     expect(accepted.settleClient(terminal)).toBe('end-candidate');
     hooks.fence();
-    expect(() => accepted.settleMux(terminal, true, false)).toThrow(/original session changed/);
+    expect(() => accepted.settleRegistration(terminal, 'acknowledged', false)).toThrow(/original session changed/);
     expect(accepted.finish(terminal)).toBe(true);
   });
 
@@ -213,6 +213,51 @@ describe('session stop authority', () => {
     expect(end).toHaveBeenCalledOnce();
     await session.stop();
     expect(session.childAgentIds).toEqual([]);
+  });
+
+  it.each(['original', 'replacement'])('refuses an acknowledged stop with the %s mux row still present', async row => {
+    const { session, end, registry } = fixture();
+    const retained = row === 'original' ? registry.subject : { ...registry.subject };
+    end.mockImplementationOnce(async admitted => {
+      expect(admitted()).toBe(true);
+      registry.sessions.set(session.id, retained);
+      return true;
+    });
+    const stop = session.captureStop(true, () => true);
+    await expect(stop()).rejects.toThrow(/original mux stop was not confirmed/);
+    expect(registry.getSession(session.id)).toBe(retained);
+    expect(session.childAgentIds).toEqual(['child']);
+    await expect(stop()).rejects.toThrow(/original session changed/);
+    expect(end).toHaveBeenCalledOnce();
+  });
+
+  it('does not promote a refused stop to success when the record goes missing during the call', async () => {
+    const { session, end, registry } = fixture();
+    end.mockImplementationOnce(async admitted => {
+      expect(admitted()).toBe(true);
+      registry.sessions.delete(session.id);
+      return false;
+    });
+    await expect(session.stop()).rejects.toThrow(/original mux stop was not confirmed/);
+    expect(session.childAgentIds).toEqual(['child']);
+    // A fresh capture of an empty registry does not dispatch the previous command again.
+    await session.stop();
+    expect(end).toHaveBeenCalledOnce();
+    expect(session.childAgentIds).toEqual([]);
+  });
+
+  it('rechecks the caller when the final mux lookup revokes a confirmed stop', async () => {
+    const { session, registry, mux, end } = fixture();
+    let current = true;
+    mux.getSession = id => {
+      const registered = registry.getSession(id);
+      if (!registered) current = false;
+      return registered;
+    };
+    await expect(session.captureStop(true, () => current)()).rejects.toThrow(/original session changed/);
+    expect(current).toBe(false);
+    expect(session.childAgentIds).toEqual(['child']);
+    expect(end).toHaveBeenCalledOnce();
   });
 
   it('requires a fresh capture after a concurrent mux stop went unconfirmed', async () => {

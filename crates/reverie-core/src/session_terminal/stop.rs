@@ -55,6 +55,13 @@ pub enum StopMuxEffect {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopMuxObservation {
+    NotIssued { registered: bool },
+    Acknowledged { registered: bool },
+    Refused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopMuxOutcome {
     Confirmed,
     CandidateRemains,
@@ -97,14 +104,21 @@ impl From<StopRequest> for StopPlan {
 }
 
 impl StopMuxEffect {
-    pub(super) fn settled(self, killed: bool, registered: bool) -> StopMuxOutcome {
-        match self {
-            Self::EndCandidate if !killed => StopMuxOutcome::Unconfirmed,
-            Self::EndCandidate | Self::VerifyEmpty if registered => {
+    pub(super) fn settled(self, observation: StopMuxObservation) -> StopMuxOutcome {
+        use StopMuxObservation::{Acknowledged, NotIssued};
+        // A missing row is sufficient only when no command was needed. An
+        // acknowledgement cannot authorize retiring a slot occupied again.
+        match (self, observation) {
+            (Self::None | Self::Detach, NotIssued { .. })
+            | (Self::End | Self::VerifyEmpty, NotIssued { registered: false })
+            | (Self::End | Self::EndCandidate, Acknowledged { registered: false }) => {
+                StopMuxOutcome::Confirmed
+            }
+            (Self::EndCandidate, Acknowledged { registered: true })
+            | (Self::VerifyEmpty, NotIssued { registered: true }) => {
                 StopMuxOutcome::CandidateRemains
             }
-            Self::End if !killed && registered => StopMuxOutcome::Unconfirmed,
-            _ => StopMuxOutcome::Confirmed,
+            _ => StopMuxOutcome::Unconfirmed,
         }
     }
 }
