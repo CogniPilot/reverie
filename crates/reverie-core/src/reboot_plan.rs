@@ -39,6 +39,14 @@ pub struct OfferStamp {
     revision: u64,
 }
 
+/// Proof that one row was pending when background recovery started.
+/// Other rows can settle independently. Replacement changes the offer
+/// identity even when the new record has the same owner and session id.
+pub struct PendingRow {
+    offer: Arc<()>,
+    id: Id,
+}
+
 pub struct Plan<T> {
     offer: Arc<()>,
     pending: IndexMap<Id, T>,
@@ -75,6 +83,22 @@ impl<T> Plan<T> {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn observe_pending(&self, id: Id, matches: impl FnOnce(&T) -> bool) -> Option<PendingRow> {
+        matches(self.pending.get(&id)?).then(|| PendingRow {
+            offer: Arc::clone(&self.offer),
+            id,
+        })
+    }
+
+    pub fn dismiss_pending(&mut self, row: PendingRow) -> Option<T> {
+        if !Arc::ptr_eq(&self.offer, &row.offer) {
+            return None;
+        }
+        let removed = self.pending.shift_remove(&row.id)?;
+        self.after_dismissal(true);
+        Some(removed)
     }
 
     pub fn rows(&self, include_held: bool) -> impl Iterator<Item = (&Id, &T)> {
@@ -243,13 +267,17 @@ impl<T> Plan<T> {
             removed.extend(self.pending.shift_remove(&id));
             removed.extend(self.held.shift_remove(&id).map(|held| held.entry));
         }
+        self.after_dismissal(!removed.is_empty());
+        removed
+    }
+
+    fn after_dismissal(&mut self, changed: bool) {
         if self.pending.is_empty() && self.held.is_empty() {
             self.built_at = 0.0;
         }
-        if !removed.is_empty() {
+        if changed {
             self.advance();
         }
-        removed
     }
 
     pub fn busy(&self, owner: &Owner) -> bool {
@@ -340,6 +368,26 @@ mod tests {
             |entry| entry.1,
             |entry| entry.0.as_deref(),
         )
+    }
+
+    #[test]
+    fn a_background_completion_cannot_cancel_a_claim_or_a_replacement() {
+        let mut plan = sample();
+        let first = plan.observe_pending(id("one"), |_| true).unwrap();
+        let second = plan.observe_pending(id("two"), |_| true).unwrap();
+        let third = plan.observe_pending(id("three"), |_| true).unwrap();
+        assert!(plan.observe_pending(id("manual"), |_| false).is_none());
+        let flight = plan.begin(None).unwrap();
+        assert_eq!(plan.take(&flight, vec![id("one")], |_| true).len(), 1);
+        assert!(plan.dismiss_pending(first).is_none());
+        assert!(plan.current(&flight, &id("one")));
+        assert!(plan.dismiss_pending(second).is_some());
+        assert!(plan.dismiss_pending(third).is_some());
+        plan.finish(&flight, 2.0);
+        let old = plan.observe_pending(id("one"), |_| true).unwrap();
+        plan.replace(vec![(id("one"), (Some(id("same")), true))], 3.0);
+        assert!(plan.dismiss_pending(old).is_none());
+        assert_eq!(plan.rows(true).count(), 1);
     }
 
     #[test]

@@ -1,5 +1,7 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { reattachLaptops } from '../src/laptop-reconnect.js';
+import { planRebootRestore } from '../src/reboot-restore.js';
+import { rebootRestoreRegistry } from '../src/web/reboot-restore-registry.js';
 import { EmployeeSchema } from '../src/company-types.js';
 import type { SessionState } from '../src/types.js';
 
@@ -8,11 +10,68 @@ function fixture() {
   const employee = EmployeeSchema.parse({ id: 'jester', sessionId: sid, name: 'Jester', position: 'Expert', icon: 'J', expertise: ['coding'], createdAt: 1, desiredRunning: true });
   const saved = { id: sid, workingDir: '/workspace', mode: 'hands', status: 'idle', pid: null, __customModel: { endpointId: 'local', model: 'qwen' } } as unknown as SessionState;
   const deps = { inventory: vi.fn(async () => ({ runningSessionIds: [sid] })), employees: () => [employee], saved: () => saved,
+    current: () => employee,
     live: () => false, restore: vi.fn(async (_entry, allowed) => allowed()) };
   return { sid, employee, saved, deps };
 }
 
 describe('website reconnects existing laptops', () => {
+  afterEach(() => rebootRestoreRegistry.reset());
+
+  it('refuses the entire inventory before attachment when a second id has misplaced separators', async () => {
+    const f = fixture();
+    f.deps.inventory.mockResolvedValue({ runningSessionIds: [f.sid, '-'.repeat(36)] });
+    await expect(reattachLaptops(f.deps)).rejects.toThrow('verified session inventory');
+    expect(f.deps.restore).not.toHaveBeenCalled();
+  });
+
+  it('cannot transfer an inventory lookup to a new binding with the same session id', async () => {
+    const f = fixture();
+    f.deps.inventory.mockImplementation(async () => {
+      f.employee.sessionGeneration++;
+      return { runningSessionIds: [f.sid] };
+    });
+    await reattachLaptops(f.deps);
+    expect(f.deps.restore).not.toHaveBeenCalled();
+  });
+
+  it('does not select an ambiguous session even if one of the two employees wants to run', async () => {
+    const f = fixture();
+    f.deps.employees = () => [f.employee, { ...f.employee, id: 'other', desiredRunning: false }];
+    await reattachLaptops(f.deps);
+    expect(f.deps.restore).not.toHaveBeenCalled();
+  });
+
+  it('keeps a withdrawn attachment revoked and never reports the old completion as connected', async () => {
+    const f = fixture();
+    const observations: boolean[] = [];
+    f.deps.restore.mockImplementation(async (_entry, allowed) => {
+      f.employee.desiredRunning = false;
+      observations.push(allowed());
+      f.employee.desiredRunning = true;
+      observations.push(allowed());
+      return true;
+    });
+    const report = await reattachLaptops(f.deps);
+    expect(observations).toEqual([false, false]);
+    expect(report).toEqual({ connected: [], failed: [f.sid] });
+  });
+
+  it.each(['same', 'replaced', 'revoked'])('clears only the matching pending offer after a confirmed attachment (%s)', async change => {
+    const f = fixture();
+    const entries = planRebootRestore([f.sid], { [f.sid]: f.saved }, () => true, { allowMissingPid: true }).restore;
+    expect(entries).toHaveLength(1);
+    rebootRestoreRegistry.set(entries);
+    f.deps.restore.mockImplementation(async () => {
+      if (change === 'replaced') rebootRestoreRegistry.set(entries);
+      if (change === 'revoked') f.employee.onVacation = true;
+      return true;
+    });
+    const report = await reattachLaptops(f.deps);
+    expect(report.connected).toEqual(change === 'revoked' ? [] : [f.sid]);
+    expect(rebootRestoreRegistry.list(() => true)).toEqual(change === 'same' ? [] : entries);
+  });
+
   it('includes Hands with the same identity and private model bookkeeping', async () => {
     const f = fixture();
     expect((await reattachLaptops(f.deps)).connected).toEqual([f.sid]);
@@ -32,6 +91,7 @@ describe('website reconnects existing laptops', () => {
       inventory: async () => ({ runningSessionIds: [planSid, f.sid] }),
       // The subscription employee is first in the company list.
       employees: () => [plan, local],
+      current: id => [plan, local].find(employee => employee.sessionId === id),
       saved: (id) => saved.get(id),
       live: () => false,
       restore: async (entry) => { tried.push(entry.sessionId); return entry.sessionId !== f.sid; },

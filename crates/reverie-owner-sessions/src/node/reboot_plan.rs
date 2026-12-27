@@ -1,4 +1,6 @@
 //! Retain the saved record for each native reboot restore reservation.
+pub mod laptop;
+
 use super::reboot_restore::{OfficeRebootAdmission, OfficeRebootObservations};
 use napi::{Error, Result, bindgen_prelude::Utf16String};
 use napi_derive::napi;

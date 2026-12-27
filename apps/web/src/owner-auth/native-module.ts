@@ -3399,7 +3399,9 @@ export function nativeOffice(): OfficeModule {
   }
   requireNativeMethods(candidate.OfficeSessionStop, ['settleRegistration']);
   requireNativeMethods(candidate.OfficeLiveSessions, ['settleRebuild', 'finishRebuildDiscard']);
-  requireNativeMethods(candidate.OfficeRebootPlan, ['review', 'settle', 'selected', 'automaticPass', 'nextAutomatic']);
+  requireNativeMethods(candidate.OfficeRebootPlan, [
+    'review', 'settle', 'selected', 'automaticPass', 'nextAutomatic', 'laptopAttachments', 'laptopConnected',
+  ]);
   // Older builds expose the same constructor but acknowledge a signal before exit.
   requireNativeMethods(candidate.OfficeSubagentSources, ['stopAgent', 'stopSessionAgents', 'admitAgentStop', 'finishAgentStop']);
   binding = candidate as OfficeModule;

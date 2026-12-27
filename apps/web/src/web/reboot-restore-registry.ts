@@ -1,5 +1,6 @@
 /** Connect console visibility and launch effects to the native reboot offer. */
 import { nativeOffice } from '../owner-auth/native-module.js';
+import type { LaptopBinding } from '../laptop-reconnect.js';
 import type { RebootAdmission, RebootObservations, RebootRestoreEntry } from '../reboot-restore.js';
 
 type SelectSession = (owner: string | undefined, sessionId: string) => boolean;
@@ -30,7 +31,15 @@ type RebootReply =
   | { kind: 'busy' }
   | { kind: 'restore'; flight: NativeRebootFlight; entries: string[] };
 
+interface NativeLaptopAttachment {
+  readonly sessionId: string;
+  readonly owner?: string | null;
+  current(employee?: LaptopBinding): boolean;
+}
+
 export interface NativeRebootPlan {
+  laptopAttachments(bindings: LaptopBinding[], now: number, running?: unknown[]): NativeLaptopAttachment[];
+  laptopConnected(attempt: NativeLaptopAttachment, now: number, employee?: LaptopBinding): boolean;
   review(caller: RebootCaller, operation: RebootOperation, now: number, body?: string): NativeRebootRequest | null | undefined;
   settle(request: NativeRebootRequest, personal: string[], now: number): RebootReply;
   set(entries: string[], now: number): void;
@@ -109,6 +118,14 @@ export class RebootRestoreRegistry {
 
   set(entries: readonly RebootRestoreEntry[]): void {
     this.plan.set(entries.map((entry) => JSON.stringify(entry)), Date.now());
+  }
+
+  laptopAttachments(bindings: LaptopBinding[], running: unknown): NativeLaptopAttachment[] {
+    return this.plan.laptopAttachments(bindings, Date.now(), Array.isArray(running) ? running : undefined);
+  }
+
+  laptopConnected(attempt: NativeLaptopAttachment, employee?: LaptopBinding): boolean {
+    return this.plan.laptopConnected(attempt, Date.now(), employee);
   }
 
   /** The company lookup can re-enter the plan. Settle the original scope

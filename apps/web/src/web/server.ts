@@ -4885,16 +4885,14 @@ export class WebServer extends EventEmitter {
           const result = await reattachLaptops({
             inventory: () => laptopPower('status'),
             employees: () => this.companyService.registeredEmployees(),
+            current: (id, owner) => this.companyService.employeeForSession(id, owner),
             saved: (id) => this.store.getSession(id) ?? undefined,
             live: (id) => this.sessions.has(id),
             restore: async (entry, allowed) => {
               const result = await spendRebootRestore(this.createRouteContext(), [entry], allowed, {
                 attachOnly: true,
               });
-              const attached = result.restored.some((item) => item.id === entry.sessionId);
-              if (attached)
-                rebootRestoreRegistry.clear((owner, id) => owner === entry.owner && id === entry.sessionId, false);
-              return attached;
+              return result.restored.some((item) => item.id === entry.sessionId);
             },
           });
           console.log(
