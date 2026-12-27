@@ -8,7 +8,7 @@ mod removal;
 mod uploads;
 
 use identity::Assignment;
-pub use identity::{SessionIdentity, SessionOrigin};
+pub use identity::{RestoreClaim, SessionIdentity, SessionOrigin};
 pub use listeners::{ListenerSetup, SessionListeners};
 pub use pane_adoption::{AdoptionEffect, PaneAdoption};
 pub use removal::RemovalEffect;
@@ -172,6 +172,7 @@ impl LiveSessions {
         if let Some(row) = self.indices.get_mut(&id) {
             let slot = row.slot;
             if replacing {
+                row.session.revoke_restore();
                 row.session = session;
                 row.proof = Arc::new(());
                 self.revoke_vacancy(&id);
@@ -302,7 +303,9 @@ impl LiveSessions {
     }
 
     fn remove_slot(&mut self, id: &[u16]) -> Option<u32> {
-        let slot = self.indices.remove(id)?.slot;
+        let row = self.indices.remove(id)?;
+        row.session.revoke_restore();
+        let slot = row.slot;
         self.entries.remove(&slot);
         self.revoke_vacancy(id);
         self.listeners.revoke(id);
@@ -363,6 +366,7 @@ impl LiveSessions {
             },
         )?;
         if let Some(row) = self.indices.get_mut(&id) {
+            row.session.revoke_restore();
             row.proof = Arc::new(());
         }
         self.revoke_vacancy(&id);
@@ -619,6 +623,9 @@ impl LiveSessions {
 
     pub fn clear(&mut self) {
         self.listeners.clear();
+        for row in self.indices.values() {
+            row.session.revoke_restore();
+        }
         self.indices.clear();
         self.entries.clear();
         self.clear_cleanups();

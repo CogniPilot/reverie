@@ -1,5 +1,6 @@
 //! The Office's sessions as its saved documents describe them. A session is listed only with
 //! the caller's reading of its tmux pane, and nothing here grants authority over a terminal.
+pub mod launch_source;
 pub mod lifecycle_audit;
 pub mod restore;
 mod row;

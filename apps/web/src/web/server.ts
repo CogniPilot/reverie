@@ -5424,30 +5424,8 @@ export class WebServer extends EventEmitter {
     saved: SessionState,
     options?: SessionRestoreOptions
   ): PersistedSessionRestore {
-    const effects = session.prepareStateRestore(saved, options?.target ?? 'launch');
-    const { owner, workingDir } = session;
-    const assertCurrent = () => {
-      if (!effects.current() || session.owner !== owner || session.workingDir !== workingDir)
-        throw new Error('The original session changed during restore');
-      options?.assertCurrent?.();
-    };
-    return {
-      beforeSpawn: async () => {
-        assertCurrent();
-        const preparation = effects.takePreparation();
-        let environment: Record<string, string> | undefined;
-        if (preparation.customModel) {
-          environment = await this._rebuildCustomModelEnv(session, preparation.customModel, assertCurrent);
-          assertCurrent();
-        }
-        effects.confirmPreparation(environment);
-      },
-      afterSpawn: () => {
-        assertCurrent();
-        const usageWarning = effects.complete(Date.now());
-        if (usageWarning) console.warn(`[Session ${session.id}] Rejected restored usage: ${usageWarning}`);
-      },
-    };
+    return session.prepareStateRestore(saved, options ?? {}, (model, assertCurrent) =>
+      this._rebuildCustomModelEnv(session, model, assertCurrent));
   }
 
   private stopCompanySession(sessionId: string): Promise<void> {

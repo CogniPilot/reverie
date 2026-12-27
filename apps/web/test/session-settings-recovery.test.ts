@@ -115,6 +115,87 @@ describe('restoreMuxSessions() hands back every persisted user setting', () => {
     expect(() => restore.afterSpawn()).toThrow('completion is not available');
   });
 
+  it('revokes model preparation when ownership leaves and returns before the endpoint read finishes', async () => {
+    const session = new Session({ workingDir: '/tmp', mode: 'shell', owner: 'first' });
+    const write = vi.fn();
+    const rebuild = vi.fn(async (_session: unknown, _saved: unknown, assertCurrent: () => void) => {
+      session.owner = 'next';
+      session.owner = 'first';
+      assertCurrent();
+      write();
+      return { CLAUDE_CODE_FIXTURE: 'obsolete' };
+    });
+    const server = Object.assign(Object.create(WebServer.prototype) as WebServer, { _rebuildCustomModelEnv: rebuild });
+    const restore = server.preparePersistedSessionRestore(session, {
+      ...session.toState(), imageWatcherEnabled: true,
+      __customModel: { endpointId: 'endpoint', modelId: 'model', envKeys: ['CLAUDE_CODE_FIXTURE'] },
+    }, { target: 'surviving-pane' });
+    await expect(restore.beforeSpawn()).rejects.toThrow('The original session changed during restore');
+    expect(write).not.toHaveBeenCalled();
+    expect(session.customModel).toBeUndefined();
+    expect(session.imageWatcherEnabled).toBe(false);
+    expect(() => restore.afterSpawn()).toThrow('The original session changed during restore');
+  });
+
+  it('revokes pending pane history after an ownership round trip and lets a fresh restore proceed', async () => {
+    const session = new Session({ workingDir: '/tmp', mode: 'shell', owner: 'first' });
+    const server = Object.create(WebServer.prototype) as WebServer;
+    const saved = { ...session.toState(), color: 'red' as const, inputTokens: 67, outputTokens: 3 };
+    const stale = server.preparePersistedSessionRestore(session, saved, { target: 'surviving-pane' });
+    await stale.beforeSpawn();
+    session.owner = undefined;
+    session.owner = 'first';
+    expect(() => stale.afterSpawn()).toThrow('The original session changed during restore');
+    expect(session.inputTokens).toBe(0);
+    const current = server.preparePersistedSessionRestore(session, saved, { target: 'surviving-pane' });
+    session.owner = 'first';
+    await current.beforeSpawn();
+    current.afterSpawn();
+    expect(session.toState()).toMatchObject({ color: 'red', inputTokens: 67, outputTokens: 3 });
+  });
+
+  it('rejects earlier pane history after a newer restore finishes on the same session', async () => {
+    const session = new Session({ workingDir: '/tmp', mode: 'shell' });
+    const server = Object.create(WebServer.prototype) as WebServer;
+    const saved = { ...session.toState(), inputTokens: 5, outputTokens: 1 };
+    const options = { target: 'surviving-pane' as const };
+    const earlier = server.preparePersistedSessionRestore(session, { ...saved, color: 'red' }, options);
+    await earlier.beforeSpawn();
+    const later = server.preparePersistedSessionRestore(session, { ...saved, color: 'blue', inputTokens: 13 }, options);
+    await later.beforeSpawn();
+    later.afterSpawn();
+    expect(() => earlier.afterSpawn()).toThrow('The original session changed during restore');
+    expect(session.toState()).toMatchObject({ color: 'blue', inputTokens: 13 });
+  });
+
+  it('does not invoke endpoint injection after a launch environment change before preparation', async () => {
+    const session = new Session({ workingDir: '/tmp', mode: 'shell' });
+    const rebuild = vi.fn(async () => ({ CLAUDE_CODE_FIXTURE: 'old' }));
+    const server = Object.assign(Object.create(WebServer.prototype) as WebServer, { _rebuildCustomModelEnv: rebuild });
+    const restore = server.preparePersistedSessionRestore(session, {
+      ...session.toState(), imageWatcherEnabled: true,
+      __customModel: { endpointId: 'saved', modelId: 'model', envKeys: ['CLAUDE_CODE_FIXTURE'] },
+    });
+    expect(session.mergeLaunchEnvironment({ FIXTURE_LAUNCH_SETTING: 'current' })).toEqual(['FIXTURE_LAUNCH_SETTING']);
+    await expect(restore.beforeSpawn()).rejects.toThrow('The original session changed during restore');
+    expect(rebuild).not.toHaveBeenCalled();
+    expect(session.imageWatcherEnabled).toBe(false);
+    expect(session.getEnvOverridesForPersist()).toBeUndefined();
+  });
+
+  it('leaves the accepted restore current after a refused replacement', async () => {
+    const session = new Session({ workingDir: '/tmp', mode: 'shell' });
+    const server = Object.create(WebServer.prototype) as WebServer;
+    const saved = { ...session.toState(), inputTokens: 12, outputTokens: 3 };
+    const accepted = server.preparePersistedSessionRestore(session, saved, { target: 'surviving-pane' });
+    await accepted.beforeSpawn();
+    expect(() => server.preparePersistedSessionRestore(session, saved, {
+      assertCurrent: () => { throw new Error('pane changed'); },
+    })).toThrow('pane changed');
+    accepted.afterSpawn();
+    expect(session.inputTokens).toBe(12);
+  });
+
   it('refuses recovery effects after the selected runtime changes away and back', async () => {
     const session = new Session({ workingDir: '/tmp', mode: 'shell' });
     const writeConfig = vi.fn();

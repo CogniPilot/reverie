@@ -261,20 +261,27 @@ mod tests {
         runtime
             .launch_mut()
             .set_provider(units("codexConfig"), Some(r#"{"model":"old"}"#.into()));
-        runtime.launch_mut().set_custom_model(Some(LocalModel::new(
-            r#"{"endpointId":"old-endpoint"}"#.into(),
-            Some(units("old-endpoint")),
-            vec![units("HOME")],
-            Some(units("/old-model")),
-            Some(units("custom/old-model")),
-        )));
+        let mut environment = crate::session_environment::SessionEnvironment::default();
+        runtime.launch_mut().replace_custom_model(
+            &mut environment,
+            Some(LocalModel::new(
+                r#"{"endpointId":"old-endpoint"}"#.into(),
+                Some(units("old-endpoint")),
+                vec![units("HOME")],
+                Some(units("/old-model")),
+                Some(units("custom/old-model")),
+            )),
+            Vec::new(),
+        );
         let original = runtime.snapshot();
         runtime.select(units("codex"), true);
         runtime.launch_mut().set_text(LaunchText::Model, None);
         runtime
             .launch_mut()
             .set_provider(units("codexConfig"), None);
-        runtime.launch_mut().set_custom_model(None);
+        runtime
+            .launch_mut()
+            .replace_custom_model(&mut environment, None, Vec::new());
         assert!(runtime.restore(&original));
         assert_eq!(
             runtime.launch().text(LaunchText::Model),
@@ -314,13 +321,18 @@ mod tests {
         assert!(!runtime.keeps_launch_source(&units("codex"), &key, Some(&first)));
         assert!(!runtime.keeps_launch_source(&units("claude"), &key, Some(&other_provider)));
         let original = runtime.snapshot();
-        runtime.launch_mut().set_custom_model(Some(LocalModel::new(
-            "{}".into(),
-            Some(units("box")),
+        let mut environment = crate::session_environment::SessionEnvironment::default();
+        runtime.launch_mut().replace_custom_model(
+            &mut environment,
+            Some(LocalModel::new(
+                "{}".into(),
+                Some(units("box")),
+                Vec::new(),
+                None,
+                None,
+            )),
             Vec::new(),
-            None,
-            None,
-        )));
+        );
         assert!(!runtime.keeps_launch_source(&units("claude"), &key, Some(&first)));
         assert!(runtime.keeps_launch_source(&units("claude"), &units("local:box"), Some(&first)));
         runtime.launch_mut().set_subscription(None);

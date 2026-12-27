@@ -1,16 +1,11 @@
 //! Native binding for the runtime's stored provider launch options.
 use super::OfficeSessionRuntime;
-use crate::node::session_environment::{OfficeEnvEntry, OfficeSessionEnvironment};
+use crate::node::session_environment::{OfficeEnvEntry, OfficeSessionEnvironment, entries};
 use napi::{Error, Result, bindgen_prelude::Utf16String};
 use napi_derive::napi;
 use reverie_contracts::{cli_launch::project_session_launch_options, js_json};
-use reverie_core::session_terminal::runtime::{
-    Runtime,
-    launch::{
-        LaunchText,
-        source::{LocalModel, Subscription},
-    },
-};
+use reverie_core::session_terminal::runtime::launch::{LaunchText, source::Subscription};
+use reverie_store::office_sessions::launch_source;
 use std::sync::Arc;
 
 #[napi(string_enum = "kebab-case")]
@@ -105,13 +100,28 @@ impl OfficeSessionRuntime {
         json: Option<String>,
         assign: Vec<OfficeEnvEntry>,
     ) -> Result<OfficeCustomModelRemoval> {
-        let value = json.map(decode_local_model).transpose()?;
-        Ok(replace_custom_model(
-            &mut self.runtime.borrow_mut(),
-            environment,
+        let value = json
+            .map(|json| launch_source::local_model(json).ok_or_else(invalid))
+            .transpose()?;
+        let previous = self.runtime.borrow_mut().launch_mut().replace_custom_model(
+            environment.state_mut(),
             value,
-            assign,
-        ))
+            entries(assign),
+        );
+        Ok(OfficeCustomModelRemoval {
+            removed_env_keys: previous.as_ref().map_or_else(Vec::new, |model| {
+                model
+                    .environment_keys()
+                    .iter()
+                    .cloned()
+                    .map(Into::into)
+                    .collect()
+            }),
+            previous_config_dir: previous
+                .as_ref()
+                .and_then(|model| model.config_dir())
+                .map(|path| path.to_vec().into()),
+        })
     }
 
     #[napi(getter)]
@@ -135,72 +145,7 @@ impl OfficeSessionRuntime {
 }
 
 pub(super) fn decode_subscription(json: String) -> Result<Subscription> {
-    let value = js_json::parse_unique(&json, 128).map_err(|_| invalid())?;
-    Ok(Subscription::new(
-        json.into(),
-        text_property(&value, "id"),
-        text_property(&value, "provider"),
-    ))
-}
-
-pub(in crate::node) fn replace_custom_model(
-    runtime: &mut Runtime,
-    environment: &mut OfficeSessionEnvironment,
-    model: Option<LocalModel>,
-    assign: Vec<OfficeEnvEntry>,
-) -> OfficeCustomModelRemoval {
-    let previous = runtime.launch().custom_model();
-    let keys = previous.map_or_else(Vec::new, |model| model.environment_keys().to_vec());
-    let removal = OfficeCustomModelRemoval {
-        removed_env_keys: keys.iter().cloned().map(Into::into).collect(),
-        previous_config_dir: previous
-            .and_then(LocalModel::config_dir)
-            .map(|path| path.to_vec().into()),
-    };
-    environment.update_entries(keys, assign);
-    runtime.launch_mut().set_custom_model(model);
-    removal
-}
-
-pub(in crate::node) fn decode_local_model(json: String) -> Result<LocalModel> {
-    let value = js_json::parse_unique(&json, 128).map_err(|_| invalid())?;
-    let endpoint = js_json::truthy(&value).then(|| {
-        text_property(&value, "endpointId").unwrap_or_else(|| "undefined".encode_utf16().collect())
-    });
-    Ok(LocalModel::new(
-        json.into(),
-        endpoint,
-        custom_model_keys(&value)?,
-        text_property(&value, "configDir"),
-        text_property(&value, "launchModel").filter(|model| !model.is_empty()),
-    ))
-}
-
-fn custom_model_keys(value: &js_json::Value) -> Result<Vec<Vec<u16>>> {
-    let js_json::Value::Object(object) = value else {
-        return Ok(Vec::new());
-    };
-    match object.get("envKeys") {
-        None | Some(js_json::Value::Null) => Ok(Vec::new()),
-        Some(js_json::Value::Array(keys)) => keys
-            .iter()
-            .map(|key| match key {
-                js_json::Value::String(units) => Ok(units.clone()),
-                _ => Err(invalid()),
-            })
-            .collect(),
-        _ => Err(invalid()),
-    }
-}
-
-fn text_property(value: &js_json::Value, key: &str) -> Option<Vec<u16>> {
-    let js_json::Value::Object(object) = value else {
-        return None;
-    };
-    match object.get(key) {
-        Some(js_json::Value::String(value)) => Some(value.clone()),
-        _ => None,
-    }
+    launch_source::subscription(json).ok_or_else(invalid)
 }
 
 fn invalid() -> Error {

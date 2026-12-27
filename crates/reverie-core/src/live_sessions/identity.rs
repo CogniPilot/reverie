@@ -1,5 +1,5 @@
 //! One native identity follows a live session through registration, restore and cleanup.
-use super::{Id, RegisteredUsage};
+use super::{Id, RegisteredUsage, SessionUsage};
 use std::{cell::RefCell, rc::Rc};
 
 #[derive(Default)]
@@ -16,6 +16,7 @@ pub struct SessionIdentity {
     id: Id,
     origin: SessionOrigin,
     owner: RefCell<Rc<Option<Id>>>,
+    restore: RefCell<Option<Rc<()>>>,
     parent_agent: RefCell<Option<Id>>,
     children: RefCell<Vec<Id>>,
     pub(super) usage: RegisteredUsage,
@@ -49,6 +50,7 @@ impl SessionIdentity {
             id,
             origin,
             owner: RefCell::new(Rc::new(owner)),
+            restore: RefCell::default(),
             parent_agent: RefCell::default(),
             children: RefCell::default(),
             usage,
@@ -84,6 +86,21 @@ impl SessionIdentity {
         }
     }
 
+    /// Issuing a replacement prevents a late endpoint response or pane
+    /// completion from restoring an older snapshot over the selected one.
+    pub fn reserve_restore(self: &Rc<Self>) -> RestoreClaim {
+        let proof = Rc::new(());
+        self.restore.replace(Some(Rc::clone(&proof)));
+        RestoreClaim {
+            assignment: self.assignment(),
+            proof,
+        }
+    }
+
+    pub(super) fn revoke_restore(&self) {
+        self.restore.take();
+    }
+
     pub fn parent_agent(&self) -> Option<Id> {
         self.parent_agent.borrow().clone()
     }
@@ -109,5 +126,32 @@ impl SessionIdentity {
 
     pub fn clear_children(&self) {
         self.children.borrow_mut().clear();
+    }
+}
+
+pub struct RestoreClaim {
+    assignment: Assignment,
+    proof: Rc<()>,
+}
+
+impl RestoreClaim {
+    pub fn current(&self) -> bool {
+        self.assignment.current()
+            && self
+                .assignment
+                .session
+                .restore
+                .borrow()
+                .as_ref()
+                .is_some_and(|proof| Rc::ptr_eq(proof, &self.proof))
+    }
+
+    /// A saved history may update only the counters of the original session.
+    pub fn with_usage<T>(&self, apply: impl FnOnce(&mut SessionUsage) -> Option<T>) -> Option<T> {
+        if !self.current() {
+            return None;
+        }
+        let mut usage = self.assignment.session.usage.try_borrow_mut().ok()?;
+        apply(&mut usage)
     }
 }

@@ -2377,13 +2377,13 @@ interface OfficeModule {
     maxUnits: number,
   ) => NativeTerminalReplay;
   OfficeSessionTab: new (name: string, source?: SessionNameSource) => NativeSessionTab;
-  OfficeSessionRestore: new (
-    saved: string, target: NativeRestoreTarget, tab: NativeSessionTab, usage: NativeSessionUsage,
+  OfficeSettingsRestore: new (
+    saved: string, target: NativeRestoreTarget, tab: NativeSessionTab, source: NativeSessionSource,
     runtime: NativeSessionRuntime, terminal: NativeSessionTerminal, environment: NativeSessionEnvironment
   ) => {
     current(terminal: NativeSessionTerminal, environment: NativeSessionEnvironment): boolean;
-    takePreparation(terminal: NativeSessionTerminal): string | null | undefined;
-    confirmPreparation(terminal: NativeSessionTerminal, environment: NativeSessionEnvironment, assign: NativeEnvEntry[]): boolean;
+    prepare(terminal: NativeSessionTerminal, environment: NativeSessionEnvironment): string | null | undefined;
+    confirmModel(terminal: NativeSessionTerminal, environment: NativeSessionEnvironment, assign: NativeEnvEntry[]): boolean;
     complete(now: number, terminal: NativeSessionTerminal): RestoredSessionAutomation | null | undefined;
   };
   OfficeSessionArtifacts: {
@@ -3258,7 +3258,7 @@ export function nativeOffice(): OfficeModule {
     'officeInspectSubagentFile', 'officeListSubagentFiles',
     'officeScanSubagentProcesses',
     'officeWatchSubagentDirectory',
-    'OfficeSessionTab', 'OfficeSessionRestore', 'OfficeSessionArtifacts', 'OfficeSessionConversation', 'OfficeSessionRuntime',
+    'OfficeSessionTab', 'OfficeSettingsRestore', 'OfficeSessionArtifacts', 'OfficeSessionConversation', 'OfficeSessionRuntime',
     'officeSessionMode', 'officeDecodeRecoveryRequest', 'officeDecodeRuntimeRequest', 'officeDecodeInteractiveStart',
     'officeRunOwnerRestart',
     'OfficeSubmittedPromptTracker', 'officeDeriveSessionTitle',

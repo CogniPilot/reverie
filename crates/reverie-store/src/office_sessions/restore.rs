@@ -4,7 +4,8 @@ use reverie_contracts::js_json::{Object, Value, truthy};
 
 mod effects;
 pub use effects::{
-    RestoreCompletion, RestoreEffects, RestoredAutomation, RestoredMaintenance, RestoredResume,
+    RestoreCompletion, RestoreEffects, RestorePreparation, RestoredAutomation, RestoredMaintenance,
+    RestoredResume,
 };
 
 const SHARED: &[&str] = &[

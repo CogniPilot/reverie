@@ -1,4 +1,5 @@
 //! Provider launch options retained with the runtime's selection and rollback receipt.
+use crate::session_environment::{EnvEntry, SessionEnvironment};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub mod source;
@@ -64,9 +65,21 @@ impl LaunchSettings {
         self.custom_model.as_ref()
     }
 
-    pub fn set_custom_model(&mut self, value: Option<LocalModel>) {
-        self.custom_model = value;
+    /// A live model change and recovery remove the same former environment
+    /// keys and advance the same revision, including when clearing a model.
+    pub fn replace_custom_model(
+        &mut self,
+        environment: &mut SessionEnvironment,
+        value: Option<LocalModel>,
+        assign: Vec<EnvEntry>,
+    ) -> Option<LocalModel> {
+        let previous = std::mem::replace(&mut self.custom_model, value);
+        let keys = previous
+            .as_ref()
+            .map_or_else(Vec::new, |model| model.environment_keys().to_vec());
+        environment.update(keys, assign);
         self.custom_model_revision = Arc::new(());
+        previous
     }
 
     pub fn custom_model_revision(&self) -> CustomModelRevision {

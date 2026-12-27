@@ -1,6 +1,6 @@
 import { sameCopyStep, type CrossAccountCopyDecision } from './cross-account-decision.js';
 import { nativeOffice, type ConversationChange, type HookAdmission, type NativeHookDispatch, type NativeManagedPollLease, type NativeCompactionReport, type NativeConsolePty, type NativeInputIdentity, type NativeMuxRestartKind, type NativeMuxStartup, type NativeMuxStartupPane, type NativeMuxStartupRefusal, type NativeMuxWrite, type NativePaneDeadline, type NativePaneOperation, type NativeProviderCheck, type NativeReplayInput, type NativeRuntimeThread, type NativeSessionClock, type NativeSessionIdentity, type NativeSessionContextReset, type NativeSessionConversation, type NativeSessionTab, type NativeSessionTerminal, type NativeTerminalReplay, type NativeTerminalClientKind, type NativeViewerProbe, type NativeWorkspaceStart } from './owner-auth/native-module.js';
-import type { NativePaneStop, NativePromptLine, NativeRestoreTarget, NativeSessionRuntime, NativeStopMuxEffect, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
+import type { NativePaneStop, NativePromptLine, NativeSessionRuntime, NativeStopMuxEffect, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
 import type { NativeLaunchSettle, NativeProviderPreparation, NativeProviderPreparationTurn } from './owner-auth/native-module.js';
 import type { NativeSessionStartKind, NativeSessionStartRoute, NativeStoppedHookPublication, PaneInspectionResult, NativeWorkspaceCompletion, NativeWorkspaceCompletionTurn } from './owner-auth/native-module.js';
 import type { CapacityObservation, NativeCapacityRetry, NativeComposerHold } from './owner-auth/native-module.js';
@@ -8,7 +8,8 @@ import type { MaintenanceMode, NativeAutomationTurn, NativeResumeSchedule } from
 import { runNativeTurns, runSessionEffects } from './rust-front/session-effects.js';
 import { FrontTerminalRecording, stageReplayCapture, terminalRecording } from './rust-front/terminal-recording.js';
 import { DirectConsolePty, spawnDirectPty } from './rust-front/direct-pty.js';
-import { environmentEntries, sessionRestoreEffects } from './rust-front/session-restore.js';
+import type { PersistedSessionRestore, SessionRestoreOptions } from './web/ports/session-port.js';
+import { environmentEntries, sessionRestoreEffects, type RestoreModelEnvironment } from './rust-front/session-restore.js';
 import { TerminalLaneFault } from './rust-front/terminal-lane-fault.js';
 import { terminalStateInFront } from './rust-front/terminal-state.js';
 import { FrontAttachment, type AttachmentDisplay, type AttachmentPolicy, type HookSignal, type MuxInputClaim, type MuxInputEnd, type MuxInputTicket, type RawInputOutcome, type RawInputReceiptTag } from './rust-front/terminal-attachments.js';
@@ -2349,12 +2350,16 @@ export class Session extends EventEmitter {
     return this.#usage.pendingDailyDelta();
   }
 
-  prepareStateRestore(saved: SessionState, target: NativeRestoreTarget): ReturnType<typeof sessionRestoreEffects> {
-    return sessionRestoreEffects(saved, target, {
-      tab: this.tab, usage: this.#usage, runtime: this.#runtime, terminal: this.terminalState, environment: this.#environment,
-    }, (effects) => {
+  prepareStateRestore(
+    saved: SessionState, options: SessionRestoreOptions, rebuild: RestoreModelEnvironment,
+  ): PersistedSessionRestore {
+    return sessionRestoreEffects(saved, options, {
+      tab: this.tab, source: this.#identity.source(), runtime: this.#runtime,
+      terminal: this.terminalState, environment: this.#environment,
+    }, rebuild, (effects) => {
       for (const { mode, threshold } of effects.thresholdWarnings) this._warnMaintenanceThreshold(mode, threshold);
       if (effects.resume) this._scheduleLimitResume(effects.resume);
+      if (effects.usageWarning) console.warn(`[Session ${this.id}] Rejected restored usage: ${effects.usageWarning}`);
     });
   }
 

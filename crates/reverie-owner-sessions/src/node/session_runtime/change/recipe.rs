@@ -61,7 +61,6 @@ pub(super) struct PreparedRecipe {
     effort: Option<Vec<u16>>,
     resume: Option<Vec<u16>>,
     legacy: Option<(Vec<u16>, Arc<str>)>,
-    remove_env: Vec<Vec<u16>>,
     environment: Vec<OfficeEnvEntry>,
 }
 
@@ -106,10 +105,6 @@ impl PreparedRecipe {
             effort,
             resume,
             legacy,
-            remove_env: runtime
-                .launch()
-                .custom_model()
-                .map_or_else(Vec::new, |model| model.environment_keys().to_vec()),
             environment: recipe.environment,
         })
     }
@@ -121,9 +116,9 @@ impl PreparedRecipe {
         conversation: &mut OfficeSessionConversation,
     ) {
         runtime.select(self.mode, self.accepts_prompts);
-        environment.replace_account(self.remove_env, self.environment);
         let launch = runtime.launch_mut();
-        launch.set_custom_model(None);
+        launch.replace_custom_model(environment.state_mut(), None, Vec::new());
+        environment.select_account(self.environment);
         launch.set_subscription(self.subscription);
         launch.set_text(LaunchText::Model, self.model);
         launch.set_text(LaunchText::Effort, self.effort);

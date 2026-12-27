@@ -1,22 +1,25 @@
 //! Apply one saved snapshot in order around a session's startup.
-use super::{Object, Value, put, truthy};
+use super::{Object, Value, truthy};
+use crate::office_sessions::launch_source;
 use reverie_core::{
+    session_environment::{EnvEntry, SessionEnvironment},
     session_tab::SessionTab,
+    session_terminal::runtime::launch::source::LocalModel,
     session_terminal::runtime::{PriorityUpdate, Runtime},
     session_usage::{RestoreError, SessionUsage, Totals},
     token_maintenance::Mode,
 };
 
 enum Phase {
-    Pending(Preparation, History),
-    Preparing(PreSpawnSettings, History),
+    Pending(Option<LocalModel>, PreSpawnSettings, History),
+    AwaitingModel(LocalModel, PreSpawnSettings, History),
     Prepared(History),
     Applied,
 }
 
-struct Preparation {
-    effects: Object,
-    settings: PreSpawnSettings,
+pub enum RestorePreparation {
+    Ready,
+    RebuildModel(String),
 }
 
 struct PreSpawnSettings {
@@ -66,9 +69,10 @@ pub struct RestoredResume {
 }
 
 impl RestoreEffects {
-    pub fn new(saved: &Object, rearm_schedule: bool) -> Self {
-        Self(Phase::Pending(
-            before_spawn(saved),
+    pub fn new(saved: &Object, rearm_schedule: bool) -> Result<Self, &'static str> {
+        Ok(Self(Phase::Pending(
+            saved_model(saved)?,
+            PreSpawnSettings::read(saved),
             History {
                 automation: automation_settings(saved, rearm_schedule),
                 pin: saved_pin(saved),
@@ -78,30 +82,57 @@ impl RestoreEffects {
                     flicker_filter: boolean(saved, "flickerFilterEnabled"),
                 },
             },
-        ))
+        )))
     }
 
-    pub fn take_preparation(&mut self) -> Option<Object> {
-        match std::mem::replace(&mut self.0, Phase::Applied) {
-            Phase::Pending(before, after) => {
-                self.0 = Phase::Preparing(before.settings, after);
-                Some(before.effects)
-            }
+    /// A plan without a local model has no external work before startup.
+    pub fn prepare(
+        &mut self,
+        tab: &mut SessionTab,
+        runtime: &mut Runtime,
+    ) -> Option<RestorePreparation> {
+        let (model, settings, history) = match std::mem::replace(&mut self.0, Phase::Applied) {
+            Phase::Pending(model, settings, history) => (model, settings, history),
             phase => {
                 self.0 = phase;
-                None
+                return None;
             }
-        }
+        };
+        Some(match model {
+            None => {
+                settings.apply(tab, runtime);
+                self.0 = Phase::Prepared(history);
+                RestorePreparation::Ready
+            }
+            Some(model) => {
+                let document = model.document().to_owned();
+                self.0 = Phase::AwaitingModel(model, settings, history);
+                RestorePreparation::RebuildModel(document)
+            }
+        })
     }
 
-    pub fn confirm_preparation(&mut self, tab: &mut SessionTab, runtime: &mut Runtime) -> bool {
+    pub fn requires_environment(&self) -> bool {
+        matches!(
+            self.0,
+            Phase::Pending(Some(_), ..) | Phase::AwaitingModel(..)
+        )
+    }
+
+    pub fn confirm_model(
+        &mut self,
+        tab: &mut SessionTab,
+        runtime: &mut Runtime,
+        environment: &mut SessionEnvironment,
+        assign: Vec<EnvEntry>,
+    ) -> bool {
         match std::mem::replace(&mut self.0, Phase::Applied) {
-            Phase::Preparing(settings, after) => {
-                runtime.update_priority(settings.priority);
-                if let Some(enabled) = settings.image_watcher {
-                    tab.set_image_watcher(enabled);
-                }
-                self.0 = Phase::Prepared(after);
+            Phase::AwaitingModel(model, settings, history) => {
+                settings.apply(tab, runtime);
+                runtime
+                    .launch_mut()
+                    .replace_custom_model(environment, Some(model), assign);
+                self.0 = Phase::Prepared(history);
                 true
             }
             phase => {
@@ -158,24 +189,33 @@ impl Presentation {
     }
 }
 
-fn before_spawn(saved: &Object) -> Preparation {
-    let mut effects = Object::default();
-    put(
-        &mut effects,
-        "customModel",
-        saved
-            .get("__customModel")
-            .filter(|value| matches!(value, Value::Object(_))),
-    );
-    Preparation {
-        effects,
-        settings: PreSpawnSettings {
+fn saved_model(saved: &Object) -> Result<Option<LocalModel>, &'static str> {
+    let Some(value @ Value::Object(_)) = saved.get("__customModel") else {
+        return Ok(None);
+    };
+    let mut document = String::new();
+    reverie_contracts::js_json::stringify(value, &mut document);
+    launch_source::local_model(document)
+        .map(Some)
+        .ok_or("Invalid provider launch options")
+}
+
+impl PreSpawnSettings {
+    fn read(saved: &Object) -> Self {
+        Self {
             image_watcher: boolean(saved, "imageWatcherEnabled"),
             priority: PriorityUpdate {
                 enabled: boolean(saved, "niceEnabled"),
                 nice_value: numeric(saved, "niceValue"),
             },
-        },
+        }
+    }
+
+    fn apply(self, tab: &mut SessionTab, runtime: &mut Runtime) {
+        runtime.update_priority(self.priority);
+        if let Some(enabled) = self.image_watcher {
+            tab.set_image_watcher(enabled);
+        }
     }
 }
 

@@ -37,9 +37,12 @@ impl OfficeSessionEnvironment {
         self.0.restore(snapshot)
     }
 
-    pub(super) fn replace_account(&mut self, remove: Vec<Vec<u16>>, assign: Vec<OfficeEnvEntry>) {
-        self.0.update(remove, Vec::new());
-        self.select_account(assign);
+    pub(super) fn state(&self) -> &SessionEnvironment {
+        &self.0
+    }
+
+    pub(super) fn state_mut(&mut self) -> &mut SessionEnvironment {
+        &mut self.0
     }
 
     pub(super) fn update_entries(&mut self, remove: Vec<Vec<u16>>, assign: Vec<OfficeEnvEntry>) {
@@ -123,7 +126,7 @@ impl OfficeSessionEnvironment {
     }
 }
 
-fn entries(values: Vec<OfficeEnvEntry>) -> Vec<EnvEntry> {
+pub(super) fn entries(values: Vec<OfficeEnvEntry>) -> Vec<EnvEntry> {
     values
         .into_iter()
         .map(|entry| (entry.key.to_vec(), entry.value.to_vec()))

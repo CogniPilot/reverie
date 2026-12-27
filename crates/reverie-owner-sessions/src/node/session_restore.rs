@@ -1,35 +1,20 @@
 //! Decode the console's retained records and return the native restore configuration.
 use super::{
     limit_resume::OfficeResumeSchedule,
-    session_environment::{OfficeEnvEntry, OfficeEnvironmentLaunchCheck, OfficeSessionEnvironment},
-    session_runtime::{
-        OfficeSessionRuntime,
-        launch::{decode_local_model, replace_custom_model},
-    },
+    session_environment::{OfficeEnvEntry, OfficeSessionEnvironment, entries},
+    session_identity::OfficeSessionSource,
+    session_runtime::OfficeSessionRuntime,
     session_tab::OfficeSessionTab,
     session_terminal::OfficeSessionTerminal,
-    session_usage::{OfficeSessionUsage, describe_restore_error},
+    session_usage::describe_restore_error,
     token_maintenance::OfficeMaintenanceMode,
 };
-use napi::{
-    Error, Result,
-    bindgen_prelude::{ClassInstance, Utf16String},
-};
+use napi::{Error, Result, bindgen_prelude::ClassInstance};
 use napi_derive::napi;
+use reverie_application::office_sessions::settings_restore::SettingsRestore;
 use reverie_contracts::js_json::{Object, Value, parse, stringify};
-use reverie_core::{
-    session_tab::SessionTab,
-    session_terminal::{
-        RestoreTarget, RestoreTransport,
-        runtime::{
-            Runtime, RuntimeGeneration,
-            launch::{CustomModelRevision, source::LocalModel},
-        },
-    },
-    session_usage::SessionUsage,
-};
+use reverie_core::session_terminal::RestoreTarget;
 use reverie_store::office_sessions::restore;
-use std::{cell::RefCell, rc::Rc};
 
 #[napi]
 pub fn office_boot_session_config(
@@ -65,55 +50,35 @@ pub struct OfficeRestoredAutomation {
 }
 
 #[napi]
-pub struct OfficeSessionRestore {
-    effects: restore::RestoreEffects,
-    tab: Rc<RefCell<SessionTab>>,
-    usage: Rc<RefCell<SessionUsage>>,
-    runtime: Rc<RefCell<Runtime>>,
-    generation: RuntimeGeneration,
-    transport: RestoreTransport,
-    custom_model_revision: CustomModelRevision,
-    environment: OfficeEnvironmentLaunchCheck,
-    preparation: Option<RestorePreparation>,
-}
-
-struct RestorePreparation {
-    custom_model: Option<LocalModel>,
-}
+pub struct OfficeSettingsRestore(SettingsRestore);
 
 #[napi]
-impl OfficeSessionRestore {
+impl OfficeSettingsRestore {
     #[napi(constructor)]
     pub fn new(
         saved: String,
         target: OfficeRestoreTarget,
         tab: ClassInstance<'_, OfficeSessionTab>,
-        usage: ClassInstance<'_, OfficeSessionUsage>,
+        source: &OfficeSessionSource,
         runtime: ClassInstance<'_, OfficeSessionRuntime>,
         terminal: &OfficeSessionTerminal,
         environment: &OfficeSessionEnvironment,
     ) -> Result<Self> {
-        let runtime = runtime.shared();
-        let generation = runtime.borrow().generation();
-        let custom_model_revision = runtime.borrow().launch().custom_model_revision();
         let target = match target {
             OfficeRestoreTarget::SurvivingPane => RestoreTarget::SurvivingPane,
             OfficeRestoreTarget::Launch => RestoreTarget::Launch,
         };
-        Ok(Self {
-            effects: restore::RestoreEffects::new(
-                &record(&saved)?,
-                matches!(target, RestoreTarget::SurvivingPane),
-            ),
-            tab: tab.shared(),
-            usage: usage.shared(),
-            runtime,
-            generation,
-            transport: terminal.terminal.restore_transport(target),
-            custom_model_revision,
-            environment: environment.capture_launch(restore_environment_recipe()),
-            preparation: None,
-        })
+        SettingsRestore::new(
+            &record(&saved)?,
+            target,
+            &source.shared(),
+            tab.shared(),
+            runtime.shared(),
+            &terminal.terminal,
+            environment.state(),
+        )
+        .map(Self)
+        .map_err(Error::from_reason)
     }
 
     #[napi]
@@ -122,57 +87,33 @@ impl OfficeSessionRestore {
         terminal: &OfficeSessionTerminal,
         environment: &OfficeSessionEnvironment,
     ) -> bool {
-        let requires_model_environment = self
-            .preparation
-            .as_ref()
-            .is_some_and(|prepared| prepared.custom_model.is_some());
-        self.binding_current(terminal)
-            && (!requires_model_environment
-                || environment.launch_current(&self.environment, restore_environment_recipe()))
+        self.0.current(&terminal.terminal, environment.state())
     }
 
     #[napi]
-    pub fn take_preparation(&mut self, terminal: &OfficeSessionTerminal) -> Result<Option<String>> {
-        if !self.binding_current(terminal) {
-            return Ok(None);
+    pub fn prepare(
+        &mut self,
+        terminal: &OfficeSessionTerminal,
+        environment: &OfficeSessionEnvironment,
+    ) -> Result<Option<String>> {
+        match self.0.prepare(&terminal.terminal, environment.state()) {
+            Some(restore::RestorePreparation::Ready) => Ok(None),
+            Some(restore::RestorePreparation::RebuildModel(json)) => Ok(Some(json)),
+            None => Err(Error::from_reason(
+                "Session restore preparation was already taken or revoked",
+            )),
         }
-        let Some(effects) = self.effects.take_preparation() else {
-            return Ok(None);
-        };
-        let custom_model = effects
-            .get("customModel")
-            .map(|value| decode_local_model(encode_value(value)))
-            .transpose()?;
-        self.preparation = Some(RestorePreparation { custom_model });
-        Ok(Some(encode(effects)))
     }
 
     #[napi]
-    pub fn confirm_preparation(
+    pub fn confirm_model(
         &mut self,
         terminal: &OfficeSessionTerminal,
         environment: &mut OfficeSessionEnvironment,
         assign: Vec<OfficeEnvEntry>,
     ) -> bool {
-        if self.preparation.is_none() || !self.current(terminal, environment) {
-            return false;
-        }
-        let mut runtime = self.runtime.borrow_mut();
-        if !self
-            .effects
-            .confirm_preparation(&mut self.tab.borrow_mut(), &mut runtime)
-        {
-            return false;
-        }
-        if let Some(model) = self
-            .preparation
-            .take()
-            .and_then(|prepared| prepared.custom_model)
-        {
-            replace_custom_model(&mut runtime, environment, Some(model), assign);
-            self.custom_model_revision = runtime.launch().custom_model_revision();
-        }
-        true
+        self.0
+            .confirm_model(&terminal.terminal, environment.state_mut(), entries(assign))
     }
 
     #[napi]
@@ -181,16 +122,7 @@ impl OfficeSessionRestore {
         now: f64,
         terminal: &mut OfficeSessionTerminal,
     ) -> Option<OfficeRestoredAutomation> {
-        if !self.binding_current(terminal)
-            || !terminal.terminal.restore_transport_ready(&self.transport)
-        {
-            return None;
-        }
-        let completion = self.effects.complete(
-            &mut self.tab.borrow_mut(),
-            &mut self.usage.borrow_mut(),
-            now,
-        )?;
+        let completion = self.0.complete(&terminal.terminal, now)?;
         let threshold_warnings = completion
             .automation
             .maintenance
@@ -209,24 +141,6 @@ impl OfficeSessionRestore {
                 .map(|(saved, error)| describe_restore_error(saved, error)),
         })
     }
-}
-
-impl OfficeSessionRestore {
-    fn binding_current(&self, terminal: &OfficeSessionTerminal) -> bool {
-        let runtime = self.runtime.borrow();
-        terminal.terminal.restore_transport_current(&self.transport)
-            && runtime.generation_current(&self.generation)
-            && runtime
-                .launch()
-                .custom_model_current(&self.custom_model_revision)
-    }
-}
-
-fn restore_environment_recipe() -> Utf16String {
-    "saved-custom-model"
-        .encode_utf16()
-        .collect::<Vec<_>>()
-        .into()
 }
 
 fn configure_maintenance(
@@ -256,11 +170,7 @@ fn record(wire: &str) -> Result<Object> {
 }
 
 fn encode(config: Object) -> String {
-    encode_value(&Value::Object(config))
-}
-
-fn encode_value(value: &Value) -> String {
     let mut wire = String::new();
-    stringify(value, &mut wire);
+    stringify(&Value::Object(config), &mut wire);
     wire
 }

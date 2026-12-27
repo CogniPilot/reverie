@@ -8,6 +8,7 @@ use tokio::runtime::Handle;
 pub mod attachments;
 pub mod history_index;
 pub mod pane_waits;
+pub mod settings_restore;
 pub mod transcripts;
 pub mod unified;
 pub mod viewer_restore;

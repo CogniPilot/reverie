@@ -35,7 +35,7 @@ vi.mock('../src/custom-model-hosts.js', async (original) => ({
 
 let publicationStore: StateStore;
 beforeEach(() => { publicationStore = new StateStore(join(tmpdir(), 'runtime-intent-' + randomUUID() + '.json')); });
-const makeSession = () => new Session({ publicationStore, id: 'expert-id', name: 'Expert', mode: 'opencode', workingDir: '/workspace',
+const makeSession = (id = 'expert-id') => new Session({ publicationStore, id, name: 'Expert', mode: 'opencode', workingDir: '/workspace',
   subscriptionProfile: { id: 'first', label: 'First', provider: 'openai' },
   envOverrides: { CODEX_HOME: '/accounts/first' }, openCodeConfig: { continueSession: 'ses_exact', autoAllowTools: true } });
 
@@ -684,6 +684,14 @@ describe('owner restart across the durable laptop boundary', () => {
     } finally { await f.close(); }
   });
 
+  it('refuses a replacement registered under a different session ID', () => {
+    const { sessions } = liveSessionFixture();
+    const session = makeSession();
+    expect(() => sessions.set('replacement', session)).toThrow('Session identity does not match the map key');
+    expect(sessions.has('replacement')).toBe(false);
+    expect(sessions.has(session.id)).toBe(false);
+  });
+
   it.each(['stop', 'vacation', 'rebind'])('a concurrent %s during startup wins before registration and publication', async (change) => {
     const f = await fixture();
     try {
@@ -691,9 +699,9 @@ describe('owner restart across the durable laptop boundary', () => {
         if (change === 'stop') await f.service.setDesiredRunning(f.session.id, false);
         else if (change === 'vacation') await f.service.setVacation(f.employee.id, undefined, true);
         else {
-          const replacement = makeSession();
-          f.sessions.set('replacement', replacement);
-          await f.service.rebind(f.employee.id, undefined, 'replacement');
+          const replacement = makeSession('replacement');
+          f.sessions.set(replacement.id, replacement);
+          await f.service.rebind(f.employee.id, undefined, replacement.id);
         }
       });
       expect((await f.request()).statusCode).toBe(409);
