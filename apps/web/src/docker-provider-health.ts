@@ -35,6 +35,8 @@ export class DockerProviderHealth {
   constructor(
     private readonly deps: {
       employees(): CompanyEmployee[];
+      /** A fresh company read. Duplicate session bindings, including across owners, return no employee. */
+      employeeForSession(sessionId: string, owner: string | undefined): CompanyEmployee | undefined;
       active(): boolean;
       observe(employee: CompanyEmployee, current: () => void): Promise<DockerEmployeeProviderHealthProof>;
       changed(): void;
@@ -80,17 +82,19 @@ export class DockerProviderHealth {
     this.mono = mono;
     return true;
   }
+  private resolveSession(sessionId: string, expected?: { owner?: string }) {
+    if (expected) return this.deps.employeeForSession(sessionId, expected.owner);
+    const rows = this.deps.employees().filter((employee) => employee.sessionId === sessionId);
+    return rows.length === 1 ? rows[0] : undefined;
+  }
   read(current: CompanyEmployee | string, expected?: { owner?: string }): ProviderHealth | undefined {
     try {
       if (this.closed || !this.deps.active() || !this.clock()) {
         this.entries.clear();
         return;
       }
-      const rows =
-        typeof current === 'string' ? this.deps.employees().filter((e) => e.sessionId === current) : [current];
-      if (rows.length !== 1) return;
-      const e = rows[0]!;
-      if (expected && e.owner !== expected.owner) return;
+      const e = typeof current === 'string' ? this.resolveSession(current, expected) : current;
+      if (!e || (typeof current === 'string' && e.sessionId !== current) || (expected && e.owner !== expected.owner)) return;
       const entry = this.entries.get(e.sessionId);
       if (!entry) return;
       const age = this.now() - entry.value.observedAtEpochMs;
@@ -137,7 +141,7 @@ export class DockerProviderHealth {
       const byEmployee = new Map(selected.map((e) => [e.id, privateBinding(e)]));
       for (const [sid, entry] of this.entries) {
         const e = bySession.get(sid);
-        if (!e || privateBinding(e) !== entry.binding) {
+        if (!e || byEmployee.get(e.id) !== entry.binding) {
           this.entries.delete(sid);
           if (e) this.seenLive.delete(e.id);
           this.notify();
@@ -210,14 +214,10 @@ export class DockerProviderHealth {
       if (revoked) throw Error('Docker provider health observation changed');
       try {
         if (this.closed || !this.deps.active() || !this.clock()) throw Error('Docker provider health unavailable');
-        const rows = this.deps.employees(),
-          match = rows.filter((e) => e.id === employee.id && e.sessionId === employee.sessionId);
-        if (
-          match.length !== 1 ||
-          rows.filter((e) => e.sessionId === employee.sessionId).length !== 1 ||
-          !eligible(match[0]!) ||
-          privateBinding(match[0]!) !== binding
-        )
+        // The engine calls this around each awaited read. Re-read the unique
+        // session binding every time without cloning the rest of the roster.
+        const live = this.deps.employeeForSession(employee.sessionId, employee.owner);
+        if (!live || !eligible(live) || privateBinding(live) !== binding)
           throw Error('Docker provider health binding changed');
       } catch (error) {
         revoked = true;

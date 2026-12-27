@@ -1857,8 +1857,14 @@ async function healthFixture(ephemeral = false) {
     observe = vi.fn((_e: CompanyEmployee, current: () => void) =>
       f.engine.captureProviderHealth(f.row, binding, current)
     );
+  const employees = vi.fn(() => rows);
+  const employeeForSession = vi.fn((sessionId: string, owner: string | undefined) => {
+    const matches = rows.filter((e) => e.sessionId === sessionId);
+    return matches.length === 1 && matches[0].owner === owner ? matches[0] : undefined;
+  });
   const health = new DockerProviderHealth({
-    employees: () => rows,
+    employees,
+    employeeForSession,
     active: () => active,
     observe,
     changed,
@@ -1870,6 +1876,8 @@ async function healthFixture(ephemeral = false) {
     employee,
     binding,
     health,
+    employees,
+    employeeForSession,
     observe,
     changed,
     setMode: (m: typeof mode) => {
@@ -1895,6 +1903,37 @@ async function healthFixture(ephemeral = false) {
   };
 }
 describe('read-only Docker provider health', () => {
+  it('reads one roster per refresh while checking the selected session before each observation', async () => {
+    const f = await healthFixture();
+    await f.health.refresh();
+    expect(f.health.read(sid, { owner: f.employee.owner })?.state).toBe('healthy');
+    expect(f.employees).toHaveBeenCalledTimes(1);
+    expect(f.employeeForSession.mock.calls.length).toBeGreaterThan(3);
+    f.rows([f.employee, { ...f.employee, id: 'another-employee' }]);
+    expect(f.health.read(sid, { owner: f.employee.owner })).toBeUndefined();
+    expect(f.employees).toHaveBeenCalledTimes(1);
+  });
+  it('revokes a health check that observes ambiguous ownership even when the original returns', async () => {
+    const f = await healthFixture();
+    const original = f.observe.getMockImplementation()!;
+    let refused = false;
+    f.observe.mockImplementationOnce(async (employee, current) => {
+      const proof = await original(employee, current);
+      f.rows([employee, { ...employee, owner: 'other' }]);
+      try {
+        current();
+      } catch {
+        refused = true;
+      }
+      f.rows([employee]);
+      return proof;
+    });
+    await f.health.refresh();
+    expect(refused).toBe(true);
+    expect(f.health.read(f.employee)).toBeUndefined();
+    await f.health.refresh();
+    expect(f.health.read(f.employee)?.state).toBe('healthy');
+  });
   it('earns live health from actual Engine/private native-view proof without resources, credentials or viewer input', async () => {
     const f = await healthFixture();
     vi.mocked(f.resources.read).mockClear();

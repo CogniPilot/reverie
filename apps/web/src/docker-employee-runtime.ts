@@ -34,7 +34,6 @@ import { DockerLeftoverCleanup } from './docker-leftover-cleanup.js';
 import { registerDockerLeftoverCleanupRoutes } from './web/routes/docker-leftover-cleanup-routes.js';
 import { dockerProviderModeReader } from './docker-employee-provider-hooks.js';
 import { DockerProviderHealth } from './docker-provider-health.js';
-import { providerHealthBinding } from './worker-provider-health.js';
 import { PlanMoveError, type PlanMoveRecord } from './plan-move.js';
 import { isMultiUserMode } from './config/multiuser.js';
 /** Explicit Docker-only application composition. Config and journal are DATA;
@@ -996,30 +995,24 @@ export class DockerEmployeeRuntime {
     if (!a) throw Error('Boxed runtime is not attached');
     return new DockerProviderHealth({
       employees: () => a.company.registeredEmployees(),
+      employeeForSession: (sessionId, owner) => a.company.employeeForSession(sessionId, owner),
       active: () => this.current() && !a.company.store.publicationUnconfirmed,
       changed,
       observe: async (employee, requireHealthCurrent) => {
         const binding = employee.dockerBinding,
           row = a.store.record(employee.id);
         if (!binding || !row) throw Error('Original Docker provider binding unavailable');
-        const rowDigest = dockerContinuationDigest(row),
-          publicBinding = providerHealthBinding(employee),
-          bindingDigest = dockerContinuationDigest(binding);
+        const rowDigest = dockerContinuationDigest(row);
         let revoked = false;
         const current = () => {
           if (revoked) throw Error('Original Docker provider health changed');
           try {
+            // The health observer rechecks the complete employee and Docker
+            // binding. The engine additionally requires the original continuation.
             requireHealthCurrent();
-            const live = a.company.employeeForSession(employee.sessionId, employee.owner),
-              subject = a.store.existingSubject(employee.id, row);
+            const subject = a.store.existingSubject(employee.id, row);
             if (
               !this.current() ||
-              !live ||
-              providerHealthBinding(live) !== publicBinding ||
-              dockerContinuationDigest(live.dockerBinding) !== bindingDigest ||
-              live.onVacation ||
-              live.desiredRunning !== true ||
-              live.bindingMigration ||
               !subject ||
               subject.owner !== employee.owner ||
               subject.sessionId !== binding.sessionId ||
