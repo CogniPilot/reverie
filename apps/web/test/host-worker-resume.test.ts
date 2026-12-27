@@ -25,8 +25,8 @@ function fixture() {
     status: 'idle', pid: null, claudeSessionChain: [THREAD] } as SessionState;
   const live = new Set<string>();
   const launch = vi.fn(async (_entry: unknown, allowed: () => boolean) => {
-    if (!allowed()) return false;
-    live.add(SID); return true;
+    if (!allowed()) return 'refused' as const;
+    live.add(SID); return 'restored' as const;
   });
   const claim = vi.fn(async () => true);
   const normal = new CompanyWake({ company: () => state, saved: id => id === SID ? saved : undefined,

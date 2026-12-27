@@ -1945,15 +1945,16 @@ export class WebServer extends EventEmitter {
       claim: (employeeId, sessionId, now, automatic, stillCurrent) =>
         this.companyService.claimWake(employeeId, sessionId, now, automatic, stillCurrent),
       wake: async (entry, allowed) => {
-        if (!allowed()) return false;
+        if (!allowed()) return 'refused';
         const flight = rebootRestoreRegistry.begin(entry.owner);
-        if (!flight) return false;
+        if (!flight) return 'refused';
         try {
           // The company wake has its own desired-running authority. Park any
           // overlapping banner entry under its exact flight while it works.
           flight.take((owner) => owner === entry.owner, [entry.sessionId]);
-          if (!allowed()) return false;
+          if (!allowed()) return 'refused';
           const existing = this.sessions.get(entry.sessionId);
+          if (existing?.providerDispatchHeld || existing?.terminalInputHeld) return 'unconfirmed';
           if (
             existing?.pid !== null &&
             existing?.pid !== undefined &&
@@ -1963,15 +1964,16 @@ export class WebServer extends EventEmitter {
               e.sessionId===entry.sessionId && e.providerHealth?.state==='dead'))
           ) {
             flight.consume(entry.sessionId);
-            return false;
+            return 'refused';
           }
           if (existing) await this.discardPartiallyBuiltSession(entry.sessionId);
-          if (!allowed()) return false;
+          if (!allowed()) return 'refused';
           const result = await spendRebootRestore(this.createRouteContext(), [entry], allowed);
           const restored = result.restored.some((s) => s.id === entry.sessionId);
-          if (restored || result.skipped.some((s) => s.sessionId === entry.sessionId && s.reason === 'already-live'))
-            flight.consume(entry.sessionId);
-          return restored;
+          const skipped = result.skipped.find(s => s.sessionId === entry.sessionId)?.reason;
+          if (restored || skipped === 'already-live' || skipped === 'operation-unconfirmed') flight.consume(entry.sessionId);
+          if (skipped === 'operation-unconfirmed') return 'unconfirmed';
+          return restored ? 'restored' : 'refused';
         } finally {
           flight.finish();
         }

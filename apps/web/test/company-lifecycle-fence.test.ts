@@ -95,9 +95,9 @@ async function fixture(running = true) {
       service.claimWake(id, session, now, automatic, stillCurrent)
     ),
     wake: vi.fn(async (_entry: unknown, allowed: () => boolean) => {
-      if (!allowed()) return false;
+      if (!allowed()) return 'refused' as const;
       discard();
-      return true;
+      return 'restored' as const;
     }),
     now: () => 1000000,
   };
@@ -255,9 +255,9 @@ describe('shared owner restart/recovery in-flight fence', () => {
     f.deps.wake.mockImplementation(async (_entry, allowed) => {
       started.resolve();
       await releaseStart.promise;
-      if (!allowed()) return false;
+      if (!allowed()) return 'refused';
       f.live.add('current-session');
-      return true;
+      return 'restored';
     });
     const flight = f.recovery.tick();
     await claimed.promise;
@@ -339,7 +339,7 @@ describe('real restoration path cancellation after an awaited synthetic start', 
           state: { ...current.state, workingDir: process.cwd() },
         };
         const result = await spendRebootRestore(ctx as never, [actual], allowed);
-        return result.restored.length === 1;
+        return result.restored.length === 1 ? 'restored' : 'refused';
       });
       const flight = f.recovery.tick();
       await started.promise;
@@ -401,7 +401,7 @@ describe('real restoration path cancellation after an awaited synthetic start', 
     const f = await fixture();
     f.deps.wake.mockImplementation(async () => {
       await f.service.setDesiredRunning('current-session', false);
-      return true;
+      return 'restored';
     });
     expect((await f.recovery.tick()).awakened).toEqual([]);
   });

@@ -40,6 +40,8 @@ function rebootSkipReason(reason) {
       return 'already open';
     case 'capacity-reached':
       return 'session limit reached';
+    case 'operation-unconfirmed':
+      return 'an earlier operation is still unconfirmed. Restore is paused to prevent a duplicate';
     case 'rebuild-failed':
       return 'the agent would not start';
     default:

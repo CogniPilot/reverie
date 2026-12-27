@@ -733,13 +733,14 @@ export interface NativeRuntimeRequest extends NativeRecoveryRequest {
 }
 
 export type WakeObservation = 'local-running' | 'local-stopped' | 'healthy' | 'dead' | 'unknown' | 'docker';
+export type RestoreWakeOutcome = 'restored' | 'refused' | 'unconfirmed';
 type WakeAdmission = 'record-running' | 'native-health-unconfirmed' | 'changed-or-stopping'
   | 'disabled-or-retry-limited' | 'wake-failed' | 'start-unconfirmed';
 type WakePublication = 'announce' | 'prompt' | 'wake-failed' | 'start-unconfirmed' | 'terminal-ended' | 'docker-destination-stopped';
 interface NativeWakeDispatch {
   prepare(observed: WakeObservation): 'claim' | WakeAdmission;
   claimed(current: boolean, observed?: WakeObservation): 'attach' | 'restore' | WakeAdmission;
-  started(current: boolean, reply: 'restored' | 'refused' | 'attached' | 'stopped' | 'unconfirmed'): 'inspect' | WakePublication;
+  started(current: boolean, reply: RestoreWakeOutcome | 'attached' | 'stopped'): 'inspect' | WakePublication;
   inspected(current: boolean, result: PaneEndResult): WakePublication;
   interrupt(): 'wake-failed' | 'start-unconfirmed';
 }

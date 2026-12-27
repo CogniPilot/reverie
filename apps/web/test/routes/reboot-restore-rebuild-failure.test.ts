@@ -24,6 +24,7 @@ import fastifyCookie from '@fastify/cookie';
 /** Set per test: whether the mocked `startInteractive()` rejects. */
 let startShouldThrow = false;
 let beforeDispatch: (() => void) | undefined;
+let afterDispatch: ((session: { providerDispatchHeld: boolean }) => void) | undefined;
 /** Ordering log, so a test can assert what ran before the pane spawned. */
 const callOrder: string[] = [];
 
@@ -35,6 +36,7 @@ vi.mock('../../src/session.js', () => ({
     workingDir: string;
     owner?: string;
     claudeSessionId: string | null = null;
+    providerDispatchHeld = false;
     constructor(config: { id: string; mode?: string; name?: string; workingDir: string; owner?: string }) {
       this.id = config.id;
       this.mode = config.mode ?? 'claude';
@@ -46,6 +48,7 @@ vi.mock('../../src/session.js', () => ({
       beforeDispatch?.();
       if (admitted?.() === false || mayDispatch?.() === false) throw new Error('Launch authorization changed');
       callOrder.push('startInteractive');
+      afterDispatch?.(this);
       if (startShouldThrow) throw new Error('spawn claude ENOENT');
     }
     /** The mock route context projects a session through this on broadcast. */
@@ -114,6 +117,7 @@ async function createHarness(ctx: ReturnType<typeof createMockRebootRestoreConte
 beforeEach(() => {
   startShouldThrow = false;
   beforeDispatch = undefined;
+  afterDispatch = undefined;
   callOrder.length = 0;
 });
 
@@ -264,6 +268,53 @@ describe('a conversation resumed while a restore is running', () => {
       await app.close();
     }
   });
+});
+
+describe('a provider whose start could not be confirmed', () => {
+  it.each(['retained', 'write failed', 'replaced'] as const)(
+    'preserves the original hold without attempting another launch (%s)',
+    async (state) => {
+      const entry = offerEntry('uncertain');
+      rebootRestoreRegistry.set([entry]);
+      const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
+      if (state === 'write failed') ctx.persistSessionStateNow.mockImplementationOnce(() => {
+        throw new Error('Original provider status could not be saved');
+      });
+      const replacement = { ...ctx._session, id: entry.sessionId };
+      let original: unknown;
+      afterDispatch = session => {
+        original = session;
+        session.providerDispatchHeld = true;
+        if (state === 'replaced') ctx.sessions.set(entry.sessionId, replacement);
+        throw new Error('Provider reply lost');
+      };
+      const app = await createHarness(ctx);
+      try {
+        const restore = () => app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} });
+        const response = await restore();
+        expect(response.statusCode).toBe(200);
+        expect(response.json().data).toEqual({
+          restored: [],
+          skipped: [{ sessionId: entry.sessionId, reason: 'operation-unconfirmed' }],
+        });
+        expect(ctx.discardPartiallyBuiltSession).not.toHaveBeenCalled();
+        expect(ctx.cleanupSession).not.toHaveBeenCalled();
+        expect(ctx.sessions.get(entry.sessionId)).toBe(state === 'replaced' ? replacement : original);
+        if (state === 'replaced') {
+          expect(ctx.persistSessionStateNow).not.toHaveBeenCalled();
+          expect(ctx.broadcast).not.toHaveBeenCalled();
+        } else {
+          expect(ctx.persistSessionStateNow).toHaveBeenCalledWith(original);
+          expect(ctx.broadcast).toHaveBeenCalledOnce();
+        }
+        expect(rebootRestoreRegistry.list(() => true)).toEqual([]);
+        expect((await restore()).json().data).toEqual({ restored: [], skipped: [] });
+        expect(callOrder).toEqual(['startInteractive']);
+      } finally {
+        await app.close();
+      }
+    },
+  );
 });
 
 describe('a rebuild that succeeds', () => {

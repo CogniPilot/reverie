@@ -48,9 +48,9 @@ function fixture() {
   const closing = new Set<string>();
   const kickoff = vi.fn(async () => {});
   const wake = vi.fn(async (entry, allowed) => {
-    if (!allowed()) return false;
+    if (!allowed()) return 'refused' as const;
     live.add(entry.sessionId);
-    return true;
+    return 'restored' as const;
   });
   const claim = vi.fn(async (id: string, sessionId: string, now: number) => {
     const e = state.employees.find((e) => e.id === id && e.sessionId === sessionId);
@@ -274,7 +274,7 @@ describe('company crash recovery selection', () => {
     const f = fixture();
     let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
-    f.deps.wake.mockImplementationOnce(async () => { await held; return true; });
+    f.deps.wake.mockImplementationOnce(async () => { await held; return 'restored'; });
     const recovery = new CompanyWake(f.deps);
     const first = recovery.wakeOne(f.root.id);
     const queued = recovery.wakeOne(f.report.id, { explicitStart: true });
@@ -371,7 +371,7 @@ describe('company crash recovery selection', () => {
   );
   it('persists a bounded retry budget across coordinator restarts, never wakes reports on failure', async () => {
     const f = fixture();
-    f.deps.wake.mockResolvedValue(false);
+    f.deps.wake.mockResolvedValue('refused');
     for (let i = 0; i < 6; i++) await new CompanyWake(f.deps).tick();
     expect(f.deps.wake).toHaveBeenCalledTimes(3);
     expect(f.deps.kickoff).not.toHaveBeenCalled();
@@ -418,10 +418,35 @@ describe('company crash recovery selection', () => {
     expect(result).toEqual({awakened: [], skipped: [{employeeId: f.root.id, reason: 'changed-or-stopping'}]});
     expect(f.deps.wake).not.toHaveBeenCalled();
   });
+  it.each(['terminalInputHeld', 'providerDispatchHeld'] as const)(
+    'does not spend a recovery attempt for a saved %s session', async marker => {
+      const f = fixture();
+      f.saved.get(f.root.sessionId)![marker] = true;
+      const recovery = new CompanyWake(f.deps);
+      expect(await recovery.wakeOne(f.root.id, { explicitStart: true })).toEqual({
+        awakened: [], skipped: [{ employeeId: f.root.id, reason: 'start-unconfirmed' }],
+      });
+      expect(f.deps.claim).not.toHaveBeenCalled();
+      expect(f.deps.wake).not.toHaveBeenCalled();
+      expect(f.deps.kickoff).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not announce a restore with an unconfirmed dispatch', async () => {
+    const f = fixture();
+    const resumeDelivery = vi.fn();
+    const recovery = new CompanyWake({ ...f.deps, resumeDelivery, wake: async () => 'unconfirmed' as const });
+    expect(await recovery.tick()).toEqual({
+      awakened: [], skipped: [{ employeeId: f.root.id, reason: 'start-unconfirmed' }],
+    });
+    expect(resumeDelivery).not.toHaveBeenCalled();
+    expect(f.deps.kickoff).not.toHaveBeenCalled();
+  });
+
   it('authority loss after issuing wake preserves an unconfirmed start instead of a safe refusal', async () => {
     const f = fixture();
     let granted = true;
-    f.deps.wake.mockImplementationOnce(async () => { granted = false; return true; });
+    f.deps.wake.mockImplementationOnce(async () => { granted = false; return 'restored'; });
     const result = await new CompanyWake(f.deps).wakeOne(f.root.id, {stillCurrent: () => granted});
     expect(result).toEqual({awakened: [], skipped: [{employeeId: f.root.id, reason: 'start-unconfirmed'}]});
     expect(f.deps.wake).toHaveBeenCalledOnce();
@@ -438,7 +463,7 @@ describe('company crash recovery selection', () => {
     expect(await new CompanyWake(before.deps).wakeOne(before.report.id)).toEqual({ awakened: [], skipped: [{ employeeId: 'report', reason: 'wake-failed' }] });
     expect(before.deps.wake).not.toHaveBeenCalled();
     const refused = fixture();
-    refused.deps.wake.mockResolvedValueOnce(false);
+    refused.deps.wake.mockResolvedValueOnce('refused');
     expect((await new CompanyWake(refused.deps).wakeOne(refused.report.id)).skipped).toEqual([{ employeeId: 'report', reason: 'wake-failed' }]);
   });
 
@@ -627,7 +652,7 @@ describe('what an office restart waits for', () => {
   it('reports a wake pass as running until it has ended', async () => {
     const f = fixture();
     let attach!: () => void;
-    const started = vi.fn(() => new Promise<boolean>((resolve) => (attach = () => resolve(true))));
+    const started = vi.fn(() => new Promise<'restored'>((resolve) => (attach = () => resolve('restored'))));
     const wake = new CompanyWake({ ...f.deps, wake: started });
     expect(wake.passRunning()).toBeUndefined();
     const pass = wake.wakeOne(f.root.id);

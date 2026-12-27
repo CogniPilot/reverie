@@ -3,7 +3,7 @@ import type { CompanyEmployee, CompanyState } from './company-types.js';
 import type { SessionState } from './types.js';
 import type { WakeTerminalRead } from './session.js';
 import { planRebootRestore, type RebootRestoreEntry } from './reboot-restore.js';
-import { nativeOffice, type WakeObservation } from './owner-auth/native-module.js';
+import { nativeOffice, type RestoreWakeOutcome, type WakeObservation } from './owner-auth/native-module.js';
 
 export type DockerWakeOutcome = 'attached' | 'stopped' | 'unconfirmed';
 
@@ -17,7 +17,7 @@ export interface CompanyWakeDeps {
   noteRunning(sessionId: string): Promise<void>;
   begin(employeeId: string, sessionId: string): { current(): boolean; finish(): void } | undefined;
   claim(employeeId: string, sessionId: string, now: number, automatic: boolean, stillCurrent?: () => boolean): Promise<boolean>;
-  wake(entry: RebootRestoreEntry, allowed: () => boolean): Promise<boolean>;
+  wake(entry: RebootRestoreEntry, allowed: () => boolean): Promise<RestoreWakeOutcome>;
   /** Exclusive explicit backend. Its refusal never invokes local/native restore. */
   dockerWake?(employee: CompanyEmployee, allowed: () => boolean): Promise<DockerWakeOutcome>;
   /** Settle once, after the last await. Only a dead command means ended.
@@ -208,6 +208,13 @@ export class CompanyWake {
         skip(plan.skipped[0]?.reason ?? 'ineligible');
         continue;
       }
+      // A stale saved intent must not consume the wake budget or reach
+      // cleanup. Docker attaches an existing viewer through its own protocol.
+      if (entry && !this.deps.dockerWake &&
+          nativeOffice().officeAdmitRebootRequest(JSON.stringify(entry), { ownerCurrent: baseAllowed() }) === 'operation-unconfirmed') {
+        skip('start-unconfirmed');
+        continue;
+      }
       const lease = this.deps.begin(employee.id, employee.sessionId);
       if (!lease) { skip('lifecycle-in-progress'); continue; }
       const allowed = () => lease.current() && baseAllowed();
@@ -230,7 +237,7 @@ export class CompanyWake {
         }
         const reply = action === 'attach'
           ? await this.deps.dockerWake!(employee, allowed)
-          : await this.deps.wake(entry!, allowed) ? 'restored' : 'refused';
+          : await this.deps.wake(entry!, allowed);
         let outcome = dispatch.started(allowed(), reply);
         if (outcome === 'inspect') {
           const settle = await this.deps.observeTerminal?.(employee.sessionId);

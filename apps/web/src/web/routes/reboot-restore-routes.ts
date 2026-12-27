@@ -121,6 +121,22 @@ export function registerRebootRestoreRoutes(
   });
 }
 
+function retainHeldRestore(ctx: RebootRestoreCtx, session: Session, published: () => boolean): void {
+  const current = () => published() && ctx.sessions.get(session.id) === session;
+  if (!current()) return;
+  try {
+    ctx.persistSessionStateNow(session);
+  } catch (err) {
+    console.error(`[reboot-restore] could not save the held launch: ${getErrorMessage(err)}`);
+  }
+  if (!current()) return;
+  try {
+    ctx.broadcast(SseEvent.SessionCreated, ctx.getSessionStateWithRespawn(session));
+  } catch (err) {
+    console.error(`[reboot-restore] could not announce the held session: ${getErrorMessage(err)}`);
+  }
+}
+
 // The live registration can precede its saved record. Include both until
 // publication catches up and exclude only this attempt's exact registration.
 function liveRebootPanes(ctx: RebootRestoreCtx, own?: Session) {
@@ -190,6 +206,7 @@ export async function spendRebootRestore(
     // A vacancy protects only this id. Another session may open the same
     // conversation during any await, including transport preparation.
     let refusal: RebootRestoreRejection['reason'] | undefined;
+    let candidate: Session | undefined;
     const available = (own?: Session) => {
       if (refusal) return false;
       const result = admit({ ownerCurrent: ownerCurrent(), live: liveRebootPanes(ctx, own) });
@@ -224,6 +241,7 @@ export async function spendRebootRestore(
         envOverrides,
       });
 
+      candidate = session;
       const selected = () => available(vacancy.published() ? session : undefined);
       const current = () => vacancy.rebuildCurrent(ownerCurrent(), offerCurrent());
       const mayDispatch = () => {
@@ -286,6 +304,14 @@ export async function spendRebootRestore(
       restored.push(toBannerItem(entry));
       flight?.consume(entry.sessionId);
     } catch (err) {
+      if (candidate?.providerDispatchHeld) {
+        // A provider may already be running. Preserve its original observers,
+        // registration and intent so reconciliation can inspect that terminal.
+        flight?.consume(entry.sessionId);
+        failures.push({ sessionId: entry.sessionId, reason: 'operation-unconfirmed' });
+        retainHeldRestore(ctx, candidate, vacancy.published);
+        continue;
+      }
       if (err instanceof SessionCapacityError) {
         failures.push({ sessionId: entry.sessionId, reason: 'capacity-reached' });
         continue;
