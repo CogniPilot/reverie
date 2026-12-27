@@ -40,77 +40,186 @@ impl Effect {
     }
 }
 
-pub struct Rebuild(Sequence<Effect>);
+/// A reservation always carries its own registration proof and launch receipts.
+pub struct Rebuild {
+    vacancy: SessionVacancy,
+    sequence: Sequence<Effect>,
+    progress: Progress,
+}
 
-impl Default for Rebuild {
-    fn default() -> Self {
-        Self(Sequence::new(REBUILD_EFFECTS.into()))
+enum Progress {
+    Preparing,
+    Starting(Turn<Effect>),
+    Persisting(Turn<Effect>),
+    Discarding,
+    Settled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settlement {
+    Restored,
+    RetainHeld,
+    Unconfirmed,
+    Discard,
+    Retry,
+}
+
+impl Progress {
+    fn open(&self) -> bool {
+        !matches!(self, Self::Discarding | Self::Settled)
+    }
+
+    fn may_advance(&self) -> bool {
+        match self {
+            Self::Preparing => true,
+            Self::Starting(turn) | Self::Persisting(turn) => turn.reply() == Some(true),
+            Self::Discarding | Self::Settled => false,
+        }
     }
 }
 
 impl Rebuild {
-    pub fn reserve_driver(&mut self) -> Option<Driver<Effect>> {
-        self.0.reserve_driver()
+    pub fn new(vacancy: SessionVacancy) -> Self {
+        Self {
+            vacancy,
+            sequence: Sequence::new(REBUILD_EFFECTS.into()),
+            progress: Progress::Preparing,
+        }
     }
 
-    /// Admit only the driver turn this reservation expects on the Office thread.
+    pub fn vacancy(&self) -> &SessionVacancy {
+        &self.vacancy
+    }
+
+    pub fn reserve_driver(&mut self) -> Option<Driver<Effect>> {
+        self.progress.open().then_some(())?;
+        self.sequence.reserve_driver()
+    }
+
+    /// Keep the actual authorized turns. The next stage cannot supply an
+    /// acknowledgement for a different driver or for an earlier registration.
     pub fn authorize(
         &mut self,
         turn: &Turn<Effect>,
         sessions: &LiveSessions,
-        vacancy: &SessionVacancy,
         owner_current: bool,
         offer_current: bool,
     ) -> bool {
-        let current = self.may_advance(sessions, vacancy, owner_current, offer_current);
-        self.0.authorize(turn, current)
+        let current =
+            self.progress.may_advance() && self.may_advance(sessions, owner_current, offer_current);
+        if !self.sequence.authorize(turn, current) {
+            return false;
+        }
+        match turn.effect() {
+            Effect::Start => self.progress = Progress::Starting(turn.clone()),
+            Effect::Persist => self.progress = Progress::Persisting(turn.clone()),
+            _ => {}
+        }
+        true
     }
 
     /// Authorize work in flight after the reserved row has been registered.
     pub fn current(
         &self,
         sessions: &LiveSessions,
-        vacancy: &SessionVacancy,
         owner_current: bool,
         offer_current: bool,
     ) -> bool {
-        let Some(next) = self.0.next() else {
+        let Some(next) = self.sequence.next() else {
             return false;
         };
         let launching = next.needs_offer() || next == Effect::RestoreHistory;
-        sessions.vacancy_published(vacancy) && owner_current && (!launching || offer_current)
+        self.progress.open()
+            && sessions.vacancy_published(&self.vacancy)
+            && owner_current
+            && (!launching || offer_current)
     }
 
-    /// A call supplies the observation that the preceding effect returned.
-    /// Starting the pane spends the offer. The original registration and
-    /// current owner intent still fence every subsequent effect.
     fn may_advance(
         &self,
         sessions: &LiveSessions,
-        vacancy: &SessionVacancy,
         owner_current: bool,
         offer_current: bool,
     ) -> bool {
-        let Some(effect) = self.0.next() else {
+        let Some(effect) = self.sequence.next() else {
             return false;
         };
         let registered = match effect {
-            Effect::Register => sessions.vacancy_current(vacancy),
-            _ => sessions.vacancy_published(vacancy),
+            Effect::Register => sessions.vacancy_current(&self.vacancy),
+            _ => sessions.vacancy_published(&self.vacancy),
         };
         registered && owner_current && (!effect.needs_offer() || offer_current)
     }
 
-    #[cfg(test)]
-    fn next_effect(
+    /// A missing launch reply cannot prove refusal. Once launch succeeded,
+    /// failure to restore history or save it must never replay the launch.
+    /// Optional notices after persistence cannot turn a restore into a rollback.
+    pub fn settle(
         &mut self,
         sessions: &LiveSessions,
-        vacancy: &SessionVacancy,
-        owner_current: bool,
-        offer_current: bool,
-    ) -> Option<Effect> {
-        let current = self.may_advance(sessions, vacancy, owner_current, offer_current);
-        self.0.advance(current)
+        owner_current: Option<bool>,
+        provider_held: bool,
+    ) -> Option<Settlement> {
+        if !self.progress.open() {
+            return None;
+        }
+        let original = sessions.vacancy_published(&self.vacancy);
+        let result = if provider_held {
+            if original {
+                Settlement::RetainHeld
+            } else {
+                Settlement::Unconfirmed
+            }
+        } else {
+            self.outcome(original, owner_current)
+        };
+        self.progress = match result {
+            Settlement::Discard => Progress::Discarding,
+            _ => Progress::Settled,
+        };
+        Some(result)
+    }
+
+    fn outcome(&self, original: bool, owner_current: Option<bool>) -> Settlement {
+        let saved = match &self.progress {
+            Progress::Preparing => return before_launch(original),
+            Progress::Starting(turn) => match turn.reply() {
+                None => return Settlement::Unconfirmed,
+                Some(false) => return before_launch(original),
+                Some(true) => false,
+            },
+            Progress::Persisting(turn) => turn.reply() == Some(true),
+            Progress::Discarding | Progress::Settled => return Settlement::Unconfirmed,
+        };
+        match (original, owner_current, saved) {
+            (true, Some(false), _) => Settlement::Discard,
+            (true, Some(true), true) => Settlement::Restored,
+            _ => Settlement::Unconfirmed,
+        }
+    }
+
+    pub fn finish_discard(
+        &mut self,
+        sessions: &LiveSessions,
+        confirmed: bool,
+    ) -> Option<Settlement> {
+        if !matches!(self.progress, Progress::Discarding) {
+            return None;
+        }
+        self.progress = Progress::Settled;
+        Some(if confirmed && sessions.discard_confirmed(&self.vacancy) {
+            Settlement::Retry
+        } else {
+            Settlement::Unconfirmed
+        })
+    }
+}
+
+fn before_launch(original: bool) -> Settlement {
+    if original {
+        Settlement::Discard
+    } else {
+        Settlement::Retry
     }
 }
 

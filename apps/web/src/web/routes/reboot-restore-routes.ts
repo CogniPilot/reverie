@@ -214,11 +214,11 @@ export async function spendRebootRestore(
       refusal = result;
       return false;
     };
-    try {
+    const rebuild = async () => {
       // The saved owner's workspace grant still applies when another user spends the offer.
       if (!(await isWorkingDirAllowedForUsername(entry.owner, entry.workingDir))) {
-        failures.push({ sessionId: entry.sessionId, reason: 'workspace-forbidden' });
-        continue;
+        refusal = 'workspace-forbidden';
+        return;
       }
       const saved = entry.state;
       const claudeModeConfig = await ctx.getClaudeModeConfig();
@@ -277,7 +277,8 @@ export async function spendRebootRestore(
           if (!restore) throw new Error('Session rebuild preparation is unavailable');
           restore.afterSpawn();
         },
-        persist: () => ctx.persistSessionState(session),
+        // Publish to the native saved records before acknowledging this turn.
+        persist: () => ctx.persistSessionStateNow(session),
         async 'install-hooks'() {
           if (workspaceHooksEnabled && getCli(session.mode)?.capabilities.hooks === 'always') {
             await applyWorkspaceHooks(session.workingDir, true).catch((err: unknown) =>
@@ -301,48 +302,47 @@ export async function spendRebootRestore(
         }
       });
       if (!completed) throw new Error('Recovery canceled by current owner intent or session replacement');
-      restored.push(toBannerItem(entry));
-      flight?.consume(entry.sessionId);
-    } catch (err) {
-      if (candidate?.providerDispatchHeld) {
-        // A provider may already be running. Preserve its original observers,
-        // registration and intent so reconciliation can inspect that terminal.
-        flight?.consume(entry.sessionId);
+    };
+
+    try {
+      let failure: { error: unknown } | undefined;
+      try {
+        await rebuild();
+      } catch (error) {
+        failure = { error };
+      }
+      let currentOwner: boolean | undefined;
+      try {
+        currentOwner = ownerCurrent();
+      } catch (err) {
+        console.warn(`[reboot-restore] cannot confirm owner intent: ${getErrorMessage(err)}`);
+      }
+      let result = vacancy.settleRebuild(candidate?.providerDispatchHeld === true, currentOwner);
+      if (result === 'discard') {
+        // Rust authorized only this registration. Begin the partial discard
+        // before yielding, preserving the saved record and lifetime totals.
+        let confirmed = false;
+        try {
+          await ctx.discardPartiallyBuiltSession(entry.sessionId);
+          confirmed = true;
+        } catch (err) {
+          console.error(`[reboot-restore] failed to discard a partial rebuild: ${getErrorMessage(err)}`);
+        }
+        result = vacancy.finishRebuildDiscard(confirmed);
+      }
+      if (result !== 'retry') flight?.consume(entry.sessionId);
+      if (failure && !refusal && !(failure.error instanceof SessionCapacityError)) {
+        console.warn(`[reboot-restore] interrupted while restoring ${entry.sessionId}: ${getErrorMessage(failure.error)}`);
+      }
+      if (result === 'restored') {
+        restored.push(toBannerItem(entry));
+      } else if (result === 'retry') {
+        const reason = refusal ?? (failure?.error instanceof SessionCapacityError ? 'capacity-reached' : 'rebuild-failed');
+        failures.push({ sessionId: entry.sessionId, reason });
+      } else {
         failures.push({ sessionId: entry.sessionId, reason: 'operation-unconfirmed' });
-        retainHeldRestore(ctx, candidate, vacancy.published);
-        continue;
+        if (result === 'retain-held' && candidate) retainHeldRestore(ctx, candidate, vacancy.published);
       }
-      if (err instanceof SessionCapacityError) {
-        failures.push({ sessionId: entry.sessionId, reason: 'capacity-reached' });
-        continue;
-      }
-      // One entry that will not start must not stop the rest of the pass, and
-      // must not leave a registered session with no pane behind it: by this
-      // point the session is in `ctx.sessions`, holds a tab-layout slot and has
-      // listeners.
-      //
-      // Reaching this is rarer than it looks, measured against a real server:
-      // the CLI resolver finds its binary by absolute path rather than through
-      // PATH, and tmux falls back to another directory rather than failing when
-      // it cannot enter the workspace, so neither of the two obvious "freshly
-      // booted machine" failures throws. What is left is the mux layer itself
-      // failing, which is why this path is defended rather than expected.
-      if (!refusal) console.error(`[reboot-restore] failed to rebuild ${entry.sessionId}:`, err);
-      // Not cleanupSession(): that is the user-initiated delete, and it would
-      // count this session's historical tokens into the lifetime totals, demote
-      // a pinned record to `stopped` (which this pass reads as an intentional
-      // kill, making the session permanently unrestorable) and delete the
-      // workspace's `.reverie-uploads`. This undoes only the construction.
-      // Only discard the object this attempt registered, never a replacement with the same id.
-      if (vacancy.published())
-        await ctx
-          .discardPartiallyBuiltSession(entry.sessionId)
-          .catch((discardErr: unknown) =>
-            console.error(`[reboot-restore] discarding a failed rebuild failed: ${getErrorMessage(discardErr)}`)
-          );
-      // Native admission consumes a live conflict. Other failures stay on offer for retry.
-      failures.push({ sessionId: entry.sessionId, reason: refusal ?? 'rebuild-failed' });
-      continue;
     } finally {
       vacancy.release();
     }

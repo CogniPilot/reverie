@@ -1,6 +1,6 @@
 //! Bind async Office effects to the exact native sequence that admitted them.
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -25,6 +25,7 @@ struct TurnState<E> {
     index: usize,
     effect: E,
     admitted: AtomicBool,
+    reply: OnceLock<bool>,
 }
 
 impl<E: Copy> Turn<E> {
@@ -34,6 +35,16 @@ impl<E: Copy> Turn<E> {
 
     pub fn admitted(&self) -> bool {
         self.0.admitted.load(Ordering::Acquire)
+    }
+
+    /// The callback must have been admitted on the Office thread. A lost
+    /// reply leaves the observation absent and cannot authorize a retry.
+    pub fn acknowledge(&self, completed: bool) -> bool {
+        self.admitted() && self.0.reply.set(completed).is_ok()
+    }
+
+    pub(crate) fn reply(&self) -> Option<bool> {
+        self.0.reply.get().copied()
     }
 }
 
@@ -50,6 +61,7 @@ impl<E: Copy> Driver<E> {
                 index,
                 effect: effects[index],
                 admitted: AtomicBool::new(false),
+                reply: OnceLock::new(),
             }))
         }))
     }

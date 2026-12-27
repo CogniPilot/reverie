@@ -38,6 +38,7 @@ export interface SelectedCleanup {
 
 declare const sessionVacancy: unique symbol;
 type NativeSessionVacancy = { readonly [sessionVacancy]: true };
+type RebuildSettlement = 'restored' | 'retain-held' | 'unconfirmed' | 'discard' | 'retry';
 declare const paneAdoption: unique symbol;
 type NativePaneAdoption = { readonly [paneAdoption]: true };
 declare const uploadInspection: unique symbol;
@@ -124,6 +125,8 @@ export interface NativeLiveSessions {
   authorizeRebuildTurn(
     vacancy: NativeSessionVacancy, turn: NativeEffectTurn<SessionRebuildEffect>, ownerCurrent: boolean, offerCurrent: boolean,
   ): boolean;
+  settleRebuild(vacancy: NativeSessionVacancy, providerHeld: boolean, ownerCurrent: boolean | undefined): RebuildSettlement;
+  finishRebuildDiscard(vacancy: NativeSessionVacancy, confirmed: boolean): 'retry' | 'unconfirmed';
   vacancyCurrent(vacancy: NativeSessionVacancy): boolean;
   vacancyPublished(vacancy: NativeSessionVacancy): boolean;
   publishVacancy(vacancy: NativeSessionVacancy, source: NativeSessionSource): number | null | undefined;
@@ -211,6 +214,8 @@ export interface LiveSessionVacancy {
   published(): boolean;
   rebuildCurrent(ownerCurrent: boolean, offerCurrent: boolean): boolean;
   runRebuild(ownerCurrent: () => boolean, offerCurrent: () => boolean, effects: SessionEffects<SessionRebuildEffect>): Promise<boolean>;
+  settleRebuild(providerHeld: boolean, ownerCurrent: boolean | undefined): RebuildSettlement;
+  finishRebuildDiscard(confirmed: boolean): 'retry' | 'unconfirmed';
   publish(session: Session, capacity?: SessionCapacityScope): boolean;
   release(): boolean;
 }
@@ -321,6 +326,8 @@ export class LiveSessionMap implements Map<string, Session> {
         turn => this.records.authorizeRebuildTurn(vacancy, turn, ownerCurrent(), offerCurrent()),
         effects,
       ),
+      settleRebuild: (providerHeld, ownerCurrent) => this.records.settleRebuild(vacancy, providerHeld, ownerCurrent),
+      finishRebuildDiscard: confirmed => this.records.finishRebuildDiscard(vacancy, confirmed),
       publish: (session, capacity) => {
         if (session.id !== id) return false;
         const source = registrationSource(id, session);

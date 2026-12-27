@@ -215,6 +215,7 @@ describe('a conversation resumed while a restore is running', () => {
         });
         expect(callOrder).not.toContain('startInteractive');
         expect(ctx.persistSessionState).not.toHaveBeenCalled();
+        expect(ctx.persistSessionStateNow).not.toHaveBeenCalled();
         expect(ctx.cleanupSession).not.toHaveBeenCalled();
         expect(ctx.sessions.get(ctx._session.id)).toBe(ctx._session);
         expect(ctx.sessions.has(entry.sessionId)).toBe(false);
@@ -317,6 +318,88 @@ describe('a provider whose start could not be confirmed', () => {
   );
 });
 
+describe('settling a reboot restore', () => {
+  it.each(['history', 'save', 'announce', 'replacement'] as const)(
+    'never discards or reoffers a started pane after a %s failure',
+    async failure => {
+      const entry = offerEntry('started');
+      rebootRestoreRegistry.set([entry]);
+      const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
+      const replacement = { ...ctx._session, id: entry.sessionId };
+      let original: unknown;
+      afterDispatch = session => {
+        original = session;
+        if (failure === 'replacement') ctx.sessions.set(entry.sessionId, replacement);
+      };
+      const fail = () => { throw new Error('Synthetic restore failure'); };
+      if (failure === 'history') ctx.preparePersistedSessionRestore.mockReturnValueOnce({
+        beforeSpawn: vi.fn(async () => {}), afterSpawn: vi.fn(fail),
+      });
+      if (failure === 'save') ctx.persistSessionStateNow.mockImplementationOnce(fail);
+      if (failure === 'announce') ctx.broadcast.mockImplementationOnce(fail);
+      const app = await createHarness(ctx);
+      const request = () => app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} });
+      try {
+        const { data } = (await request()).json();
+        expect(callOrder).toEqual(['startInteractive']);
+        expect(ctx.discardPartiallyBuiltSession).not.toHaveBeenCalled();
+        expect(ctx.sessions.get(entry.sessionId)).toBe(failure === 'replacement' ? replacement : original);
+        expect(ctx.persistSessionState).not.toHaveBeenCalled();
+        expect(ctx.persistSessionStateNow).toHaveBeenCalledTimes(failure === 'save' || failure === 'announce' ? 1 : 0);
+        if (failure === 'announce') {
+          expect(data).toMatchObject({ restored: [{ id: entry.sessionId }], skipped: [] });
+          expect(ctx.broadcast).toHaveBeenCalledOnce();
+        } else {
+          expect(data).toEqual({
+            restored: [], skipped: [{ sessionId: entry.sessionId, reason: 'operation-unconfirmed' }],
+          });
+        }
+        expect(rebootRestoreRegistry.list(() => true)).toEqual([]);
+        expect((await request()).json().data).toEqual({ restored: [], skipped: [] });
+        expect(callOrder).toEqual(['startInteractive']);
+      } finally { await app.close(); }
+    },
+  );
+
+  it('cleans the original registration if capacity is lost before launch', async () => {
+    const entry = offerEntry('limited');
+    rebootRestoreRegistry.set([entry]);
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
+    ctx.setupSessionListeners.mockRejectedValueOnce(new SessionCapacityError({
+      atGlobalCap: true, atUserCap: false, globalLimit: 50,
+    }));
+    const app = await createHarness(ctx);
+    try {
+      const result = await app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} });
+      expect(result.json().data.skipped).toEqual([{ sessionId: entry.sessionId, reason: 'capacity-reached' }]);
+      expect(ctx.discardPartiallyBuiltSession).toHaveBeenCalledWith(entry.sessionId);
+      expect(ctx.sessions.has(entry.sessionId)).toBe(false);
+      expect(rebootRestoreRegistry.list(() => true).map(row => row.sessionId)).toEqual([entry.sessionId]);
+      expect(callOrder).toEqual([]);
+    } finally { await app.close(); }
+  });
+
+  it('keeps an uncertain discard out of the next pass and restores the remaining entries', async () => {
+    const first = offerEntry('unconfirmed');
+    const second = offerEntry('next');
+    rebootRestoreRegistry.set([first, second]);
+    const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
+    ctx.setupSessionListeners.mockRejectedValueOnce(new Error('Listener failure'));
+    ctx.discardPartiallyBuiltSession.mockRejectedValueOnce(new Error('Discard reply lost'));
+    const app = await createHarness(ctx);
+    try {
+      const result = await app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} });
+      expect(result.json().data).toMatchObject({
+        restored: [{ id: second.sessionId }],
+        skipped: [{ sessionId: first.sessionId, reason: 'operation-unconfirmed' }],
+      });
+      expect(ctx.discardPartiallyBuiltSession).toHaveBeenCalledOnce();
+      expect(rebootRestoreRegistry.list(() => true)).toEqual([]);
+      expect(callOrder).toEqual(['startInteractive']);
+    } finally { await app.close(); }
+  });
+});
+
 describe('a rebuild that succeeds', () => {
   it('re-applies the persisted state before the record is written again', async () => {
     rebootRestoreRegistry.set([offerEntry('a')]);
@@ -331,7 +414,9 @@ describe('a rebuild that succeeds', () => {
     expect(ctx.preparePersistedSessionRestore).toHaveBeenCalledOnce();
     const restore = ctx.preparePersistedSessionRestore.mock.results[0].value;
     const reapplyOrder = restore.afterSpawn.mock.invocationCallOrder[0];
-    const persistOrder = (ctx.persistSessionState as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0];
+    expect(ctx.persistSessionState).not.toHaveBeenCalled();
+    expect(ctx.persistSessionStateNow).toHaveBeenCalledOnce();
+    const persistOrder = ctx.persistSessionStateNow.mock.invocationCallOrder[0];
     expect(reapplyOrder).toBeLessThan(persistOrder);
     await app.close();
   });

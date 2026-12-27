@@ -158,6 +158,10 @@ reboot offer. Replacing, resetting or expiring the offer stops the old pass
 even if the replacement has identical session IDs. The console checks
 visibility using only IDs and owners. Rust rechecks the offer revision
 before releasing the selected saved records.
+Rust tracks launch and snapshot publication on the original registration.
+A lost launch reply or a history restore failure consumes the offer. A
+confirmed refusal can return to the offer after the partial registration
+is gone. A failed announcement leaves a published session in place.
 Rust drives token maintenance from the first wait through retries,
 terminal write settlement and cooldown. The console supplies live
 terminal admission and reports the native outcome.

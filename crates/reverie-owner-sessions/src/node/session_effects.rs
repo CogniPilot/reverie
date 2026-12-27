@@ -11,7 +11,8 @@ pub(super) async fn drive<E: Copy, F: Future<Output = Result<bool>>>(
         return Ok(false);
     };
     for turn in turns {
-        if !apply(turn.clone()).await? || !turn.admitted() {
+        let completed = apply(turn.clone()).await?;
+        if !turn.acknowledge(completed) || !completed {
             return Ok(false);
         }
     }

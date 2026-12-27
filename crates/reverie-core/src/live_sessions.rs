@@ -227,6 +227,13 @@ impl LiveSessions {
         matches!(self.vacancy_phase(vacancy), Some(VacancyPhase::Published(assignment)) if assignment.current())
     }
 
+    pub(crate) fn discard_confirmed(&self, vacancy: &SessionVacancy) -> bool {
+        Arc::ptr_eq(&self.origin, &vacancy.origin)
+            && self.get(&vacancy.id).is_none()
+            && self.vacancies.current(&vacancy.id).is_none()
+            && !self.cleanup_pending(&vacancy.id)
+    }
+
     fn vacancy_phase(&self, vacancy: &SessionVacancy) -> Option<&VacancyPhase> {
         if !Arc::ptr_eq(&self.origin, &vacancy.origin)
             || self.vacancies.current(&vacancy.id) != Some(vacancy.generation)

@@ -354,6 +354,7 @@ describe('real restoration path cancellation after an awaited synthetic start', 
       expect(restore.beforeSpawn).toHaveBeenCalledOnce();
       expect(restore.afterSpawn).not.toHaveBeenCalled();
       expect(ctx.persistSessionState).not.toHaveBeenCalled();
+      expect(ctx.persistSessionStateNow).not.toHaveBeenCalled();
       expect(ctx.broadcast).not.toHaveBeenCalled();
       expect(ctx.discardPartiallyBuiltSession).toHaveBeenCalledWith('current-session');
       expect(ctx.sessions.has('current-session')).toBe(false);
@@ -395,6 +396,7 @@ describe('real restoration path cancellation after an awaited synthetic start', 
     expect(ctx.discardPartiallyBuiltSession).not.toHaveBeenCalled();
     expect(ctx.sessions.get('same-id')).toBe(reinsert ? original : replacement);
     expect(ctx.persistSessionState).not.toHaveBeenCalled();
+    expect(ctx.persistSessionStateNow).not.toHaveBeenCalled();
     expect(ctx.broadcast).not.toHaveBeenCalled();
   });
   it('does not trust a stale success returned by a recovery dependency', async () => {

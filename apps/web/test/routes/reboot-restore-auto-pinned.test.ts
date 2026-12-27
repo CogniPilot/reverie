@@ -157,6 +157,7 @@ describe('autoRestorePinnedSessions', () => {
     expect(ctx.sessions.has('saved')).toBe(false);
     expect(ctx.discardPartiallyBuiltSession).toHaveBeenCalledWith('saved');
     expect(ctx.persistSessionState).not.toHaveBeenCalled();
+    expect(ctx.persistSessionStateNow).not.toHaveBeenCalled();
     expect(rebootRestoreRegistry.list(() => true)).toEqual([]);
   });
 

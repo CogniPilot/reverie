@@ -14,7 +14,7 @@ pub use deletion::{
 pub use pane_adoption::{
     OfficeAdoptionEffect, OfficePaneAdoption, OfficePaneAdoptionDriver, OfficePaneAdoptionTurn,
 };
-pub use rebuild::{OfficeRebuildDriver, OfficeRebuildTurn};
+pub use rebuild::{OfficeRebuildDriver, OfficeRebuildSettlement, OfficeRebuildTurn};
 pub use removal::{OfficeRemovalDriver, OfficeRemovalTurn};
 pub use transcripts::OfficeTranscriptUpdate;
 pub use uploads::{DiscardUploads, InspectUploads, OfficeUploadInspection};
@@ -31,7 +31,7 @@ use napi::{
 use napi_derive::napi;
 use reverie_core::live_sessions::{
     ListenerSetup, LiveSessions, RemovalEffect, SessionCleanup, SessionListeners,
-    SessionRegistration, SessionVacancy, capacity::SessionCapacity,
+    SessionRegistration, capacity::SessionCapacity,
 };
 use reverie_core::reboot_plan::rebuild::{Effect, Rebuild};
 use reverie_store::main_state::SessionRetirement;
@@ -127,7 +127,7 @@ pub struct OfficeListenerSetup {
 }
 
 #[napi]
-pub struct OfficeSessionVacancy(SessionVacancy, Rebuild);
+pub struct OfficeSessionVacancy(Rebuild);
 
 #[napi(string_enum = "kebab-case")]
 pub enum OfficeRebuildEffect {
@@ -286,7 +286,7 @@ impl OfficeLiveSessions {
     pub fn claim_vacancy(&mut self, id: Utf16String) -> Option<OfficeSessionVacancy> {
         self.0
             .claim_vacancy(id.to_vec())
-            .map(|claim| OfficeSessionVacancy(claim, Rebuild::default()))
+            .map(|claim| OfficeSessionVacancy(Rebuild::new(claim)))
     }
 
     #[napi]
@@ -296,19 +296,17 @@ impl OfficeLiveSessions {
         owner_current: bool,
         offer_current: bool,
     ) -> bool {
-        vacancy
-            .1
-            .current(&self.0, &vacancy.0, owner_current, offer_current)
+        vacancy.0.current(&self.0, owner_current, offer_current)
     }
 
     #[napi]
     pub fn vacancy_current(&self, vacancy: &OfficeSessionVacancy) -> bool {
-        self.0.vacancy_current(&vacancy.0)
+        self.0.vacancy_current(vacancy.0.vacancy())
     }
 
     #[napi]
     pub fn vacancy_published(&self, vacancy: &OfficeSessionVacancy) -> bool {
-        self.0.vacancy_published(&vacancy.0)
+        self.0.vacancy_published(vacancy.0.vacancy())
     }
 
     #[napi]
@@ -317,7 +315,7 @@ impl OfficeLiveSessions {
         vacancy: &OfficeSessionVacancy,
         source: &OfficeSessionSource,
     ) -> Option<u32> {
-        self.0.publish_vacancy(&vacancy.0, source.shared())
+        self.0.publish_vacancy(vacancy.0.vacancy(), source.shared())
     }
 
     #[napi]
@@ -329,7 +327,7 @@ impl OfficeLiveSessions {
     ) -> OfficeNewSessionPublication {
         match self
             .0
-            .publish_new(&vacancy.0, configured_limit, source.shared())
+            .publish_new(vacancy.0.vacancy(), configured_limit, source.shared())
         {
             Ok(slot) => OfficeNewSessionPublication {
                 slot,
@@ -344,7 +342,7 @@ impl OfficeLiveSessions {
 
     #[napi]
     pub fn release_vacancy(&mut self, vacancy: &OfficeSessionVacancy) -> bool {
-        self.0.release_vacancy(&vacancy.0)
+        self.0.release_vacancy(vacancy.0.vacancy())
     }
 
     #[napi]

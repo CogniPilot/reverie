@@ -3398,6 +3398,7 @@ export function nativeOffice(): OfficeModule {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');
   }
   requireNativeMethods(candidate.OfficeSessionStop, ['settleRegistration']);
+  requireNativeMethods(candidate.OfficeLiveSessions, ['settleRebuild', 'finishRebuildDiscard']);
   requireNativeMethods(candidate.OfficeRebootPlan, ['selected', 'automaticPass', 'nextAutomatic']);
   // Older builds expose the same constructor but acknowledge a signal before exit.
   requireNativeMethods(candidate.OfficeSubagentSources, ['stopAgent', 'stopSessionAgents', 'admitAgentStop', 'finishAgentStop']);

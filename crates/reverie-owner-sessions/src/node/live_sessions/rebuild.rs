@@ -2,15 +2,36 @@
 use super::{OfficeLiveSessions, OfficeRebuildEffect, OfficeSessionVacancy};
 use crate::node::session_effects::drive;
 use napi::{
-    Result, Status,
+    Error, Result, Status,
     bindgen_prelude::{ClassInstance, Promise},
     threadsafe_function::ThreadsafeFunction,
 };
 use napi_derive::napi;
 use reverie_core::{
     live_sessions::effects::{Driver, Turn},
-    reboot_plan::rebuild::Effect,
+    reboot_plan::rebuild::{Effect, Settlement},
 };
+
+#[napi(string_enum = "kebab-case")]
+pub enum OfficeRebuildSettlement {
+    Restored,
+    RetainHeld,
+    Unconfirmed,
+    Discard,
+    Retry,
+}
+
+fn settlement(result: Option<Settlement>) -> Result<OfficeRebuildSettlement> {
+    let action =
+        result.ok_or_else(|| Error::from_reason("Rebuild settlement is no longer available"))?;
+    Ok(match action {
+        Settlement::Restored => OfficeRebuildSettlement::Restored,
+        Settlement::RetainHeld => OfficeRebuildSettlement::RetainHeld,
+        Settlement::Unconfirmed => OfficeRebuildSettlement::Unconfirmed,
+        Settlement::Discard => OfficeRebuildSettlement::Discard,
+        Settlement::Retry => OfficeRebuildSettlement::Retry,
+    })
+}
 
 #[napi]
 pub struct OfficeRebuildDriver(Driver<Effect>);
@@ -51,8 +72,8 @@ impl OfficeLiveSessions {
         &self,
         mut vacancy: ClassInstance<'_, OfficeSessionVacancy>,
     ) -> Option<OfficeRebuildDriver> {
-        self.0.vacancy_current(&vacancy.0).then_some(())?;
-        vacancy.1.reserve_driver().map(OfficeRebuildDriver)
+        self.0.vacancy_current(vacancy.0.vacancy()).then_some(())?;
+        vacancy.0.reserve_driver().map(OfficeRebuildDriver)
     }
 
     #[napi]
@@ -63,7 +84,27 @@ impl OfficeLiveSessions {
         owner_current: bool,
         offer_current: bool,
     ) -> bool {
-        let OfficeSessionVacancy(claim, rebuild) = &mut *vacancy;
-        rebuild.authorize(&turn.0, &self.0, claim, owner_current, offer_current)
+        vacancy
+            .0
+            .authorize(&turn.0, &self.0, owner_current, offer_current)
+    }
+
+    #[napi]
+    pub fn settle_rebuild(
+        &self,
+        mut vacancy: ClassInstance<'_, OfficeSessionVacancy>,
+        provider_held: bool,
+        owner_current: Option<bool>,
+    ) -> Result<OfficeRebuildSettlement> {
+        settlement(vacancy.0.settle(&self.0, owner_current, provider_held))
+    }
+
+    #[napi]
+    pub fn finish_rebuild_discard(
+        &self,
+        mut vacancy: ClassInstance<'_, OfficeSessionVacancy>,
+        confirmed: bool,
+    ) -> Result<OfficeRebuildSettlement> {
+        settlement(vacancy.0.finish_discard(&self.0, confirmed))
     }
 }
