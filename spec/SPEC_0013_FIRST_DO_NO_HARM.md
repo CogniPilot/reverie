@@ -77,9 +77,15 @@ The full `worker-browser` release check runs serial Chromium
 checks for desktop and phone-width chat, WebSocket terminal input and HTTP
 fallback against synthetic sessions. The WebSocket check replaces the socket
 mid-edit and times reconnect through the next visible key and its receipt.
+Both transports must preserve ten rapidly typed characters followed by a
+paste. Time the burst and the paste separately through the last receipt,
+including visible echo on WebSocket. A batched write must preserve the
+exact edit. The test supplies synthetic paste data and leaves the host
+clipboard alone.
 A minimal terminal test times navigation through the first visible local echo
-while the optional diagnostics download is stalled. It also measures typing
-before and after that download completes. Full Office startup is a separate check.
+while the optional diagnostics download is stalled. It measures typing and
+paste during the stall and checks that typing resumes in the same edit
+after the download completes. Full Office startup is a separate check.
 Each scenario has [required actions and minimum sample counts](../apps/web/test/helpers/action-timings.ts).
 Missing reports, incomplete samples, unexpected labels, invalid durations and
 any sample over one second fail the gate. Download `worker-browser-acceptance`

@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { createServer, member, room } from './helpers/chat-app-harness.mjs';
-import { checkTimings, samples } from './helpers/action-timings.js';
+import { checkTimings, pasteFixture, samples } from './helpers/action-timings.js';
 
 const publicDir = resolve(import.meta.dirname, '../src/web/public');
 const read = (name: string) => readFileSync(resolve(publicDir, name), 'utf8');
@@ -156,22 +156,24 @@ describe('minimal agent terminal in Chromium', () => {
           });
         </script>` });
     });
-    const typeThroughEcho = async (input: string, expected: string) => {
+    const timeThroughEcho = async (input: () => Promise<void>, expected: string) => {
       const start = performance.now();
-      await page.keyboard.type(input);
+      await input();
       await page.waitForFunction(value => document.querySelector('.xterm-rows')?.textContent?.trim() === value,
         expected, { timeout: 5000 });
       return performance.now() - start;
     };
     let beforeDiagnostics: number;
+    let pasteDuringStall: number;
     let navigationToEcho: number;
     try {
       const navigation = performance.now();
       await page.goto('http://reverie.test/', { waitUntil: 'domcontentloaded', timeout: 5000 });
       await expect.poll(() => requested, { timeout: 5000 }).toBe(true);
       expect(await page.evaluate(() => typeof window.ReverieTimings)).toBe('undefined');
-      beforeDiagnostics = await typeThroughEcho('before', 'before');
+      beforeDiagnostics = await timeThroughEcho(() => page.keyboard.type('before'), 'before');
       navigationToEcho = performance.now() - navigation;
+      pasteDuringStall = await timeThroughEcho(() => pasteFixture(page, ' paste '), 'before paste');
     } finally {
       release();
     }
@@ -179,7 +181,8 @@ describe('minimal agent terminal in Chromium', () => {
     await checkTimings('terminal-startup', {
       navigationToEcho: [navigationToEcho],
       typingDuringStall: [beforeDiagnostics],
-      typingAfterLoad: [await typeThroughEcho('after', 'beforeafter')],
+      pasteDuringStall: [pasteDuringStall],
+      typingAfterLoad: [await timeThroughEcho(() => page.keyboard.type('after'), 'before paste after')],
     });
   });
 

@@ -12,18 +12,29 @@ const chat = {
   terminalView: 1, returnToChat: 1, switchConversation: 4, switchThroughPaint: 4,
 };
 const terminal = {
-  keyToFrame: 6, storageAcceptance: 6, dispatchWait: 6, settlement: 6, controlKeyThroughSettlement: 2,
+  // Six isolated keys, ten rapid keys in one or more writes, and a paste.
+  keyToFrame: 16, storageAcceptance: 8, dispatchWait: 8, settlement: 8, controlKeyThroughSettlement: 2,
 };
 const minimums = {
   'chat-desktop': chat,
   'chat-phone': chat,
   'terminal-ws': {
     ...terminal, connect: 1, keyThroughEchoAndSettlement: 4, reconnectThroughEchoAndSettlement: 1,
+    burstThroughEchoAndSettlement: 1, pasteThroughEchoAndSettlement: 1,
   },
-  'terminal-http': { ...terminal, keyThroughSettlement: 4 },
-  'terminal-startup': { navigationToEcho: 1, typingDuringStall: 1, typingAfterLoad: 1 },
+  'terminal-http': { ...terminal, keyThroughSettlement: 4, burstThroughSettlement: 1, pasteThroughSettlement: 1 },
+  'terminal-startup': { navigationToEcho: 1, typingDuringStall: 1, pasteDuringStall: 1, typingAfterLoad: 1 },
 };
 export type TimingCase = keyof typeof minimums;
+
+// Go through xterm's paste event without reading or replacing the host clipboard.
+export async function pasteFixture(p: Page, text: string) {
+  await p.locator('.xterm-helper-textarea').evaluate((target, text) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', text);
+    target.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+  }, text);
+}
 
 declare global {
   interface Window {

@@ -69,17 +69,20 @@ it('fails a single slow action even if the median and P95 pass', async () => {
   try {
     await expect(checkTimings('chat-desktop', {})).rejects.toThrow('Empty timing report');
     await expect(checkTimings('terminal-startup', {
-      navigationToEcho: [130], typingDuringStall: values, typingAfterLoad: [30],
+      navigationToEcho: [130], typingDuringStall: values, pasteDuringStall: [20], typingAfterLoad: [30],
     })).rejects.toThrow('exceeded 1000 ms');
     await expect(checkTimings('terminal-startup', {
       navigationToEcho: [130], typingAfterLoad: [30],
     })).rejects.toThrow('typingDuringStall');
     const terminal = {
-      keyToFrame: [1, 2, 3, 4, 5, 6], storageAcceptance: [1, 2, 3, 4, 5, 6],
-      dispatchWait: [1, 2, 3, 4, 5, 6], settlement: [1, 2, 3, 4, 5, 6],
+      keyToFrame: Array<number>(16).fill(1), storageAcceptance: Array<number>(8).fill(2),
+      dispatchWait: Array<number>(8).fill(3), settlement: Array<number>(8).fill(4),
       controlKeyThroughSettlement: [5, 6], keyThroughSettlement: [1, 2, 3, 4],
+      burstThroughSettlement: [20], pasteThroughSettlement: [25],
     };
     await expect(checkTimings('terminal-http', { ...terminal, settlement: [1] })).rejects.toThrow('settlement');
+    await expect(checkTimings('terminal-http', { ...terminal, burstThroughSettlement: [] })).rejects.toThrow('burstThroughSettlement');
+    await expect(checkTimings('terminal-http', { ...terminal, pasteThroughSettlement: [1001] })).rejects.toThrow('exceeded 1000 ms');
     await expect(checkTimings('terminal-http', {
       ...terminal, arbitraryLabel: [3],
     })).rejects.toThrow('Unexpected action');

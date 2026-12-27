@@ -8,7 +8,7 @@ import cookie from '@fastify/cookie';
 import websocket from '@fastify/websocket';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
-import { checkTimings, samples } from './helpers/action-timings.js';
+import { checkTimings, pasteFixture, samples } from './helpers/action-timings.js';
 import { terminalInputSource } from './helpers/terminal-input-source.js';
 import { Session } from '../src/session.js';
 import { OfficeAuthService } from '../src/owner-auth/office.js';
@@ -335,6 +335,15 @@ async function connectTimingSocket(p: Page, sid: string, reconnect: boolean) {
   }, sid, { timeout: 5000 });
 }
 
+async function waitForTerminalInput(p: Page, sid: string, minimum: number, echo: string) {
+  await p.waitForFunction(({ sid, minimum, echo }) => {
+    const app = (window as unknown as Scope).app as App & { _pendingInputOwner: { data: string } };
+    if (app._pendingInputOwner.data || app._pendingDeliveries.get(sid)?.length || app._inputFlights.has(sid)) return false;
+    if (window.ReverieTimings.samples('ack').length < minimum) return false;
+    return !echo || document.querySelector('#fixtureTerminal .xterm-rows')?.textContent?.includes(echo);
+  }, { sid, minimum, echo }, { timeout: 5000 });
+}
+
 it.each(['ws', 'http'] as const)('core action timings for terminal %s', async transport => {
   const sid = 'input-timings-' + transport;
   subject(sid, true);
@@ -375,28 +384,40 @@ it.each(['ws', 'http'] as const)('core action timings for terminal %s', async tr
       if (reconnect) await connectTimingSocket(p, sid, true);
       const start = performance.now();
       await p.keyboard.press(key);
-      await p.waitForFunction(({ sid, index, echo }) => {
-        const app = (window as unknown as Scope).app;
-        if (app._pendingDeliveries.get(sid)?.length || app._inputFlights.has(sid)) return false;
-        if (window.ReverieTimings.samples('ack').length <= index) return false;
-        return !echo || document.querySelector('#fixtureTerminal .xterm-rows')?.textContent?.includes(echo);
-      }, { sid, index, echo: transport === 'ws' && index < text.length ? text.slice(0, index + 1) : '' }, { timeout: 5000 });
+      await waitForTerminalInput(p, sid, index + 1, transport === 'ws' && index < text.length ? text.slice(0, index + 1) : '');
       (index < text.length ? elapsed : controls).push(performance.now() - start);
       if (reconnect) reconnectThroughEchoAndSettlement.push(performance.now() - reconnectStart);
     }
-    expect(errors).toEqual([]);
     expect(writes.get(sid)).toEqual([...text, '\r', '\x03']);
-    expect(posts.filter(row => row.sid === sid)).toHaveLength(transport === 'http' ? keys.length : 0);
+    // No pause for individual receipts. The raw buffer can batch characters,
+    // so verify the entire edit and count the resulting writes independently.
+    const burst = 'quickinput';
+    const paste = ' pasted text';
+    const burstStart = performance.now();
+    await p.keyboard.type(burst);
+    await waitForTerminalInput(p, sid, keys.length + 1, transport === 'ws' ? burst : '');
+    const burstMs = performance.now() - burstStart;
+    const output = writes.get(sid)!;
+    expect(output.slice(keys.length).join('')).toBe(burst);
+    const beforePaste = output.length;
+    const pasteStart = performance.now();
+    await pasteFixture(p, paste);
+    await waitForTerminalInput(p, sid, beforePaste + 1, transport === 'ws' ? burst + paste : '');
+    const pasteMs = performance.now() - pasteStart;
+    expect(output.slice(beforePaste)).toEqual([paste]);
+    expect(errors).toEqual([]);
+    expect(posts.filter(row => row.sid === sid)).toHaveLength(transport === 'http' ? output.length : 0);
     expect(await p.evaluate(() => (window as unknown as Scope).app._inputRecoveryHolds.size)).toBe(0);
     await checkTimings(transport === 'ws' ? 'terminal-ws' : 'terminal-http', {
-      keyToFrame: await samples(p, 'key', keys.length),
-      storageAcceptance: await samples(p, 'queue', keys.length),
-      dispatchWait: await samples(p, 'backlog', keys.length),
-      settlement: await samples(p, 'ack', keys.length),
+      keyToFrame: await samples(p, 'key', keys.length + burst.length),
+      storageAcceptance: await samples(p, 'queue', output.length),
+      dispatchWait: await samples(p, 'backlog', output.length),
+      settlement: await samples(p, 'ack', output.length),
       controlKeyThroughSettlement: controls,
       ...(transport === 'ws'
-        ? { connect: [connectMs], keyThroughEchoAndSettlement: elapsed, reconnectThroughEchoAndSettlement }
-        : { keyThroughSettlement: elapsed }),
+        ? { connect: [connectMs], keyThroughEchoAndSettlement: elapsed, reconnectThroughEchoAndSettlement,
+            burstThroughEchoAndSettlement: [burstMs], pasteThroughEchoAndSettlement: [pasteMs] }
+        : { keyThroughSettlement: elapsed, burstThroughSettlement: [burstMs], pasteThroughSettlement: [pasteMs] }),
     });
   } finally {
     await c.close();
