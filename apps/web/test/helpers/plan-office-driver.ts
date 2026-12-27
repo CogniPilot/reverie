@@ -915,10 +915,16 @@ export async function completePlanOfficeOriginal(
     const operation = requireSameOperation(seen.operation, original.operationId);
     ports.record('original-' + index, operation);
     if (operation.state === 'ready') return operation;
+    // A fresh policy read may find the original office-ready operation
+    // before its first scratch preparation. Only this explicit offer can
+    // continue a hold. A lost reply still permits observation alone.
+    const mayContinue = operation.allowedActions.includes('continue');
+    const unissuedStorage = mayContinue && operation.state === 'held' &&
+      operation.phase === 'office-ready' && operation.code === 'DOCKER_EPHEMERAL_PREPARATION_REQUIRED';
     if (
       knownMutationReply &&
-      operation.state === 'pending' &&
-      operation.allowedActions.includes('continue') &&
+      (operation.state === 'pending' || unissuedStorage) &&
+      mayContinue &&
       continuable.has(operation.phase) &&
       !attempted.has(operation.phase)
     ) {
@@ -951,7 +957,7 @@ export async function completePlanOfficeOriginal(
           noRetry: true,
         });
       }
-    } else if (operation.state === 'held' && operation.code !== 'DOCKER_CONTINUATION_EFFECT_UNCONFIRMED') {
+    } else if (operation.state === 'held' && !unissuedStorage && operation.code !== 'DOCKER_CONTINUATION_EFFECT_UNCONFIRMED') {
       throw Error('Original recovery held; inspect saved operation, never begin again');
     }
     await ports.pause();

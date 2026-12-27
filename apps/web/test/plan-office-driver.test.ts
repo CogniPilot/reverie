@@ -656,6 +656,50 @@ it('retains the same original through bounded read timeouts and journals one adv
     noPolicyApproval: true,
   });
 });
+const unissuedStorage = (phase = 'office-ready', allowed = ['observe', 'continue']) => {
+  const selection = originalSelection(phase, 'held', allowed);
+  return {
+    ...selection,
+    operation: { ...selection.operation, code: 'DOCKER_EPHEMERAL_PREPARATION_REQUIRED' },
+  };
+};
+
+it('continues only the advertised unissued storage step on the same office-ready operation', async () => {
+  const ports = recoveryPorts([unissuedStorage(), unissuedStorage(), originalSelection('ready', 'ready', ['observe'])]);
+  ports.continueOriginal.mockImplementationOnce(async (body, phase) => {
+    expect(ports.records.at(-1)?.name).toBe('continue-office-ready-intent');
+    expect(phase).toBe('office-ready');
+    expect(body).toEqual({ request: recoveryRequest });
+    return originalSelection('office-ready').operation;
+  });
+  expect((await completePlanOfficeOriginal(expectedRecovery, true, ports)).state).toBe('ready');
+  expect(ports.continueOriginal).toHaveBeenCalledTimes(1);
+  expect(ports.records.some(record => record.name === 'continue-office-ready-returned')).toBe(true);
+});
+
+it('observes unissued storage without another mutation when a reply was lost', async () => {
+  for (const replied of [false, true]) {
+    const ports = recoveryPorts([unissuedStorage(), unissuedStorage(), originalSelection('ready', 'ready', ['observe'])]);
+    ports.continueOriginal.mockRejectedValueOnce(new DOMException('Reply lost', 'TimeoutError'));
+    expect((await completePlanOfficeOriginal(expectedRecovery, replied, ports)).state).toBe('ready');
+    expect(ports.continueOriginal).toHaveBeenCalledTimes(replied ? 1 : 0);
+  }
+});
+
+it('refuses held storage for another phase, missing authority or a changed original', async () => {
+  for (const value of [
+    unissuedStorage('pool-ready'),
+    unissuedStorage('office-ready', ['observe']),
+    { ...unissuedStorage(), sessionGeneration: 2 },
+    { ...unissuedStorage(), sourceDigest: 'e'.repeat(64) },
+    { ...unissuedStorage(), operation: { ...unissuedStorage().operation, code: 'DOCKER_CONTINUATION_STORAGE_UNCONFIRMED' } },
+  ]) {
+    const ports = recoveryPorts([value, originalSelection('ready', 'ready', ['observe'])]);
+    await expect(completePlanOfficeOriginal(expectedRecovery, true, ports)).rejects.toThrow();
+    expect(ports.continueOriginal).not.toHaveBeenCalled();
+  }
+});
+
 it('never repeats a continuation phase and bounds all original observation attempts', async () => {
   const ports = recoveryPorts([originalSelection()]);
   await expect(completePlanOfficeOriginal(expectedRecovery, true, ports)).rejects.toThrow('not confirmed Ready');
