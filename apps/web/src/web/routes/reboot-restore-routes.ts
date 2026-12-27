@@ -22,20 +22,19 @@
  * gone, because the pane is new. The banner says so.
  */
 
-import { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { SessionCapacityError } from '../../session-capacity.js';
 import { existsSync } from 'node:fs';
 import { ApiErrorCode, createErrorResponse, getErrorMessage } from '../../types.js';
-import { RebootRestoreRequestSchema } from '../schemas.js';
+import { isMultiUserMode } from '../../config/multiuser.js';
 import {
-  parseBody,
+  invalidBody,
   getAuthUser,
-  canAccessOwned,
   ownerFor,
   isWorkingDirAllowedForUsername,
   sessionCapacityMessage,
 } from '../route-helpers.js';
-import { rebootRestoreRegistry, type RebootRestoreFlight } from '../reboot-restore-registry.js';
+import { rebootRestoreRegistry, type RebootClaim, type RebootOperation } from '../reboot-restore-registry.js';
 import {
   nativeResumeThread,
   rejectAlreadyLive,
@@ -73,52 +72,30 @@ function toBannerItem(entry: RebootRestoreEntry) {
 export function registerRebootRestoreRoutes(
   app: FastifyInstance, ctx: RebootRestoreCtx, isPersonalSession: (sessionId: string) => boolean
 ): void {
-  const accessorFor = (req: Parameters<typeof getAuthUser>[0]) => {
+  const handle = (operation: RebootOperation) => async (req: FastifyRequest, reply: FastifyReply) => {
     const user = getAuthUser(req);
-    return (owner: string | undefined, sessionId: string) => canAccessOwned(user, owner) && isPersonalSession(sessionId);
+    const result = await rebootRestoreRegistry.request(
+      { username: user.username, admin: user.role === 'admin', multiUser: isMultiUserMode(), flightOwner: ownerFor(req) },
+      operation, req.body, isPersonalSession,
+      async (taken, flight) => taken.length === 0
+        ? { restored: [], skipped: [] }
+        : spendRebootRestore(ctx, taken, isPersonalSession, { flight }),
+    );
+    switch (result.kind) {
+      case 'invalid': return invalidBody('Invalid reboot restore request');
+      case 'busy':
+        return reply.code(409).send(createErrorResponse(ApiErrorCode.CONFLICT, 'A reboot restore is already running'));
+      case 'changed':
+        return reply.code(409).send(createErrorResponse(ApiErrorCode.CONFLICT, 'The reboot restore offer changed during selection'));
+      case 'banner': return JSON.parse(result.wire) as unknown;
+      case 'dismissed': return { dismissed: result.dismissed };
+      case 'spent': return result.data;
+    }
   };
 
-  // ========== What is on offer ==========
-
-  app.get('/api/reboot-restore', async (req) => {
-    const entries = rebootRestoreRegistry.list(accessorFor(req));
-    return {
-      sessions: entries.map(toBannerItem),
-      // Said plainly here so the banner never implies a full restore: the pane is
-      // new, so the conversation continues and the terminal history does not.
-      scrollbackRestored: false,
-    };
-  });
-
-  // ========== Spend it ==========
-
-  app.post('/api/reboot-restore/restore', async (req, reply) => {
-    const body = parseBody(RebootRestoreRequestSchema, req.body, 'Invalid reboot restore request');
-    const canAccess = accessorFor(req);
-    const owner = ownerFor(req);
-
-    // Take BEFORE the first await: a second click must find nothing to spend.
-    // The flight is per owner, because `take()` already guarantees two callers
-    // never receive the same entry, so one user's restore need not block another's.
-    const flight = rebootRestoreRegistry.begin(owner);
-    if (!flight) {
-      return reply.code(409).send(createErrorResponse(ApiErrorCode.CONFLICT, 'A reboot restore is already running'));
-    }
-    try {
-      const taken = flight.take(canAccess, body.sessionIds);
-      if (taken.length === 0) return { restored: [], skipped: [] };
-      return await spendRebootRestore(ctx, taken, isPersonalSession, { flight });
-    } finally {
-      flight.finish();
-    }
-  });
-
-  // ========== Drop it ==========
-
-  app.post('/api/reboot-restore/dismiss', async (req) => {
-    const dismissed = rebootRestoreRegistry.clear(accessorFor(req));
-    return { dismissed };
-  });
+  app.get('/api/reboot-restore', handle('list'));
+  app.post('/api/reboot-restore/restore', handle('restore'));
+  app.post('/api/reboot-restore/dismiss', handle('dismiss'));
 }
 
 function retainHeldRestore(ctx: RebootRestoreCtx, session: Session, published: () => boolean): void {
@@ -164,7 +141,7 @@ export async function spendRebootRestore(
   ctx: RebootRestoreCtx,
   taken: readonly RebootRestoreEntry[],
   shouldRestore: (sessionId: string) => boolean,
-  options: { attachOnly?: boolean; flight?: RebootRestoreFlight } = {}
+  options: { attachOnly?: boolean; flight?: RebootClaim } = {}
 ): Promise<{ restored: ReturnType<typeof toBannerItem>[]; skipped: RebootRestoreRejection[] }> {
   // Drop conversations already on screen even if the following settings
   // lookup fails. Each later admission gets a fresh observation.

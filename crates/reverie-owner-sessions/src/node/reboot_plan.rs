@@ -2,6 +2,7 @@
 use super::reboot_restore::{OfficeRebootAdmission, OfficeRebootObservations};
 use napi::{Error, Result, bindgen_prelude::Utf16String};
 use napi_derive::napi;
+use reverie_application::office_sessions::reboot_request::{Caller, Decision, Review};
 use reverie_contracts::reboot_restore::{OfferSnapshot, RebuildAdmission};
 use reverie_core::reboot_plan::{AutomaticPass, Flight, Plan};
 
@@ -17,6 +18,78 @@ impl OfficeRebootFlight {
     #[napi(getter)]
     pub fn owner(&self) -> Option<Utf16String> {
         self.0.owner().map(|owner| owner.to_vec().into())
+    }
+}
+
+#[napi(object, object_to_js = false)]
+pub struct OfficeRebootCaller {
+    pub username: Utf16String,
+    pub admin: bool,
+    pub multi_user: bool,
+    pub flight_owner: Option<Utf16String>,
+}
+
+impl From<OfficeRebootCaller> for Caller {
+    fn from(value: OfficeRebootCaller) -> Self {
+        Self {
+            username: value.username.to_vec(),
+            admin: value.admin,
+            multi_user: value.multi_user,
+            flight_owner: value.flight_owner.map(|id| id.to_vec()),
+        }
+    }
+}
+
+#[napi]
+pub struct OfficeRebootRequest(Option<Review>);
+
+#[napi]
+impl OfficeRebootRequest {
+    #[napi(getter)]
+    pub fn ids(&self) -> Result<Vec<Utf16String>> {
+        let review = self.0.as_ref().ok_or_else(spent_request)?;
+        Ok(review.ids().iter().map(|id| id.clone().into()).collect())
+    }
+}
+
+fn spent_request() -> Error {
+    Error::from_reason("The reboot request has already been settled")
+}
+
+#[napi(
+    discriminant = "kind",
+    discriminant_case = "lowercase",
+    object_from_js = false
+)]
+pub enum OfficeRebootReply {
+    Banner {
+        wire: String,
+    },
+    Dismissed {
+        dismissed: u32,
+    },
+    Changed,
+    Busy,
+    Restore {
+        flight: OfficeRebootFlight,
+        entries: Vec<String>,
+    },
+}
+
+impl From<Decision> for OfficeRebootReply {
+    fn from(value: Decision) -> Self {
+        match value {
+            Decision::Banner(wire) => Self::Banner { wire },
+            Decision::Dismissed(dismissed) => Self::Dismissed {
+                dismissed: dismissed as u32,
+            },
+            Decision::Changed => Self::Changed,
+            Decision::Busy => Self::Busy,
+            Decision::Restore { flight, entries } => Self::Restore {
+                flight: OfficeRebootFlight(flight),
+                entries,
+            },
+        }
     }
 }
 
@@ -51,6 +124,29 @@ impl OfficeRebootPlan {
             .map_err(|_| Error::from_reason("Invalid reboot restore entry"))?;
         self.0.replace(snapshots, now);
         Ok(())
+    }
+
+    #[napi]
+    pub fn review(
+        &mut self,
+        caller: OfficeRebootCaller,
+        operation: String,
+        now: f64,
+        body: Option<String>,
+    ) -> Option<OfficeRebootRequest> {
+        Review::prepare(&mut self.0, caller.into(), &operation, body.as_deref(), now)
+            .map(|review| OfficeRebootRequest(Some(review)))
+    }
+
+    #[napi]
+    pub fn settle(
+        &mut self,
+        request: &mut OfficeRebootRequest,
+        personal: Vec<Utf16String>,
+        now: f64,
+    ) -> Result<OfficeRebootReply> {
+        let review = request.0.take().ok_or_else(spent_request)?;
+        Ok(review.settle(&mut self.0, keys(personal), now).into())
     }
 
     #[napi]

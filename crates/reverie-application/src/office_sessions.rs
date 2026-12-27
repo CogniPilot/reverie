@@ -9,6 +9,7 @@ pub mod attachments;
 pub mod deletion;
 pub mod history_index;
 pub mod pane_waits;
+pub mod reboot_request;
 pub mod settings_restore;
 pub mod transcripts;
 pub mod unified;

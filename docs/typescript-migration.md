@@ -1320,6 +1320,14 @@ publication, then sequences listeners, attachment and recovered state against
 the published registration. The console observes the mux and applies the
 authorized effects.
 
+Rust validates manual reboot recovery requests, scopes the offer to the
+caller and projects the public banner. The console checks which candidate
+IDs still belong to personal sessions. Rust checks the offer identity,
+revision and expiry again before returning the banner, dismissing entries
+or reserving a restore. A changed offer returns a conflict. Restore handles
+remain limited to the approved personal sessions. The console
+still registers the three HTTP routes and supplies the launch effects.
+
 Rust sequences reboot rebuilds against their original vacant session slot.
 It admits registration, preparation, listener setup, and launch before
 issuing saved history, persistence, and completion effects. The console

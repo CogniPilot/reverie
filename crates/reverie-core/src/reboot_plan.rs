@@ -33,6 +33,12 @@ impl Flight {
     }
 }
 
+/// A visibility check is valid for one exact offer and set of rows.
+pub struct OfferStamp {
+    offer: Arc<()>,
+    revision: u64,
+}
+
 pub struct Plan<T> {
     offer: Arc<()>,
     pending: IndexMap<Id, T>,
@@ -56,6 +62,17 @@ impl<T> Default for Plan<T> {
 }
 
 impl<T> Plan<T> {
+    pub fn stamp(&self) -> OfferStamp {
+        OfferStamp {
+            offer: Arc::clone(&self.offer),
+            revision: self.revision,
+        }
+    }
+
+    pub fn matches_stamp(&self, stamp: &OfferStamp) -> bool {
+        Arc::ptr_eq(&self.offer, &stamp.offer) && self.revision == stamp.revision
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -233,6 +250,16 @@ impl<T> Plan<T> {
             self.advance();
         }
         removed
+    }
+
+    pub fn busy(&self, owner: &Owner) -> bool {
+        self.spending.contains_key(owner)
+    }
+
+    /// Reserve only the exact rows approved for this request. A manual
+    /// claim cannot grow to include the rest of an owner's offer on reuse.
+    pub fn begin_selected(&mut self, owner: Owner, ids: &[Id]) -> Option<Flight> {
+        self.reserve(owner, Some(ids.iter().cloned().collect()))
     }
 
     pub fn begin(&mut self, owner: Owner) -> Option<Flight> {

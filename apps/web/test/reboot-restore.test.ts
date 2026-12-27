@@ -295,6 +295,38 @@ describe('the plan the banner spends', () => {
     expect(() => plan.selected(revision, ['two'])).toThrow('The reboot restore offer changed during selection');
   });
 
+  it('keeps a manual claim within both the requester and the approved personal subset', () => {
+    const plan = new (nativeOffice().OfficeRebootPlan)();
+    plan.set([entryFor('a', 'one'), entryFor('b', 'one'), entryFor('c', 'two')].map(e => JSON.stringify(e)), NOW);
+    const caller = { multiUser: true, admin: false, username: 'one', flightOwner: 'one' };
+    const review = plan.review(caller, 'restore', NOW, '{}')!;
+    expect(review.ids).toEqual(['a', 'b']);
+    const result = plan.settle(review, ['a', 'c'], NOW);
+    if (result.kind !== 'restore') throw new Error('missing manual claim');
+    try {
+      expect(result.entries.map(wire => JSON.parse(wire).sessionId)).toEqual(['a']);
+      const view = plan.view(false, NOW, false, result.flight);
+      expect(view.rows).toEqual([]);
+      expect(plan.take(result.flight, view.revision, ['b', 'c'], false)).toEqual([]);
+      expect(plan.review(caller, 'restore', NOW, '{}')!.ids).toEqual([]);
+    } finally {
+      plan.finish(result.flight, NOW);
+    }
+  });
+
+  it('binds a reviewed request to one plan and settles it once', () => {
+    const first = new (nativeOffice().OfficeRebootPlan)();
+    const other = new (nativeOffice().OfficeRebootPlan)();
+    const entry = JSON.stringify(entryFor('one', 'first'));
+    for (const plan of [first, other]) plan.set([entry], NOW);
+    const caller = { multiUser: true, admin: false, username: 'first', flightOwner: 'first' };
+    const review = first.review(caller, 'dismiss', NOW)!;
+    expect(review.ids).toEqual(['one']);
+    expect(other.settle(review, ['one'], NOW)).toEqual({ kind: 'changed' });
+    expect(() => first.settle(review, ['one'], NOW)).toThrow('already been settled');
+    for (const plan of [first, other]) expect(plan.view(false, NOW, false).rows).toHaveLength(1);
+  });
+
   it('never transfers a manual reservation to an identical replacement offer', () => {
     const registry = new RebootRestoreRegistry();
     const entry = entryFor('same');

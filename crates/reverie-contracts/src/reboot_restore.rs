@@ -9,6 +9,7 @@ use std::collections::HashSet;
 /// The immutable record retained by a reboot offer, including legacy fields.
 pub struct OfferSnapshot {
     wire: String,
+    banner: Object,
     owner: Option<Vec<u16>>,
     automatic: bool,
     unconfirmed: bool,
@@ -57,12 +58,17 @@ impl OfferSnapshot {
             id.clone(),
             Self {
                 wire,
+                banner: banner_fields(&entry, id),
                 owner: owner.map(<[u16]>::to_vec),
                 automatic,
                 unconfirmed,
                 conversation,
             },
         ))
+    }
+
+    pub fn banner(&self) -> Value {
+        Value::Object(self.banner.clone())
     }
 
     pub fn wire(&self) -> &str {
@@ -97,6 +103,18 @@ impl OfferSnapshot {
             None => RebuildAdmission::Refused,
         }
     }
+}
+
+/// Keep the public view independent of legacy fields and saved session state.
+fn banner_fields(entry: &Object, id: &[u16]) -> Object {
+    let mut banner = Object::default();
+    banner.set("id", Value::String(id.to_vec()));
+    for key in ["name", "workingDir", "mode", "owner"] {
+        if let Some(value @ (Value::String(_) | Value::Null)) = entry.get(key) {
+            banner.set(key, value.clone());
+        }
+    }
+    banner
 }
 
 fn snapshot_owner(record: &Object) -> Result<Option<&[u16]>, ParseError> {

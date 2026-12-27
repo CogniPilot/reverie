@@ -15,7 +15,24 @@ interface NativeRebootFlight {
   readonly owner?: string | null;
 }
 
+type RebootCaller = { username: string; admin: boolean; multiUser: boolean; flightOwner?: string };
+export type RebootOperation = 'list' | 'restore' | 'dismiss';
+declare const rebootRequest: unique symbol;
+interface NativeRebootRequest {
+  readonly [rebootRequest]: true;
+  readonly ids: string[];
+}
+
+type RebootReply =
+  | { kind: 'banner'; wire: string }
+  | { kind: 'dismissed'; dismissed: number }
+  | { kind: 'changed' }
+  | { kind: 'busy' }
+  | { kind: 'restore'; flight: NativeRebootFlight; entries: string[] };
+
 export interface NativeRebootPlan {
+  review(caller: RebootCaller, operation: RebootOperation, now: number, body?: string): NativeRebootRequest | null | undefined;
+  settle(request: NativeRebootRequest, personal: string[], now: number): RebootReply;
   set(entries: string[], now: number): void;
   view(includeHeld: boolean, now: number, automaticOnly: boolean, flight?: NativeRebootFlight): {
     revision: string;
@@ -34,11 +51,14 @@ export interface NativeRebootPlan {
   reset(): void;
 }
 
-export interface RebootRestoreFlight {
-  take(canAccess: SelectSession, sessionIds?: readonly string[], automaticOnly?: boolean): RebootRestoreEntry[];
+export interface RebootClaim {
   current(sessionId: string): boolean;
   admitRebuild(sessionId: string, observations: RebootObservations): RebootAdmission;
   consume(sessionId: string): void;
+}
+
+interface RebootRestoreFlight extends RebootClaim {
+  take(canAccess: SelectSession, sessionIds?: readonly string[], automaticOnly?: boolean): RebootRestoreEntry[];
   finish(): void;
 }
 
@@ -61,15 +81,21 @@ function select(
   return [revision, ids];
 }
 
+function wrapClaim(plan: NativeRebootPlan, flight: NativeRebootFlight): RebootClaim {
+  return {
+    current: sessionId => plan.current(flight, sessionId, Date.now()),
+    admitRebuild: (sessionId, observations) => plan.admitRebuild(flight, sessionId, Date.now(), observations),
+    consume: sessionId => plan.consume(flight, sessionId),
+  };
+}
+
 function wrapFlight(plan: NativeRebootPlan, flight: NativeRebootFlight): RebootRestoreFlight {
   return {
+    ...wrapClaim(plan, flight),
     take: (canAccess, sessionIds, automaticOnly = false) => {
       const [revision, ids] = select(plan, canAccess, { sessionIds, automaticOnly, flight });
       return plan.take(flight, revision, ids, automaticOnly).map(decodeEntry);
     },
-    current: sessionId => plan.current(flight, sessionId, Date.now()),
-    admitRebuild: (sessionId, observations) => plan.admitRebuild(flight, sessionId, Date.now(), observations),
-    consume: sessionId => plan.consume(flight, sessionId),
     finish: () => plan.finish(flight, Date.now()),
   };
 }
@@ -83,6 +109,27 @@ export class RebootRestoreRegistry {
 
   set(entries: readonly RebootRestoreEntry[]): void {
     this.plan.set(entries.map((entry) => JSON.stringify(entry)), Date.now());
+  }
+
+  /** The company lookup can re-enter the plan. Settle the original scope
+   * synchronously, and always release a claim, even if decoding fails. */
+  async request<T>(
+    caller: RebootCaller, operation: RebootOperation, body: unknown,
+    personal: (id: string) => boolean,
+    spend: (entries: RebootRestoreEntry[], claim: RebootClaim) => Promise<T>,
+  ) {
+    const plan = this.plan;
+    const request = plan.review(caller, operation, Date.now(), operation === 'restore' ? JSON.stringify(body) : undefined);
+    if (!request) return { kind: 'invalid' } as const;
+    const ids = request.ids.filter(id => personal(id));
+    const result = plan.settle(request, ids, Date.now());
+    if (result.kind !== 'restore') return result;
+    try {
+      const data = await spend(result.entries.map(decodeEntry), wrapClaim(plan, result.flight));
+      return { kind: 'spent', data } as const;
+    } finally {
+      plan.finish(result.flight, Date.now());
+    }
   }
 
   list(canAccess: SelectSession, automaticOnly = false): RebootRestoreEntry[] {

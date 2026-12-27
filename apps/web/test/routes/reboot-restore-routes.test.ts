@@ -91,6 +91,75 @@ afterEach(() => {
 });
 
 describe('held reboot recovery', () => {
+  it('refuses to spend an offer that expires during the company check', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    const app = await createHarnessWithCtx(createMockRebootRestoreContext(), undefined, () => {
+      now.mockReturnValue(86_402_000);
+      return true;
+    });
+    try {
+      rebootRestoreRegistry.set([offerEntry('expired')]);
+      const response = await app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} });
+      expect(response.statusCode).toBe(409);
+      expect(response.json().errorCode).toBe('CONFLICT');
+      expect(rebootRestoreRegistry.list(() => true)).toEqual([]);
+    } finally {
+      now.mockRestore();
+      await app.close();
+    }
+  });
+
+  it('projects the banner without handing saved records to the route', async () => {
+    const app = await createHarness();
+    rebootRestoreRegistry.set([offerEntry('one')]);
+    const list = vi.spyOn(rebootRestoreRegistry, 'list');
+    try {
+      const response = await app.inject({ method: 'GET', url: '/api/reboot-restore' });
+      expect(response.json().data.sessions).toEqual([{
+        id: 'one', name: 'session one', workingDir: '/tmp/reverie-reboot-restore-missing/one', mode: 'claude',
+      }]);
+      expect(list).not.toHaveBeenCalled();
+    } finally {
+      list.mockRestore();
+      await app.close();
+    }
+  });
+
+  it('leaves a replacement with the same id untouched when ownership changes during dismissal', async () => {
+    const app = await createHarnessWithCtx(createMockRebootRestoreContext(), undefined, () => {
+      rebootRestoreRegistry.set([offerEntry('same', 'second')]);
+      return true;
+    });
+    try {
+      rebootRestoreRegistry.set([offerEntry('same', 'first')]);
+      const response = await app.inject({ method: 'POST', url: '/api/reboot-restore/dismiss' });
+      expect(response.statusCode).toBe(409);
+      expect(rebootRestoreRegistry.list(() => true)).toEqual([offerEntry('same', 'second')]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('limits restore requests before looking up employees and preserves UTF-16 ids', async () => {
+    const personal = vi.fn(() => true);
+    const app = await createHarnessWithCtx(createMockRebootRestoreContext(), undefined, personal);
+    const restore = (payload: object) => app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload });
+    try {
+      const id = '\ud800';
+      rebootRestoreRegistry.set([offerEntry(id), offerEntry('other')]);
+      for (const payload of [{ sessionIds: Array(201).fill(id) }, { sessionIds: ['x'.repeat(129)] }, { other: true }]) {
+        expect((await restore(payload)).statusCode).toBe(400);
+      }
+      expect((await restore({ sessionIds: [] })).json().data).toEqual({ restored: [], skipped: [] });
+      expect(personal).not.toHaveBeenCalled();
+      const result = await restore({ sessionIds: [id, id] });
+      expect(result.json().data.skipped.map((row: { sessionId: string }) => row.sessionId)).toEqual([id]);
+      expect(personal).not.toHaveBeenCalledWith('other');
+    } finally {
+      await app.close();
+    }
+  });
+
   it('preserves both offers and releases the restore lock when the company lookup fails', async () => {
     let available = false;
     const app = await createHarnessWithCtx(createMockRebootRestoreContext(), undefined, id => {
