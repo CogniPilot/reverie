@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { planFixtureEmptyComposer } from './boxed-plan-provider.js';
 import type { PlanOfficeStartupStage } from './plan-office-startup-diagnostic.js';
 import { resolveAgentContext } from '../../src/cli-agent.js';
 import { planOfficeMoveRecord } from './plan-office-move-driver.js';
@@ -58,7 +59,7 @@ export function planOfficeForcePreparationWait(
   if (session.providerInputHeld !== false) return 'agent-force-await-writable';
   if (session.isWorking !== false || session.status !== 'idle') return 'agent-force-await-idle';
   if (!output.includes('BCPLAN_FORCE_PREPARED_' + id)) return 'agent-force-await-marker';
-  if (!output.trimEnd().endsWith('❯')) return 'agent-force-await-prompt';
+  if (!planFixtureEmptyComposer(output)) return 'agent-force-await-prompt';
   return undefined;
 }
 export function planOfficeForceEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {

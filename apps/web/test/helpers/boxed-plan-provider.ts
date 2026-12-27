@@ -109,6 +109,21 @@ const Plans = z
   )
   .max(128);
 
+/** Native capture prints rows, while the Office replay addresses each row and
+ * restores the cursor after the fixture's "❯ " prompt. Only accept the final
+ * prompt row and its own cursor. Stripping arbitrary escapes can hide a draft. */
+export function planFixtureEmptyComposer(output: string): boolean {
+  const screen = output.trimEnd();
+  if (screen === '❯' || screen.endsWith('\n❯')) return true;
+  const lastEscape = screen.lastIndexOf('\x1b');
+  if (lastEscape < 0) return false;
+  const cursor = /^\[([1-9]\d{0,9});3H$/.exec(screen.slice(lastEscape + 1));
+  if (!cursor) return false;
+  const prompt = '\x1b[' + cursor[1] + ';1H❯';
+  const rows = screen.slice(0, lastEscape);
+  return rows.endsWith(prompt) || rows.endsWith(prompt + ' ');
+}
+
 /** A readable receipt alone cannot prove its writer consumed all closes. */
 export function planFixtureTurnBarrier(
   report: Pick<PlanProviderFixtureReport, 'turnId' | 'sessionId' | 'requestId' | 'state'>

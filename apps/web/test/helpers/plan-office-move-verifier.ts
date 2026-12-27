@@ -20,7 +20,7 @@ import {
   dockerProviderRuntimeArguments,
   dockerProviderSocketLabel,
 } from '../../src/docker-employee-provider-view-native.js';
-import { planFixtureTurnBarrier, type PlanProviderFixtureReport } from './boxed-plan-provider.js';
+import { planFixtureEmptyComposer, planFixtureTurnBarrier, type PlanProviderFixtureReport } from './boxed-plan-provider.js';
 import { PlanOfficeMoveScenario } from './plan-office-move-driver.js';
 import { planOfficeSession } from './plan-office-driver.js';
 import type { PlanOfficeStartupCheckpoint } from './plan-office-startup-diagnostic.js';
@@ -486,7 +486,7 @@ export async function verifyPlanOfficeMovedProvider(
     reads.push(capture);
     ports.entered?.('recovery-verify-empty-composer');
     const output = await metadata(capture);
-    assert.ok(output.trimEnd().endsWith('❯'), 'Target empty composer unconfirmed');
+    assert.ok(planFixtureEmptyComposer(output), 'Target empty composer unconfirmed');
     ports.entered?.('recovery-verify-session');
     const session = await planOfficeSession(await ports.ownerGet('/api/sessions/' + newSession), newSession);
     current();
@@ -659,6 +659,6 @@ export async function verifyPlanOfficeReadyNative(
   ])
     assert.ok(report.probes.some((p) => p.exitCode === 0 && isDeepStrictEqual(p.args, args)));
   assert.ok(output.includes(planFixtureTurnBarrier(report)), 'Original checked-close turn barrier absent');
-  assert.ok(output.trimEnd().endsWith('❯'), 'Original empty native composer absent');
+  assert.ok(planFixtureEmptyComposer(output), 'Original empty native composer absent');
   return { native: before, outputSha256: createHash('sha256').update(output).digest('hex') };
 }

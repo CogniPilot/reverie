@@ -260,6 +260,23 @@ it('requires explicit writable idle state, the original preparation marker and a
   expect(wait({ status: 'busy' })).toBe('agent-force-await-idle');
   expect(wait({}, output.replace(id, 'foreign'))).toBe('agent-force-await-marker');
   expect(wait({}, output + 'private draft')).toBe('agent-force-await-prompt');
+  expect(wait({}, output + 'private draft ❯')).toBe('agent-force-await-prompt');
+});
+
+it('recognizes the final cursor address of a visible Office replay without hiding drafts or stale prompts', () => {
+  const { id } = fixture().input;
+  const session = { providerInputHeld: false, isWorking: false, status: 'idle' };
+  const marker = 'BCPLAN_FORCE_PREPARED_' + id;
+  const frame = '\x1b[9;1H' + marker + '\x1b[10;1H⏵⏵ shift+tab to cycle permissions\x1b[11;1H❯';
+  const cursor = '\x1b[11;3H';
+  const wait = (output: string) => planOfficeForcePreparationWait(id, session, output);
+  expect(wait(frame + cursor)).toBeUndefined();
+  expect(wait(frame + ' ' + cursor)).toBeUndefined();
+  expect(wait(frame.replace(id, 'foreign') + cursor)).toBe('agent-force-await-marker');
+  for (const suffix of [' private draft', ' private draft ❯', '\x1b[12;1Hdraft', '\x1b[2J'])
+    expect(wait(frame + suffix + cursor)).toBe('agent-force-await-prompt');
+  expect(wait(frame + '\x1b[10;3H')).toBe('agent-force-await-prompt');
+  expect(wait(frame + '\x1b[11;3')).toBe('agent-force-await-prompt');
 });
 
 it('requires the actual packaged Node stage and stable child PID/SDK parent/birth with unique matching sanitized environment', () => {

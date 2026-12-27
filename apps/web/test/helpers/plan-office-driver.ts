@@ -53,7 +53,7 @@ import {
 import { dockerEmployeeProviderSourceDigest } from '../../src/docker-employee-store.js';
 import { PROVIDER_LAUNCH_DISK_KEY } from '../../src/provider-launch-publication.js';
 import { EmployeeSchema } from '../../src/company-types.js';
-import { planFixtureTurnBarrier } from './boxed-plan-provider.js';
+import { planFixtureEmptyComposer, planFixtureTurnBarrier } from './boxed-plan-provider.js';
 import type { PlanOfficeStartupCheckpoint } from './plan-office-startup-diagnostic.js';
 import {
   openPlanOfficeControlTransport,
@@ -1582,7 +1582,7 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
                 session.isWorking === false &&
                 session.providerInputHeld === false &&
                 output.includes('BCPLAN_PERMISSION_RETURNED_' + id) &&
-                output.trimEnd().endsWith('❯')
+                planFixtureEmptyComposer(output)
               ) {
                 receipt = value;
                 break;
@@ -2123,7 +2123,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
         if (
           turn &&
           terminal.includes('BCVIEW_RETURNED_' + id) &&
-          terminal.trimEnd().endsWith('❯') &&
+          planFixtureEmptyComposer(terminal) &&
           session.isWorking === false &&
           session.providerInputHeld === false &&
           session.status === 'idle'
@@ -2187,7 +2187,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
       });
     },
     draft: async () => {
-      assert.ok(captureTarget().trimEnd().endsWith('❯'));
+      assert.ok(planFixtureEmptyComposer(captureTarget()));
       await data(await owner.request('/api/sessions/' + targetSid + '/input', 'POST', { input: draft, useMux: true }));
     },
     snapshot,
