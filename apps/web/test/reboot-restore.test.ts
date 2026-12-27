@@ -21,6 +21,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { Session } from '../src/session.js';
 import { TmuxManager } from '../src/tmux-manager.js';
 import type { SessionState } from '../src/types.js';
@@ -271,6 +272,55 @@ describe('the plan the banner spends', () => {
     expect(flight.take(all).map((e) => e.sessionId)).toEqual(['a', 'b']);
     expect(registry.begin()).toBeUndefined();
     expect(flight.take(all)).toEqual([]);
+  });
+
+  it('checks the offer again after the visibility callback before releasing any saved entry', () => {
+    const registry = new RebootRestoreRegistry();
+    registry.set([entryFor('same', 'alice')]);
+    expect(() => registry.list(() => {
+      registry.set([entryFor('same', 'bob')]);
+      return true;
+    })).toThrow('The reboot restore offer changed during selection');
+    expect(registry.list(all).map(entry => entry.owner)).toEqual(['bob']);
+  });
+
+  it('releases only identities for visibility checks and selected records afterwards', () => {
+    const plan = new (nativeOffice().OfficeRebootPlan)();
+    const first = JSON.stringify(entryFor('one', 'first'));
+    plan.set([first, JSON.stringify(entryFor('two', 'second'))], NOW);
+    const { revision, rows } = plan.view(false, NOW, false);
+    expect(rows).toEqual([{ id: 'one', owner: 'first' }, { id: 'two', owner: 'second' }]);
+    expect(plan.selected(revision, ['one', 'one'])).toEqual([first]);
+    plan.dismiss(revision, ['one']);
+    expect(() => plan.selected(revision, ['two'])).toThrow('The reboot restore offer changed during selection');
+  });
+
+  it('never transfers a manual reservation to an identical replacement offer', () => {
+    const registry = new RebootRestoreRegistry();
+    const entry = entryFor('same');
+    registry.set([entry]);
+    const old = registry.begin()!;
+    registry.set([entry]);
+    expect(old.take(all)).toEqual([]);
+    old.finish();
+    expect(registry.begin()!.take(all).map(row => row.sessionId)).toEqual(['same']);
+  });
+
+  it('releases an interrupted automatic reservation without widening it to another owner or a hidden id', () => {
+    const registry = new RebootRestoreRegistry();
+    const pinned = (id: string, owner: string) => {
+      const entry = entryFor(id, owner);
+      return { ...entry, state: { ...entry.state, pinned: true } };
+    };
+    registry.set([pinned('one', 'alice'), pinned('two', 'bob'), pinned('three', 'alice'), entryFor('manual', 'alice')]);
+    const seen: string[] = [];
+    for (const { owner, flight } of registry.automatic((_, id) => id !== 'three')) {
+      expect(owner).toBe('alice');
+      seen.push(...flight.take(all).map(row => row.sessionId));
+      break;
+    }
+    expect(seen).toEqual(['one']);
+    expect(registry.begin('alice')!.take(all, ['one']).map(row => row.sessionId)).toEqual(['one']);
   });
 
   it('spends only the ids a caller asked for', () => {

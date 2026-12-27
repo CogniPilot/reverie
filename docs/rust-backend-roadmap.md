@@ -153,6 +153,11 @@ the console lists the existing files and requests reconciliation after an
 event queue overflow. The console still publishes entries and applies
 application events. Directory listings, file timestamps, opening prompts
 and metadata sidecars also use the native file views.
+Rust groups eligible pinned sessions by owner in the order of the original
+reboot offer. Replacing, resetting or expiring the offer stops the old pass
+even if the replacement has identical session IDs. The console checks
+visibility using only IDs and owners. Rust rechecks the offer revision
+before releasing the selected saved records.
 Rust drives token maintenance from the first wait through retries,
 terminal write settlement and cooldown. The console supplies live
 terminal admission and reports the native outcome.

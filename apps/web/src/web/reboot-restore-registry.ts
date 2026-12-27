@@ -3,15 +3,27 @@ import { nativeOffice } from '../owner-auth/native-module.js';
 import type { RebootAdmission, RebootObservations, RebootRestoreEntry } from '../reboot-restore.js';
 
 type SelectSession = (owner: string | undefined, sessionId: string) => boolean;
-type RestoreRow = { id: string; owner?: string; entry: string };
+type RestoreRow = { id: string; owner?: string };
+declare const automaticPass: unique symbol;
+interface NativeAutomaticPass {
+  readonly [automaticPass]: true;
+}
+
 declare const restoreFlight: unique symbol;
 interface NativeRebootFlight {
   readonly [restoreFlight]: true;
+  readonly owner?: string | null;
 }
 
 export interface NativeRebootPlan {
   set(entries: string[], now: number): void;
-  view(includeHeld: boolean, now: number, automaticOnly: boolean): { revision: string; rows: RestoreRow[] };
+  view(includeHeld: boolean, now: number, automaticOnly: boolean, flight?: NativeRebootFlight): {
+    revision: string;
+    rows: RestoreRow[];
+  };
+  selected(revision: string, ids: string[]): string[];
+  automaticPass(revision: string, ids: string[]): NativeAutomaticPass;
+  nextAutomatic(pass: NativeAutomaticPass, now: number): NativeRebootFlight | null | undefined;
   take(flight: NativeRebootFlight, revision: string, ids: string[], automaticOnly: boolean): string[];
   dismiss(revision: string, ids: string[]): number;
   begin(owner?: string): NativeRebootFlight | null | undefined;
@@ -30,6 +42,38 @@ export interface RebootRestoreFlight {
   finish(): void;
 }
 
+/** Only the owner and id cross the visibility check. The native plan checks
+ * the same revision again before returning records or acting on the ids. */
+function select(
+  plan: NativeRebootPlan,
+  canAccess: SelectSession,
+  options: {
+    sessionIds?: readonly string[];
+    automaticOnly?: boolean;
+    includeHeld?: boolean;
+    flight?: NativeRebootFlight;
+  }
+): [revision: string, ids: string[]] {
+  const { sessionIds, automaticOnly = false, includeHeld = false, flight } = options;
+  const { revision, rows } = plan.view(includeHeld, Date.now(), automaticOnly, flight);
+  const wanted = sessionIds ? new Set(sessionIds) : undefined;
+  const ids = rows.filter(({ id, owner }) => (!wanted || wanted.has(id)) && canAccess(owner, id)).map(row => row.id);
+  return [revision, ids];
+}
+
+function wrapFlight(plan: NativeRebootPlan, flight: NativeRebootFlight): RebootRestoreFlight {
+  return {
+    take: (canAccess, sessionIds, automaticOnly = false) => {
+      const [revision, ids] = select(plan, canAccess, { sessionIds, automaticOnly, flight });
+      return plan.take(flight, revision, ids, automaticOnly).map(decodeEntry);
+    },
+    current: sessionId => plan.current(flight, sessionId, Date.now()),
+    admitRebuild: (sessionId, observations) => plan.admitRebuild(flight, sessionId, Date.now(), observations),
+    consume: sessionId => plan.consume(flight, sessionId),
+    finish: () => plan.finish(flight, Date.now()),
+  };
+}
+
 export class RebootRestoreRegistry {
   private binding?: NativeRebootPlan;
 
@@ -42,32 +86,31 @@ export class RebootRestoreRegistry {
   }
 
   list(canAccess: SelectSession, automaticOnly = false): RebootRestoreEntry[] {
-    const { rows } = this.plan.view(false, Date.now(), automaticOnly);
-    return rows.filter(({ id, owner }) => canAccess(owner, id)).map(({ entry }) => decodeEntry(entry));
+    return this.plan.selected(...select(this.plan, canAccess, { automaticOnly })).map(decodeEntry);
   }
 
   begin(owner?: string): RebootRestoreFlight | undefined {
+    const flight = this.plan.begin(owner);
+    return flight ? wrapFlight(this.plan, flight) : undefined;
+  }
+
+  *automatic(canAccess: SelectSession): Generator<{ owner?: string; flight: RebootRestoreFlight }> {
     const plan = this.plan;
-    const flight = plan.begin(owner);
-    if (!flight) return undefined;
-    return {
-      take: (canAccess, sessionIds, automaticOnly = false) => {
-        const { revision, rows } = plan.view(false, Date.now(), automaticOnly);
-        const wanted = sessionIds ? new Set(sessionIds) : undefined;
-        const selected = rows.filter(({ id, owner }) => (!wanted || wanted.has(id)) && canAccess(owner, id));
-        return plan.take(flight, revision, selected.map(({ id }) => id), automaticOnly).map(decodeEntry);
-      },
-      current: (sessionId) => plan.current(flight, sessionId, Date.now()),
-      admitRebuild: (sessionId, observations) => plan.admitRebuild(flight, sessionId, Date.now(), observations),
-      consume: (sessionId) => plan.consume(flight, sessionId),
-      finish: () => plan.finish(flight, Date.now()),
-    };
+    const pass = plan.automaticPass(...select(plan, canAccess, { automaticOnly: true }));
+    for (;;) {
+      const native = plan.nextAutomatic(pass, Date.now());
+      if (!native) return;
+      const flight = wrapFlight(plan, native);
+      try {
+        yield { owner: native.owner ?? undefined, flight };
+      } finally {
+        flight.finish();
+      }
+    }
   }
 
   clear(canAccess: SelectSession, includeHeld = true): number {
-    const { rows, revision } = this.plan.view(includeHeld, Date.now(), false);
-    const selected = rows.filter(({ id, owner }) => canAccess(owner, id));
-    return this.plan.dismiss(revision, selected.map(({ id }) => id));
+    return this.plan.dismiss(...select(this.plan, canAccess, { includeHeld }));
   }
 
   reset(): void {

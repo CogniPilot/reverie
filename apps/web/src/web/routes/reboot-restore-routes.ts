@@ -385,18 +385,13 @@ export async function autoRestorePinnedSessions(
   isPersonalSession: (sessionId: string) => boolean
 ): Promise<{ restored: string[]; skipped: RebootRestoreRejection[] }> {
   const eligible = (_owner: string | undefined, sessionId: string) => isPersonalSession(sessionId);
-  const byOwner = new Map<string | undefined, string[]>();
-  for (const entry of rebootRestoreRegistry.list(eligible, true)) {
-    byOwner.set(entry.owner, [...(byOwner.get(entry.owner) ?? []), entry.sessionId]);
-  }
   const restored: string[] = [];
   const skipped: RebootRestoreRejection[] = [];
-  for (const [owner, sessionIds] of byOwner) {
-    const flight = rebootRestoreRegistry.begin(owner);
-    if (!flight) continue; // a click is already restoring for this owner
+  for (const { owner, flight } of rebootRestoreRegistry.automatic(eligible)) {
     let taken: RebootRestoreEntry[] = [];
     try {
-      taken = flight.take((candidateOwner, id) => candidateOwner === owner && eligible(candidateOwner, id), sessionIds, true);
+      taken = flight.take(eligible);
+      if (!taken.length) continue;
       const result = await spendRebootRestore(ctx, taken, isPersonalSession, { flight });
       restored.push(...result.restored.map((item) => item.id));
       skipped.push(...result.skipped);
@@ -406,8 +401,6 @@ export async function autoRestorePinnedSessions(
       console.error(`[reboot-restore] auto-restore pass failed for ${owner ?? 'the single user'}:`, err);
       skipped.push(...taken.filter((entry) => flight.current(entry.sessionId))
         .map((entry) => ({ sessionId: entry.sessionId, reason: 'rebuild-failed' as const })));
-    } finally {
-      flight.finish();
     }
   }
   return { restored, skipped };

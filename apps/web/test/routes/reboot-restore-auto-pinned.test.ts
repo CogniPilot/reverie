@@ -93,6 +93,28 @@ describe('autoRestorePinnedSessions', () => {
     expect(built).toEqual([]);expect(ctx.addSession).not.toHaveBeenCalled();
     expect(rebootRestoreRegistry.list(()=>true).map(entry=>entry.sessionId)).toEqual(['policy-changed']);
   });
+  it.each(['replace', 'reset'] as const)('keeps an old boot pass out of a new offer after %s', async change => {
+    const ctx = createMockRebootRestoreContext();
+    const second = record({ id: 'later', pinned: true, owner: 'bob' });
+    offer([record({ id: 'first', pinned: true, owner: 'alice' }), second]);
+    let settings = 0;
+    ctx.getWorkspaceHooksEnabled = (async () => {
+      if (++settings === 1) {
+        if (change === 'reset') rebootRestoreRegistry.reset();
+        // Even an identical re-offer needs a new decision to start it.
+        offer([second]);
+      }
+      return false;
+    }) as never;
+    const result = await autoRestorePinnedSessions(ctx as never, () => true);
+    expect(result.restored).toEqual([]);
+    expect(ctx.addSession).not.toHaveBeenCalled();
+    expect(built).toEqual([]);
+    expect(settings).toBe(1);
+    expect(rebootRestoreRegistry.list(() => true).map(entry => entry.sessionId)).toEqual(['later']);
+    expect((await autoRestorePinnedSessions(ctx as never, () => true)).restored).toEqual(['later']);
+  });
+
   it('rebuilds pinned sessions under their saved ids and leaves unpinned ones on offer', async () => {
     const ctx = createMockRebootRestoreContext();
     offer([

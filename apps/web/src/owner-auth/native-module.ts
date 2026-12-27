@@ -2842,7 +2842,10 @@ interface OfficeModule {
   officeSuggestsReboot(evidence: RebootEvidence): boolean;
   officeBootSessionConfig(mux: string, saved: string, nestedResume: boolean): string | null | undefined;
   officeRebootSessionConfig(saved: string): string;
-  OfficeRebootPlan: new () => NativeRebootPlan;
+  OfficeRebootPlan: {
+    new (): NativeRebootPlan;
+    readonly prototype: NativeRebootPlan;
+  };
   officePlanRebootRestore(
     ids: readonly string[],
     allowMissingPid: boolean,
@@ -3228,6 +3231,13 @@ export function officeModulePath(execPath: string = process.execPath): string {
   return join(dirname(dirname(realpathSync(executable))), 'lib', 'owner-sessions.node');
 }
 
+function requireNativeMethods<T>(binding: { readonly prototype: T } | undefined, methods: readonly (keyof T)[]): void {
+  for (const method of methods) {
+    if (typeof binding?.prototype?.[method] !== 'function')
+      throw new Error('Invalid native Office authority module');
+  }
+}
+
 export function nativeOffice(): OfficeModule {
   if (binding) return binding;
   const candidate = requireAddon(officeModulePath()) as Partial<OfficeModule>;
@@ -3386,13 +3396,10 @@ export function nativeOffice(): OfficeModule {
   ] as const) {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');
   }
-  if (typeof candidate.OfficeSessionStop?.prototype?.settleRegistration !== 'function')
-    throw new Error('Invalid native Office authority module');
+  requireNativeMethods(candidate.OfficeSessionStop, ['settleRegistration']);
+  requireNativeMethods(candidate.OfficeRebootPlan, ['selected', 'automaticPass', 'nextAutomatic']);
   // Older builds expose the same constructor but acknowledge a signal before exit.
-  for (const method of ['stopAgent', 'stopSessionAgents', 'admitAgentStop', 'finishAgentStop'] as const) {
-    if (typeof candidate.OfficeSubagentSources?.prototype?.[method] !== 'function')
-      throw new Error('Invalid native Office authority module');
-  }
+  requireNativeMethods(candidate.OfficeSubagentSources, ['stopAgent', 'stopSessionAgents', 'admitAgentStop', 'finishAgentStop']);
   binding = candidate as OfficeModule;
   return binding;
 }

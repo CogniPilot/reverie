@@ -1,7 +1,7 @@
 //! Own pending and claimed entries of the Office's current reboot offer.
 pub mod rebuild;
 
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet, map::IntoIter};
 use std::{collections::HashMap, sync::Arc};
 
 const TTL_MS: f64 = 24.0 * 60.0 * 60.0 * 1000.0;
@@ -13,12 +13,28 @@ struct Held<T> {
     flight: Arc<()>,
 }
 
+/// Group only the original eligible entries, in offer order. The offer
+/// survives ordinary claims, but never a reset, replacement or expiry.
+pub struct AutomaticPass {
+    offer: Arc<()>,
+    groups: IntoIter<Owner, IndexSet<Id>>,
+}
+
 pub struct Flight {
     owner: Owner,
+    offer: Arc<()>,
+    allowed: Option<IndexSet<Id>>,
     identity: Arc<()>,
 }
 
+impl Flight {
+    pub fn owner(&self) -> Option<&[u16]> {
+        self.owner.as_deref()
+    }
+}
+
 pub struct Plan<T> {
+    offer: Arc<()>,
     pending: IndexMap<Id, T>,
     held: IndexMap<Id, Held<T>>,
     spending: HashMap<Owner, Arc<()>>,
@@ -29,6 +45,7 @@ pub struct Plan<T> {
 impl<T> Default for Plan<T> {
     fn default() -> Self {
         Self {
+            offer: Arc::new(()),
             pending: IndexMap::new(),
             held: IndexMap::new(),
             spending: HashMap::new(),
@@ -50,6 +67,55 @@ impl<T> Plan<T> {
                 .filter(move |_| include_held)
                 .map(|(id, held)| (id, &held.entry)),
         )
+    }
+
+    pub fn selected(&self, ids: Vec<Id>) -> impl Iterator<Item = (&Id, &T)> {
+        let allowed: IndexSet<_> = ids.into_iter().collect();
+        self.pending
+            .iter()
+            .filter(move |(id, _)| allowed.contains(*id))
+    }
+
+    pub fn automatic_pass(
+        &self,
+        ids: Vec<Id>,
+        eligible: impl Fn(&T) -> bool,
+        owner: impl Fn(&T) -> Option<&[u16]>,
+    ) -> AutomaticPass {
+        let mut grouped: IndexMap<Owner, IndexSet<Id>> = IndexMap::new();
+        for (id, entry) in self.selected(ids) {
+            if eligible(entry) {
+                grouped
+                    .entry(owner(entry).map(<[u16]>::to_vec))
+                    .or_default()
+                    .insert(id.clone());
+            }
+        }
+        AutomaticPass {
+            offer: Arc::clone(&self.offer),
+            groups: grouped.into_iter(),
+        }
+    }
+
+    pub fn next_automatic(&mut self, pass: &mut AutomaticPass) -> Option<Flight> {
+        if !Arc::ptr_eq(&self.offer, &pass.offer) {
+            return None;
+        }
+        for (owner, mut ids) in &mut pass.groups {
+            ids.retain(|id| self.pending.contains_key(id));
+            if !ids.is_empty()
+                && let Some(flight) = self.reserve(owner, Some(ids))
+            {
+                return Some(flight);
+            }
+        }
+        None
+    }
+
+    pub fn may_take(&self, flight: &Flight, id: &[u16]) -> bool {
+        self.owns(flight)
+            && Arc::ptr_eq(&self.offer, &flight.offer)
+            && flight.allowed.as_ref().is_none_or(|ids| ids.contains(id))
     }
 
     pub fn replace(&mut self, entries: Vec<(Id, T)>, now: f64) -> Vec<T> {
@@ -77,12 +143,10 @@ impl<T> Plan<T> {
         ids: Vec<Id>,
         eligible: impl Fn(&T) -> bool,
     ) -> Vec<&T> {
-        if !self.owns(flight) {
-            return Vec::new();
-        }
         let mut taken = Vec::new();
         for id in ids {
-            if self.pending.get(&id).is_some_and(&eligible)
+            if self.may_take(flight, &id)
+                && self.pending.get(&id).is_some_and(&eligible)
                 && let Some(entry) = self.pending.shift_remove(&id)
             {
                 self.held.insert(
@@ -172,13 +236,22 @@ impl<T> Plan<T> {
     }
 
     pub fn begin(&mut self, owner: Owner) -> Option<Flight> {
+        self.reserve(owner, None)
+    }
+
+    fn reserve(&mut self, owner: Owner, allowed: Option<IndexSet<Id>>) -> Option<Flight> {
         let std::collections::hash_map::Entry::Vacant(slot) = self.spending.entry(owner.clone())
         else {
             return None;
         };
         let identity = Arc::new(());
         slot.insert(Arc::clone(&identity));
-        Some(Flight { owner, identity })
+        Some(Flight {
+            owner,
+            identity,
+            allowed,
+            offer: Arc::clone(&self.offer),
+        })
     }
 
     fn owns(&self, flight: &Flight) -> bool {
@@ -193,6 +266,7 @@ impl<T> Plan<T> {
     }
 
     fn drain(&mut self) -> Vec<T> {
+        self.offer = Arc::new(());
         self.advance();
         self.built_at = 0.0;
         std::mem::take(&mut self.pending)
@@ -216,6 +290,75 @@ mod tests {
 
     fn id(value: &str) -> Id {
         value.encode_utf16().collect()
+    }
+
+    fn sample() -> Plan<(Owner, bool)> {
+        let mut plan = Plan::default();
+        plan.replace(
+            vec![
+                (id("one"), (Some(id("same")), true)),
+                (id("two"), (None, true)),
+                (id("three"), (Some(id("same")), true)),
+                (id("manual"), (Some(id("same")), false)),
+                (id("hidden"), (Some(id("same")), true)),
+            ],
+            1.0,
+        );
+        plan
+    }
+
+    fn pass(plan: &Plan<(Owner, bool)>) -> AutomaticPass {
+        plan.automatic_pass(
+            ["two", "three", "manual", "one", "three"].map(id).to_vec(),
+            |entry| entry.1,
+            |entry| entry.0.as_deref(),
+        )
+    }
+
+    #[test]
+    fn automatic_pass_groups_in_offer_order_and_reserves_only_eligible_original_members() {
+        let mut plan = sample();
+        let mut pass = pass(&plan);
+        let first = plan.next_automatic(&mut pass).unwrap();
+        assert_eq!(first.owner(), Some(id("same").as_slice()));
+        let ids = ["one", "two", "three", "manual", "hidden"].map(id).to_vec();
+        assert_eq!(plan.take(&first, ids, |_| true).len(), 2);
+        assert!(plan.current(&first, &id("one")));
+        assert!(plan.current(&first, &id("three")));
+        plan.finish(&first, 2.0);
+        let next = plan.next_automatic(&mut pass).unwrap();
+        assert_eq!(next.owner(), None);
+        assert!(plan.may_take(&next, &id("two")));
+        assert!(!plan.may_take(&next, &id("one")));
+        plan.finish(&next, 2.0);
+        assert!(plan.next_automatic(&mut pass).is_none());
+    }
+
+    #[test]
+    fn automatic_pass_skips_a_busy_owner_and_a_dismissed_session() {
+        let mut plan = sample();
+        let mut pass = pass(&plan);
+        let manual = plan.begin(Some(id("same"))).unwrap();
+        plan.dismiss(vec![id("two")]);
+        assert!(plan.next_automatic(&mut pass).is_none());
+        assert_eq!(plan.take(&manual, vec![id("one")], |_| true).len(), 1);
+    }
+
+    #[test]
+    fn a_replaced_or_foreign_offer_cannot_supply_the_next_owner_or_feed_an_old_claim() {
+        let mut plan = sample();
+        let mut batch = pass(&plan);
+        assert!(sample().next_automatic(&mut batch).is_none());
+        let held = plan.next_automatic(&mut batch).unwrap();
+        let manual = plan.begin(None).unwrap();
+        plan.replace(sample().pending.into_iter().collect(), 5.0);
+        assert!(plan.take(&held, vec![id("one")], |_| true).is_empty());
+        assert!(plan.take(&manual, vec![id("two")], |_| true).is_empty());
+        plan.finish(&held, 6.0);
+        plan.finish(&manual, 6.0);
+        assert!(plan.next_automatic(&mut batch).is_none());
+        let mut fresh = pass(&plan);
+        assert!(plan.next_automatic(&mut fresh).is_some());
     }
 
     #[test]
