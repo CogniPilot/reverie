@@ -106,6 +106,23 @@ async function fixture(database = true, multi = false) {
   };
 }
 
+it('looks up the human once per fresh directory and keeps the history cutoff per room', async () => {
+  const f = await fixture(false);
+  const other = f.service.openDm(B, undefined);
+  f.service.post(other.id, { kind: 'agent', name: 'bravo', sessionId: B }, 'visible');
+  expect((await f.clear()).statusCode).toBe(200);
+  const identity = vi.spyOn(auth, 'identity');
+  for (let read = 1; read <= 2; read++) {
+    const response = await f.app.inject({ url: '/api/chatrooms', cookies: f.cookies });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().data.rooms).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: f.dm.id, lastMessage: null, historyAfter: f.old.at }),
+      expect.objectContaining({ id: other.id, lastMessage: expect.objectContaining({ text: 'visible' }) }),
+    ]));
+    expect(identity).toHaveBeenCalledTimes(read);
+  }
+});
+
 for (const database of [true, false])
   describe(database ? 'durable database DM cutoff' : 'legacy JSON DM cutoff', () => {
     it('commits before ACK, hides history across devices/restart, and keeps stored messages unchanged', async () => {

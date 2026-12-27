@@ -39,6 +39,77 @@ const fixtureRooms = () => [
 const labels = (nodes: Iterable<Element>) => [...nodes].map((n) => n.getAttribute('aria-label'));
 const settle = (ms = 40) => new Promise((resolve) => setTimeout(resolve, ms));
 
+it('keeps the feed and draft intact on unchanged profile reads and redraws a renamed sender', async () => {
+  const h = await createHarness({ sessions, rooms: fixtureRooms() });
+  try {
+    await h.shell.loadOwner();
+    const { feed, input } = h.app._chatEls;
+    const first = feed.firstElementChild;
+    expect(first).toBeTruthy();
+    input.value = 'unfinished';
+    input.focus();
+    input.setSelectionRange(2, 5);
+    await h.shell.loadOwner();
+    expect(feed.firstElementChild === first).toBe(true);
+    expect(h.window.document.activeElement === input).toBe(true);
+    expect([input.value, input.selectionStart, input.selectionEnd]).toEqual(['unfinished', 2, 5]);
+    h.server.company = { employees: [{ id: 'one', sessionId: A, name: 'Renamed' }], settings: {} };
+    await h.shell.loadOwner();
+    expect(feed.textContent).toContain('Renamed');
+  } finally {
+    h.dom.window.close();
+  }
+});
+
+it('ignores an older profile read that finishes fetching workspace icons last', async () => {
+  const h = await createHarness({ sessions, rooms: fixtureRooms() });
+  try {
+    await h.shell.loadOwner();
+    const started = Promise.withResolvers<void>();
+    const earlier = Promise.withResolvers<Record<string, string>>();
+    vi.spyOn(h.shell, 'readWsIcons').mockImplementationOnce(() => {
+      started.resolve();
+      return earlier.promise;
+    });
+    h.server.company = { employees: [], settings: { ownerName: 'Previously' } };
+    const old = h.shell.loadOwner();
+    await started.promise;
+    h.server.company = { employees: [], settings: { ownerName: 'Current' } };
+    await h.shell.loadOwner();
+    const signature = h.shell.profileSig;
+    earlier.resolve({ stale: '/api/workspace-icons/old' });
+    await old;
+    expect(h.shell.ownerName).toBe('Current');
+    expect(h.shell.wsIcons).not.toHaveProperty('stale');
+    expect(h.shell.profileSig).toBe(signature);
+  } finally {
+    h.dom.window.close();
+  }
+});
+
+it('refreshes presence without rebuilding messages until an author changes', async () => {
+  const h = await createHarness({ sessions, rooms: fixtureRooms() });
+  try {
+    const call = h.app._chatApi.bind(h.app);
+    const person = { id: 'owner', name: 'Owner', primary: true, role: 'owner', online: true };
+    h.app._chatApi = async (path: string, opts: unknown) => {
+      if (path === '/api/office/me') return { ok: true, data: { person: { ...person } } };
+      if (path.startsWith('/api/office/presence')) return { ok: true, data: { people: [{ ...person }] } };
+      return call(path, opts);
+    };
+    await h.shell.startHumanPresence();
+    const render = vi.spyOn(h.shell, 'renderFeed');
+    person.online = false;
+    await h.shell._humanPulse();
+    expect(render).not.toHaveBeenCalled();
+    person.name = 'New name';
+    await h.shell._humanPulse();
+    expect(render).toHaveBeenCalledOnce();
+  } finally {
+    h.dom.window.close();
+  }
+});
+
 it('projects a reported input hold without a journal or retransmission in the shell fixture', async () => {
   const h = await createHarness({ sessions, rooms: fixtureRooms() });
   try {

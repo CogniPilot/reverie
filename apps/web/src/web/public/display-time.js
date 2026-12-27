@@ -1,6 +1,7 @@
 /* Display-only company timezone. No timestamp, reset instant or job schedule is rewritten. */
 (function () {
   let zone = 'UTC';
+  let dayFormatter, timestampFormatter;
   const normalize = (value) => {
     if (typeof value !== 'string' || value.length > 100) return 'UTC';
     try {
@@ -17,12 +18,15 @@
       const next = normalize(value);
       if (next === zone) return;
       zone = next;
+      dayFormatter = undefined;
+      timestampFormatter = undefined;
       window.dispatchEvent(new CustomEvent('reverie-timezone-changed', { detail: { timeZone: zone } }));
     },
-    format(at, options = {}) {
+    format(at, options) {
       const date = new Date(at);
       if (!Number.isFinite(date.getTime())) return '—';
-      return new Intl.DateTimeFormat('en-US', {
+      if (options === undefined && timestampFormatter) return timestampFormatter.format(date);
+      const formatter = new Intl.DateTimeFormat('en-US', {
         year: 'numeric',
         month: 'short',
         day: 'numeric',
@@ -31,15 +35,18 @@
         ...options,
         timeZone: zone,
         timeZoneName: 'short',
-      }).format(date);
+      });
+      if (options === undefined) timestampFormatter = formatter;
+      return formatter.format(date);
     },
     day(at) {
-      return new Intl.DateTimeFormat('en-CA', {
+      dayFormatter ??= new Intl.DateTimeFormat('en-CA', {
         timeZone: zone,
         year: 'numeric',
         month: '2-digit',
         day: '2-digit',
-      }).format(at);
+      });
+      return dayFormatter.format(at);
     },
     async load() {
       try {

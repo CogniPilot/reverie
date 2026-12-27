@@ -6,6 +6,32 @@ import { renderTurnSummary } from '../src/chatroom-turn-summary.js';
 import { createInputWatch } from '../src/input-watch.js';
 
 describe('configured display timezone', () => {
+  it('reuses the browser day and timestamp formatters within one zone only', () => {
+    const window = { dispatchEvent() {} };
+    let calls = 0;
+    const DateTimeFormat = new Proxy(Intl.DateTimeFormat, {
+      construct(target, args) {
+        calls++;
+        return Reflect.construct(target, args);
+      },
+    });
+    runInNewContext(readFileSync(new URL('../src/web/public/display-time.js', import.meta.url), 'utf8'), {
+      window, document: { addEventListener() {} }, Intl: { DateTimeFormat }, CustomEvent: class {},
+    });
+    const time = Reflect.get(window, 'ReverieTime') as {
+      day(at: number): string;
+      format(at: number, options?: Intl.DateTimeFormatOptions): string;
+      setTimeZone(zone: string): void;
+    };
+    const at = Date.parse('2026-04-01T02:30:00Z');
+    const utc = [time.day(at), time.format(at)];
+    expect([time.day(at), time.format(at)]).toEqual(utc);
+    expect(calls).toBe(2);
+    expect(time.format(at, { second: '2-digit' })).not.toBe(utc[1]);
+    time.setTimeZone('America/New_York');
+    expect(time.day(at)).not.toBe(utc[0]);
+    expect(time.format(at)).not.toBe(utc[1]);
+  });
   it('uses Eastern standard and daylight time at the actual instant', () => {
     expect(displayTime('2026-01-15T15:00:00Z', 'America/New_York')).toContain('10:00:00 AM EST');
     expect(displayTime('2026-07-15T15:00:00Z', 'America/New_York')).toContain('11:00:00 AM EDT');

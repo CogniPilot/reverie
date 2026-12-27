@@ -290,21 +290,36 @@ export function registerChatroomRoutes(
    * Unread counts belong to the room's owner. In multi-user mode an admin lists every user's rooms,
    * but cannot clear their unread (the read call is a no-op for them), so those rooms report none.
    */
-  const ownsHistoryView = (req: FastifyRequest, room: ChatRoom): boolean => chatOwnerHistory({
+  const historyReader = (req: FastifyRequest) => ({
     verified: verifiedOwner(req),
     agent: Boolean(caller(req)),
     parentHeader: req.headers['x-reverie-parent-session'] !== undefined,
     serviceHeader: req.headers['x-reverie-service-token'] !== undefined,
-    ownRoom: room.owner === ownerFor(req),
+    owner: ownerFor(req),
+  });
+  const readsHistory = (reader: ReturnType<typeof historyReader>, room: ChatRoom) => chatOwnerHistory({
+    verified: reader.verified,
+    agent: reader.agent,
+    parentHeader: reader.parentHeader,
+    serviceHeader: reader.serviceHeader,
+    ownRoom: room.owner === reader.owner,
     personalDm: isDm(room) && room.dm.includes('user'),
   });
+  const ownsHistoryView = (req: FastifyRequest, room: ChatRoom): boolean => readsHistory(historyReader(req), room);
   const historyViewer = (req: FastifyRequest): string => host.human?.(req)?.id ?? 'owner';
-  const ownedView = (req: FastifyRequest, room: ChatRoom, options: { since?: number; limit?: number } = {}) => {
-    const view = ownsHistoryView(req, room)
-      ? service.ownerView(room, historyViewer(req), options)
+  // Resolve the browser once for a synchronous response, after directory
+  // admission. Never retain this observation across an await or another read.
+  const roomReader = (req: FastifyRequest) => ({
+    ...historyReader(req),
+    human: host.human?.(req),
+    username: isMultiUserMode() ? getAuthUser(req).username : undefined,
+  });
+  const viewFor = (reader: ReturnType<typeof roomReader>, room: ChatRoom, options: { since?: number; limit?: number }) => {
+    const { human } = reader;
+    const view = readsHistory(reader, room)
+      ? service.ownerView(room, human?.id ?? 'owner', options)
       : service.view(room, options);
-    const human = host.human?.(req),
-      cursor = human && host.readAt?.(human.id, room.id);
+    const cursor = human && host.readAt?.(human.id, room.id);
     if (human && cursor !== undefined)
       return {
         ...view,
@@ -319,9 +334,11 @@ export function registerChatroomRoutes(
           human.id
         ),
       };
-    if (isMultiUserMode() && room.owner !== getAuthUser(req).username) return { ...view, unread: 0, mentions: 0 };
+    if (reader.username !== undefined && room.owner !== reader.username) return { ...view, unread: 0, mentions: 0 };
     return view;
   };
+  const ownedView = (req: FastifyRequest, room: ChatRoom, options: { since?: number; limit?: number } = {}) =>
+    viewFor(roomReader(req), room, options);
 
   const forbid = (reply: FastifyReply, message: string): FastifyReply =>
     reply.code(403).send(createErrorResponse(ApiErrorCode.FORBIDDEN, message));
@@ -402,6 +419,7 @@ export function registerChatroomRoutes(
         throw error;
       }
     });
+    const reader = roomReader(req);
     return {
       success: true,
       data: {
@@ -409,13 +427,13 @@ export function registerChatroomRoutes(
         // For an agent asking about its own rooms: where its last prompt came from, so a verb with no --room can reply there.
         ...(self && member === 'self' ? { lastDelivery: service.lastDeliveryRooms(self) ?? null } : {}),
         // What this server can do, so a page built for more never shows a control that does nothing.
-        features: { search: !!verifiedOwner(req) && !self && host.human?.(req)?.primary !== false, pollingModes: listClis().filter(entry => modePollsChat(entry.id)).map(entry => entry.id), unread: true, dms: true, placement: true, replies: true, deletes: true, reports: true, topics: true, edits: true, pins: true, order: true, notify: true, replace: true },
+        features: { search: reader.verified && !self && reader.human?.primary !== false, pollingModes: listClis().filter(entry => modePollsChat(entry.id)).map(entry => entry.id), unread: true, dms: true, placement: true, replies: true, deletes: true, reports: true, topics: true, edits: true, pins: true, order: true, notify: true, replace: true },
         // What the owner is called in a room, so the page counts an `@name` of them as a mention.
         ownerNames: service.ownerNames(isMultiUserMode() ? user.username : undefined),
         // Sessions retired by a plan switch: the page keeps them out of its pickers (the owner sees them in a list).
         retired: self ? [] : service.retiredSessions((owner) => canAccessOwned(user, owner)).map((r) => r.sessionId),
         rooms: rooms.map((r) => {
-          const view = ownedView(req, r, { limit: 1 });
+          const view = viewFor(reader, r, { limit: 1 });
           return { ...view, lastMessage: view.messages[0] ?? null, messages: undefined };
         }),
       },

@@ -2491,6 +2491,9 @@ class ReverieChatApp {
     if (read !== this._ownerRead) return;
     if (this.canManageOffice()) this.scheduleBoardWarm();
     else this.discardBoardFrame();
+    const icons = await this.readWsIcons();
+    if (read !== this._ownerRead) return;
+    this.wsIcons = icons;
     this.ownerName = String(res.data?.settings?.ownerName || '').trim();
     // An agent's own profile icon (the company record: an employee, else a temporary agent) is the one icon it wears everywhere.
     const before = this.profileSig;
@@ -2502,7 +2505,6 @@ class ReverieChatApp {
         .map((employee) => [employee.sessionId, employee.avatarBackground])
     );
     this.profilePronouns = caProfilePronouns(res.data);
-    await this.loadWsIcons();
     const ownerAvatar = typeof res.data?.settings?.ownerAvatar === 'string' ? res.data.settings.ownerAvatar : '';
     this.ownerAvatar = caIconImage(ownerAvatar) ? ownerAvatar : '';
     this.profileSig = JSON.stringify([
@@ -2511,20 +2513,21 @@ class ReverieChatApp {
       [...this.profilePronouns],
       (res.data?.employees || []).map((employee) => [
         employee.id,
+        employee.sessionId,
         employee.name,
         employee.icon,
         employee.avatar,
         employee.avatarBackground,
       ]),
       this.wsIcons,
+      this.ownerName,
       this.ownerAvatar,
     ]);
     this.renderUser();
     if (this.view === 'chat') {
       // Avatars are drawn into the sidebar, the member list and the feed: redraw all of them when an icon changed.
       if (before !== this.profileSig) this.renderAll();
-      // Every room event (a vote, a status) reloads the profiles: the feed is redrawn for a changed name or picture, but never moved.
-      this.renderFeed({ keepScroll: true });
+      this.refreshFeedAuthors();
     }
     this.maybePromptOwnerName();
     if (!this._humanStarted && this.built) {
@@ -2568,7 +2571,7 @@ class ReverieChatApp {
         if (this.view === 'chat') {
           this.renderHeader();
           this.renderMembers();
-          this.renderFeed({ keepScroll: true });
+          this.refreshFeedAuthors();
           this.updateMentions();
         }
       } catch {
@@ -2585,6 +2588,23 @@ class ReverieChatApp {
     this.doc.addEventListener('visibilitychange', () => {
       if (!this.doc.hidden) void pulse();
     });
+  }
+
+  // Only presentation fields affect existing messages. Presence, activity and
+  // heartbeat timestamps change far more often than names or pictures.
+  feedAuthors() {
+    const person = (p) => [p.id, p.name, p.avatar];
+    return JSON.stringify([
+      this.roomId,
+      this.profileSig,
+      this.humanSelf && person(this.humanSelf),
+      this.channelHumans().map(person),
+      this.room?.members?.map((m) => [m.sessionId, m.name, m.icon, m.avatar]),
+    ]);
+  }
+
+  refreshFeedAuthors() {
+    if (this._feedAuthors !== this.feedAuthors()) this.renderFeed({ keepScroll: true });
   }
 
   channelHumans() {
@@ -2624,12 +2644,16 @@ class ReverieChatApp {
   }
 
   /** The workspaces' pictures kept on the server (name -> URL); a server without them leaves the browser's own. */
-  async loadWsIcons() {
+  async readWsIcons() {
     const res = await this.app._chatApi('/api/workspace-icons');
     const icons = res.ok && res.data?.icons && typeof res.data.icons === 'object' ? res.data.icons : {};
     const clean = {};
     for (const [name, url] of Object.entries(icons)) if (typeof url === 'string' && caIconImage(url)) clean[name] = url;
-    this.wsIcons = clean;
+    return clean;
+  }
+
+  async loadWsIcons() {
+    this.wsIcons = await this.readWsIcons();
   }
 
   /** Reload the company's profiles after a change elsewhere (an agent set its icon): at most one every few seconds, the last call always honoured. */
@@ -16203,6 +16227,7 @@ class ReverieChatApp {
       );
     }
     for (const item of caFeedItems(messages, this._readMarkAt)) feed.append(this.feedNode(item));
+    this._feedAuthors = this.feedAuthors();
     this.app._chatPendingDraw?.();
     const editor = editing && this._editing ? this.msgEl(this._editing.id)?.querySelector('.ca-edit-input') : null;
     if (editor) {
