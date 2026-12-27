@@ -55,30 +55,33 @@ export async function samples(page: Page, name: string, minimum: number): Promis
 }
 
 export function summarize(values: number[]) {
-  if (!values.length || values.some(value => !Number.isFinite(value) || value < 0))
+  // Array.some skips holes. Materialize every recorded slot before validation.
+  const sorted = [...values];
+  if (!sorted.length || sorted.some(value => !Number.isFinite(value) || value < 0))
     throw new Error('Missing or invalid action duration');
-  const sorted = [...values].sort((a, b) => a - b);
+  sorted.sort((a, b) => a - b);
   return {
     count: sorted.length,
     median: sorted[Math.ceil(sorted.length / 2) - 1],
     p95: sorted[Math.ceil(sorted.length * 0.95) - 1],
     max: sorted[sorted.length - 1],
-    misses: values.filter(value => value > budgetMs).length,
+    misses: sorted.filter(value => value > budgetMs).length,
   };
 }
 
 export async function checkTimings(scenario: TimingCase, measurements: Record<string, number[]>) {
-  const entries = Object.entries(measurements);
-  if (!entries.length) throw new Error('Empty timing report');
+  const entries = new Map(Object.entries(measurements));
+  if (!entries.size) throw new Error('Empty timing report');
   const required = minimums[scenario];
-  if (entries.some(([name]) => !Object.hasOwn(required, name))) throw new Error('Unexpected action in timing report');
+  for (const name of entries.keys())
+    if (!Object.hasOwn(required, name)) throw new Error('Unexpected action in timing report');
   for (const [action, minimum] of Object.entries(required)) {
-    const values = measurements[action];
+    const values = entries.get(action);
     if (!Array.isArray(values) || values.length < minimum)
       throw new Error(`${scenario} needs at least ${minimum} measurements of ${action}`);
   }
-  const summary = Object.fromEntries(entries.map(([action, values]) => [action, summarize(values)]));
-  const report = { scenario, budgetMs, summary, measurements };
+  const summary = Object.fromEntries(Array.from(entries, ([action, values]) => [action, summarize(values)]));
+  const report = { scenario, budgetMs, summary, measurements: Object.fromEntries(entries) };
   const directory = process.env.TEST_ACTION_TIMING_DIR;
   if (directory) {
     await mkdir(directory, { recursive: true });

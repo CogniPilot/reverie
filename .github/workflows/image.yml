@@ -795,7 +795,7 @@ jobs:
 
   publish-image:
     needs:
-      [image, plan-office, debian-install, worker-browser, memory-high-native, native-hooks]
+      [image, plan-office, debian-install, worker-browser, check, memory-high-native, native-hooks]
     if: github.event_name == 'release' && !github.event.release.prerelease
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -857,7 +857,7 @@ jobs:
 
   release-assets:
     needs:
-      [image, plan-office, debian-install, worker-browser, memory-high-native, native-hooks]
+      [image, plan-office, debian-install, worker-browser, check, memory-high-native, native-hooks]
     if: github.event_name == 'release' && !github.event.release.prerelease
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -888,10 +888,10 @@ jobs:
           gh release upload "$TAG" "${assets[@]}" scripts/setup.sh --clobber --repo "$GITHUB_REPOSITORY"
           printf 'Release assets attached for %s; see publish-image separately for GHCR status.\n' "$TAG" >> "$GITHUB_STEP_SUMMARY"
 
-  # Independent checks share a run and cancellation policy. Releases retain
-  # their original image verification and publication dependency graph.
+  # Measure native terminal reads on the tagged commit before either release
+  # output can publish. Reuse the target built during workspace verification.
   check:
-    if: github.event_name != 'release' && github.event_name != 'schedule'
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     # A cold runner spent 19 minutes on Clippy and was still building tests
     # at 40 minutes. Reserve 90 minutes for verification and 30 for setup,

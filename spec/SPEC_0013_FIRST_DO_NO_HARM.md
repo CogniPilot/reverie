@@ -100,6 +100,11 @@ channel must answer every read within one second. Published state must also
 stay below one millisecond at P99. The `terminal-read-timings` artifact
 reports the four cases in microseconds.
 
+The container image and offline release bundle both require `check` and
+`worker-browser` to pass on the tagged commit. Each required browser action
+must appear in the published measurements with a duration for every sample.
+Missing actions or gaps in the sample array fail the check.
+
 Existing coverage includes `apps/web/test/browser-input-delivery.browser.test.ts`,
 `browser-input-journal.browser.test.ts`, `debug-terminal-view.browser.test.ts`
 and `laptop-reconnect.test.ts`. These cover parts of the contract. A standalone

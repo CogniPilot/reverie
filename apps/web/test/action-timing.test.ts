@@ -65,6 +65,7 @@ it('fails a single slow action even if the median and P95 pass', async () => {
   expect(summarize([1000]).misses).toBe(0);
   expect(() => summarize([])).toThrow();
   expect(() => summarize([NaN])).toThrow();
+  expect(() => summarize(Array<number>(3))).toThrow('Missing or invalid action duration');
   vi.stubEnv('TEST_ACTION_TIMING_DIR', undefined);
   try {
     await expect(checkTimings('chat-desktop', {})).rejects.toThrow('Empty timing report');
@@ -86,6 +87,18 @@ it('fails a single slow action even if the median and P95 pass', async () => {
     await expect(checkTimings('terminal-http', {
       ...terminal, arbitraryLabel: [3],
     })).rejects.toThrow('Unexpected action');
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it('rejects timings absent from the published measurements even when present on a prototype', async () => {
+  const measurements = Object.assign(Object.create({ navigationToEcho: [1001] }) as Record<string, number[]>, {
+    typingDuringStall: [5], pasteDuringStall: [6], typingAfterLoad: [7],
+  });
+  vi.stubEnv('TEST_ACTION_TIMING_DIR', undefined);
+  try {
+    await expect(checkTimings('terminal-startup', measurements)).rejects.toThrow('navigationToEcho');
   } finally {
     vi.unstubAllEnvs();
   }

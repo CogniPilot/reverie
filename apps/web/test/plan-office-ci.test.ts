@@ -762,23 +762,43 @@ it('requires the explicit hosted-only command before any filesystem, build or En
   expect(() => requireHostedPlanOffice(['--ci'], env, 'darwin', 'x64')).toThrow();
   expect(() => requireHostedPlanOffice(['--ci'], env, 'linux', 'arm64')).toThrow();
 });
-it('requires every supported scenario on PR/main and permits closed quoted manual selections', () => {
+function imageWorkflow() {
   const repositoryWorkflow = path.resolve('../../.github/workflows/image.yml');
   const workflowFile = fs.existsSync(repositoryWorkflow)
     ? repositoryWorkflow
     : path.resolve('test/fixtures/control-coverage/image.yml');
   const yaml = createRequire(import.meta.url)('js-yaml') as { load(text: string): unknown };
-  const workflow = yaml.load(fs.readFileSync(workflowFile, 'utf8')) as {
+  type TimedJob = { if?: string; steps: Array<{ id?: string; run?: string; if?: string }> };
+  return yaml.load(fs.readFileSync(workflowFile, 'utf8')) as {
     on: {
       workflow_dispatch: { inputs: { plan_office_scenario: { type: string; default: string; options: string[] } } };
     };
     concurrency: { group: string };
     jobs: {
       'plan-office': { steps: Array<{ run?: string; env?: Record<string, string> }> };
+      check: TimedJob;
+      'worker-browser': TimedJob;
       'publish-image': { needs: string[] };
       'release-assets': { needs: string[] };
     };
   };
+}
+it('requires both core timing checks before publishing either release output', () => {
+  const { jobs } = imageWorkflow();
+  for (const release of ['publish-image', 'release-assets'] as const)
+    expect(jobs[release].needs).toEqual(expect.arrayContaining(['check', 'worker-browser']));
+  expect(jobs.check.if).toBe("github.event_name != 'schedule'");
+  const reads = jobs.check.steps.find((step) => step.id === 'terminal-reads');
+  expect(reads?.if).toBeUndefined();
+  expect(reads?.run).toContain('memory_reads_stay_under_a_millisecond_at_two_thousand_a_second');
+  expect(reads?.run).toContain('test result: ok. 1 passed; 0 failed;');
+  const browser = jobs['worker-browser'].steps.find((step) => step.run?.includes('core action timings'));
+  expect(browser?.if).toBeUndefined();
+  expect(browser?.run).toContain('chat-desktop chat-phone terminal-ws terminal-http terminal-startup');
+  expect(browser?.run).toContain('test -s "$TEST_ACTION_TIMING_DIR/$scenario.json"');
+});
+it('requires every supported scenario on PR/main and permits closed quoted manual selections', () => {
+  const workflow = imageWorkflow();
   expect(workflow.concurrency.group).toContain("github.event_name == 'workflow_dispatch' && format('-{0}', github.sha)");
   const input = workflow.on.workflow_dispatch.inputs.plan_office_scenario;
   expect(input.type).toBe('choice');
