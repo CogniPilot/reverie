@@ -285,7 +285,9 @@
       this._renderInputIntake();
       const banner = document.getElementById?.('inputRecoveryBar');
       if (!banner || !this._unsavedInputDrafts?.length) return;
-      const allRaw = this._unsavedInputDrafts.filter((row) => row.kind !== 'local-draft' && row.kind !== 'retired-draft');
+      const allRaw = this._unsavedInputDrafts.filter(
+        (row) => row.kind !== 'local-draft' && row.kind !== 'retired-draft'
+      );
       const raw = allRaw.filter((row) => row.sid === this.activeSessionId);
       let field = banner.querySelector('[data-unqueued-input]');
       if (allRaw.length && !field) {
@@ -319,9 +321,10 @@
         copies.replaceChildren();
         for (const row of recovered) {
           const label = document.createElement('label');
-          label.textContent = row.kind === 'retired-draft'
-            ? 'Earlier input copy. This will not be sent again.'
-            : 'Recovered local draft — check terminal before using · ' + row.sid;
+          label.textContent =
+            row.kind === 'retired-draft'
+              ? 'Earlier input copy. This will not be sent again.'
+              : 'Recovered local draft — check terminal before using · ' + row.sid;
           const copy = document.createElement('textarea');
           copy.dataset.localEditorDraft = 'true';
           copy.dataset.originalSessionId = row.sid;
@@ -359,8 +362,7 @@
       ];
       this._inputRecoveryHolds = new Set(this._inputHoldsToPersist);
       this._inputGlobalHold = snapshot.holds.some((hold) => hold.sid === '*');
-      for (const hold of snapshot.holds)
-        if (hold.sid !== '*') this._inputRecoveryHolds.add(hold.sid);
+      for (const hold of snapshot.holds) if (hold.sid !== '*') this._inputRecoveryHolds.add(hold.sid);
       this._renderInputRecoveryBanner?.();
       this._renderUnqueuedInput();
       this._updateConnectionIndicator?.();

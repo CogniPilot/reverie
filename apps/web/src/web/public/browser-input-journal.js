@@ -439,7 +439,9 @@
             if (--remaining !== 0) return;
             try {
               if (
-                Object.entries(values).some(([name, rows]) => name !== 'recovered' && rows.length > (name === 'legacy' ? MAX_LEGACY : MAX_ROWS))
+                Object.entries(values).some(
+                  ([name, rows]) => name !== 'recovered' && rows.length > (name === 'legacy' ? MAX_LEGACY : MAX_ROWS)
+                )
               )
                 throw new JournalError('journal-full');
               values.records.forEach((row) => checkRow(row, scope));
@@ -522,8 +524,12 @@
   const recoveryArchiveKey = (scope) => key('recovered-input', scope);
   function recoveredDrafts(archive) {
     if (archive === undefined) return [];
-    if (archive.version !== 1 || !Array.isArray(archive.drafts) || archive.drafts.length > MAX_ROWS ||
-        archive.drafts.some((row) => !plain(row) || !text(row.sid, 128) || typeof row.text !== 'string'))
+    if (
+      archive.version !== 1 ||
+      !Array.isArray(archive.drafts) ||
+      archive.drafts.length > MAX_ROWS ||
+      archive.drafts.some((row) => !plain(row) || !text(row.sid, 128) || typeof row.text !== 'string')
+    )
       throw new JournalError('journal-corrupt');
     return archive.drafts;
   }
@@ -800,20 +806,27 @@
     }
     async snapshot() {
       return this.#serial(() =>
-        transaction(this.#db, this.#identity.scopeId, 'readonly', (_stores, rows) => ({
-          records: rows.records
-            .filter(
-              (row) => !FINAL.has(row.phase) && this.#owned(rows.issuers.find((meta) => meta.issuer === row.issuer))
-            )
-            .map((row) => Object.freeze({ ...row })),
-          retained: rows.records
-            .filter(
-              (row) => !FINAL.has(row.phase) && !this.#owned(rows.issuers.find((meta) => meta.issuer === row.issuer))
-            )
-            .map((row) => Object.freeze({ ...row })),
-          holds: [...rows.holds, ...rows.legacyHolds].map((row) => ({ sid: row.sid, reason: row.reason })),
-          recovered: recoveredDrafts(rows.recovered),
-        }), false, recoveryArchiveKey(this.#identity.scopeId))
+        transaction(
+          this.#db,
+          this.#identity.scopeId,
+          'readonly',
+          (_stores, rows) => ({
+            records: rows.records
+              .filter(
+                (row) => !FINAL.has(row.phase) && this.#owned(rows.issuers.find((meta) => meta.issuer === row.issuer))
+              )
+              .map((row) => Object.freeze({ ...row })),
+            retained: rows.records
+              .filter(
+                (row) => !FINAL.has(row.phase) && !this.#owned(rows.issuers.find((meta) => meta.issuer === row.issuer))
+              )
+              .map((row) => Object.freeze({ ...row })),
+            holds: [...rows.holds, ...rows.legacyHolds].map((row) => ({ sid: row.sid, reason: row.reason })),
+            recovered: recoveredDrafts(rows.recovered),
+          }),
+          false,
+          recoveryArchiveKey(this.#identity.scopeId)
+        )
       );
     }
     accept(sid, frames, useMux = null, reservation = null) {
@@ -1001,21 +1014,33 @@
       return this.#serial(async () => {
         const archiveKey = recoveryArchiveKey(this.#identity.scopeId);
         await this.#exclusive(() =>
-          transaction(this.#db, this.#identity.scopeId, 'readwrite', (stores, rows) => {
-            const originals = recoveryRows(rows, sid);
-            if (!originals) throw new JournalError('recovery-refused');
-            if (originals.length) {
-              originals.sort((a, b) => a.createdAt - b.createdAt || a.issuer.localeCompare(b.issuer) || a.seq - b.seq);
-              const drafts = [...recoveredDrafts(rows.recovered), { sid, text: originals.map((row) => row.data).join('') }];
-              if (drafts.length > MAX_ROWS || drafts.reduce((size, row) => size + row.text.length, 0) > MAX_CHARS)
-                throw new JournalError('recovered-draft-storage-full');
-              stores.legacy.put({ key: archiveKey, version: 1, drafts });
-            }
-            // The copies and removal of dispatch authority commit together.
-            // Issuer watermarks still prevent reuse of an original sequence.
-            for (const row of originals) stores.records.delete(row.key);
-            stores.holds.delete(key(this.#identity.scopeId, sid));
-          }, false, archiveKey)
+          transaction(
+            this.#db,
+            this.#identity.scopeId,
+            'readwrite',
+            (stores, rows) => {
+              const originals = recoveryRows(rows, sid);
+              if (!originals) throw new JournalError('recovery-refused');
+              if (originals.length) {
+                originals.sort(
+                  (a, b) => a.createdAt - b.createdAt || a.issuer.localeCompare(b.issuer) || a.seq - b.seq
+                );
+                const drafts = [
+                  ...recoveredDrafts(rows.recovered),
+                  { sid, text: originals.map((row) => row.data).join('') },
+                ];
+                if (drafts.length > MAX_ROWS || drafts.reduce((size, row) => size + row.text.length, 0) > MAX_CHARS)
+                  throw new JournalError('recovered-draft-storage-full');
+                stores.legacy.put({ key: archiveKey, version: 1, drafts });
+              }
+              // The copies and removal of dispatch authority commit together.
+              // Issuer watermarks still prevent reuse of an original sequence.
+              for (const row of originals) stores.records.delete(row.key);
+              stores.holds.delete(key(this.#identity.scopeId, sid));
+            },
+            false,
+            archiveKey
+          )
         );
         this.#notify();
       });

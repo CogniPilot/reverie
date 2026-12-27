@@ -1645,9 +1645,10 @@ function caStatsView(stats) {
   const limit = caCpuLimitView(s.cpuCeiling);
   let cpuTitle = `Host CPU load ${cpu}%`;
   if (limit) {
-    cpuTitle += limit.enforced === null
-      ? '. Employee CPU limit unverified'
-      : `. Employee CPU limit ${caCpuLimitText(limit.enforced, limit.pool)}`;
+    cpuTitle +=
+      limit.enforced === null
+        ? '. Employee CPU limit unverified'
+        : `. Employee CPU limit ${caCpuLimitText(limit.enforced, limit.pool)}`;
   }
   if (cpu !== null)
     out.push({

@@ -1553,7 +1553,9 @@ html[data-reverie-view='debug']:not([data-reverie-legacy]) .main > .terminal-wra
   margin: 0 !important;
   min-width: 0 !important;
 }
-html[data-reverie-view='debug']:not([data-reverie-legacy]) .terminal-wrap > :not(#terminalContainer, #cjkInput, #inputRecoveryBar) {
+html[data-reverie-view='debug']:not([data-reverie-legacy])
+  .terminal-wrap
+  > :not(#terminalContainer, #cjkInput, #inputRecoveryBar) {
   display: none !important;
 }
 html[data-reverie-view='debug']:not([data-reverie-legacy]) .ca-back {
