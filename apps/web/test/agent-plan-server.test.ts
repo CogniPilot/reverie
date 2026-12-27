@@ -7,6 +7,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { WebServer } from '../src/web/server.js';
 import { Session } from '../src/session.js';
+import type { CompanyEmployee } from '../src/company-types.js';
 import { dataPath } from '../src/config/instance.js';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OwnerAuthService } from '../src/owner-auth/service.js';
@@ -332,13 +333,19 @@ describe('agent-requested cross-provider migration in enforce mode', () => {
     expect((await agent(record.newSession, '/api/sessions', { workingDir: directory, mode: 'codex' })).statusCode).toBe(403);
   });
 
-  it.each(['grant', 'owner-stop', 'vacation'] as const)('refuses fresh %s after intentional source deletion before any target start', async change => {
+  it.each(['grant', 'owner-stop', 'vacation', 'vacation-stop-refused'] as const)('refuses fresh %s after intentional source deletion before any target start', async change => {
     const created = await owner('POST', '/api/sessions', { workingDir: directory, mode: 'codex', name: 'Boundary ' + change, subscriptionProfileId: originAccount });
     expect(created.statusCode).toBe(200);
     const id = created.json().data.session.id;
     const hired = await owner('POST', '/api/company/employees', { sessionId: id, name: 'Boundary ' + change, position: 'Developer', icon: 'T', expertise: ['testing'] });
     expect(hired.statusCode).toBe(200);
-    const subject = hired.json().data.employee;
+    const subject: CompanyEmployee = hired.json().data.employee;
+    const currentEmployee = (): CompanyEmployee => {
+      const employees: CompanyEmployee[] = server.companyService.view().employees;
+      const current = employees.find(item => item.id === subject.id);
+      if (!current) throw new Error('The migrating employee disappeared');
+      return current;
+    };
     const input = { id: 'revoked-after-stop-' + change, employeeId: subject.id, sessionId: id, toAccount: destination };
     expect((await owner('PUT', `/api/company/employees/${subject.id}`, { permissions: { moveOwnPlan: true } })).statusCode).toBe(200);
     expect((await agent(id, '/api/plans/agent-requests', input)).statusCode).toBe(202);
@@ -354,18 +361,34 @@ describe('agent-requested cross-provider migration in enforce mode', () => {
         for (const row of server.companyService.view().employees)
           await server.companyService.setDesiredRunning(row.sessionId, false);
         // A late state-persistence observation must never undo the owner's stop.
-        const candidateId = server.companyService.view().employees.find((row: any) => row.id === subject.id).sessionId;
+        const candidateId = currentEmployee().sessionId;
         server._persistSessionStateNow(server.sessions.get(candidateId));
         await server.companyService.store.update(() => {});
       } else if (change === 'grant') {
         const response = await owner('PUT', `/api/company/employees/${subject.id}`, { permissions: { moveOwnPlan: false } });
         expect(response.statusCode, response.body).toBe(200);
       } else {
-        const response = await owner('POST', `/api/company/employees/${subject.id}/vacation`, { enabled: true });
-        expect(response.statusCode, response.body).toBe(409);
-        expect(response.json().error).toContain('The out-of-office setting was kept');
-        expect(server.companyService.view().employees.find((item: any) => item.id === subject.id))
-          .toMatchObject({ onVacation: true, desiredRunning: false });
+        const binding = currentEmployee();
+        const candidate: Session = server.sessions.get(binding.sessionId);
+        expect(candidate.id).not.toBe(id);
+        const stop = vi.spyOn(candidate, 'captureCleanupStop');
+        if (change === 'vacation-stop-refused') {
+          stop.mockImplementationOnce(() => { throw new Error('Synthetic stop refusal'); });
+        }
+        try {
+          const response = await owner('POST', `/api/company/employees/${subject.id}/vacation`, { enabled: true });
+          expect(stop).toHaveBeenCalledOnce();
+          if (change === 'vacation-stop-refused') {
+            expect(response.statusCode, response.body).toBe(409);
+            expect(response.json().error).toContain('The out-of-office setting was kept');
+            expect(server.sessions.get(binding.sessionId)).toBe(candidate);
+          } else {
+            expect(response.statusCode, response.body).toBe(200);
+            expect(response.json().data.employee).toMatchObject({ onVacation: true, desiredRunning: false });
+            expect(server.sessions.has(binding.sessionId)).toBe(false);
+          }
+        } finally { stop.mockRestore(); }
+        expect(currentEmployee()).toMatchObject({ onVacation: true, desiredRunning: false });
       }
       revoked = true;
     };
@@ -382,9 +405,9 @@ describe('agent-requested cross-provider migration in enforce mode', () => {
       expect(server.sessions.has(id)).toBe(false);
       expect(server.sessions.has(record.newSession)).toBe(false);
       expect(vi.mocked(Session.prototype.startInteractive).mock.calls.length).toBe(starts);
-      expect(server.companyService.view().employees.find((item: any) => item.id === subject.id)).toMatchObject({
+      expect(currentEmployee()).toMatchObject({
         sessionId: record.newSession, desiredRunning: false,
-        ...(change === 'grant' ? { permissions: { moveOwnPlan: false } } : change === 'vacation' ? { onVacation: true } : {}),
+        ...(change === 'grant' ? { permissions: { moveOwnPlan: false } } : change.startsWith('vacation') ? { onVacation: true } : {}),
       });
     } finally { afterSourceCleanup = undefined; }
   });

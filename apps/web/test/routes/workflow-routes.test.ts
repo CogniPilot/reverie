@@ -32,7 +32,8 @@ vi.mock('../../src/subagent-watcher.js', () => ({
 vi.mock('../../src/image-watcher.js', () => ({
   imageWatcher: { isRunning: vi.fn(() => false), start: vi.fn(), stop: vi.fn(), watchSession: vi.fn() },
 }));
-vi.mock('../../src/session-lifecycle-log.js', () => ({
+vi.mock('../../src/session-lifecycle-log.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/session-lifecycle-log.js')>()),
   getLifecycleLog: vi.fn(() => ({ log: vi.fn(), query: vi.fn(async () => []) })),
 }));
 vi.mock('../../src/utils/opencode-cli-resolver.js', () => ({
