@@ -70,9 +70,12 @@ delivery blocks rollout. Record timing misses and investigate regressions.
 | Upgrade and roll back with a long-running job and an unrelated external agent | The original job continues and the external agent's state stays unchanged |
 | Repeat typing and switching with busy agents and high output | Report visible feedback, confirmed delivery and completion against the same baseline |
 
-The [browser-feedback job](../.github/workflows/image.yml) runs the static chat
-and minimal terminal checks on web changes without waiting for an Office image.
-Its `browser-feedback` artifact contains the three reports.
+The [browser-feedback job](../.github/workflows/image.yml) runs on web, Rust
+and shared build changes without waiting for an Office image. It publishes
+desktop chat, phone-width chat and minimal terminal startup in `browser-feedback`.
+It then builds the backend and session module together and publishes authenticated
+WebSocket and HTTP measurements in `terminal-feedback`. This development build
+gives early feedback. Compare results within the same build profile.
 The full `worker-browser` release check runs serial Chromium
 checks for desktop and phone-width chat, WebSocket terminal input and HTTP
 fallback against synthetic sessions. The WebSocket check replaces the socket

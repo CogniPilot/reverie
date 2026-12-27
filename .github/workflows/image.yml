@@ -50,6 +50,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       coverage: ${{ steps.scope.outputs.coverage }}
+      feedback: ${{ steps.scope.outputs.feedback }}
       audio: ${{ steps.scope.outputs.audio }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,17 +63,22 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           coverage=true
+          feedback=true
           audio=true
           if [[ "$BASE_SHA" =~ ^[a-f0-9]{40}$ ]] && git cat-file -e "$BASE_SHA^{commit}"; then
             shared=(.github flake.nix flake.lock nix Cargo.toml Cargo.lock .cargo)
             if git diff --quiet --no-renames "$BASE_SHA" HEAD -- "${shared[@]}" apps/web crates/reverie-backend-cli crates/reverie-routes crates/reverie-core crates/reverie-contracts; then
               coverage=false
+              if git diff --quiet --no-renames "$BASE_SHA" HEAD -- crates; then
+                feedback=false
+              fi
             fi
             if git diff --quiet --no-renames "$BASE_SHA" HEAD -- "${shared[@]}" apps/web/src apps/web/config apps/web/scripts apps/web/packages 'apps/web/*.json' '*voice*' '*audio*' '*kokoro*' '*whisper*' '*speech*' crates/reverie-core crates/reverie-contracts; then
               audio=false
             fi
           fi
           echo "coverage=$coverage" >> "$GITHUB_OUTPUT"
+          echo "feedback=$feedback" >> "$GITHUB_OUTPUT"
           echo "audio=$audio" >> "$GITHUB_OUTPUT"
 
   memory-high-native:
@@ -398,19 +404,20 @@ jobs:
           path: acceptance/plan-office/
           if-no-files-found: error
 
-  # Static UI feedback should reach a pull request even when the next push
-  # supersedes a cold image build. The full gate also exercises native input.
+  # Publish static measurements first. Exercise authenticated input on the
+  # same revision even if a later push supersedes the cold image build.
   browser-feedback:
     needs: changes
-    if: needs.changes.outputs.coverage == 'true' && github.event_name != 'schedule'
+    if: needs.changes.outputs.feedback == 'true' && github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31
       - name: Prepare sandboxed Chromium and the locked web assets
+        id: feedback-setup
         run: |
           set -euo pipefail
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -433,6 +440,42 @@ jobs:
         with:
           name: browser-feedback
           path: ${{ runner.temp }}/action-timings/
+          if-no-files-found: error
+      - name: Build the paired Office backend and session module for browser feedback
+        id: feedback-backend
+        if: ${{ !cancelled() && steps.feedback-setup.outcome == 'success' }}
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/feedback-target
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          set -euo pipefail
+          nix develop --command cargo build --locked -p reverie-backend-cli -p reverie-owner-sessions \
+            --features reverie-owner-sessions/node-addon
+          install -Dm755 "$CARGO_TARGET_DIR/debug/reverie-backend" "$RUNNER_TEMP/feedback/bin/reverie-backend"
+          install -Dm755 "$CARGO_TARGET_DIR/debug/libreverie_owner_sessions.so" "$RUNNER_TEMP/feedback/lib/owner-sessions.node"
+          nix develop --command node apps/web/scripts/fix-node-pty.mjs
+      - name: Time authenticated terminal input and reconnect before image acceptance
+        id: terminal-feedback
+        if: ${{ !cancelled() && steps.feedback-backend.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          export NIX_REVERIE_TEST_OWNER_STORE="$RUNNER_TEMP/feedback/bin/reverie-backend"
+          export PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="$RUNNER_TEMP/browser-runtime/bin/chromium"
+          export TEST_ACTION_TIMING_DIR="$RUNNER_TEMP/terminal-feedback"
+          mkdir "$TEST_ACTION_TIMING_DIR"
+          nix develop --command node apps/web/node_modules/vitest/vitest.mjs run --maxWorkers=1 \
+            --config apps/web/config/vitest.browser.config.ts apps/web/test/browser-input-delivery.browser.test.ts \
+            -t 'core action timings'
+          for scenario in terminal-ws terminal-http; do
+            test -s "$TEST_ACTION_TIMING_DIR/$scenario.json"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && steps.terminal-feedback.outcome != 'skipped'
+        with:
+          name: terminal-feedback
+          path: ${{ runner.temp }}/terminal-feedback/
           if-no-files-found: error
 
   worker-browser:
