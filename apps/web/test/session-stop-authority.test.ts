@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { LiveSessionMap } from '../src/rust-front/live-session-map.js';
 import { Session } from '../src/session.js';
 import type { CapturedMuxEnd, TerminalMultiplexer } from '../src/mux-interface.js';
 import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
@@ -17,10 +18,49 @@ function fixture() {
     mux: mux as unknown as TerminalMultiplexer, muxSession: registry.subject,
   });
   session.addChildAgentId('child');
-  return { session, end };
+  return { session, end, registry };
 }
 
 describe('session stop authority', () => {
+  it('refuses the claimed deletion if its original mux record was replaced in the meantime', async () => {
+    const { session, end, registry } = fixture();
+    const live = new LiveSessionMap().set(session.id, session);
+    const select = live.selectDeletion(session, 'bulk-delete');
+    registry.sessions.set(session.id, { ...registry.subject });
+    expect(select(true)).toBeUndefined();
+    expect(live.cleanupPending(session.id)).toBe(false);
+    registry.sessions.set(session.id, registry.subject);
+    expect(select(true)).toBeUndefined();
+    expect(end).not.toHaveBeenCalled();
+    const fresh = live.selectDeletion(session, 'delete')(true)!;
+    expect(fresh.reason).toBe('user_delete');
+    expect(fresh.killMux).toBe(true);
+    await fresh.transport.stop(fresh.claim.current);
+    expect(end).toHaveBeenCalledOnce();
+    expect(fresh.claim.release()).toBe(true);
+  });
+
+  it('rejects a released deletion even when the caller still admits the stop', async () => {
+    const { session, end } = fixture();
+    const live = new LiveSessionMap().set(session.id, session);
+    const selected = live.selectDeletion(session, 'delete')(true)!;
+    expect(selected.claim.release()).toBe(true);
+    expect(() => selected.transport.require()).toThrow(/original session changed/);
+    await expect(selected.transport.stop(() => true)).rejects.toThrow(/original session changed/);
+    expect(end).not.toHaveBeenCalled();
+  });
+
+  it('preserves the selected pane on detach without reading it again as a kill target', async () => {
+    const { session, end } = fixture();
+    const live = new LiveSessionMap().set(session.id, session);
+    const selected = live.selectDeletion(session, 'detach')(true)!;
+    expect(selected.killMux).toBe(false);
+    selected.transport.require();
+    await selected.transport.stop(selected.claim.current);
+    expect(end).not.toHaveBeenCalled();
+    expect(selected.claim.release()).toBe(true);
+  });
+
   it.each(['owner', 'mode'])('rejects a delayed stop after a round trip through another %s', async change => {
     const { session, end } = fixture();
     const stop = session.captureStop(true, () => true);

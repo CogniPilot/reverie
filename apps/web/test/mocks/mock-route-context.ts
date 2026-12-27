@@ -81,13 +81,14 @@ export function createMockRouteContext(options?: MockRouteOptions, nativeSession
       reconcileAfterRestoration: vi.fn(async () => {}),
     },
     cleanupSession,
-    captureSessionDeletion: vi.fn<SessionPort['captureSessionDeletion']>((selected) => {
+    captureSessionDeletion: vi.fn<SessionPort['captureSessionDeletion']>((selected, intent) => {
       const current = captureSessionRegistration(selected as unknown as MockSession);
       const id = selected.id;
       const owner = selected.owner;
-      return async (killMux, reason, admitted) => {
+      return async admitted => {
         if (!current() || selected.id !== id || selected.owner !== owner || (admitted && !admitted())) return false;
-        await cleanupSession(id, killMux, reason);
+        const reason = intent === 'replace-employee' ? 'employee_replaced' : intent === 'bulk-delete' ? 'user_bulk_delete' : 'user_delete';
+        await cleanupSession(id, intent !== 'detach', reason);
         return true;
       };
     }),

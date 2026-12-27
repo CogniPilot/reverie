@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use tokio::runtime::Handle;
 
 pub mod attachments;
+pub mod deletion;
 pub mod history_index;
 pub mod pane_waits;
 pub mod settings_restore;

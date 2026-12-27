@@ -1,3 +1,4 @@
+import type { CapturedDeletion, DeletionIntent, DeletionTransport, NativeLiveSessions } from './rust-front/live-session-map.js';
 import { sameCopyStep, type CrossAccountCopyDecision } from './cross-account-decision.js';
 import { nativeOffice, type ConversationChange, type HookAdmission, type NativeHookDispatch, type NativeManagedPollLease, type NativeCompactionReport, type NativeConsolePty, type NativeInputIdentity, type NativeMuxRestartKind, type NativeMuxStartup, type NativeMuxStartupPane, type NativeMuxStartupRefusal, type NativeMuxWrite, type NativePaneDeadline, type NativePaneOperation, type NativeProviderCheck, type NativeReplayInput, type NativeRuntimeThread, type NativeSessionClock, type NativeSessionIdentity, type NativeSessionContextReset, type NativeSessionConversation, type NativeSessionTab, type NativeSessionTerminal, type NativeTerminalReplay, type NativeTerminalClientKind, type NativeViewerProbe, type NativeWorkspaceStart } from './owner-auth/native-module.js';
 import type { NativeSessionStop, NativeStopTarget, NativePromptLine, NativeSessionRuntime, NativeStopMuxEffect, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
@@ -6605,6 +6606,33 @@ export class Session extends EventEmitter {
     const plan = this.captureStopPlan(!killMux ? 'detach' : mux ? 'mux' : 'direct');
     const endMux = killMux && mux ? this.captureMuxStop(mux) : undefined;
     return { plan, mux, pty, endMux, admitted };
+  }
+
+  /** Select both the native registration and the concrete transport before
+   * any previous deletion or layout operation can delay this one. */
+  captureDeletion(records: NativeLiveSessions, intent: DeletionIntent): (admitted: boolean) => CapturedDeletion | undefined {
+    const mux = this._mux, pty = this.ptyProcess;
+    const selection = records.selectDeletion(
+      this.#identity.source(), this.#runtime, this.terminalState, intent, !!mux,
+    );
+    if (!selection) return () => undefined;
+    const endMux = selection.killing && mux ? this.captureMuxStop(mux) : undefined;
+    const original = () => this._mux === mux && (this.ptyProcess === pty || this.ptyProcess === null)
+      && (!endMux || endMux.current());
+    return (admitted: boolean) => {
+      const claimed = records.claimDeletion(selection.selected, this.terminalState, admitted && original());
+      if (!claimed) return;
+      const { cleanup, killing, reason, stop: plan } = claimed;
+      const reserved = () => records.cleanupCurrent(cleanup);
+      const transport: DeletionTransport = {
+        require: () => {
+          if (!reserved() || !plan.current(this.terminalState) || !original())
+            throw new Error('Session cleanup required: original session changed');
+        },
+        stop: current => this.stop(killing, { plan, mux, pty, endMux, admitted: () => current() && reserved() }),
+      };
+      return { cleanup, killing, reason, transport };
+    };
   }
 
   /** Bind cleanup to the current transports before the caller awaits other work. */

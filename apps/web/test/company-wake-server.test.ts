@@ -71,20 +71,80 @@ describe('company recovery server stop boundary', () => {
     expect(f.server.sessions.get('runtime')).toBe(successor);
     expect(f.server.sessions.cleanupPending('runtime')).toBe(false);
   });
+  it.each(['mode', 'stop'])('keeps a bulk deletion bound to the transport selected before an intervening %s', async change => {
+    const f = serverFixture();
+    const session = f.server.sessions.get('runtime') as Session;
+    const later = f.server.captureSessionDeletion(session, 'bulk-delete');
+    if (change === 'mode') {
+      session.setMode('shell');
+      session.setMode('claude');
+    } else {
+      await session.stop(false);
+    }
+    expect(await later()).toBe(false);
+    expect(f.save).not.toHaveBeenCalled();
+    expect(f.stop).not.toHaveBeenCalled();
+    expect(f.markClosing).not.toHaveBeenCalled();
+    expect(f.server.sessions.get('runtime')).toBe(session);
+    expect(await f.server.captureSessionDeletion(session, 'delete')()).toBe(true);
+  });
+
+  it('rechecks the captured transport at the durable stop intent callback', async () => {
+    const f = serverFixture();
+    const session = f.server.sessions.get('runtime') as Session;
+    const persist = vi.fn();
+    f.server.companyService.setDesiredRunning = async (_id: string, _running: boolean, admitted: () => boolean) => {
+      session.setMode('shell');
+      session.setMode('claude');
+      if (admitted()) persist();
+    };
+    const remove = f.server.captureSessionDeletion(session, 'delete');
+    await expect(remove()).rejects.toThrow(/original session changed/);
+    expect(persist).not.toHaveBeenCalled();
+    expect(f.stop).not.toHaveBeenCalled();
+    expect(f.server.sessions.cleanupPending(session.id)).toBe(false);
+    expect(f.markClosing).toHaveBeenLastCalledWith(false);
+  });
+
+  it('consumes a refused employee selection without a stop and allows a new request', async () => {
+    const f = serverFixture();
+    const session = f.server.sessions.get('runtime');
+    const remove = f.server.captureSessionDeletion(session, 'replace-employee');
+    expect(await remove(() => false)).toBe(false);
+    expect(await remove(() => true)).toBe(false);
+    expect(f.save).not.toHaveBeenCalled();
+    expect(f.stop).not.toHaveBeenCalled();
+    expect(await f.server.captureSessionDeletion(session, 'replace-employee')(() => true)).toBe(true);
+    expect(f.stop).toHaveBeenCalledOnce();
+  });
+
+  it('leaves the original registration available if a runtime change precedes the first native cleanup turn', async () => {
+    const f = serverFixture();
+    const session = f.server.sessions.get('runtime') as Session;
+    const pending = f.server.cleanupSession(session.id, true);
+    session.setMode('shell');
+    session.setMode('claude');
+    await expect(pending).rejects.toThrow(/original session changed/);
+    expect(f.save).not.toHaveBeenCalled();
+    expect(f.stop).not.toHaveBeenCalled();
+    expect(f.server.sessions.get(session.id)).toBe(session);
+    expect(f.server.sessions.cleanupPending(session.id)).toBe(false);
+  });
+
   it('spends a deletion selection only on its original registration', async () => {
     const f = serverFixture();
     const session = f.server.sessions.get('runtime');
-    const before = f.server.captureSessionDeletion(session);
+    const before = f.server.captureSessionDeletion(session, 'bulk-delete');
     f.server.sessions.delete('runtime');
     f.server.sessions.set('runtime', session);
 
-    expect(await before(true, 'user_bulk_delete')).toBe(false);
+    expect(await before()).toBe(false);
     expect(f.save).not.toHaveBeenCalled();
     expect(f.stop).not.toHaveBeenCalled();
     expect(f.server.sessions.get('runtime')).toBe(session);
 
-    const current = f.server.captureSessionDeletion(session);
-    expect(await current(true, 'user_delete')).toBe(true);
+    const current = f.server.captureSessionDeletion(session, 'delete');
+    expect(await current()).toBe(true);
     expect(f.save).toHaveBeenCalledOnce();
     expect(f.stop).toHaveBeenCalledOnce();
     expect(f.server.sessions.has('runtime')).toBe(false);

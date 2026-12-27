@@ -109,10 +109,16 @@ export async function claimEmployeeThread(
   if (selected.status === 'stop') {
     if (!selected.session || !reservation.current()) return refuse(CHANGED);
     const oldId = selected.session.id;
-    const stop = ctx.captureSessionDeletion(selected.session);
+    let stop: ReturnType<SessionPort['captureSessionDeletion']>;
+    try {
+      stop = ctx.captureSessionDeletion(selected.session, 'replace-employee');
+    } catch {
+      // The mux can refuse the original registration before any stop is admitted.
+      return refuse(CHANGED);
+    }
     if (!flights.beginStop(claim, Date.now())) return refuse(CHANGED);
     try {
-      const stopped = await stop(true, 'employee_replaced', reservation.current);
+      const stopped = await stop(reservation.current);
       if (!flights.finishStop(claim)) throw new Error('The native stop claim changed');
       if (!stopped) return refuse(CHANGED);
     } catch {

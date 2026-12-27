@@ -1752,7 +1752,7 @@ describe('SubagentWatcher', () => {
       expect(completedHandler).toHaveBeenCalled();
     });
 
-    it("killSubagentsForSession scans the process table ONCE for all of a session's agents", async () => {
+    it.each(['current', 'during-scan', 'after-first'] as const)('uses one scan and checks session admission before every stop (%s)', async change => {
       // One readline per transcript: discovery reads each agent's file in turn.
       const rls: ReturnType<typeof createMockRl>[] = [];
       mockCreateInterface.mockImplementation(() => {
@@ -1783,16 +1783,36 @@ describe('SubagentWatcher', () => {
       const matching = { pid: 4242, matches: (session: string) => session === 'session1',
         terminate: vi.fn(() => true), close: vi.fn() };
       const other = { pid: 4343, matches: () => false, terminate: vi.fn(() => true), close: vi.fn() };
-      scanProcesses.mockResolvedValueOnce([matching, other]);
-      await watcher.killSubagentsForSession('/home/user/project', 'session1');
-
+      let current = true;
+      const completed = vi.fn(() => {
+        if (change === 'after-first') current = false;
+      });
+      watcher.on('subagent:completed', completed);
+      scanProcesses.mockImplementationOnce(async () => {
+        if (change === 'during-scan') current = false;
+        return [matching, other];
+      });
+      const stopping = watcher.killSubagentsForSession('/home/user/project', 'session1', () => {
+        if (!current) throw new Error('Original selection changed');
+      });
+      if (change === 'current') await stopping;
+      else await expect(stopping).rejects.toThrow('Original selection changed');
       expect(scanProcesses).toHaveBeenCalledExactlyOnceWith(['session1']);
-      expect(watcher.getSubagentsForSession('/home/user/project').map((a) => [a.agentId, a.status]).sort())
-        .toEqual([['k1', 'completed'], ['k2', 'completed'], ['k3', 'completed']]);
-      expect(matching.terminate).toHaveBeenCalledExactlyOnceWith('session1');
       expect(other.terminate).not.toHaveBeenCalled();
       expect(matching.close).toHaveBeenCalledTimes(1);
       expect(other.close).toHaveBeenCalledTimes(1);
+      if (change === 'during-scan') {
+        expect(matching.terminate).not.toHaveBeenCalled();
+        expect(completed).not.toHaveBeenCalled();
+        return;
+      }
+      expect(matching.terminate).toHaveBeenCalledExactlyOnceWith('session1');
+      if (change === 'after-first') {
+        expect(completed).toHaveBeenCalledOnce();
+        return;
+      }
+      expect(watcher.getSubagentsForSession('/home/user/project').map((a) => [a.agentId, a.status]).sort())
+        .toEqual([['k1', 'completed'], ['k2', 'completed'], ['k3', 'completed']]);
     });
   });
 

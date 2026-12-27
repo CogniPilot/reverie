@@ -33,24 +33,24 @@ it('never revives pending registration effects after ownership changes away and 
   const vacancy = live.claimVacancy(session.id)!;
   expect(vacancy.publish(session)).toBe(true);
   const snapshot = live.captureSnapshotRegistration(session)!;
-  const remove = live.captureCleanup(session);
+  const remove = live.selectDeletion(session, 'delete');
   session.owner = 'original';
   expect(snapshot.current()).toBe(true);
   session.owner = 'successor';
   expect(snapshot.current()).toBe(false);
   session.owner = 'original';
   const beforeDelete = { snapshot: snapshot.current(), rebuild: vacancy.published() };
-  const stale = remove(true);
+  const stale = remove(true)?.claim;
   const admitted = stale != null;
   stale?.release();
   expect({ ...beforeDelete, admitted }).toEqual({ snapshot: false, rebuild: false, admitted: false });
   expect(live.captureSnapshotRegistration(session)?.current()).toBe(true);
-  const fresh = live.captureCleanup(session)(true)!;
+  const fresh = live.selectDeletion(session, 'delete')(true)!.claim;
   session.owner = 'successor';
   session.owner = 'original';
   expect(fresh.current()).toBe(false);
   expect(fresh.release()).toBe(true);
-  expect(live.captureCleanup(session)(true)?.release()).toBe(true);
+  expect(live.selectDeletion(session, 'delete')(true)?.claim.release()).toBe(true);
   live.clear();
 });
 
@@ -63,7 +63,7 @@ it('rejects a rollback snapshot for a different owner without consuming the vali
   live.set(session.id, session);
   const original = JSON.stringify({ id: session.id, owner: 'original', retained: true });
   saved.set(session.id, original);
-  const cleanup = live.captureCleanup(session)(true)!;
+  const cleanup = live.selectDeletion(session, 'delete')(true)!.claim;
   const snapshot = (owner: string) => ({
     owner, json: JSON.stringify({ id: session.id, owner }), supplied: ['id', 'owner'],
   });

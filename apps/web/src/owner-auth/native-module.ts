@@ -2374,6 +2374,7 @@ interface OfficeModule {
     maxUnits: number,
   ) => NativeTerminalReplay;
   OfficeSessionTab: new (name: string, source?: SessionNameSource) => NativeSessionTab;
+  officeDeleteSelected(count: number, remove: (index: number) => Promise<boolean>): Promise<number>;
   OfficeSessionStop: new (
     source: NativeSessionSource, runtime: NativeSessionRuntime, terminal: NativeSessionTerminal, target: NativeStopTarget,
   ) => NativeSessionStop;
@@ -3258,7 +3259,7 @@ export function nativeOffice(): OfficeModule {
     'officeInspectSubagentFile', 'officeListSubagentFiles',
     'officeScanSubagentProcesses',
     'officeWatchSubagentDirectory',
-    'OfficeSessionTab', 'OfficeSessionStop', 'OfficeSettingsRestore', 'OfficeSessionArtifacts', 'OfficeSessionConversation', 'OfficeSessionRuntime',
+    'OfficeSessionTab', 'OfficeSessionStop', 'officeDeleteSelected', 'OfficeSettingsRestore', 'OfficeSessionArtifacts', 'OfficeSessionConversation', 'OfficeSessionRuntime',
     'officeSessionMode', 'officeDecodeRecoveryRequest', 'officeDecodeRuntimeRequest', 'officeDecodeInteractiveStart',
     'officeRunOwnerRestart',
     'OfficeSubmittedPromptTracker', 'officeDeriveSessionTitle',

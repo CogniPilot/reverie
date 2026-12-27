@@ -926,6 +926,43 @@ describe('session-routes', () => {
       expect(harness.ctx.cleanupSession).toHaveBeenCalled();
     });
 
+    it('captures only the reader’s own sessions and excludes sessions created during deletion', async () => {
+      vi.stubEnv('REVERIE_MULTIUSER', '1');
+      const scoped = await createEnvelopeHarness((app, ctx) => {
+        app.addHook('onRequest', async req => { req.authUser = { username: 'alice', role: 'user' }; });
+        registerSessionRoutes(app, ctx, { verifiedOwner: trustedFixtureOwner });
+      });
+      try {
+        const current = scoped.ctx.sessions.get(scoped.ctx._sessionId)!;
+        scoped.ctx.sessions.clear();
+        const own = { ...current, id: 'selected', owner: 'alice' };
+        scoped.ctx.sessions.set(own.id, own);
+        scoped.ctx.sessions.set('foreign', { ...current, id: 'foreign', owner: 'bob' });
+        scoped.ctx.sessions.set('unowned', { ...current, id: 'unowned', owner: undefined });
+        scoped.ctx.cleanupSession.mockImplementationOnce(async () => {
+          scoped.ctx.sessions.set('new', { ...own, id: 'new' });
+        });
+        const result = await scoped.app.inject({ method: 'DELETE', url: '/api/sessions' });
+        expect(result.json().data.killed).toBe(1);
+        expect(scoped.ctx.captureSessionDeletion).toHaveBeenCalledExactlyOnceWith(own, 'bulk-delete');
+        expect(scoped.ctx.cleanupSession).toHaveBeenCalledExactlyOnceWith(own.id, true, 'user_bulk_delete');
+      } finally {
+        await scoped.app.close();
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it('does not stop a later session when the previous deletion is unconfirmed', async () => {
+      const first = harness.ctx.sessions.get(harness.ctx._sessionId)!;
+      const later = { ...first, id: 'after-unconfirmed' };
+      harness.ctx.sessions.set(later.id, later);
+      harness.ctx.cleanupSession.mockRejectedValueOnce(new Error('Unconfirmed session stop'));
+      const response = await harness.app.inject({ method: 'DELETE', url: '/api/sessions' });
+      expect(response.statusCode).toBe(500);
+      expect(harness.ctx.cleanupSession).toHaveBeenCalledExactlyOnceWith(first.id, true, 'user_bulk_delete');
+      expect(harness.ctx.sessions.get(later.id)).toBe(later);
+    });
+
     it('skips a registration replaced while an earlier session is being removed', async () => {
       const first = harness.ctx.sessions.get(harness.ctx._sessionId)!;
       const later = { ...first, id: 'later-cleanup' };

@@ -412,6 +412,10 @@ impl SessionTerminal {
         }
     }
 
+    pub(crate) fn stop_available(&self) -> bool {
+        self.lifecycle.stop_available()
+    }
+
     pub(crate) fn capture_stop(&self) -> StopCapture {
         self.lifecycle.capture_stop()
     }

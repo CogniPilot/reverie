@@ -1,5 +1,6 @@
 //! Own live session registration slots and their observable insertion order.
 pub mod capacity;
+pub mod deletion;
 pub mod effects;
 mod identity;
 mod listeners;
@@ -379,7 +380,7 @@ impl LiveSessions {
     }
 
     /// Admit a user-selected deletion only against the original live registration.
-    pub fn claim_registered_cleanup(
+    fn claim_registered_cleanup(
         &mut self,
         registration: &SessionRegistration,
         killing: bool,

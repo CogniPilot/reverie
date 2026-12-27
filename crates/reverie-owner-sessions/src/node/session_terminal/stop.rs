@@ -44,7 +44,7 @@ pub enum OfficeStopMuxEffect {
 }
 
 #[napi]
-pub struct OfficeSessionStop(SessionStop);
+pub struct OfficeSessionStop(pub(in crate::node) SessionStop);
 
 impl OfficeSessionStop {
     fn error(&self, error: StopError) -> Error {

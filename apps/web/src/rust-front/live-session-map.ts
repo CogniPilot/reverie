@@ -1,5 +1,5 @@
 /** Map-compatible access to native live session registrations. */
-import { nativeOffice, type NativeSessionSource, type NativeUsageUpdate } from '../owner-auth/native-module.js';
+import { nativeOffice, type NativeSessionSource, type NativeSessionRuntime, type NativeSessionTerminal, type NativeSessionStop, type NativeUsageUpdate } from '../owner-auth/native-module.js';
 import type { Session } from '../session.js';
 import type { NativeSavedPaneRestore, NativeSavedSessions, NativeUsageHistory } from '../state-store.js';
 import { runSessionEffects, type NativeEffectDriver, type NativeEffectTurn, type SessionEffects } from './session-effects.js';
@@ -10,6 +10,32 @@ import {
 
 declare const sessionCleanup: unique symbol;
 type NativeSessionCleanup = { readonly [sessionCleanup]: true };
+declare const deletionSelection: unique symbol;
+type NativeSelectedDeletion = { readonly [deletionSelection]: true };
+export type DeletionIntent = 'delete' | 'detach' | 'bulk-delete' | 'replace-employee';
+
+export interface DeletionTransport {
+  require(): void;
+  stop(admitted: () => boolean): Promise<void>;
+}
+
+interface NativeDeletionClaim {
+  cleanup: NativeSessionCleanup;
+  killing: boolean;
+  reason: string;
+}
+
+export interface CapturedDeletion extends NativeDeletionClaim {
+  transport: DeletionTransport;
+}
+
+export interface SelectedCleanup {
+  claim: LiveSessionCleanup;
+  reason: string;
+  killMux: boolean;
+  transport: DeletionTransport;
+}
+
 declare const sessionVacancy: unique symbol;
 type NativeSessionVacancy = { readonly [sessionVacancy]: true };
 declare const paneAdoption: unique symbol;
@@ -133,8 +159,12 @@ export interface NativeLiveSessions {
     inspection: NativeUploadInspection
   ): Promise<void>;
   claimCleanup(id: string, killing: boolean): NativeSessionCleanup | null | undefined;
-  claimRegisteredCleanup(registration: NativeSessionRegistration, killing: boolean):
-    NativeSessionCleanup | null | undefined;
+  selectDeletion(
+    session: NativeSessionSource, runtime: NativeSessionRuntime, terminal: NativeSessionTerminal,
+    intent: DeletionIntent, multiplexed: boolean,
+  ): { selected: NativeSelectedDeletion; killing: boolean } | null | undefined;
+  claimDeletion(selected: NativeSelectedDeletion, terminal: NativeSessionTerminal, admitted: boolean):
+    (NativeDeletionClaim & { stop: NativeSessionStop }) | null | undefined;
   cleanupCurrent(claim: NativeSessionCleanup): boolean;
   cleanupPublished(claim: NativeSessionCleanup): boolean;
   beginRemoval(claim: NativeSessionCleanup, guarded: boolean, pinned: boolean): boolean | null | undefined;
@@ -373,13 +403,14 @@ export class LiveSessionMap implements Map<string, Session> {
     return this.bindCleanup(this.records.claimCleanup(id, killing));
   }
 
-  captureCleanup(session: Session): (killing: boolean) => LiveSessionCleanup | undefined {
-    const registration = this.registrationOf(session);
-    const id = session.id;
-    const owner = session.owner;
-    return (killing) => {
-      if (!registration || session.id !== id || session.owner !== owner) return;
-      return this.bindCleanup(this.records.claimRegisteredCleanup(registration, killing));
+  selectDeletion(session: Session, intent: DeletionIntent): (admitted: boolean) => SelectedCleanup | undefined {
+    const select = session.captureDeletion(this.records, intent);
+    return (admitted) => {
+      const selected = select(admitted);
+      if (!selected) return;
+      const claim = this.bindCleanup(selected.cleanup);
+      if (!claim) throw new Error('Session cleanup required: native reservation is unavailable');
+      return { claim, reason: selected.reason, killMux: selected.killing, transport: selected.transport };
     };
   }
 

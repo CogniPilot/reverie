@@ -8,7 +8,7 @@ import type { Session } from '../../session.js';
 import type { SessionState } from '../../types.js';
 import type { TabLayout } from '../../tab-layout.js';
 import type { SessionPlacementHint } from '../../tab-layout-service.js';
-import type { DetachedSessionRetirement, LiveSessionVacancy } from '../../rust-front/live-session-map.js';
+import type { DeletionIntent, DetachedSessionRetirement, LiveSessionVacancy } from '../../rust-front/live-session-map.js';
 import type { SessionCapacityScope } from '../../session-capacity.js';
 import type { NativeRestoreTarget } from '../../owner-auth/native-module.js';
 
@@ -30,11 +30,7 @@ export interface PublishedSession {
   current(): boolean;
 }
 
-export type LiveSessionDeletion = (
-  killMux: boolean,
-  reason: 'user_delete' | 'user_bulk_delete' | 'employee_replaced',
-  admitted?: () => boolean,
-) => Promise<boolean>;
+export type LiveSessionDeletion = (admitted?: () => boolean) => Promise<boolean>;
 
 export interface SessionPort {
   readonly terminalInput: TerminalInputService;
@@ -58,7 +54,7 @@ export interface SessionPort {
     reason?: string,
     expected?: { session: Session; owner: string | undefined }
   ): Promise<void>;
-  captureSessionDeletion(session: Session): LiveSessionDeletion;
+  captureSessionDeletion(session: Session, intent: DeletionIntent): LiveSessionDeletion;
   retireDetachedSession(id: string, mayAccess: (owner: string | undefined) => boolean): DetachedSessionRetirement;
   setupSessionListeners(session: Session): Promise<void>;
   persistSessionState(session: Session): void;

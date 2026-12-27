@@ -1746,7 +1746,7 @@ export function registerSessionRoutes(
     }
 
     const session = findSessionOrFail(ctx, id, req);
-    if (!(await ctx.captureSessionDeletion(session)(killMux, 'user_delete')))
+    if (!(await ctx.captureSessionDeletion(session, killMux ? 'delete' : 'detach')()))
       return createErrorResponse(ApiErrorCode.CONFLICT, 'The original session changed or is already closing');
     return {};
   });
@@ -1759,12 +1759,8 @@ export function registerSessionRoutes(
     const user = getAuthUser(req);
     const candidates = Array.from(ctx.sessions.values())
       .filter((s) => canAccessOwned(user, s.owner))
-      .map((session) => ctx.captureSessionDeletion(session));
-    let killed = 0;
-
-    for (const remove of candidates) {
-      if (await remove(true, 'user_bulk_delete')) killed++;
-    }
+      .map((session) => ctx.captureSessionDeletion(session, 'bulk-delete'));
+    const killed = await nativeOffice().officeDeleteSelected(candidates.length, index => candidates[index]!());
 
     return { success: true, data: { killed } };
   });

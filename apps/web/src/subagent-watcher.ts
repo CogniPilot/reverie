@@ -621,27 +621,32 @@ export class SubagentWatcher extends EventEmitter {
   /**
    * Stop the subagents of the selected session in a shared working directory.
    */
-  async killSubagentsForSession(workingDir: string, sessionId?: string): Promise<void> {
+  async killSubagentsForSession(workingDir: string, sessionId: string, requireCurrent: () => void): Promise<void> {
+    requireCurrent();
     const project = this.getProjectHash(workingDir);
     const targets = this.sources.agents().filter(
-      (agent) => agent.projectHash === project && this.agentStillActive(agent) && (!sessionId || agent.sessionId === sessionId),
+      (agent) => agent.projectHash === project && this.agentStillActive(agent) && agent.sessionId === sessionId,
     );
-    await this.stopSubagents(targets);
+    await this.stopSubagents(targets, requireCurrent);
   }
 
-  private async stopSubagents(targets: NativeSubagentRow[]): Promise<boolean> {
+  private async stopSubagents(targets: NativeSubagentRow[], requireCurrent?: () => void): Promise<boolean> {
     if (targets.length === 0) return false;
 
     return this.withProcesses(targets, (processes) => {
       const available = new Set(processes);
       for (const agent of targets) {
+        // A census can outlive the cleanup and completion listeners can revoke it.
+        requireCurrent?.();
         if (!this.agentStillActive(agent)) continue;
         for (const process of available) {
           if (!process.matches(agent.sessionId)) continue;
+          requireCurrent?.();
           available.delete(process);
           process.terminate(agent.sessionId);
           break;
         }
+        requireCurrent?.();
         this.markSubagentAsCompleted(agent);
       }
     });

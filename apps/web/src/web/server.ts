@@ -413,7 +413,7 @@ import type { AuthUser } from '../types/user.js';
 import { ownerIdentityInFront } from '../rust-front/owner-sessions.js';
 import { crossAccountResumeOf, setCrossAccountResumeResolver } from '../cross-account-resume-policy.js';
 import { TerminalLane, terminalReadsInFront, withPaneStats } from '../rust-front/terminals.js';
-import { LiveSessionMap, type LiveSessionCleanup, type LiveSessionListeners, type LiveSessionVacancy, type TranscriptObservation } from '../rust-front/live-session-map.js';
+import { LiveSessionMap, type DeletionIntent, type DeletionTransport, type LiveSessionCleanup, type LiveSessionListeners, type LiveSessionVacancy, type TranscriptObservation } from '../rust-front/live-session-map.js';
 
 interface AttachedSessionListeners {
   session: Session;
@@ -421,12 +421,23 @@ interface AttachedSessionListeners {
   refs: SessionListenerRefs;
 }
 
+type ClaimedCleanup = {
+  sessionId: string;
+  killMux: boolean;
+  reason?: string;
+  claim: LiveSessionCleanup;
+  admitted?: () => boolean;
+} & (
+  | { kind: 'selected'; session: Session; transport: DeletionTransport }
+  | { kind: 'candidate'; session: Session }
+  | { kind: 'missing'; session: undefined }
+);
+
 interface SessionRemoval {
   session: Session | undefined;
   claim: LiveSessionCleanup;
   assertCurrent: () => void;
-  stopOriginal?: () => Promise<void>;
-  stopRegular?: () => Promise<void>;
+  transport?: { kind: 'candidate' | 'selected'; require(): void; stop(): Promise<void> };
 }
 
 /** How long stop() waits for the front channel to flush its last frames, `unbind` included, before failing. */
@@ -3375,14 +3386,13 @@ export class WebServer extends EventEmitter {
     return true;
   }
 
-  private captureSessionDeletion(session: Session): LiveSessionDeletion {
+  private captureSessionDeletion(session: Session, intent: DeletionIntent): LiveSessionDeletion {
     const sessionId = session.id;
-    const claimCleanup = this.sessions.captureCleanup(session);
-    return async (killMux, reason, admitted) => {
-      if (admitted && !admitted()) return false;
-      const claim = claimCleanup(killMux);
-      if (!claim) return false;
-      await this.cleanupClaimedSession({ sessionId, killMux, reason, session, claim, admitted });
+    const select = this.sessions.selectDeletion(session, intent);
+    return async admitted => {
+      const selected = select(!admitted || admitted());
+      if (!selected) return false;
+      await this.cleanupClaimedSession({ kind: 'selected', sessionId, session, admitted, ...selected });
       return true;
     };
   }
@@ -3390,53 +3400,54 @@ export class WebServer extends EventEmitter {
   private async cleanupSession(sessionId: string, killMux: boolean = true, reason?: string,
     expected?: {session: Session; owner: string | undefined}): Promise<void> {
     const session = this.sessions.get(sessionId);
-    const owner = session?.owner;
-    if (expected && (session !== expected.session || session.id !== sessionId || owner !== expected.owner))
+    if (expected && (session !== expected.session || session.id !== sessionId || session.owner !== expected.owner))
       throw new Error('Candidate cleanup required: original session is no longer current');
+    if (session && !expected) {
+      const selected = this.sessions.selectDeletion(session, killMux ? 'delete' : 'detach')(true);
+      if (selected) await this.cleanupClaimedSession({ kind: 'selected', sessionId, session, ...selected, reason });
+      return;
+    }
     const claim = this.sessions.claimCleanup(sessionId, killMux);
     if (!claim) {
       if (expected) throw new Error('Candidate cleanup required: another cleanup is in progress');
       return;
     }
-    await this.cleanupClaimedSession({ sessionId, killMux, reason, session, claim, candidate: expected?.session });
+    const target = session ? { kind: 'candidate' as const, session } : { kind: 'missing' as const, session };
+    await this.cleanupClaimedSession({ sessionId, killMux, reason, claim, ...target });
   }
 
-  private async cleanupClaimedSession(cleanup: {
-    sessionId: string;
-    killMux: boolean;
-    reason?: string;
-    session: Session | undefined;
-    claim: LiveSessionCleanup;
-    candidate?: Session;
-    admitted?: () => boolean;
-  }): Promise<void> {
-    const { sessionId, killMux, reason, session, claim, candidate, admitted: authorized } = cleanup;
+  private async cleanupClaimedSession(cleanup: ClaimedCleanup): Promise<void> {
+    const { sessionId, killMux, reason, session, claim, admitted: authorized } = cleanup;
     const owner = session?.owner;
     const assertCurrent = () => {
       if (!claim.current() || session?.owner !== owner || (authorized && !authorized()))
         throw new Error('Session cleanup required: original session changed');
     };
     let closing = false;
-    let stopOriginal: ReturnType<Session['captureCleanupStop']> | undefined;
-    let stopRegular: SessionRemoval['stopRegular'];
     try {
+      const admitted = () => { assertCurrent(); return true; };
+      const transport: SessionRemoval['transport'] = cleanup.kind === 'candidate'
+        ? { kind: 'candidate', ...cleanup.session.captureCleanupStop(admitted) }
+        : cleanup.kind === 'selected'
+          ? { kind: 'selected', require: cleanup.transport.require, stop: () => cleanup.transport.stop(admitted) }
+          : undefined;
+      const beforeStop = () => {
+        assertCurrent();
+        transport?.require();
+        return true;
+      };
       const complete = await claim.runLifecycle(assertCurrent, {
         'prepare-cleanup': () => {
-          const admitted = () => { assertCurrent(); return true; };
-          stopOriginal = candidate?.captureCleanupStop(admitted);
-          stopRegular = stopOriginal ? undefined : session?.captureStop(killMux, admitted);
+          beforeStop();
           session?.markClosing(true);
           closing = true;
         },
         'clear-running-intent': async () => {
-          await this.companyService?.setDesiredRunning(sessionId, false, () => {
-            assertCurrent();
-            stopOriginal?.require();
-            return true;
-          });
+          beforeStop();
+          await this.companyService?.setDesiredRunning(sessionId, false, beforeStop);
         },
         'remove-with-layout': () => this.removeSessionWithLayout(sessionId, {
-          session, claim, assertCurrent, stopOriginal: stopOriginal?.stop, stopRegular,
+          session, claim, assertCurrent, transport,
         }),
         'announce-removal': () => {
           getLifecycleLog().log({
@@ -3462,10 +3473,11 @@ export class WebServer extends EventEmitter {
     sessionId: string,
     cleanup: SessionRemoval
   ): Promise<void> {
-    const { session, claim, assertCurrent, stopOriginal } = cleanup;
+    const { session, claim, assertCurrent, transport } = cleanup;
     assertCurrent();
+    transport?.require();
     const pinned = session?.pinned === true || this.store.getSession(sessionId)?.pinned === true;
-    const coordinateLayout = claim.beginRemoval(stopOriginal !== undefined, pinned);
+    const coordinateLayout = claim.beginRemoval(transport?.kind === 'candidate', pinned);
     if (coordinateLayout == null) throw new Error('Session cleanup required: original session changed');
     if (coordinateLayout) {
       if (!session) throw new Error('Session cleanup required: original session is unavailable');
@@ -3479,30 +3491,41 @@ export class WebServer extends EventEmitter {
   }
 
   private async _doCleanupSession(sessionId: string, cleanup: SessionRemoval): Promise<void> {
-    const { session, claim, assertCurrent, stopOriginal, stopRegular } = cleanup;
+    const { session, claim, assertCurrent, transport } = cleanup;
+    assertCurrent();
+    transport?.require();
     const requireSession = () => {
       if (!session) throw new Error('Session cleanup required: original session is unavailable');
       return session;
     };
+    const requireSelected = () => {
+      if (transport?.kind !== 'selected') throw new Error('Session cleanup required: original transport stop is unavailable');
+      return transport;
+    };
     const completed = await claim.runRemoval(assertCurrent, {
       async 'stop-guarded'() {
-        if (!stopOriginal) throw new Error('Session cleanup required: original guarded stop is unavailable');
-        await stopOriginal();
+        if (transport?.kind !== 'candidate') throw new Error('Session cleanup required: original guarded stop is unavailable');
+        await transport.stop();
       },
       'clear-displacement': () => {
         this._customModelDisplacedNotified.delete(sessionId);
       },
       async 'stop-subagents'() {
+        const selected = requireSelected();
         const original = requireSession();
+        const requireOriginal = () => {
+          assertCurrent();
+          selected.require();
+        };
         try {
-          await subagentWatcher.killSubagentsForSession(original.workingDir, sessionId);
+          await subagentWatcher.killSubagentsForSession(original.workingDir, sessionId, requireOriginal);
         } catch (err) {
+          requireOriginal();
           console.error(`[Server] Failed to kill subagents for session ${sessionId}:`, err);
         }
       },
       async 'stop-session'() {
-        if (!stopRegular) throw new Error('Session cleanup required: original transport stop is unavailable');
-        await stopRegular();
+        await requireSelected().stop();
       },
       'detach-observers': () => this.detachRemovedSessionObservers(sessionId, session),
       'remove-session-files': () => this.removeSessionFiles(requireSession(), claim, assertCurrent),

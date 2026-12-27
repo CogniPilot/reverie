@@ -1,4 +1,5 @@
 //! Adapt session registration slots to the console's in-process Session objects.
+mod deletion;
 mod pane_adoption;
 mod rebuild;
 mod removal;
@@ -6,6 +7,10 @@ mod transcripts;
 mod uploads;
 mod usage;
 
+pub use deletion::{
+    OfficeClaimedDeletion, OfficeDeletionIntent, OfficeDeletionSelection, OfficeSelectedDeletion,
+    office_delete_selected,
+};
 pub use pane_adoption::{
     OfficeAdoptionEffect, OfficePaneAdoption, OfficePaneAdoptionDriver, OfficePaneAdoptionTurn,
 };
@@ -396,17 +401,6 @@ impl OfficeLiveSessions {
     ) -> Option<OfficeSessionCleanup> {
         self.0
             .claim_cleanup(id.to_vec(), killing)
-            .map(|claim| OfficeSessionCleanup { claim })
-    }
-
-    #[napi]
-    pub fn claim_registered_cleanup(
-        &mut self,
-        registration: &OfficeSessionRegistration,
-        killing: bool,
-    ) -> Option<OfficeSessionCleanup> {
-        self.0
-            .claim_registered_cleanup(&registration.0, killing)
             .map(|claim| OfficeSessionCleanup { claim })
     }
 

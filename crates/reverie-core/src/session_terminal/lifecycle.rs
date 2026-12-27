@@ -229,8 +229,12 @@ impl Lifecycle {
             && self.sequence == capture.sequence
     }
 
+    pub(super) fn stop_available(&self) -> bool {
+        self.stopping.is_none()
+    }
+
     pub(super) fn begin_stop(&mut self, request: StopRequest) -> Option<PaneStop> {
-        if self.stopping.is_some() {
+        if !self.stop_available() {
             return None;
         }
         self.sequence = self.sequence.checked_add(1)?;

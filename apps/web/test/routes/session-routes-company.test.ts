@@ -239,6 +239,20 @@ describe('temporary worker creation with company identity and channel inheritanc
       expect((await first).statusCode).toBe(200);
     });
 
+    it('releases a replacement reservation if the original transport cannot be selected', async () => {
+      const employee = await hire();
+      ctx.captureSessionDeletion.mockImplementationOnce(() => { throw new Error('Original mux record changed'); });
+      const body = { employeeId: employee.id, mode: 'opencode' };
+      const refused = await owner(body);
+      expect(refused.json().errorCode).toBe('CONFLICT');
+      expect(ctx.cleanupSession).not.toHaveBeenCalled();
+      expect(ctx.addSession).not.toHaveBeenCalled();
+      ctx.cleanupSession.mockImplementation(async (id: string) => void ctx.sessions.delete(id));
+      const retry = await owner(body);
+      expect(retry.statusCode).toBe(200);
+      expect(ctx.cleanupSession).toHaveBeenCalledExactlyOnceWith('test-session-1', true, 'employee_replaced');
+    });
+
     it('refuses when the old session survives the stop, instead of running two on one thread', async () => {
       const abe = await hire();
       const response = await owner({ employeeId: abe.id, mode: 'opencode' });
