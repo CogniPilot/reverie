@@ -262,9 +262,11 @@ struct Phase {
     /// How many reads of the state file found a new publication and decoded it.
     decodes: u32,
     p50: f64,
+    p95: f64,
     p99: f64,
     p999: f64,
     max: f64,
+    over_one_second: u32,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -288,8 +290,7 @@ struct Measured {
 ///
 /// The gate is on memory reads: 99 of 100 reads of the state file are answered within a
 /// millisecond in both conditions. A read on the lane costs two context switches, so its tail
-/// is the host scheduler's; it is measured and reported here, and bounded only by the lane's
-/// own deadline.
+/// depends on the host scheduler. Both paths must also meet the one-second interaction budget.
 #[test]
 #[ignore = "requires explicit REVERIE_TEST_NODE; entry gate: read latency while fd 3 is saturated"]
 fn memory_reads_stay_under_a_millisecond_at_two_thousand_a_second_while_the_stream_channel_is_saturated()
@@ -389,16 +390,27 @@ impl Measured {
             ("state file, channel blocked", &measured.state_blocked, true),
             ("read lane, channel blocked", &measured.lane_blocked, false),
         ];
+        // Print all four rows before asserting so CI retains the slow cases.
+        println!(
+            "\n| Read path | Count | Median (µs) | P95 (µs) | P99 (µs) | Max (µs) | Over 1 s |"
+        );
+        println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+        for (name, phase, _) in phases {
+            println!(
+                "| {name} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {} |",
+                phase.requests, phase.p50, phase.p95, phase.p99, phase.max, phase.over_one_second
+            );
+        }
         for (name, phase, memory) in phases {
             assert!(phase.requests >= 10_000, "{name}: {phase:?}");
             assert!(phase.per_second >= 1_900.0, "{name} fell behind: {phase:?}");
-            assert!(phase.p50 <= phase.p99 && phase.p99 <= phase.p999 && phase.p999 <= phase.max);
+            assert!(0.0 <= phase.p50 && phase.p50 <= phase.p95 && phase.p95 <= phase.p99);
+            assert!(phase.p99 <= phase.p999 && phase.p999 <= phase.max);
+            assert_eq!(phase.over_one_second, 0, "{name}: {phase:?}");
+            assert!(phase.max <= 1_000_000.0, "{name}: {phase:?}");
             if memory {
                 assert!(phase.p99 < 1_000.0, "{name} p99 is {} us", phase.p99);
                 assert!(phase.decodes >= 100, "{name} saw no change: {phase:?}");
-            } else {
-                // Never the lane's deadline: every read was answered.
-                assert!(phase.max < 2_000_000.0, "{name}: {phase:?}");
             }
         }
         for flowing in [&measured.state_flowing, &measured.lane_flowing] {

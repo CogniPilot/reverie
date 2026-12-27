@@ -412,9 +412,10 @@ routes table); the console still relays `mux:statsUpdated` and announces
     40 to 80 µs, but its 99th percentile followed the host scheduler: 119 µs
     to 2.8 ms over four runs on a loaded host. The published state measured
     23 to 58 µs at the 99th percentile over four runs, flowing or blocked.
-    The measurement is the ignored test
+    The Rust CI job supplies pinned Node and explicitly runs the otherwise ignored test
     `memory_reads_stay_under_a_millisecond_…` in
-    `crates/reverie-front/src/terminal_lane/reads/tests.rs`.
+    `crates/reverie-front/src/terminal_lane/reads/tests.rs`. Its
+    `terminal-read-timings` artifact records all four cases.
 - **Console client.** `apps/web/src/rust-front/terminals.ts` for descriptor 6,
   `terminal-reads.ts` for descriptor 7, `terminal-state.ts` for descriptor 8
   and `terminal-lane-framing.ts` for the shared framing. It holds no session

@@ -85,6 +85,12 @@ Missing reports, incomplete samples, unexpected labels, invalid durations and
 any sample over one second fail the gate. Download `worker-browser-acceptance`
 and inspect `action-timings/` for raw durations and per-action summaries.
 
+The Rust CI job runs a real console child at 2,000 reads per second with
+output flowing and then blocked. Both the published state and the request
+channel must answer every read within one second. Published state must also
+stay below one millisecond at P99. The `terminal-read-timings` artifact
+reports the four cases in microseconds.
+
 Existing coverage includes `apps/web/test/browser-input-delivery.browser.test.ts`,
 `browser-input-journal.browser.test.ts`, `debug-terminal-view.browser.test.ts`
 and `laptop-reconnect.test.ts`. These cover parts of the contract. A standalone

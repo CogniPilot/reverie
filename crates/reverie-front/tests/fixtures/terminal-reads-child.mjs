@@ -107,9 +107,11 @@ async function phase(read) {
     streamBytes: streamBytes - stream,
     decodes: decodes - decodedBefore,
     p50: at(0.5),
+    p95: at(0.95),
     p99: at(0.99),
     p999: at(0.999),
     max: latencies[total - 1],
+    overOneSecond: latencies.filter((us) => us > 1_000_000).length,
   };
 }
 
