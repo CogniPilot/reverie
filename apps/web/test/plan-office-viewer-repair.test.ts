@@ -13,6 +13,8 @@ import {
   PlanOfficeViewerCommandInput,
   PlanOfficeViewerCommandReceipt,
   planOfficeViewerArgs,
+  planOfficeViewerParentCommand,
+  requirePlanOfficeViewerAttachment,
   planOfficeViewerPrompt,
   runPlanOfficeViewerCommand,
   planOfficeViewerDigest,
@@ -280,6 +282,35 @@ function websiteInput(): PlanOfficeWebsiteClientInput {
     expected: website(),
   };
 }
+it('verifies the command running as PID 1 after the control entrypoint execs the installed front', () => {
+  const { controlCommand } = websiteInput();
+  const front = prefix + '-front/bin/reverie-front';
+  const node = prefix + '-resolved-node/bin/node';
+  const expected = [
+    front, '--node', node, '--entrypoint', controlCommand[1],
+    '--data-dir', '/fixture/data',
+    '--tls-cert', '/fixture/data/certs/server.crt', '--tls-key', '/fixture/data/certs/server.key',
+    '--', 'web', '--host', '0.0.0.0', '--port', '3000',
+  ];
+  expect(planOfficeViewerParentCommand(controlCommand, front, node)).toEqual(expected);
+  expect(() => planOfficeViewerParentCommand(controlCommand, undefined, node)).toThrow();
+  expect(() => planOfficeViewerParentCommand(controlCommand, controlCommand[0], node)).toThrow();
+});
+
+it('accepts only the native front’s exact attach-only tmux client for the selected session', () => {
+  const { muxName } = website();
+  const args = ['tmux', '-N', '-L', 'reverie', 'attach-session', '-t', '=' + muxName];
+  requirePlanOfficeViewerAttachment({ parent: 1, args }, muxName);
+  expect(() => requirePlanOfficeViewerAttachment({ parent: 7, args }, muxName)).toThrow();
+  for (const changed of [
+    args.filter(arg => arg !== '-N'),
+    [...args.slice(0, -1), muxName],
+    [...args.slice(0, -1), '=' + muxName + '0'],
+    args.map(arg => arg === 'reverie' ? 'other' : arg),
+    [...args, '-d'],
+  ]) expect(() => requirePlanOfficeViewerAttachment({ parent: 1, args: changed }, muxName)).toThrow();
+});
+
 it('rechecks the complete original tuple with both readonly TTY descriptors held before one exact detach', () => {
   const events: string[] = [],
     close = [

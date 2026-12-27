@@ -1717,6 +1717,7 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
       });
       entered('team-viewer-repair');
       await runPlanOfficeTeamViewerRepair({
+        entered,
         input,
         evidence,
         driver,
@@ -1868,6 +1869,7 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
 
 /** Shared one-shot move adapter; the first self latch and per-operation return latches never replay. */
 async function runPlanOfficeTeamViewerRepair(p: {
+  entered: PlanOfficeStartupCheckpoint;
   input: Input;
   evidence: Evidence;
   driver: Driver;
@@ -2012,6 +2014,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
     );
   const presence = (record: Json, key: string) => ({ present: Object.hasOwn(record, key), value: record[key] ?? null });
   const snapshot = async () => {
+    p.entered('team-viewer-observe');
     current();
     const chosen = selected(),
       state = readPrivate(path.join(evidence.root, 'data/state.json')) as Json;
@@ -2078,6 +2081,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
         ] as const;
       })
     );
+    p.entered('team-viewer-check-draft');
     const output = captureTarget();
     assert.equal(output.split(draft).length - 1, 1, 'One unsubmitted native draft only');
     assert.ok(output.trimEnd().endsWith(draft), 'The same unsubmitted text remains in the native composer');
@@ -2124,6 +2128,8 @@ async function runPlanOfficeTeamViewerRepair(p: {
     return result;
   };
   const command = async (kind: 'viewer-status' | 'reconnect-viewer', expected: 'allowed' | 'denied', id: string) => {
+    p.entered(expected === 'denied' ? 'team-viewer-denial' :
+      kind === 'reconnect-viewer' ? 'team-viewer-reconnect' : 'team-viewer-status');
     const chosen = selected(),
       row = chosen.target.row;
     const value = PlanOfficeViewerCommandInput.parse({
@@ -2229,6 +2235,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
   const result = await runPlanOfficeViewerRepair({
     current,
     grant: async (enabled) => {
+      p.entered(enabled ? 'team-viewer-grant' : 'team-viewer-revoke');
       await data(
         await owner.request('/api/company/employees/' + caller.employeeId, 'PUT', {
           permissions: { recoverEmployees: enabled },
@@ -2247,11 +2254,13 @@ async function runPlanOfficeTeamViewerRepair(p: {
       });
     },
     draft: async () => {
+      p.entered('team-viewer-draft');
       assert.ok(planFixtureEmptyComposer(captureTarget()));
       await data(await owner.request('/api/sessions/' + targetSid + '/input', 'POST', { input: draft, useMux: true }));
     },
     snapshot,
     detach: async () => {
+      p.entered('team-viewer-detach');
       const original = await website('target'),
         request = { ...(await websiteInput('target')), operation: 'detach', expected: original };
       evidence.save('viewer-detach-intent', { original, noReplay: true, control });
@@ -2271,6 +2280,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
         )
       );
       assert.deepEqual(acknowledged, original);
+      p.entered('team-viewer-gone');
       let gone = false;
       for (let attempt = 0; attempt < 50; attempt++) {
         current();
@@ -2303,6 +2313,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
     verify: (beforeValue, afterValue, transport) => {
       const before = beforeValue as Awaited<ReturnType<typeof snapshot>>,
         after = afterValue as Awaited<ReturnType<typeof snapshot>>;
+      p.entered('team-viewer-preservation');
       assert.deepEqual(after.draft, before.draft);
       assert.deepEqual(after.journals, before.journals);
       for (const who of ['caller', 'target']) {
@@ -2343,6 +2354,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
     hookGenerationSha256: planOfficeViewerDigest(value.hooks.generation),
   });
   const fences = before.records.target!.fences;
+  p.entered('team-viewer-completion');
   const receipt = PlanOfficeViewerRepairCompletion.parse({
     version: 1,
     purpose: 'reverie-ci-team-viewer-repair-completed-v1',

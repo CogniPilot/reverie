@@ -176,6 +176,7 @@ let
         test/boxed-fake-provider-input.test.ts \
         test/boxed-plan-provider.test.ts \
         test/plan-office-bootstrap.test.ts \
+        test/plan-office-composer.test.ts \
         test/boxed-plan-provider-files.test.ts test/plan-office-image-factory.test.ts test/plan-office-driver.test.ts test/plan-office-move-driver.test.ts test/plan-office-move-verifier.test.ts test/plan-office-ci.test.ts \
         test/canary-cookie-files.test.ts \
         test/canary-browser-modules.test.ts \

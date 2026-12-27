@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
+import { frontLaunch } from '../../src/rust-front/launch.js';
 import { resolveAgentContext } from '../../src/cli-agent.js';
 import { viewerRecoveryStatus } from '../../src/cli-agent-viewer.js';
 import { PlanOfficeForceChild, planOfficeForceChildArgs } from './plan-office-force-child.js';
@@ -543,13 +544,36 @@ function privateProc(pid: number, leaf: 'stat' | 'cmdline') {
     fs.closeSync(fd);
   }
 }
+/** The image starts Node once. Its exec replaces PID 1 with the Rust front,
+ * which owns the website's tmux client directly. */
+export function planOfficeViewerParentCommand(
+  command: PlanOfficeWebsiteClientInput['controlCommand'],
+  front: string | undefined,
+  node: string
+): [string, ...string[]] {
+  const binary = z.string().regex(/^\/nix\/store\/[a-z0-9]{32}-[^/]+\/bin\/reverie-front$/).parse(front);
+  const launch = frontLaunch(
+    { REVERIE_NATIVE_FRONT_BIN: binary, REVERIE_DATA_DIR: '/fixture/data' },
+    command,
+    node,
+    null
+  );
+  assert.ok(launch);
+  return [launch.command, ...launch.args];
+}
+
+export function requirePlanOfficeViewerAttachment(website: { parent: number; args: string[] }, muxName: string) {
+  assert.equal(website.parent, 1);
+  assert.deepEqual(website.args, ['tmux', '-N', '-L', 'reverie', 'attach-session', '-t', '=' + muxName]);
+}
 function controlParent(command: PlanOfficeWebsiteClientInput['controlCommand']) {
   const before = nativeStat(privateProc(1, 'stat').toString('utf8'), 1);
   assert.equal(before.parent, 0);
   const exe = fs.readlinkSync('/proc/1/exe'),
     args = privateProc(1, 'cmdline');
-  assert.deepEqual(nativeArgs(args), command);
-  assert.equal(exe, fs.realpathSync(command[0]));
+  const expected = planOfficeViewerParentCommand(command, process.env.REVERIE_NATIVE_FRONT_BIN, fs.realpathSync(command[0]));
+  assert.deepEqual(nativeArgs(args), expected);
+  assert.equal(exe, fs.realpathSync(expected[0]));
   const st = fs.statSync(exe);
   assert.ok(st.isFile() && st.uid === 0 && (st.mode & 0o222) === 0);
   assert.equal(fs.readlinkSync('/proc/1/exe'), exe);
@@ -603,8 +627,7 @@ function openWebsiteClient(input: PlanOfficeWebsiteClientInput) {
   try {
     const capture = () => {
       const website = parsePlanOfficeViewerProcess(readDockerViewerProcess(input.pid), input.pid, '/bin/tmux');
-      assert.equal(website.parent, 1);
-      assert.deepEqual(website.args, ['tmux', '-L', 'reverie', 'attach-session', '-t', muxName]);
+      requirePlanOfficeViewerAttachment(website, muxName);
       assert.equal(fs.readlinkSync('/proc/' + input.pid + '/fd/0'), tty);
       const ttyStamp = ttyIdentity(fs.fstatSync(fd, { bigint: true }));
       assert.equal(ttyIdentity(fs.statSync('/proc/' + input.pid + '/fd/0', { bigint: true })), ttyStamp);
