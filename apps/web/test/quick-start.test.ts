@@ -1,10 +1,11 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import type { WebServer } from '../src/web/server.js';
 import { existsSync, rmSync, mkdirSync, mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 import { createBehindFront } from './helpers/front.js';
+import { trackInteractiveSession } from './helpers/interactive-session.js';
 import { installFixtureClaude } from './helpers/fixture-claude.js';
 const ORIGINAL_HOME = process.env.HOME;
 const TEST_HOME = mkdtempSync(join(tmpdir(), 'reverie-quick-start-'));
@@ -18,6 +19,17 @@ async function createTestServer(): Promise<WebServer> {
   webServerModule ??= import('../src/web/server.js');
   const { WebServer: TestWebServer } = await webServerModule;
   return new TestWebServer(0, false, true);
+}
+
+async function quickStart(baseUrl: string, options: { caseName?: string; mode?: 'shell' }) {
+  const response = await fetch(`${baseUrl}/api/quick-start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(options),
+  });
+  const result = await response.json();
+  if (result.success) trackInteractiveSession(baseUrl, result.data.sessionId);
+  return result;
 }
 
 afterAll(() => {
@@ -37,8 +49,8 @@ describe('Quick Start API', () => {
     baseUrl = `http://localhost:${server.boundPort}`;
   }, 30000);
 
-  afterEach(() => {
-    // Clean up cases created during this test
+  afterAll(async () => {
+    await server.stop();
     while (createdCases.length > 0) {
       const caseName = createdCases.pop()!;
       const casePath = join(CASES_DIR, caseName);
@@ -46,10 +58,6 @@ describe('Quick Start API', () => {
         rmSync(casePath, { recursive: true, force: true });
       }
     }
-  });
-
-  afterAll(async () => {
-    await server.stop();
   }, 30000);
 
   describe('POST /api/quick-start', () => {
@@ -57,13 +65,7 @@ describe('Quick Start API', () => {
       const testCaseName = 'test-quick-start-default-' + Date.now();
       createdCases.push(testCaseName);
 
-      const response = await fetch(`${baseUrl}/api/quick-start`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ caseName: testCaseName }),
-      });
-
-      const data = await response.json();
+      const data = await quickStart(baseUrl, { caseName: testCaseName });
 
       expect(data.success).toBe(true);
       expect(data.data.sessionId).toBeDefined();
@@ -84,13 +86,7 @@ describe('Quick Start API', () => {
       // Pre-create the case
       mkdirSync(casePath, { recursive: true });
 
-      const response = await fetch(`${baseUrl}/api/quick-start`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ caseName: testCaseName }),
-      });
-
-      const data = await response.json();
+      const data = await quickStart(baseUrl, { caseName: testCaseName });
 
       expect(data.success).toBe(true);
       expect(data.data.caseName).toBe(testCaseName);
@@ -99,26 +95,14 @@ describe('Quick Start API', () => {
     });
 
     it('should reject invalid case names with special characters', async () => {
-      const response = await fetch(`${baseUrl}/api/quick-start`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ caseName: 'invalid/case\\name!' }),
-      });
-
-      const data = await response.json();
+      const data = await quickStart(baseUrl, { caseName: 'invalid/case\\name!' });
 
       expect(data.success).toBe(false);
       expect(data.error).toContain('Invalid case name');
     });
 
     it('should reject case names with spaces', async () => {
-      const response = await fetch(`${baseUrl}/api/quick-start`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ caseName: 'case with spaces' }),
-      });
-
-      const data = await response.json();
+      const data = await quickStart(baseUrl, { caseName: 'case with spaces' });
 
       expect(data.success).toBe(false);
       expect(data.error).toContain('Invalid case name');
@@ -128,32 +112,16 @@ describe('Quick Start API', () => {
       const testCaseName = 'test-case_with-mixed_123-' + Date.now();
       createdCases.push(testCaseName);
 
-      const response = await fetch(`${baseUrl}/api/quick-start`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ caseName: testCaseName }),
-      });
-
-      const data = await response.json();
+      const data = await quickStart(baseUrl, { caseName: testCaseName });
 
       expect(data.success).toBe(true);
       expect(data.data.caseName).toBe(testCaseName);
     });
 
     it('should default to "testcase" when no caseName provided', async () => {
-      // Clean up testcase if it exists from previous runs
-      const testcasePath = join(CASES_DIR, 'testcase');
-      if (!createdCases.includes('testcase')) {
-        createdCases.push('testcase');
-      }
+      createdCases.push('testcase');
 
-      const response = await fetch(`${baseUrl}/api/quick-start`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-      });
-
-      const data = await response.json();
+      const data = await quickStart(baseUrl, {});
 
       expect(data.success).toBe(true);
       expect(data.data.caseName).toBe('testcase');
@@ -356,12 +324,7 @@ describe('Agent skill injection (agentSkillEnabled)', () => {
     // 1. Default OFF: a claude quick-start creates the case without the skill.
     const offCase = 'test-skill-off-' + Date.now();
     createdCases.push(offCase);
-    const offResponse = await fetch(`${baseUrl}/api/quick-start`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ caseName: offCase }),
-    });
-    const offData = await offResponse.json();
+    const offData = await quickStart(baseUrl, { caseName: offCase });
     expect(offData.success).toBe(true);
     expect(existsSync(join(CASES_DIR, offCase, '.claude', 'skills', 'reverie'))).toBe(false);
 
@@ -380,12 +343,7 @@ describe('Agent skill injection (agentSkillEnabled)', () => {
     // 4. Quick-start now injects the marker-carrying skill into the new case.
     const onCase = 'test-skill-on-' + Date.now();
     createdCases.push(onCase);
-    const onResponse = await fetch(`${baseUrl}/api/quick-start`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ caseName: onCase }),
-    });
-    const onData = await onResponse.json();
+    const onData = await quickStart(baseUrl, { caseName: onCase });
     expect(onData.success).toBe(true);
 
     const skillDir = join(CASES_DIR, onCase, '.claude', 'skills', 'reverie');
@@ -400,12 +358,7 @@ describe('Agent skill injection (agentSkillEnabled)', () => {
   it('does not inject for shell-mode quick-start even when enabled', async () => {
     const shellCase = 'test-skill-shell-' + Date.now();
     createdCases.push(shellCase);
-    const response = await fetch(`${baseUrl}/api/quick-start`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ caseName: shellCase, mode: 'shell' }),
-    });
-    const data = await response.json();
+    const data = await quickStart(baseUrl, { caseName: shellCase, mode: 'shell' });
     expect(data.success, JSON.stringify(data)).toBe(true);
     expect(existsSync(join(CASES_DIR, shellCase, '.claude', 'skills', 'reverie'))).toBe(false);
   });

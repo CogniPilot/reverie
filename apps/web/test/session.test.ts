@@ -1,5 +1,6 @@
 import { startInteractiveServer } from './helpers/interactive-server.js';
-import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { trackInteractiveSession } from './helpers/interactive-session.js';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdirSync } from 'node:fs';
 import type { WebServer } from '../src/web/server.js';
 
@@ -154,24 +155,23 @@ describe('Interactive Session Lifecycle', () => {
     });
   });
 
+  async function startInteractiveSession() {
+    const created = await fetch(`${baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    const result = await created.json();
+    expect(result.success).toBe(true);
+    const sessionUrl = trackInteractiveSession(baseUrl, result.data.session.id);
+    const started = await fetch(`${sessionUrl}/interactive`, { method: 'POST' });
+    expect(await started.json()).toMatchObject({ success: true });
+    return sessionUrl;
+  }
+
   describe('Interactive Mode', () => {
     it('should start interactive session', async () => {
-      // Create a session first
-      const createRes = await fetch(`${baseUrl}/api/sessions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-      });
-      const createData = await createRes.json();
-      const sessionId = createData.data.session.id;
-
-      // Start interactive mode
-      const response = await fetch(`${baseUrl}/api/sessions/${sessionId}/interactive`, {
-        method: 'POST',
-      });
-      const data = await response.json();
-
-      expect(data.success).toBe(true);
+      await startInteractiveSession();
     });
 
     it('should return error for non-existent session', async () => {
@@ -186,24 +186,13 @@ describe('Interactive Session Lifecycle', () => {
 
   describe('Session Input', () => {
     it('should send input to interactive session', async () => {
-      // Create and start interactive session
-      const createRes = await fetch(`${baseUrl}/api/sessions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-      });
-      const createData = await createRes.json();
-      const sessionId = createData.data.session.id;
-
-      await fetch(`${baseUrl}/api/sessions/${sessionId}/interactive`, {
-        method: 'POST',
-      });
+      const sessionUrl = await startInteractiveSession();
 
       // Wait a bit for interactive session to start
       await new Promise((resolve) => setTimeout(resolve, 500));
 
       // Send input
-      const response = await fetch(`${baseUrl}/api/sessions/${sessionId}/input`, {
+      const response = await fetch(`${sessionUrl}/input`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ input: 'test input\n' }),
@@ -216,21 +205,10 @@ describe('Interactive Session Lifecycle', () => {
 
   describe('Session Resize', () => {
     it('should resize session terminal', async () => {
-      // Create and start interactive session
-      const createRes = await fetch(`${baseUrl}/api/sessions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
-      });
-      const createData = await createRes.json();
-      const sessionId = createData.data.session.id;
-
-      await fetch(`${baseUrl}/api/sessions/${sessionId}/interactive`, {
-        method: 'POST',
-      });
+      const sessionUrl = await startInteractiveSession();
 
       // Resize
-      const response = await fetch(`${baseUrl}/api/sessions/${sessionId}/resize`, {
+      const response = await fetch(`${sessionUrl}/resize`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ cols: 120, rows: 40 }),
