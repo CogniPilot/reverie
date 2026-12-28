@@ -801,6 +801,17 @@ it('requires both core timing checks before publishing either release output', (
   expect(early?.run).toContain('test -s "$TEST_ACTION_TIMING_DIR/$scenario.json"');
   expect(browser?.run).toContain('test -s "$TEST_ACTION_TIMING_DIR/$scenario.json"');
 });
+it('provides the packaged front before isolated browser setup can enter a timed test hook', () => {
+  const { steps } = imageWorkflow().jobs['worker-browser'];
+  const setup = steps.findIndex((step) => step.id === 'browser-setup');
+  const office = steps.findIndex((step) => step.run?.includes('office-owner-controls.browser.test.ts'));
+  expect(setup).toBeGreaterThanOrEqual(0);
+  expect(office).toBeGreaterThan(setup);
+  const prepare = steps[setup]!.run!;
+  expect(prepare).toContain('nix build .#rustFront');
+  expect(prepare).toContain('NIX_REVERIE_TEST_FRONT=$front/bin/reverie-front" >> "$GITHUB_ENV"');
+  expect(prepare).toContain('NIX_REVERIE_TEST_OWNER_STORE=$owner_store/bin/reverie-backend" >> "$GITHUB_ENV"');
+});
 it('requires every supported scenario on PR/main and permits closed quoted manual selections', () => {
   const workflow = imageWorkflow();
   expect(workflow.concurrency.group).toContain("github.event_name == 'workflow_dispatch' && format('-{0}', github.sha)");

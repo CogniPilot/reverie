@@ -127,20 +127,36 @@ async function record(
   expect(overflow, `${screen}/${state}/${viewport} horizontal overflow`).toBe(false);
 }
 
-async function openPrimary(page: Page, kind: string) {
+const frames = { board: 'Board', workspace: 'Workspace', handbook: 'Handbook' } as const;
+type PrimaryPage = 'office' | keyof typeof frames;
+type CompanySection = 'plans' | 'people';
+type OfficeWindow = Window & {
+  reverieChat: {
+    openPage(kind: PrimaryPage): void;
+    openCompany(section: CompanySection): Promise<void>;
+  };
+};
+function openCompany(page: Page, section: CompanySection) {
+  return page.evaluate((section) => (window as unknown as OfficeWindow).reverieChat.openCompany(section), section);
+}
+async function openPrimary(page: Page, kind: 'company' | PrimaryPage) {
   if (kind === 'company') {
-    await page.evaluate(() => (window as any).reverieChat.openCompany('plans'));
+    await openCompany(page, 'plans');
     await page.frameLocator('#ca-company-plans iframe').locator('#plans').waitFor();
   } else {
-    await page.evaluate((kind) => (window as any).reverieChat.openPage(kind), kind);
+    await page.evaluate((kind) => (window as unknown as OfficeWindow).reverieChat.openPage(kind), kind);
     if (kind !== 'office') {
-      const selector = kind === 'board' ? 'iframe[title="Board"]:visible' : `.ca-page[data-kind="${kind}"] iframe`;
+      // Board and Workspace keep a hidden frame between visits. Inspect
+      // only the visible frame, whether warmed or created on demand.
+      const selector = `iframe[title="${frames[kind]}"]:visible`;
       const iframe = page.locator(selector);
       await iframe.waitFor();
       await expect
         .poll(async () => {
           const frame = await (await iframe.elementHandle())!.contentFrame();
-          return !!frame && frame.url().startsWith(new URL(page.url()).origin);
+          if (!frame) return false;
+          const url = new URL(frame.url());
+          return url.origin === new URL(page.url()).origin && url.pathname === '/' + kind;
         })
         .toBe(true);
       await (await (await iframe.elementHandle())!.contentFrame())!.waitForLoadState('domcontentloaded');
@@ -191,11 +207,11 @@ it('inventories real owner screens and converges GUI/API state without starting 
     mark('owner', 'first-run', 'desktop', 'button', 'Create account');
     mark('owner', 'display-name', 'desktop', 'button', 'Save');
     expect(await json(page, '/api/sessions')).toEqual([]);
-    await page.evaluate(() => (window as any).reverieChat.openCompany('people'));
+    await openCompany(page, 'people');
     await record(page, 'company', 'empty-people', 'desktop', inventory, exercised);
     for (const viewport of viewports) {
       await page.setViewportSize({ width: viewport.width, height: viewport.height });
-      for (const kind of ['company', 'board', 'workspace']) {
+      for (const kind of ['company', 'board', 'workspace'] as const) {
         await openPrimary(page, kind);
         await record(page, kind, 'empty', viewport.name, inventory, exercised);
       }
@@ -217,7 +233,7 @@ it('inventories real owner screens and converges GUI/API state without starting 
       );
       mark('owner', 'login', viewport.name, 'button', 'Sign in');
       await record(p, 'chat', 'empty', viewport.name, inventory, exercised);
-      await p.evaluate(() => (window as any).reverieChat.openCompany('people'));
+      await openCompany(p, 'people');
       await record(p, 'company', 'stopped-employees', viewport.name, inventory, exercised);
       await p.getByRole('button', { name: 'Company settings', exact: true }).click();
       mark('company', 'stopped-employees', viewport.name, 'button', 'Company settings');
@@ -300,7 +316,7 @@ it('inventories real owner screens and converges GUI/API state without starting 
         'button',
         `Close profile for ${employee.name}`
       );
-      for (const kind of ['company', 'board', 'workspace', 'office', 'handbook']) {
+      for (const kind of ['company', 'board', 'workspace', 'office', 'handbook'] as const) {
         await openPrimary(p, kind);
         await record(p, kind, kind === 'company' ? 'empty-plans' : 'readonly', viewport.name, inventory, exercised);
       }

@@ -564,16 +564,19 @@ jobs:
           set -euo pipefail
           nix build .#browserRuntime --out-link "$RUNNER_TEMP/browser-runtime" --print-build-logs
           owner_store=$(nix build .#backendNativeCli --no-link --max-jobs 2 --cores 2 --print-out-paths)
+          # Build before the isolated Office starts. A cold Cargo fallback
+          # inside its setup hook can consume the entire test deadline.
+          front=$(nix build .#rustFront --out-link "$RUNNER_TEMP/browser-front" --max-jobs 2 --cores 2 --print-out-paths)
+          test -x "$front/bin/reverie-front"
           export PATH="$owner_store/bin:$PATH"
           nix develop --command npm ci --prefix apps/web --ignore-scripts
           nix develop --command node apps/web/scripts/fix-node-pty.mjs
           nix develop --command node apps/web/scripts/prepare-test-vendor.mjs
           echo "$owner_store/bin" >> "$GITHUB_PATH"
-          echo "owner_store=$owner_store" >> "$GITHUB_OUTPUT"
+          echo "NIX_REVERIE_TEST_OWNER_STORE=$owner_store/bin/reverie-backend" >> "$GITHUB_ENV"
+          echo "NIX_REVERIE_TEST_FRONT=$front/bin/reverie-front" >> "$GITHUB_ENV"
           echo "REVERIE_BROWSER_EXECUTABLE=$RUNNER_TEMP/browser-runtime/bin/chromium" >> "$GITHUB_ENV"
       - name: Enforce the one-second budget for core chat and terminal actions
-        env:
-          NIX_REVERIE_TEST_OWNER_STORE: ${{ steps.browser-setup.outputs.owner_store }}/bin/reverie-backend
         run: |
           set -euo pipefail
           # Run the interactive latency budget serially without coverage instrumentation.
