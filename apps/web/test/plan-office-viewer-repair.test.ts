@@ -634,6 +634,68 @@ it('requires the actual one-detach/status/repair/status/revoke/refusal sequence 
   expect(value.automatic).toBeNull();
 });
 const inProgress = { ...readyToRepair, state: 'connecting', reason: 'in-progress' };
+const waiting = { ...readyToRepair, reason: 'readiness-unconfirmed', attempts: 1, retryAfterMs: 75 };
+it.each([readyToRepair, { ...inProgress, attempts: 1 }])(
+  'never crosses from watcher backoff to a lower attempt count (%j)',
+  async (regressed) => {
+    const stages: string[] = [];
+    const observe = vi.fn().mockResolvedValueOnce(regressed).mockResolvedValue(restored);
+    const command = vi.fn(async (cmd, expected, id) => ({
+      ...receipt(cmd, expected, id, false),
+      reconnect: { state: 'blocked' as const, reason: waiting.reason, attempts: 2, retryAfterMs: 1 },
+    }));
+    await expect(runPlanOfficeViewerRepair({
+      entered: stage => stages.push(stage),
+      current: () => {},
+      grant: async () => {},
+      draft: async () => {},
+      snapshot: async () => ({}),
+      observe,
+      detach: async () => {},
+      command, verify: () => {},
+      record: () => {},
+    })).rejects.toThrow('went backwards');
+    expect(stages.at(-1)).toBe('team-viewer-status-regressed');
+    expect(observe).toHaveBeenCalledOnce();
+    expect(command).toHaveBeenCalledExactlyOnceWith('viewer-status', 'allowed', expect.any(String));
+  }
+);
+it.each(['readiness-unconfirmed', 'native-health-unavailable', 'lifecycle-in-progress'] as const)(
+  'observes the watcher through %s without issuing a second repair',
+  async (reason) => {
+    const stages: string[] = [];
+    const observe = vi.fn()
+      .mockResolvedValueOnce({ ...waiting, reason })
+      .mockResolvedValueOnce({ ...inProgress, attempts: 2 })
+      .mockResolvedValue(restored);
+    const command = vi.fn(async (cmd, expected, id) => receipt(cmd, expected, id, true));
+    command.mockImplementationOnce(async (cmd, expected, id) => ({
+      ...receipt(cmd, expected, id, false),
+      reconnect: { state: 'connecting', reason: 'in-progress', attempts: 1, retryAfterMs: 0 },
+    }));
+    const verify = vi.fn();
+    let snapshot = 0;
+    const result = await runPlanOfficeViewerRepair({
+      entered: stage => stages.push(stage),
+      current: () => {},
+      grant: async () => {},
+      draft: async () => {},
+      snapshot: async () => ++snapshot,
+      observe,
+      detach: async () => {},
+      command, verify,
+      record: () => {},
+    });
+    expect(stages).toContain('team-viewer-watcher-' + reason);
+    expect(observe).toHaveBeenCalledTimes(3);
+    expect(result.beforeReconnect).toEqual(restored);
+    expect(verify.mock.calls).toEqual([[1, 2, 'replaced'], [2, 3, 'same'], [3, 4, 'same']]);
+    expect(command.mock.calls.map(([name, expected]) => [name, expected])).toEqual([
+      ['viewer-status', 'allowed'], ['reconnect-viewer', 'already-connected'],
+      ['viewer-status', 'allowed'], ['viewer-status', 'denied'],
+    ]);
+  }
+);
 it.each([
   ['connected', { ...restored, observation: 'viewer-subject-changed' }],
   ['connected', { ...restored, observation: undefined }],
@@ -643,6 +705,13 @@ it.each([
   ['connecting', { ...inProgress, observation: 'viewer-subject-changed' }],
   ['connecting', { ...inProgress, observation: undefined }],
   ['connecting', { ...inProgress, observation: 'pane-observation-unconfirmed' }],
+  ['connected', waiting],
+  ['connecting', { ...waiting, attempts: 0 }],
+  ['connecting', { ...waiting, reason: 'binding-or-authority-changed' }],
+  ['connecting', { ...waiting, reason: 'viewer-subject-changed' }],
+  ['connecting', { ...waiting, reason: 'viewer-endpoint-custody-unavailable' }],
+  ['connecting', { ...waiting, reason: 'untrusted-status' }],
+  ['connecting', { ...waiting, state: 'connected' }],
 ] as const)(
   'stops at contradictory evidence after %s even if a later read would appear healthy (%j)',
   async (state, observation) => {

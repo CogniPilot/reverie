@@ -1377,19 +1377,20 @@ describe('in-place Docker existing-view renewal', () => {
     expect(close).toHaveBeenCalledOnce();
     expect(watcher.status(eid, f.employee)).toMatchObject({ attempts: 0, retryAfterMs: 0 });
   });
-  it('automatically reconnects a lost boxed viewer once the original provider is healthy', async () => {
+  it.each([false, true])('automatically reconnects a lost boxed viewer once the original provider is healthy (initial contention %s)', async (contended) => {
     installViewerCustody();
     const f = await runtimeFixture();
     native.exits.at(-1)!({ exitCode: 1, signal: 0 });
     const pane = f.mux.getSession(sid)!;
     vi.spyOn(f.mux, 'readPaneLiveness').mockResolvedValue({ state: 'live', pid: pane.pid });
     let healthy = false;
+    let clock = 0;
     const revalidate = vi.fn(async () => true);
     const moveGuard = vi.fn(async () => Object.assign(() => true, { revalidate }));
     const publish = vi.fn();
     const watcher = new WorkerViewerReconnect({
       company: f.company, session: id => f.sessions.get(id), ready: () => true,
-      providerHealthy: () => healthy, moveGuard, pause: () => () => {}, publish,
+      providerHealthy: () => healthy, moveGuard, pause: () => () => {}, publish, now: () => clock,
       dockerReconnect: (employee, admitted, checkMove) =>
         f.runtime.reconnectViewer(employee.id, employee, employee.owner, admitted, checkMove),
     });
@@ -1398,13 +1399,29 @@ describe('in-place Docker existing-view renewal', () => {
     expect(watcher.status(eid, f.employee)).toMatchObject({ state: 'blocked', reason: 'native-health-unavailable' });
     healthy = true;
     expect(watcher.status(eid, f.employee)).toMatchObject({ state: 'blocked', reason: 'not-attempted' });
+    if (contended) {
+      const busy = f.company.prepareWake(eid, sid);
+      expect(busy).toBeDefined();
+      await watcher.tick();
+      busy!.finish();
+      const backoff = { state: 'blocked', attempts: 1, retryAfterMs: 2000, observation: 'outer-pane-responsive' };
+      expect(await watcher.diagnostics(eid, f.employee)).toEqual({ ...backoff, reason: 'lifecycle-in-progress' });
+      healthy = false;
+      expect(await watcher.diagnostics(eid, f.employee)).toEqual({ ...backoff, reason: 'native-health-unavailable' });
+      healthy = true;
+      clock = 1999;
+      await watcher.tick();
+      expect(publish).not.toHaveBeenCalled();
+      expect(native.ptys).toHaveLength(f.before.ptys);
+      clock = 2000;
+    }
     await watcher.tick();
     await watcher.tick();
     // A delayed manual request after automatic recovery must leave the new
     // viewer alone. Check the same binding, client count and provider journal.
     expect(watcher.status(eid, f.employee)).toMatchObject({ state: 'connected', reason: 'connected' });
     expect(await watcher.reconnect(eid, f.employee, f.employee.owner)).toBe('unavailable');
-    expect(moveGuard).toHaveBeenCalledOnce();
+    expect(moveGuard).toHaveBeenCalledTimes(contended ? 4 : 1);
     expect(revalidate).toHaveBeenCalled();
     expect(publish).toHaveBeenCalledExactlyOnceWith(f.session);
     expect(f.session.dockerContinuationViewCurrent).toBe(true);

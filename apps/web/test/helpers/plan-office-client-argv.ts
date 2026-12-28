@@ -14,6 +14,11 @@ export function planOfficeViewerProgress(status: {
   retryAfterMs?: unknown;
 }) {
   if (status.state === 'connecting' && status.reason === 'in-progress') return 'connecting';
+  // Between watcher sweeps an attempted repair can be in backoff. This
+  // permits another observation only, never a repair or a successful receipt.
+  if (status.state === 'blocked' && typeof status.attempts === 'number' && status.attempts > 0 &&
+    (status.reason === 'readiness-unconfirmed' || status.reason === 'native-health-unavailable' ||
+      status.reason === 'lifecycle-in-progress')) return status.reason;
   if (status.attempts !== 0 || status.retryAfterMs !== 0) return undefined;
   if (status.state === 'connected' && status.reason === 'connected') return 'connected';
   if (status.state === 'blocked' && status.reason === 'not-attempted') return 'not-attempted';

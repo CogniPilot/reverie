@@ -658,6 +658,10 @@ it('projects only complete correlated startup stages/classes/codes and never hos
     'team-viewer-target-launch',
     'team-viewer-before-repair',
     'team-viewer-already-connected',
+    'team-viewer-status-regressed',
+    'team-viewer-watcher-readiness-unconfirmed',
+    'team-viewer-watcher-native-health-unavailable',
+    'team-viewer-watcher-lifecycle-in-progress',
     'team-viewer-await-turn',
     'team-viewer-await-stop',
     'team-viewer-after-repair',
@@ -1717,7 +1721,13 @@ it('requires separate team API denial/revocation, positive capsule and physical 
     beforeReconnect: { ...automaticCommands[1]!.reconnect, observation: 'outer-pane-responsive' },
   };
   expect(acceptViewer(automatic)).toMatchObject({ viewerRecovery: 'automatic', recoveryGrantRevocationAccepted: true });
+  const backoff = { state: 'blocked', reason: 'readiness-unconfirmed', attempts: 1, retryAfterMs: 250 };
+  const duringBackoff = automaticCommands.map((v, i) => i === 0 ? { ...v, reconnect: backoff } : v);
+  expect(acceptViewer({ ...automatic, commands: duringBackoff })).toMatchObject({ viewerRecovery: 'automatic' });
   for (const change of [
+    { commands: duringBackoff, beforeReconnect: { ...backoff, observation: 'outer-pane-responsive' } },
+    { commands: duringBackoff.map((v, i) => i === 1 ? { ...v, reconnect: backoff } : v) },
+    { commands: duringBackoff.map((v, i) => i === 0 ? { ...v, reconnect: { ...backoff, attempts: 0 } } : v) },
     { automaticWebsite: null },
     { automaticWebsite: oldWebsite },
     { automaticWebsite: { ...newWebsite, birth: '9999' } },

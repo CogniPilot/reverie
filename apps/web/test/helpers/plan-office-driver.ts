@@ -2328,18 +2328,33 @@ async function runPlanOfficeTeamViewerRepair(p: {
       evidence.save('viewer-detach-confirmed', { original, exitedAndAbsentFromOriginalCensus: true });
     },
     observe: async () => {
-      p.entered('team-viewer-observe-status');
+      p.entered('team-viewer-status-binding');
       const { sessionId, sessionGeneration } = initial.target.row.request;
       const row = selected().target.row;
       assert.equal(row.request.sessionId, sessionId);
       assert.equal(row.request.sessionGeneration, sessionGeneration);
+      p.entered('team-viewer-observe-status');
       const status = await data(
         await owner.request('/api/company/employees/' + target.employeeId + '/reconnect/status', 'POST', {
           sessionId,
           sessionGeneration,
         })
       );
+      p.entered('team-viewer-status-response');
       return status.reconnect;
+    },
+    // On timeout distinguish a missing client from a client still awaiting
+    // publication. No PID, input or response data leaves the fixture.
+    unsettled: async () => {
+      const session = await planOfficeSession(await owner.request('/api/sessions/' + targetSid), targetSid);
+      current();
+      const { sessionId, sessionGeneration } = selected().target.row.request;
+      if (sessionId !== targetSid || sessionGeneration !== initial.target.row.request.sessionGeneration) return;
+      if (session.pid === null) {
+        p.entered(session.viewerInputHeld === true ? 'team-viewer-readiness-held-without-client' : 'team-viewer-readiness-no-client');
+      } else if (Number.isSafeInteger(session.pid) && Number(session.pid) > 1) {
+        p.entered(session.viewerInputHeld === true ? 'team-viewer-readiness-held-with-client' : 'team-viewer-readiness-client');
+      }
     },
     command,
     verify: (beforeValue, afterValue, transport) => {

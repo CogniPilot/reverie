@@ -320,6 +320,7 @@ export interface PlanOfficeViewerRepairPorts {
   draft(): Promise<void>;
   detach(): Promise<void>;
   observe(): Promise<unknown>;
+  unsettled?(): Promise<void>;
   command(
     command: 'viewer-status' | 'reconnect-viewer',
     expected: PlanOfficeViewerCommandInput['expected'],
@@ -338,7 +339,9 @@ async function observeBeforeReconnect(ports: PlanOfficeViewerRepairPorts, initia
   const first = planOfficeViewerProgress(initial);
   assert.ok(first);
   let started = first !== 'not-attempted';
-  for (let attempt = 0; attempt < 100; attempt++) {
+  let attempts = initial.attempts;
+  const limit = 100;
+  for (let attempt = 0; attempt < limit; attempt++) {
     ports.current();
     const status = ownerObservation.parse(await ports.observe());
     ports.current();
@@ -355,12 +358,26 @@ async function observeBeforeReconnect(ports: PlanOfficeViewerRepairPorts, initia
     }
     // A lifecycle transition can briefly exclude the read-only pane query.
     // Only a subsequent positive observation can complete this path.
-    assert.notEqual(first, 'connected');
-    if (status.observation === 'outer-pane-responsive') assert.equal(phase, 'connecting');
-    else {
+    if (first === 'connected' || status.attempts < attempts || phase === 'not-attempted') {
+      ports.entered?.('team-viewer-status-regressed');
+      throw Error('Viewer repair status went backwards');
+    }
+    if (status.observation === 'pane-observation-unconfirmed') {
+      ports.entered?.('team-viewer-observation-unconfirmed');
       assert.equal(status.state, 'blocked');
       assert.equal(status.reason, 'pane-observation-unconfirmed');
+    } else if (phase === 'connecting') {
+      ports.entered?.('team-viewer-already-connecting');
+    } else if (!phase || phase === 'connected') {
+      ports.entered?.(status.state === 'idle' ? 'team-viewer-status-idle' :
+        ['authority-changed', 'binding-or-authority-changed', 'viewer-subject-changed', 'stale-binding'].includes(status.reason)
+          ? 'team-viewer-status-revoked' : 'team-viewer-status-inconsistent');
+      throw Error('Viewer recovery is unconfirmed');
+    } else {
+      ports.entered?.(`team-viewer-watcher-${phase}`);
+      if (phase === 'readiness-unconfirmed' && attempt + 1 === limit) await ports.unsettled?.();
     }
+    attempts = status.attempts;
     started = true;
     await wait(250);
   }
