@@ -92,6 +92,26 @@ it('fails a single slow action even if the median and P95 pass', async () => {
   }
 });
 
+it('requires four complete input samples under output pressure and rejects one slow visible echo', async () => {
+  const four = [1, 2, 3, 4];
+  const report = {
+    keyToFrame: four, storageAcceptance: four, dispatchWait: four, settlement: four,
+    keyThroughEchoAndSettlement: four,
+  };
+  vi.stubEnv('TEST_ACTION_TIMING_DIR', undefined);
+  try {
+    for (const action of Object.keys(report)) {
+      await expect(checkTimings('terminal-output', { ...report, [action]: four.slice(1) })).rejects.toThrow(action);
+    }
+    await expect(checkTimings('terminal-output', {
+      ...report, keyThroughEchoAndSettlement: [1, 2, 3, 1001],
+    })).rejects.toThrow('exceeded 1000 ms');
+    await checkTimings('terminal-output', report);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 it('rejects timings absent from the published measurements even when present on a prototype', async () => {
   const measurements = Object.assign(Object.create({ navigationToEcho: [1001] }) as Record<string, number[]>, {
     typingDuringStall: [5], pasteDuringStall: [6], typingAfterLoad: [7],

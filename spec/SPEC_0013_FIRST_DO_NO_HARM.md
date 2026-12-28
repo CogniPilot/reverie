@@ -85,6 +85,13 @@ paste. Time the burst and the paste separately through the last receipt,
 including visible echo on WebSocket. A batched write must preserve the
 exact edit. The test supplies synthetic paste data and leaves the host
 clipboard alone.
+
+Measure four more keys on the same authenticated WebSocket, each immediately
+behind 64 KiB of numbered terminal lines. Start the clock before queuing the
+output. Require both visible echo and a receipt within one second. Check
+every output line in order and one write per key. Report these samples
+separately in `terminal-output.json` to keep the quiet baseline comparable.
+
 A minimal terminal test times navigation through the first visible local echo
 while the optional diagnostics download is stalled. It measures typing and
 paste during the stall and checks that typing resumes in the same edit

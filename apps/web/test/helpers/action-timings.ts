@@ -23,6 +23,9 @@ const minimums = {
     burstThroughEchoAndSettlement: 1, pasteThroughEchoAndSettlement: 1,
   },
   'terminal-http': { ...terminal, keyThroughSettlement: 4, burstThroughSettlement: 1, pasteThroughSettlement: 1 },
+  'terminal-output': {
+    keyToFrame: 4, storageAcceptance: 4, dispatchWait: 4, settlement: 4, keyThroughEchoAndSettlement: 4,
+  },
   'terminal-startup': { navigationToEcho: 1, typingDuringStall: 1, pasteDuringStall: 1, typingAfterLoad: 1 },
 };
 export type TimingCase = keyof typeof minimums;

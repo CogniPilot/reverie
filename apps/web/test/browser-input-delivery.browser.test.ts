@@ -7,6 +7,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import cookie from '@fastify/cookie';
 import websocket from '@fastify/websocket';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
+import type { Terminal } from '@xterm/xterm';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { checkTimings, pasteFixture, samples } from './helpers/action-timings.js';
 import { terminalInputSource } from './helpers/terminal-input-source.js';
@@ -344,9 +345,57 @@ async function waitForTerminalInput(p: Page, sid: string, minimum: number, echo:
   }, { sid, minimum, echo }, { timeout: 5000 });
 }
 
+async function inputMeasurements(p: Page, keys: number, deliveries: number) {
+  return {
+    keyToFrame: await samples(p, 'key', keys),
+    storageAcceptance: await samples(p, 'queue', deliveries),
+    dispatchWait: await samples(p, 'backlog', deliveries),
+    settlement: await samples(p, 'ack', deliveries),
+  };
+}
+
+type TerminalPage = { app: { terminal: Terminal } };
+
+/** Queue a numbered 64 KiB burst on the same socket immediately before
+ * the key. Verify the rendered buffer after timing so a dropped batch,
+ * replay or earlier prompt cannot earn a fast sample. */
+async function timeInputBehindOutput(p: Page, sid: string, session: Session) {
+  const keys = 'wxyz';
+  const elapsed: number[] = [];
+  const output = writes.get(sid)!;
+  const before = output.length;
+  const first = await p.evaluate(() => {
+    window.ReverieTimings.reset();
+    const buffer = (window as unknown as TerminalPage).app.terminal.buffer.active;
+    return buffer.baseY + buffer.cursorY;
+  });
+  for (const [round, key] of [...keys].entries()) {
+    const prompt = 'ready-' + round + '> ';
+    const lines = Array.from({ length: 2048 }, (_, i) => (round + '-' + i).padEnd(30, '.'));
+    const data = '\r\n' + lines.join('\r\n') + '\r\n' + prompt;
+    const start = performance.now();
+    for (let i = 0; i < data.length; i += 4096) session.emit('terminal', data.slice(i, i + 4096));
+    await p.keyboard.press(key);
+    await waitForTerminalInput(p, sid, round + 1, prompt + key);
+    elapsed.push(performance.now() - start);
+    const rendered = await p.evaluate(({ start, count }) => {
+      const buffer = (window as unknown as TerminalPage).app.terminal.buffer.active;
+      const row = buffer.baseY + buffer.cursorY;
+      if (row !== start + count) throw new Error('Unexpected number of terminal output lines');
+      return Array.from({ length: count + 1 }, (_, i) => buffer.getLine(start + i)?.translateToString(true));
+    }, { start: first + round * (lines.length + 1) + 1, count: lines.length });
+    expect(rendered).toEqual([...lines, prompt + key]);
+    expect(output.slice(before)).toEqual([...keys.slice(0, round + 1)]);
+  }
+  await checkTimings('terminal-output', {
+    ...await inputMeasurements(p, keys.length, keys.length),
+    keyThroughEchoAndSettlement: elapsed,
+  });
+}
+
 it.each(['ws', 'http'] as const)('core action timings for terminal %s', async transport => {
   const sid = 'input-timings-' + transport;
-  subject(sid, true);
+  const session = subject(sid, true);
   const c = await context();
   try {
     const p = await page(c, sid);
@@ -357,7 +406,7 @@ it.each(['ws', 'http'] as const)('core action timings for terminal %s', async tr
       const scope = window as unknown as Scope & {
         Terminal: new (options: object) => { open(element: HTMLElement): void; focus(): void };
       };
-      const terminal = new scope.Terminal({ cols: 40, rows: 12 });
+      const terminal = new scope.Terminal({ cols: 40, rows: 12, scrollback: 10_000 });
       terminal.open(document.getElementById('fixtureTerminal')!);
       Object.assign(scope.app, {
         terminal, pendingWrites: [], _wsTabNonce: crypto.randomUUID(), sendResize() {}, _startMobileResizeRetry() {},
@@ -405,20 +454,18 @@ it.each(['ws', 'http'] as const)('core action timings for terminal %s', async tr
     await waitForTerminalInput(p, sid, beforePaste + 1, transport === 'ws' ? burst + paste : '');
     const pasteMs = performance.now() - pasteStart;
     expect(output.slice(beforePaste)).toEqual([paste]);
-    expect(errors).toEqual([]);
-    expect(posts.filter(row => row.sid === sid)).toHaveLength(transport === 'http' ? output.length : 0);
-    expect(await p.evaluate(() => (window as unknown as Scope).app._inputRecoveryHolds.size)).toBe(0);
     await checkTimings(transport === 'ws' ? 'terminal-ws' : 'terminal-http', {
-      keyToFrame: await samples(p, 'key', keys.length + burst.length),
-      storageAcceptance: await samples(p, 'queue', output.length),
-      dispatchWait: await samples(p, 'backlog', output.length),
-      settlement: await samples(p, 'ack', output.length),
+      ...await inputMeasurements(p, keys.length + burst.length, output.length),
       controlKeyThroughSettlement: controls,
       ...(transport === 'ws'
         ? { connect: [connectMs], keyThroughEchoAndSettlement: elapsed, reconnectThroughEchoAndSettlement,
             burstThroughEchoAndSettlement: [burstMs], pasteThroughEchoAndSettlement: [pasteMs] }
         : { keyThroughSettlement: elapsed, burstThroughSettlement: [burstMs], pasteThroughSettlement: [pasteMs] }),
     });
+    if (transport === 'ws') await timeInputBehindOutput(p, sid, session);
+    expect(errors).toEqual([]);
+    expect(posts.filter(row => row.sid === sid)).toHaveLength(transport === 'http' ? output.length : 0);
+    expect(await p.evaluate(() => (window as unknown as Scope).app._inputRecoveryHolds.size)).toBe(0);
   } finally {
     await c.close();
   }

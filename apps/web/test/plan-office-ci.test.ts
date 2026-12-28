@@ -777,6 +777,7 @@ function imageWorkflow() {
     jobs: {
       'plan-office': { steps: Array<{ run?: string; env?: Record<string, string> }> };
       check: TimedJob;
+      'browser-feedback': TimedJob;
       'worker-browser': TimedJob;
       'publish-image': { needs: string[] };
       'release-assets': { needs: string[] };
@@ -794,7 +795,10 @@ it('requires both core timing checks before publishing either release output', (
   expect(reads?.run).toContain('test result: ok. 1 passed; 0 failed;');
   const browser = jobs['worker-browser'].steps.find((step) => step.run?.includes('core action timings'));
   expect(browser?.if).toBeUndefined();
-  expect(browser?.run).toContain('chat-desktop chat-phone terminal-ws terminal-http terminal-startup');
+  expect(browser?.run).toContain('chat-desktop chat-phone terminal-ws terminal-http terminal-startup terminal-output');
+  const early = jobs['browser-feedback'].steps.find((step) => step.id === 'terminal-feedback');
+  expect(early?.run).toContain('terminal-ws terminal-http terminal-output');
+  expect(early?.run).toContain('test -s "$TEST_ACTION_TIMING_DIR/$scenario.json"');
   expect(browser?.run).toContain('test -s "$TEST_ACTION_TIMING_DIR/$scenario.json"');
 });
 it('requires every supported scenario on PR/main and permits closed quoted manual selections', () => {

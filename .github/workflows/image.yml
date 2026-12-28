@@ -468,7 +468,7 @@ jobs:
           nix develop --command node apps/web/node_modules/vitest/vitest.mjs run --maxWorkers=1 \
             --config apps/web/config/vitest.browser.config.ts apps/web/test/browser-input-delivery.browser.test.ts \
             -t 'core action timings'
-          for scenario in terminal-ws terminal-http; do
+          for scenario in terminal-ws terminal-http terminal-output; do
             test -s "$TEST_ACTION_TIMING_DIR/$scenario.json"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -588,7 +588,7 @@ jobs:
               apps/web/test/debug-terminal-view.browser.test.ts \
               apps/web/test/browser-input-delivery.browser.test.ts \
               -t 'core action timings'
-            for scenario in chat-desktop chat-phone terminal-ws terminal-http terminal-startup; do
+            for scenario in chat-desktop chat-phone terminal-ws terminal-http terminal-startup terminal-output; do
               test -s "$TEST_ACTION_TIMING_DIR/$scenario.json"
             done
           ) 2>&1 | tee acceptance/action-timings.log
