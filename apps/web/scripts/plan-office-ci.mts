@@ -706,9 +706,16 @@ const moveFailureReasons = new Map([
   ['The original handoff outcome is unconfirmed; it will not be typed again', 'handoff-unconfirmed'],
   ['A fresh target view is required before handoff', 'handoff-view-unavailable'],
   ['The verified target viewer changed', 'target-view-changed'],
+  ['The published target viewer is unavailable', 'target-original-view-unavailable'],
+  ['The target application viewer is unavailable', 'target-view-unavailable'],
+  ['The target provider has no protected composer', 'target-composer-unavailable'],
+  ['The original target publication failed', 'target-publication-failed'],
+  ['The original target publication is unavailable', 'target-publication-unavailable'],
   ['The original published target reader cannot be renewed', 'target-view-renewal-unavailable'],
 ]);
 function closedMoveFailure(reason: string): string | undefined {
+  if (reason.slice(0, 600).endsWith(' is up and working on a turn; the move is finished at its next idle composer'))
+    return 'target-working';
   if (reason.slice(0, 600).includes("That choice is the owner's, so the office has not answered it."))
     return 'target-owner-decision';
   if (reason.slice(0, 600).includes('The office never answers a sign-in prompt:'))
@@ -944,7 +951,10 @@ export function readPlanOfficeCiFailureState(root: string, employeeId: string): 
       moveMilestone,
       providerRecovery,
       providerLaunches,
-      ...(providerLaunches.includes('resume-decision')
+      // A published target can stall before the recovery fixture ever runs.
+      // Report only the bounded state of that same employee, session and operation.
+      ...(providerLaunches.includes('resume-decision') ||
+        (moveMilestone === 'company-published' && (move.phase === 'recovery-required' || move.phase === 'failed'))
         ? { providerRecoverySavedState: observeRecoverySavedState(session, paid.operationId) }
         : {}),
     };

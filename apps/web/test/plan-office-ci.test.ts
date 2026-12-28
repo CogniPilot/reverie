@@ -1150,6 +1150,48 @@ it('keeps the original fixed refusal and the last move milestone after automatic
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+it('reports a published target waiting on readiness without requiring a recovery launch', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-office-ci-published-'));
+  const id = '44444444-4444-4444-8444-444444444444';
+  const sessionId = '22222222-2222-4222-8222-222222222222';
+  const operationId = '33333333-3333-4333-8333-333333333333';
+  const token = 'PRIVATE_PROVIDER_TEXT';
+  const move = {
+    id, employeeId, newSession: sessionId, phase: 'recovery-required',
+    error: token + ' is up and working on a turn; the move is finished at its next idle composer',
+    dockerReplacement: {
+      purpose: 'docker-plan-replacement-v1', seed: {}, work: { phase: 'provider-issued' },
+      paidDispatch: { phase: 'issued', sessionId, operationId }, companyPublication: { phase: 'published' },
+    },
+  };
+  const write = (name: string, data: unknown) =>
+    fs.writeFileSync(path.join(root, 'data', name), JSON.stringify(data), { mode: 0o600 });
+  const report = () => planOfficeCiFailureDiagnostic({ status: 1 }, readPlanOfficeCiFailureState(root, employeeId));
+  try {
+    fs.mkdirSync(path.join(root, 'data'), { mode: 0o700 });
+    write('plan-moves.json', [move]);
+    expect(report().operations[0]).toMatchObject({
+      moveMilestone: 'company-published', failureReason: 'target-working', providerRecoverySavedState: 'unavailable',
+    });
+    const saved = { id: sessionId, status: 'busy', docker: { continuation: { employeeId, operationId } }, private: token };
+    for (const [override, state] of [
+      [{}, 'busy'], [{ status: 'idle' }, 'idle'], [{ status: 'stopped' }, 'stopped'], [{ status: token }, 'unknown'],
+      [{ terminalInputHeld: true }, 'held'], [{ providerDispatchHeld: true }, 'held'],
+      [{ docker: { continuation: { employeeId, operationId: id } } }, 'changed'],
+      [{ docker: { continuation: { employeeId: id, operationId } } }, 'changed'],
+    ] as const) {
+      write('state.json', { sessions: { [sessionId]: { ...saved, ...override } } });
+      const result = report();
+      expect(result.operations[0].providerRecoverySavedState).toBe(state);
+      expect(JSON.stringify(result)).not.toContain(token);
+    }
+    write('plan-moves.json', [{ ...move, newSession: id, error: token }]);
+    expect(report().operations[0]).not.toHaveProperty('providerRecoverySavedState');
+    expect(report().operations[0]).not.toHaveProperty('failureReason');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 it('reports exact target launch and recovery phases without publishing fixture files or rendered errors', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-office-ci-provider-recovery-'));
   const id = '11111111-1111-4111-8111-111111111111';
