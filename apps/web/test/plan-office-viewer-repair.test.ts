@@ -36,7 +36,7 @@ const callerId = '11111111-1111-4111-8111-111111111111',
   targetSid = '44444444-4444-4444-8444-444444444444';
 function input(
   command: 'viewer-status' | 'reconnect-viewer' = 'viewer-status',
-  expected: 'allowed' | 'denied' = 'allowed'
+  expected: PlanOfficeViewerCommandInput['expected'] = 'allowed'
 ) {
   return PlanOfficeViewerCommandInput.parse({
     version: 1,
@@ -122,6 +122,32 @@ it.each(['viewer-status', 'reconnect-viewer'] as const)(
     expect(PlanOfficeViewerCommandReceipt.parse(returned).id).toBe(value.id);
     expect(JSON.stringify(records)).not.toContain(env.REVERIE_WORKER_IDENTITY_FILE);
     expect(env.REVERIE_MUX).toBe('1'); // helper never mutates the actual SDK environment
+  }
+);
+it.each(['connected', 'missing', 'busy', 'success'] as const)(
+  'accepts only a connected refusal for a late viewer request (%s)', async (outcome) => {
+    const value = input('reconnect-viewer', 'already-connected');
+    const env = credential();
+    const record = vi.fn();
+    const attempt = runPlanOfficeViewerCommand(value, callerId, { viewerCommandRecord: record },
+      async (args, _stdin, _ctx, observed) => {
+        observed(child(args, env.REVERIE_WORKER_IDENTITY_FILE));
+        const status = outcome === 'busy' ? { state: 'connecting', reason: 'in-progress' } :
+          { state: 'connected', reason: 'connected' };
+        return {
+          exitCode: outcome === 'success' ? 0 : 4,
+          signal: null,
+          stdout: outcome === 'missing' ? '' : JSON.stringify({ reconnect: { ...status, attempts: 0, retryAfterMs: 0 } }),
+          stderr: '',
+        };
+      }, env);
+    if (outcome === 'connected') {
+      await expect(attempt).resolves.toMatchObject({ exitCode: 4, reconnect: { state: 'connected' } });
+      expect(record).toHaveBeenCalledTimes(2);
+    } else {
+      await expect(attempt).rejects.toThrow();
+      expect(record).toHaveBeenCalledOnce();
+    }
   }
 );
 it('records a revoked-grant CLI refusal without inventing an HTTP status or publishing hostile output', async () => {
@@ -226,6 +252,7 @@ it.each([
 it.each([
   { command: 'restart-employee' },
   { command: 'reconnect-viewer', expected: 'denied' },
+  { command: 'viewer-status', expected: 'already-connected' },
   { employeeId: callerId },
   { sessionId: callerSid },
   { args: ['--force'] },
@@ -491,7 +518,7 @@ it.each([
 
 function receipt(
   command: 'viewer-status' | 'reconnect-viewer',
-  expected: 'allowed' | 'denied',
+  expected: PlanOfficeViewerCommandInput['expected'],
   id: string,
   connected: boolean
 ) {
@@ -515,6 +542,46 @@ function receipt(
     stderrSha256: 'b'.repeat(64),
   });
 }
+const readyToRepair = {
+  state: 'blocked', reason: 'not-attempted', attempts: 0, retryAfterMs: 0, observation: 'outer-pane-responsive',
+};
+const restored = { ...readyToRepair, state: 'connected', reason: 'connected' };
+it.each(['connecting', 'connected', 'blocked'] as const)(
+  'observes automatic recovery from %s before testing that a late manual request cannot replace the viewer',
+  async (first) => {
+    const sequence: string[] = [];
+    const initial = first === 'connecting' ? { state: first, reason: 'in-progress' } :
+      first === 'connected' ? restored : readyToRepair;
+    let count = 0;
+    const observe = vi.fn().mockResolvedValue(restored);
+    if (first === 'blocked') observe.mockResolvedValueOnce(readyToRepair);
+    if (first !== 'connected')
+      observe.mockResolvedValueOnce({ ...readyToRepair, state: 'connecting', reason: 'in-progress' });
+    const result = await runPlanOfficeViewerRepair({
+      current: () => {},
+      grant: async () => {},
+      draft: async () => {},
+      snapshot: async () => ++count,
+      detach: async () => { sequence.push('detach'); },
+      observe,
+      command: async (cmd, expected, id) => {
+        sequence.push(cmd + '/' + expected);
+        const value = receipt(cmd, expected, id, true);
+        if (sequence.length === 2) return { ...value, reconnect: { ...value.reconnect!, state: first, reason: initial.reason } };
+        return value;
+      },
+      verify: (a, b, mode) => { sequence.push([a, b, mode].join('/')); },
+      record: () => {},
+    });
+    expect(sequence).toEqual([
+      'detach', 'viewer-status/allowed', '1/2/replaced', 'reconnect-viewer/already-connected',
+      'viewer-status/allowed', '2/3/same', 'viewer-status/denied', '3/4/same',
+    ]);
+    expect(result.automatic).toBe(2);
+    expect(result.beforeReconnect).toEqual(restored);
+    expect(result.repaired.exitCode).toBe(4);
+  }
+);
 it('requires the actual one-detach/status/repair/status/revoke/refusal sequence and post-revoke equality before completion', async () => {
   const events: string[] = [],
     ids: string[] = [];
@@ -529,6 +596,7 @@ it('requires the actual one-detach/status/repair/status/revoke/refusal sequence 
       events.push('draft');
     },
     snapshot: async () => ++snapshots,
+    observe: async () => readyToRepair,
     detach: async () => {
       events.push('detach');
     },
@@ -562,7 +630,43 @@ it('requires the actual one-detach/status/repair/status/revoke/refusal sequence 
   ]);
   expect(new Set(ids).size).toBe(4);
   expect(ids).not.toContain(value.id);
+  expect(value.beforeReconnect).toEqual(readyToRepair);
+  expect(value.automatic).toBeNull();
 });
+const inProgress = { ...readyToRepair, state: 'connecting', reason: 'in-progress' };
+it.each([
+  ['connected', { ...restored, observation: 'viewer-subject-changed' }],
+  ['connected', { ...restored, observation: undefined }],
+  ['connected', { ...restored, retryAfterMs: 1 }],
+  ['connected', { ...restored, reason: 'stale-binding' }],
+  ['connected', readyToRepair],
+  ['connecting', { ...inProgress, observation: 'viewer-subject-changed' }],
+  ['connecting', { ...inProgress, observation: undefined }],
+  ['connecting', { ...inProgress, observation: 'pane-observation-unconfirmed' }],
+] as const)(
+  'stops at contradictory evidence after %s even if a later read would appear healthy (%j)',
+  async (state, observation) => {
+    const observe = vi.fn().mockResolvedValueOnce(observation).mockResolvedValue(restored);
+    const command = vi.fn(async (cmd, expected, id) => {
+      const value = receipt(cmd, expected, id, true);
+      const reason = state === 'connecting' ? 'in-progress' : 'connected';
+      return { ...value, reconnect: { ...value.reconnect!, state, reason } };
+    });
+    await expect(runPlanOfficeViewerRepair({
+      current: () => {},
+      grant: async () => {},
+      draft: async () => {},
+      snapshot: async () => ({}),
+      observe,
+      detach: async () => {},
+      command,
+      verify: () => {},
+      record: () => {},
+    })).rejects.toThrow();
+    expect(observe).toHaveBeenCalledOnce();
+    expect(command).toHaveBeenCalledExactlyOnceWith('viewer-status', 'allowed', expect.any(String));
+  }
+);
 it.each([
   ['connecting', 'in-progress', 'team-viewer-already-connecting'],
   ['connected', 'connected', 'team-viewer-already-connected'],
@@ -582,6 +686,7 @@ it.each([
     grant: async () => {},
     draft: async () => {},
     snapshot: async () => ({}),
+    observe: async () => { throw Error('No independent proof'); },
     detach,
     command,
     verify: () => {},
@@ -609,6 +714,7 @@ it.each(['detach', 'repair', 'verify', 'revoke-verification'] as const)(
         grant: async () => {},
         draft: async () => {},
         snapshot: async () => ({}),
+        observe: async () => readyToRepair,
         detach: async () => {
           events.push('detach');
           if (fault === 'detach') throw Error('unknown detach');

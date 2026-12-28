@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as wait } from 'node:timers/promises';
 import { z } from 'zod';
 import { frontLaunch } from '../../src/rust-front/launch.js';
 import { resolveAgentContext } from '../../src/cli-agent.js';
@@ -14,6 +15,7 @@ import { dockerProviderProbeArguments } from '../../src/docker-employee-provider
 import { LEGACY as boxedCanary } from '../fixtures/boxed-canary-fixture-contract.mjs';
 import { PlanOfficeForceChild, planOfficeForceChildArgs } from './plan-office-force-child.js';
 import type { PlanOfficeStartupCheckpoint } from './plan-office-startup-diagnostic.js';
+import { planOfficeViewerProgress } from './plan-office-client-argv.js';
 
 /** The raw readonly facts of one file, as the hosted observer reads them. */
 export interface DockerViewerFileStat {
@@ -176,13 +178,14 @@ const uuid = z
     .regex(/^[a-f0-9-]+$/),
   hash = z.string().regex(/^[a-f0-9]{64}$/);
 export const planOfficeViewerDigest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
+const viewerExpectation = z.enum(['allowed', 'denied', 'already-connected']);
 export const PlanOfficeViewerCommandInput = z
   .object({
     version: z.literal(1),
     purpose: z.literal('reverie-ci-sdk-viewer-command-v1'),
     id: uuid,
     command: z.enum(['viewer-status', 'reconnect-viewer']),
-    expected: z.enum(['allowed', 'denied']),
+    expected: viewerExpectation,
     callerEmployeeId: uuid,
     callerSessionId: uuid,
     employeeId: uuid,
@@ -191,7 +194,8 @@ export const PlanOfficeViewerCommandInput = z
   })
   .strict()
   .refine((value) => value.callerEmployeeId !== value.employeeId && value.callerSessionId !== value.sessionId)
-  .refine((value) => value.command === 'viewer-status' || value.expected === 'allowed');
+  .refine((value) => value.expected === 'allowed' ||
+    (value.command === 'viewer-status' ? value.expected === 'denied' : value.expected === 'already-connected'));
 export type PlanOfficeViewerCommandInput = z.infer<typeof PlanOfficeViewerCommandInput>;
 const reconnect = z
   .object({
@@ -207,7 +211,7 @@ export const PlanOfficeViewerCommandReceipt = z
     purpose: z.literal('reverie-ci-sdk-viewer-command-returned-v1'),
     id: uuid,
     command: z.enum(['viewer-status', 'reconnect-viewer']),
-    expected: z.enum(['allowed', 'denied']),
+    expected: viewerExpectation,
     callerEmployeeId: uuid,
     callerSessionId: uuid,
     employeeId: uuid,
@@ -276,15 +280,20 @@ export async function runPlanOfficeViewerCommand(
   assert.equal(reply.exitCode, input.expected === 'allowed' ? 0 : 4);
   assert.ok(Buffer.byteLength(reply.stdout) <= 65536 && Buffer.byteLength(reply.stderr) <= 65536);
   let status: z.infer<typeof reconnect> | null = null;
-  if (input.expected === 'allowed') {
+  if (input.expected !== 'denied') {
     const result = z
       .object({ state: z.literal('viewer-connected').optional(), reconnect })
       .strict()
       .parse(JSON.parse(reply.stdout));
     status = reconnect.parse(viewerRecoveryStatus(result.reconnect));
-    if (input.command === 'reconnect-viewer') {
+    if (input.expected === 'already-connected') {
+      // The grant is still live. A refusal without the existing connected
+      // viewer's status cannot establish that the request was redundant.
+      assert.equal(result.state, undefined);
+      assert.equal(planOfficeViewerProgress(status), 'connected');
+    } else if (input.command === 'reconnect-viewer') {
       assert.equal(result.state, 'viewer-connected');
-      assert.equal(status.state, 'connected');
+      assert.equal(planOfficeViewerProgress(status), 'connected');
     } else assert.equal(result.state, undefined);
   }
   const receipt = PlanOfficeViewerCommandReceipt.parse({
@@ -310,13 +319,52 @@ export interface PlanOfficeViewerRepairPorts {
   snapshot(): Promise<unknown>;
   draft(): Promise<void>;
   detach(): Promise<void>;
+  observe(): Promise<unknown>;
   command(
     command: 'viewer-status' | 'reconnect-viewer',
-    expected: 'allowed' | 'denied',
+    expected: PlanOfficeViewerCommandInput['expected'],
     id: string
   ): Promise<PlanOfficeViewerCommandReceipt>;
   verify(before: unknown, after: unknown, website: 'replaced' | 'same'): void;
   record(name: string, value: unknown): void;
+}
+const ownerObservation = reconnect.extend({
+  observation: z.enum(['outer-pane-responsive', 'pane-observation-unconfirmed']),
+});
+
+/** Read only the original binding. Never turn an in-flight or ambiguous
+ * observation into permission for a manual attach, including at timeout. */
+async function observeBeforeReconnect(ports: PlanOfficeViewerRepairPorts, initial: z.infer<typeof reconnect>) {
+  const first = planOfficeViewerProgress(initial);
+  assert.ok(first);
+  let started = first !== 'not-attempted';
+  for (let attempt = 0; attempt < 100; attempt++) {
+    ports.current();
+    const status = ownerObservation.parse(await ports.observe());
+    ports.current();
+    const phase = planOfficeViewerProgress(status);
+    if (status.observation === 'outer-pane-responsive') {
+      if (phase === 'connected') return status;
+      if (!started && phase === 'not-attempted') {
+        // Give the normal two-second pane watcher one sweep before choosing
+        // the manual path. Elapsed time never qualifies a reconnect.
+        if (attempt > 0) return status;
+        await wait(2250);
+        continue;
+      }
+    }
+    // A lifecycle transition can briefly exclude the read-only pane query.
+    // Only a subsequent positive observation can complete this path.
+    assert.notEqual(first, 'connected');
+    if (status.observation === 'outer-pane-responsive') assert.equal(phase, 'connecting');
+    else {
+      assert.equal(status.state, 'blocked');
+      assert.equal(status.reason, 'pane-observation-unconfirmed');
+    }
+    started = true;
+    await wait(250);
+  }
+  throw Error('Automatic viewer outcome unconfirmed');
 }
 export async function runPlanOfficeViewerRepair(ports: PlanOfficeViewerRepairPorts) {
   ports.current();
@@ -336,20 +384,28 @@ export async function runPlanOfficeViewerRepair(ports: PlanOfficeViewerRepairPor
   // observation alone cannot qualify the manual repair or justify a retry.
   if (status.reconnect.state === 'connecting') ports.entered?.('team-viewer-already-connecting');
   if (status.reconnect.state === 'connected') ports.entered?.('team-viewer-already-connected');
-  assert.equal(status.reconnect.state, 'blocked');
   if (status.reconnect.reason === 'native-health-unavailable') ports.entered?.('team-viewer-await-health');
   if (status.reconnect.reason === 'pane-observation-unconfirmed')
     ports.entered?.('team-viewer-observation-unconfirmed');
-  assert.equal(status.reconnect.reason, 'not-attempted');
-  const repaired = await ports.command('reconnect-viewer', 'allowed', randomUUID());
+  const beforeReconnect = await observeBeforeReconnect(ports, status.reconnect);
+  const alreadyConnected = beforeReconnect.state === 'connected';
+  const automatic = alreadyConnected ? await ports.snapshot() : null;
+  if (alreadyConnected) {
+    assert.ok(automatic);
+    ports.verify(before, automatic, 'replaced');
+  }
+  ports.current();
+  const repaired = await ports.command('reconnect-viewer', alreadyConnected ? 'already-connected' : 'allowed', randomUUID());
   ports.entered?.('team-viewer-check-repair');
-  assert.equal(repaired.reconnect?.state, 'connected');
+  assert.equal(repaired.exitCode, alreadyConnected ? 4 : 0);
+  assert.ok(repaired.reconnect && planOfficeViewerProgress(repaired.reconnect) === 'connected');
   const connected = await ports.command('viewer-status', 'allowed', randomUUID());
   ports.entered?.('team-viewer-after-repair');
-  assert.equal(connected.reconnect?.state, 'connected');
+  assert.ok(connected.reconnect && planOfficeViewerProgress(connected.reconnect) === 'connected');
   ports.current();
   const after = await ports.snapshot();
-  ports.verify(before, after, 'replaced');
+  if (alreadyConnected) ports.verify(automatic, after, 'same');
+  else ports.verify(before, after, 'replaced');
   await ports.grant(false);
   ports.current();
   const denied = await ports.command('viewer-status', 'denied', randomUUID());
@@ -358,7 +414,7 @@ export async function runPlanOfficeViewerRepair(ports: PlanOfficeViewerRepairPor
   const revoked = await ports.snapshot();
   ports.verify(after, revoked, 'same'); // caller grant lifetime never owns target view lifetime
   ports.current();
-  const result = { id, status, repaired, connected, denied, before, after, revoked };
+  const result = { id, status, repaired, connected, denied, before, beforeReconnect, automatic, after, revoked };
   ports.record('viewer-repair-' + id + '-completed', result);
   return result;
 }
@@ -433,6 +489,8 @@ export const PlanOfficeViewerRepairCompletion = z
     callerNative: nativeReceipt,
     targetNative: nativeReceipt,
     oldWebsite: websiteReceipt,
+    beforeReconnect: ownerObservation,
+    automaticWebsite: websiteReceipt.nullable(),
     newWebsite: websiteReceipt,
     afterRevokeWebsite: websiteReceipt,
     commands: z.tuple([

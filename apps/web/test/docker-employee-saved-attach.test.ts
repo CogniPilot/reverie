@@ -1559,7 +1559,7 @@ describe('in-place Docker existing-view renewal', () => {
     expect(f.session.viewerInputHeld).toBe(true);
     expect(f.session.dockerContinuationViewCurrent).toBe(false);
   });
-  it.each(['completed', 'grant-revoked-at-final-view'] as const)(
+  it.each(['completed', 'grant-revoked-at-final-view', 'automatic-first'] as const)(
     'a genuinely current healthy boxed teammate uses the noMUX CLI and real HTTP API: %s',
     async (resultKind) => {
       installViewerCustody();
@@ -1685,6 +1685,13 @@ describe('in-place Docker existing-view renewal', () => {
       });
       registerWorkerViewerReconnect(app, controller, () => false);
       expect(await controller.diagnostics(eid, f.employee)).toMatchObject({ state: 'blocked', reason: 'not-attempted' });
+      if (resultKind === 'automatic-first') {
+        await controller.tick();
+        expect(await controller.diagnostics(eid, f.employee)).toMatchObject({
+          state: 'connected', reason: 'connected', observation: 'outer-pane-responsive',
+        });
+        expect(native.ptys).toHaveLength(before.ptys + 1);
+      }
       await app.listen({ host: '127.0.0.1', port: 0 });
       // The server's fixed configuration and the employee CLI have different
       // process environments in production. Preserve that boundary here as well.
@@ -1756,7 +1763,11 @@ describe('in-place Docker existing-view renewal', () => {
         expect((await readWire()).dockerProviderViewCurrent).toBe(false);
         return;
       }
-      expect(JSON.parse(result.stdout)).toMatchObject({ state: 'viewer-connected' });
+      if (resultKind === 'automatic-first')
+        expect(JSON.parse(result.stdout)).toEqual({
+          reconnect: { state: 'connected', reason: 'connected', attempts: 0, retryAfterMs: 0 },
+        });
+      else expect(JSON.parse(result.stdout)).toMatchObject({ state: 'viewer-connected' });
       expect(await controller.diagnostics(eid, f.employee)).toMatchObject({ state: 'connected', reason: 'connected' });
       expect(f.session.dockerContinuationViewCurrent).toBe(true); // Controller finally already closed move/claim leases.
       expect(JSON.parse(JSON.stringify(f.session.toState())).dockerProviderViewCurrent).toBe(true);

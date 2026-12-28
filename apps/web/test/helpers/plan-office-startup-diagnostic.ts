@@ -95,6 +95,8 @@ export const PLAN_OFFICE_STARTUP_STAGES = [
   'team-caller-preserved',
   'team-viewer-repair',
   'team-viewer-observe',
+  'team-viewer-observe-status',
+  'team-viewer-late-reconnect',
   'team-viewer-provider',
   'team-viewer-resources',
   'team-viewer-session',

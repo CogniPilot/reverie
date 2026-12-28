@@ -1,7 +1,7 @@
 /** Hosted receipt consumer only. These observations never grant product authority. */
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { planOfficeClientNode, planOfficeForceChildArgs } from '../test/helpers/plan-office-client-argv.ts';
+import { planOfficeClientNode, planOfficeForceChildArgs, planOfficeViewerProgress } from '../test/helpers/plan-office-client-argv.ts';
 
 type Json = Record<string, unknown>;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -64,9 +64,10 @@ function command(value: unknown, index: number, scope: Json, caller: Json, ids: 
   assert.ok(!ids.has(v.id), 'Each SDK command must have its own original receipt');
   ids.add(v.id);
   const denied = index === 3;
+  const late = index === 1 && scope.automaticWebsite !== null;
   assert.equal(v.command, index === 1 ? 'reconnect-viewer' : 'viewer-status');
-  assert.equal(v.expected, denied ? 'denied' : 'allowed');
-  assert.equal(v.exitCode, denied ? 4 : 0);
+  assert.equal(v.expected, denied ? 'denied' : late ? 'already-connected' : 'allowed');
+  assert.equal(v.exitCode, denied || late ? 4 : 0);
   for (const key of ['callerEmployeeId', 'callerSessionId', 'employeeId', 'sessionId', 'sessionGeneration'])
     assert.equal(v[key], scope[key]);
   assert.equal(v.namespacePid, caller.panePid);
@@ -91,9 +92,9 @@ function command(value: unknown, index: number, scope: Json, caller: Json, ids: 
     assert.equal(v.reconnect, null); // Exit 4 proves CLI refusal, not an HTTP status.
   else {
     const status = record(v.reconnect, 'state reason attempts retryAfterMs');
-    assert.equal(status.state, index === 0 ? 'blocked' : 'connected');
-    match(status.reason, /^[A-Za-z0-9_-]{1,96}$/);
-    if (index === 0) assert.equal(status.reason, 'not-attempted');
+    const phase = planOfficeViewerProgress(status);
+    if (index === 0 && scope.automaticWebsite !== null) assert.ok(phase);
+    else assert.equal(phase, index === 0 ? 'not-attempted' : 'connected');
     assert.ok(Number.isInteger(status.attempts) && Number(status.attempts) >= 0 && Number(status.attempts) <= 1000);
     assert.ok(
       Number.isInteger(status.retryAfterMs) && Number(status.retryAfterMs) >= 0 && Number(status.retryAfterMs) <= 60000
@@ -120,7 +121,7 @@ export function requirePlanOfficeViewerAcceptance(
 ) {
   const v = record(
     value,
-    'version purpose id controlId callerEmployeeId employeeId callerSessionId sessionId sessionGeneration operationId containerId callerNative targetNative oldWebsite newWebsite afterRevokeWebsite commands draft paidJournalSha256 kernelPolicySha256 canonicalScopeSha256 inputFences activeUnknownInputExercised unknownPipelineHistoryNativeQualified sdkInheritedMinusOnlyMux realPackagedCliAndHttp oneWebsiteClientOnly originalPaidProviderAndDraftRetained grantRevokedAndReadBack currentAfterCallerGrantRevoked productViewCurrentAfterRepair productViewCurrentAfterCallerRevoke limitation'
+    'version purpose id controlId callerEmployeeId employeeId callerSessionId sessionId sessionGeneration operationId containerId callerNative targetNative oldWebsite beforeReconnect automaticWebsite newWebsite afterRevokeWebsite commands draft paidJournalSha256 kernelPolicySha256 canonicalScopeSha256 inputFences activeUnknownInputExercised unknownPipelineHistoryNativeQualified sdkInheritedMinusOnlyMux realPackagedCliAndHttp oneWebsiteClientOnly originalPaidProviderAndDraftRetained grantRevokedAndReadBack currentAfterCallerGrantRevoked productViewCurrentAfterRepair productViewCurrentAfterCallerRevoke limitation'
   );
   assert.equal(v.version, 1);
   assert.equal(v.purpose, 'reverie-ci-team-viewer-repair-completed-v1');
@@ -155,6 +156,11 @@ export function requirePlanOfficeViewerAcceptance(
     fresh = website(v.newWebsite, v.sessionId);
   assert.notEqual(fresh.pid, old.pid);
   assert.deepEqual(sameWebsiteOwner(fresh), sameWebsiteOwner(old));
+  const automatic = v.automaticWebsite !== null;
+  const observation = record(v.beforeReconnect, 'state reason attempts retryAfterMs observation');
+  assert.equal(observation.observation, 'outer-pane-responsive');
+  assert.equal(planOfficeViewerProgress(observation), automatic ? 'connected' : 'not-attempted');
+  if (automatic) assert.deepEqual(website(v.automaticWebsite, v.sessionId), fresh);
   assert.deepEqual(website(v.afterRevokeWebsite, v.sessionId), fresh);
   assert.ok(Array.isArray(v.commands) && v.commands.length === 4);
   const ids = new Set<unknown>([v.id]);
@@ -201,6 +207,7 @@ export function requirePlanOfficeViewerAcceptance(
   assert.equal(v.limitation, 'External fake provider; no paid vendor/chat/self/website-restart recovery proof.');
   return {
     teamViewerRepairAccepted: true,
+    viewerRecovery: automatic ? 'automatic' : 'delegated',
     recoveryGrantRevocationAccepted: true,
     activeUnknownInputExercised: v.activeUnknownInputExercised,
     unknownPipelineHistoryNativeQualified: false,

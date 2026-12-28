@@ -1418,7 +1418,7 @@ it('requires separate team API denial/revocation, positive capsule and physical 
         : {
             state: i === 0 ? 'blocked' : 'connected',
             reason: i === 0 ? 'not-attempted' : 'connected',
-            attempts: i ? 1 : 0,
+            attempts: 0,
             retryAfterMs: 0,
           },
     stdoutSha256: 'a'.repeat(64),
@@ -1451,6 +1451,8 @@ it('requires separate team API denial/revocation, positive capsule and physical 
       hookGenerationSha256: digest('ci-target-hook'),
     },
     oldWebsite,
+    beforeReconnect: { ...commands[0]!.reconnect, observation: 'outer-pane-responsive' },
+    automaticWebsite: null,
     newWebsite,
     afterRevokeWebsite: { ...newWebsite },
     commands,
@@ -1686,6 +1688,33 @@ it('requires separate team API denial/revocation, positive capsule and physical 
     })
   ).toMatchObject({ activeUnknownInputExercised: true, unknownPipelineHistoryNativeQualified: false });
   expect(acceptViewer(viewer)).toMatchObject({ teamViewerRepairAccepted: true, recoveryGrantRevocationAccepted: true });
+  expect(acceptViewer(viewer)).toMatchObject({ viewerRecovery: 'delegated' });
+  const automaticCommands = commands.map((command, index) => {
+    if (index === 0) return { ...command, reconnect: { state: 'connecting', reason: 'in-progress', attempts: 1, retryAfterMs: 10 } };
+    if (index === 1) return {
+      ...command, expected: 'already-connected', exitCode: 4,
+      reconnect: { state: 'connected', reason: 'connected', attempts: 0, retryAfterMs: 0 },
+    };
+    return command;
+  });
+  const automatic = {
+    ...viewer, automaticWebsite: newWebsite, commands: automaticCommands,
+    beforeReconnect: { ...automaticCommands[1]!.reconnect, observation: 'outer-pane-responsive' },
+  };
+  expect(acceptViewer(automatic)).toMatchObject({ viewerRecovery: 'automatic', recoveryGrantRevocationAccepted: true });
+  for (const change of [
+    { automaticWebsite: null },
+    { automaticWebsite: oldWebsite },
+    { automaticWebsite: { ...newWebsite, birth: '9999' } },
+    { beforeReconnect: viewer.beforeReconnect },
+    { beforeReconnect: { ...automatic.beforeReconnect, observation: 'pane-observation-unconfirmed' } },
+    { beforeReconnect: { ...automatic.beforeReconnect, attempts: 1 } },
+    { beforeReconnect: { ...automatic.beforeReconnect, extra: 'unexpected' } },
+    { commands },
+    { commands: automaticCommands.map((v, i) => i === 1 ? { ...v, exitCode: 0 } : v) },
+    { commands: automaticCommands.map((v, i) => i === 1 ? { ...v, reconnect: null } : v) },
+    { commands: automaticCommands.map((v, i) => i === 0 ? { ...v, reconnect: { ...v.reconnect, reason: 'stale-binding' } } : v) },
+  ]) expect(() => acceptViewer({ ...automatic, ...change })).toThrow();
   expect(
     acceptViewer({
       ...viewer,

@@ -2145,8 +2145,9 @@ async function runPlanOfficeTeamViewerRepair(p: {
     current();
     return result;
   };
-  const command = async (kind: 'viewer-status' | 'reconnect-viewer', expected: 'allowed' | 'denied', id: string) => {
+  const command = async (kind: 'viewer-status' | 'reconnect-viewer', expected: PlanOfficeViewerCommandInput['expected'], id: string) => {
     p.entered(expected === 'denied' ? 'team-viewer-denial' :
+      expected === 'already-connected' ? 'team-viewer-late-reconnect' :
       kind === 'reconnect-viewer' ? 'team-viewer-reconnect' : 'team-viewer-status');
     const chosen = selected(),
       row = chosen.target.row;
@@ -2241,10 +2242,9 @@ async function runPlanOfficeTeamViewerRepair(p: {
     p.entered('team-viewer-native');
     assert.deepEqual(observeProvider(chosen.caller.row), callerNative);
     assert.deepEqual(observeProvider(chosen.target.row), targetNative);
-    if (kind === 'reconnect-viewer') requirePublishedView = true;
     evidence.save('viewer-command-' + id + '-checked', {
       ...receipt,
-      cliRefusalOnlyNotHttpStatus: expected === 'denied',
+      cliRefusalOnlyNotHttpStatus: expected !== 'allowed',
     });
     return receipt;
   };
@@ -2324,7 +2324,22 @@ async function runPlanOfficeTeamViewerRepair(p: {
         await wait(100);
       }
       assert.equal(gone, true, 'One website detach outcome unconfirmed; never repeat it');
+      requirePublishedView = true;
       evidence.save('viewer-detach-confirmed', { original, exitedAndAbsentFromOriginalCensus: true });
+    },
+    observe: async () => {
+      p.entered('team-viewer-observe-status');
+      const { sessionId, sessionGeneration } = initial.target.row.request;
+      const row = selected().target.row;
+      assert.equal(row.request.sessionId, sessionId);
+      assert.equal(row.request.sessionGeneration, sessionGeneration);
+      const status = await data(
+        await owner.request('/api/company/employees/' + target.employeeId + '/reconnect/status', 'POST', {
+          sessionId,
+          sessionGeneration,
+        })
+      );
+      return status.reconnect;
     },
     command,
     verify: (beforeValue, afterValue, transport) => {
@@ -2357,6 +2372,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
     record: (name, value) => evidence.save(name, value),
   });
   const before = result.before as Awaited<ReturnType<typeof snapshot>>,
+    automatic = result.automatic as Awaited<ReturnType<typeof snapshot>> | null,
     after = result.after as Awaited<ReturnType<typeof snapshot>>,
     revoked = result.revoked as Awaited<ReturnType<typeof snapshot>>;
   const websiteProjection = ({ socketPath, ...value }: PlanOfficeWebsiteClient) => ({
@@ -2387,6 +2403,8 @@ async function runPlanOfficeTeamViewerRepair(p: {
     callerNative: providerProjection(callerNative, caller.nativeThreadId),
     targetNative: providerProjection(targetNative, target.nativeThreadId),
     oldWebsite: websiteProjection(before.records.target!.website),
+    beforeReconnect: result.beforeReconnect,
+    automaticWebsite: automatic === null ? null : websiteProjection(automatic.records.target!.website),
     newWebsite: websiteProjection(after.records.target!.website),
     afterRevokeWebsite: websiteProjection(revoked.records.target!.website),
     commands: [result.status, result.repaired, result.connected, result.denied],
