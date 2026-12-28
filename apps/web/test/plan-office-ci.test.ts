@@ -660,6 +660,8 @@ it('projects only complete correlated startup stages/classes/codes and never hos
     'team-viewer-already-connected',
     'team-viewer-status-regressed',
     'team-viewer-watcher-readiness-unconfirmed',
+    'team-viewer-no-client-pane-issuance',
+    'team-viewer-no-client-missing-subject',
     'team-viewer-watcher-native-health-unavailable',
     'team-viewer-watcher-lifecycle-in-progress',
     'team-viewer-await-turn',

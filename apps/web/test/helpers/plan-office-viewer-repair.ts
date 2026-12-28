@@ -16,6 +16,20 @@ import { LEGACY as boxedCanary } from '../fixtures/boxed-canary-fixture-contract
 import { PlanOfficeForceChild, planOfficeForceChildArgs } from './plan-office-force-child.js';
 import type { PlanOfficeStartupCheckpoint } from './plan-office-startup-diagnostic.js';
 import { planOfficeViewerProgress } from './plan-office-client-argv.js';
+import { viewerChecks, viewerDiagnosticKey } from '../../src/docker-viewer-diagnostic.js';
+
+/** The Office's private debug stream is untrusted. Only a fixed checkpoint
+ * for this session may leave the fixture, and only on an already failed run. */
+export function lastMissingViewerCheck(log: string, sessionId: string) {
+  const key = viewerDiagnosticKey(sessionId);
+  for (const line of log.split('\n').reverse()) {
+    const match = /^REVERIE-VIEWER [1-9]\d*: ([a-f0-9]{64}) (.*)$/.exec(line);
+    if (match?.[1] !== key) continue;
+    const step = viewerChecks.find(value => value === match[2]);
+    return step && (`team-viewer-no-client-${step}` as const);
+  }
+  return undefined;
+}
 
 /** The raw readonly facts of one file, as the hosted observer reads them. */
 export interface DockerViewerFileStat {

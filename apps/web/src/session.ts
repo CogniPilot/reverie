@@ -20,6 +20,7 @@ import { DockerPlanLocalClient, FrontDockerPlanLocalClient, type DockerLocalClie
 import { dockerProviderHookPolicy } from './docker-employee-provider-hooks.js';
 import { DockerEmployeeProviderView } from './docker-employee-engine.js';
 import { DockerViewerPane } from './docker-viewer-pane.js';
+import { traceViewerCheck } from './docker-viewer-diagnostic.js';
 import { dockerPlanSourceRetirementMatches, requireDockerPlanSourceRetirement } from './docker-plan-source-retirement.js';
 import {DockerEmployeeProviderLaunch} from './docker-employee-provider-launch.js';
 import type { DockerEmployeeBinding } from './docker-employee-continuation-data.js';
@@ -3384,6 +3385,7 @@ export class Session extends EventEmitter {
    * provider receipt, composer content or unknown-input history is retired. */
   async reconnectDockerContinuationView(view: DockerEmployeeProviderView, admitted: () => boolean,
     fresh: () => Promise<DockerEmployeeProviderView>, publish?: () => void): Promise<boolean> {
+    traceViewerCheck(this.id, 'session');
     const docker = this._docker, mux = this._mux, pane = this._muxSession;
     if (!docker?.continuation || docker.owned !== false || !mux?.readPaneLiveness || !pane ||
       this._remote || this._workerBacked || this._isStopped || this._closing || this.paneLifecycleInFlight ||
@@ -3391,8 +3393,10 @@ export class Session extends EventEmitter {
     const pending = this.#dockerViewerRepair;
     if (!pending && (!this.terminalState.clientLost || this.ptyProcess !== null || this._pid !== null)) return false;
     if (this.ptyProcess && (!pending || pending.client !== this.ptyProcess || pending.pane !== pane)) return false;
+    traceViewerCheck(this.id, 'pane-issuance');
     const outer = mux.dockerViewerPane?.(this.id, pane);
     if (!outer || (pending?.outer && pending.outer !== outer)) return false;
+    traceViewerCheck(this.id, 'descriptor');
     const recipeCurrent = this._captureProviderLaunchRecipe(), placement = structuredClone(docker), paneName = pane.muxName;
     const oldView = this.#dockerContinuationView, launch = this._dockerContinuationLaunch;
     const descriptor = view.descriptor;
@@ -3436,9 +3440,11 @@ export class Session extends EventEmitter {
     let outer: DockerViewerPane | undefined = found;
     {
       const terminal = this.terminalState;
+      traceViewerCheck(this.id, 'proof');
       const proof = terminal.beginBoxedViewerProof(permit, !pending?.outer);
       if (!proof) return false;
       this._cancelSubmitVerification(); // Unknown Enter is retained, never repeated.
+      traceViewerCheck(this.id, 'liveness');
       const before = await mux.readPaneLiveness!(pane.muxName);
       requireView(view);
       const action = terminal.selectBoxedViewerPane(proof, before.state, before.state === 'live' ? before.pid : undefined);
@@ -3460,8 +3466,10 @@ export class Session extends EventEmitter {
         outer = mux.dockerViewerPane?.(this.id, pane);
       }
       if (!current()) return false;
+      traceViewerCheck(this.id, 'outer');
       requireOuter();
       if (!terminal.claimBoxedViewerAttachment(proof, pane.pid)) return false;
+      traceViewerCheck(this.id, 'client-attach');
       if (!this.ptyProcess) {
         const attached = await this._attachExistingMuxClient('Docker existing viewer reconnect', () => requireView(view));
         this._bindInteractivePty(false);
@@ -3487,6 +3495,7 @@ export class Session extends EventEmitter {
       };
       const readPane = this._capturePaneRead(mux, pane);
       if (!readPane || !terminal.acknowledgeBoxedViewerClient(proof, client.pid)) return false;
+      traceViewerCheck(this.id, 'census');
       let censusError: unknown;
       const counted = await proof.waitForCensus(() => {
         requireView(view); requireOuter();
@@ -3515,6 +3524,7 @@ export class Session extends EventEmitter {
       if (this.ptyProcess !== client || this._pid !== client.pid ||
         !terminal.observeBoxedViewer(proof, final.state === 'live' ? final.pid : undefined, client.pid)) return false;
       requireClient();
+      traceViewerCheck(this.id, 'publication');
       if (!terminal.claimBoxedViewerPublication(proof)) return false;
       publish?.(); // Transfer only this fully observed attachment, before releasing its viewer hold.
       if (!current() || this.ptyProcess !== client || this.#dockerPlanLocalClient !== local || this._pid !== client.pid)

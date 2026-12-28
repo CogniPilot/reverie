@@ -34,6 +34,7 @@ import { dockerPlanGeneration } from '../../src/docker-plan-install-data.js';
 import { PlanOfficePermissionProbe, PlanOfficePermissionReceipt } from './plan-office-permission-probe.js';
 import {
   runPlanOfficeViewerRepair,
+  lastMissingViewerCheck,
   PlanOfficeViewerCommandInput,
   PlanOfficeViewerCommandReceipt,
   PlanOfficeViewerPane,
@@ -555,6 +556,9 @@ class Driver {
     this.user = process.getuid!() + ':' + process.getgid!();
   }
   docker(args: string[], input?: string) {
+    return this.dockerOutput(args, input).stdout;
+  }
+  private dockerOutput(args: string[], input?: string) {
     const key = String(++this.evidence.serial).padStart(3, '0');
     this.evidence.save(key + '-intent', {
       args,
@@ -576,7 +580,12 @@ class Driver {
     });
     assert.equal(r.error, undefined, 'Original Docker outcome unknown; no replay');
     assert.equal(r.status, 0, r.stderr);
-    return r.stdout;
+    return r;
+  }
+  missingViewerCheck(control: string, sessionId: string) {
+    this.owned(control, 'control');
+    const { stderr } = this.dockerOutput(['logs', '--tail', '256', control]);
+    return lastMissingViewerCheck(stderr, sessionId);
   }
   inspect(id: string) {
     cid.parse(id);
@@ -1191,7 +1200,9 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
       User: driver.user,
       Entrypoint: controlCfg.Entrypoint,
       Cmd: controlCfg.Cmd,
-      Env: controlCfg.Env,
+      Env: input.acceptance === 'team-plan-move'
+        ? [...z.array(z.string()).parse(controlCfg.Env), 'NODE_DEBUG=reverie-viewer']
+        : controlCfg.Env,
       WorkingDir: '/fixture',
       Labels: driver.labels('control'),
       ExposedPorts: { '3000/tcp': {} },
@@ -2352,6 +2363,11 @@ async function runPlanOfficeTeamViewerRepair(p: {
       if (sessionId !== targetSid || sessionGeneration !== initial.target.row.request.sessionGeneration) return;
       if (session.pid === null) {
         p.entered(session.viewerInputHeld === true ? 'team-viewer-readiness-held-without-client' : 'team-viewer-readiness-no-client');
+        if (session.viewerInputHeld === false) {
+          const step = driver.missingViewerCheck(control, targetSid);
+          current();
+          if (step) p.entered(step);
+        }
       } else if (Number.isSafeInteger(session.pid) && Number(session.pid) > 1) {
         p.entered(session.viewerInputHeld === true ? 'team-viewer-readiness-held-with-client' : 'team-viewer-readiness-client');
       }

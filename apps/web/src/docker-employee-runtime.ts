@@ -60,6 +60,7 @@ import {
 } from './docker-employee-continuation.js';
 import { Session } from './session.js';
 import { CompanyDockerContinuationStore, dockerEmployeeProviderSourceDigest } from './docker-employee-store.js';
+import { traceViewerCheck } from './docker-viewer-diagnostic.js';
 import { DockerEmployeeEngine, type DockerEmployeeProviderView } from './docker-employee-engine.js';
 import { DockerContainedResources } from './docker-contained-resource-controller.js';
 import { DockerResourceRepairJournal } from './docker-resource-repair-journal.js';
@@ -1113,6 +1114,7 @@ export class DockerEmployeeRuntime {
   async reconnectViewer(employeeId: string, expected: { sessionId: string; sessionGeneration: number },
     owner: string | undefined, admitted: () => boolean, revalidateMove?: () => Promise<boolean>
   ): Promise<'connected' | 'unconfirmed' | 'unavailable'> {
+    traceViewerCheck(expected.sessionId, 'begin');
     const a = this.#attached;
     if (!a || !this.current()) return 'unavailable';
     const employee = a.company.registeredEmployees().find(value => value.id === employeeId && value.owner === owner);
@@ -1144,14 +1146,17 @@ export class DockerEmployeeRuntime {
         dockerContinuationDigest(a.store.record(employeeId)) !== rowDigest ||
         dockerEmployeeProviderSourceDigest(live, { ...saved, ...session.providerRecipeState() }) !== source) {
         revoked = true;
+        traceViewerCheck(expected.sessionId, subject ? 'binding' : 'missing-subject');
         throw Error('Original Docker viewer repair changed');
       }
     };
     const allowed = () => { try { current(); return true; } catch { return false; } };
     const capture = async () => {
       current();
+      traceViewerCheck(expected.sessionId, 'move');
       if (revalidateMove && !await revalidateMove()) throw Error('Original Docker viewer move hold changed');
       current();
+      traceViewerCheck(expected.sessionId, 'provider');
       const view = await this.#observeRunningProviderView(a, row, binding, current);
       current();
       if (!view) throw Error('Original Docker provider is unconfirmed');

@@ -4,7 +4,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { DockerWorkerIdentityAuthentication } from '../src/docker-worker-identity.js';
 import type { MuxSession } from '../src/mux-interface.js';
 import { LEGACY as boxedCanary } from './fixtures/boxed-canary-fixture-contract.mjs';
@@ -20,6 +21,7 @@ import {
   planOfficeViewerPrompt,
   runPlanOfficeViewerCommand,
   planOfficeViewerDigest,
+  lastMissingViewerCheck,
   runPlanOfficeViewerRepair,
   planOfficeWebsiteClientOperation,
   parsePlanOfficeViewerProcess,
@@ -34,6 +36,39 @@ const callerId = '11111111-1111-4111-8111-111111111111',
   callerSid = '22222222-2222-4222-8222-222222222222',
   targetId = '33333333-3333-4333-8333-333333333333',
   targetSid = '44444444-4444-4444-8444-444444444444';
+
+it('keeps only a closed missing-client observation from the original viewer and its last attempt', () => {
+  const line = (id: string, tag: string) =>
+    'REVERIE-VIEWER 71: ' + createHash('sha256').update(id).digest('hex') + ' ' + tag;
+  const original = line(targetSid, 'pane-issuance');
+  const output = [
+    line(targetSid, 'begin'), original, line(callerSid, 'client-attach'), 'unrelated private text',
+  ].join('\n');
+  expect(lastMissingViewerCheck(output, targetSid)).toBe('team-viewer-no-client-pane-issuance');
+  expect(lastMissingViewerCheck(output, randomUUID())).toBeUndefined();
+  expect(lastMissingViewerCheck(output + '\n' + line(targetSid, 'begin'), targetSid)).toBe('team-viewer-no-client-begin');
+  for (const value of [line(targetSid, 'unexpected'), original + ' private text', 'prefix ' + original, '']) {
+    expect(lastMissingViewerCheck(value, targetSid)).toBeUndefined();
+  }
+});
+
+it('keeps viewer tracing opt-in and emits no raw session identifier or terminal data', () => {
+  const module = new URL('../src/docker-viewer-diagnostic.ts', import.meta.url);
+  const program = `import { traceViewerCheck } from ${JSON.stringify(module.href)};
+    traceViewerCheck(process.argv[1], 'client-attach');`;
+  const run = (setting: string) => {
+    const child = spawnSync(process.execPath, ['--no-warnings', '--experimental-strip-types', '--input-type=module',
+      '-e', program, targetSid], { encoding: 'utf8', env: { NODE_DEBUG: setting }, timeout: 10000 });
+    expect(child.status).toBe(0);
+    expect(child.stdout).toBe('');
+    return child.stderr;
+  };
+  expect(run('')).toBe('');
+  const trace = run('reverie-viewer');
+  expect(trace).not.toContain(targetSid);
+  expect(lastMissingViewerCheck(trace, targetSid)).toBe('team-viewer-no-client-client-attach');
+});
+
 function input(
   command: 'viewer-status' | 'reconnect-viewer' = 'viewer-status',
   expected: PlanOfficeViewerCommandInput['expected'] = 'allowed'
