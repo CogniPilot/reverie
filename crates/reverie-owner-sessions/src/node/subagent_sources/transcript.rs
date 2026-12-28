@@ -125,7 +125,7 @@ pub struct OfficeSubagentPublication {
     pub session_id: Utf16String,
     pub timestamp: Option<Utf16String>,
     pub update: Option<OfficeAgentRow>,
-    pub opening: Option<Utf16String>,
+    pub opening_title: Option<Utf16String>,
     pub events: Vec<OfficeSubagentEvent>,
 }
 
@@ -153,7 +153,7 @@ impl From<Publication> for OfficeSubagentPublication {
             session_id: entry.session.into(),
             timestamp: entry.timestamp.map(Into::into),
             update: entry.update.as_ref().map(Into::into),
-            opening: entry.opening.map(Into::into),
+            opening_title: entry.opening_title.map(Into::into),
             events: entry.events.into_iter().map(Into::into).collect(),
         }
     }

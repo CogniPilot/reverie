@@ -28,7 +28,7 @@
 
 import { EventEmitter } from 'node:events';
 import { homedir } from 'node:os';
-import { join, basename, dirname } from 'node:path';
+import { join } from 'node:path';
 import {
   nativeOffice,
   type NativePaneDeadline,
@@ -138,24 +138,10 @@ export interface SubagentToolResult {
 // ========== Constants ==========
 
 const CLAUDE_PROJECTS_DIR = join(homedir(), '.claude/projects');
-const STARTUP_MAX_FILE_AGE_MS = 4 * 60 * 60 * 1000; // Only load files modified in last 4 hours on startup
-
-// Internal Claude Code agent patterns to filter out (not real user-initiated subagents)
-const INTERNAL_AGENT_PATTERNS = [
-  /^\[?SUGGESTION MODE/i, // Claude Code's internal suggestion mode
-  /^Suggest what user might/i, // Suggestion mode prompt variant
-  /aprompt/i, // Internal prompt agent (anywhere in string)
-  /^a\s?prompt/i, // Variants of internal prompt agent
-  /^prompt$/i, // Just "prompt"
-];
-
-// Minimum description length - very short descriptions are likely internal or malformed
-const MIN_DESCRIPTION_LENGTH = 5;
 
 // Display/preview length constants
 const TEXT_PREVIEW_LENGTH = 200; // Length for text previews in tool results
 const USER_TEXT_PREVIEW_LENGTH = 80; // Length for user message previews
-const SMART_TITLE_MAX_LENGTH = 45; // Max length for smart title extraction
 const COMMAND_DISPLAY_LENGTH = 60; // Max length for command display
 
 interface TranscriptSource {
@@ -181,7 +167,7 @@ interface NativeSubagentPublication {
   agentId: string;
   sessionId: string;
   timestamp?: string;
-  opening?: string;
+  openingTitle?: string;
   update?: NativeSubagentRow;
   events: Array<{
     event: 'subagent:tool_call' | 'subagent:tool_result' | 'subagent:message' | 'subagent:progress';
@@ -204,7 +190,7 @@ const readTranscriptBatch: ReadTranscript = async (_path, claim, publish) => {
 
 interface SubagentTranscriptViews {
   history(path: string, limit?: number): Promise<string>;
-  parentDescriptions(path: string): Promise<Array<{ agent: string; description: string }>>;
+  parentPath(project: string, session: string): string | undefined;
   files(path: string): Promise<string[]>;
   file(path: string, view: NativeSubagentFileView): Promise<NativeSubagentFileObservation>;
   exists(path: string): Promise<boolean>;
@@ -269,7 +255,14 @@ interface FileCheck {
   checkProcess(now: number, modified?: number): ProcessCheck | null | undefined;
 }
 
-export interface NativeSubagentSources {
+interface DirectoryRegistry {
+  readonly watched: number;
+  watchDirectory(path: string, listener: (change: NativeSubagentDirectoryChange) => void): NativeSubagentDirectoryWatch | null | undefined;
+  unwatchDirectory(watch: NativeSubagentDirectoryWatch): void;
+  clear(): void;
+}
+
+export interface NativeSubagentSources extends DirectoryRegistry {
   readonly running: boolean;
   startMonitor(): MonitorRun | null | undefined;
   livenessChecks(pass: MonitorPass): FileCheck[];
@@ -278,10 +271,9 @@ export interface NativeSubagentSources {
   stopSessionAgents(project: string, session: string): NativeAgentStop | null | undefined;
   admitAgentStop(stop: NativeAgentStop, pids: number[]): boolean;
   finishAgentStop(stop: NativeAgentStop, exited: number[]): NativeSubagentRow[] | null | undefined;
-  readonly watched: number;
   readonly positions: number;
-  watch(directory: string): boolean;
-  unwatch(directory: string): void;
+  admitDiscovery(initial: boolean, modified: number, now: number): boolean;
+  parentDescription(path: string, agent: string): Promise<string | null | undefined> | null | undefined;
   source(path: string): TranscriptSource | null | undefined;
   current(path: string, generation: number): boolean;
   beginRead(path: string, generation: number): NativeSubagentReadClaim | null | undefined;
@@ -302,17 +294,16 @@ export interface NativeSubagentSources {
   finishIdle(id: string, generation: number, ticket: number): void;
   observeAgentFile(id: string, generation: number, now: number, size: number): NativeSubagentRow | null | undefined;
   describeAgent(id: string, generation: number, description: string): NativeSubagentRow | null | undefined;
-  clear(): void;
 }
 
 // ========== SubagentWatcher Class ==========
 
 export class SubagentWatcher extends EventEmitter {
   private nativeSources?: NativeSubagentSources;
-  private dirWatchers = new Map<string, NativeSubagentDirectoryWatch>();
-  // Short-lived cache for parsed parent transcript descriptions (TTL: 5s)
-  // Key: "{projectHash}/{sessionId}", Value: { descriptions: Map<agentId, description>, timestamp }
-  private parentDescriptionCache = new Map<string, { descriptions: Map<string, string>; timestamp: number }>();
+  private get directories(): DirectoryRegistry {
+    return this.directoryRegistry ?? this.sources;
+  }
+
   private get sources(): NativeSubagentSources {
     return this.nativeSources ??= new (nativeOffice().OfficeSubagentSources)();
   }
@@ -323,32 +314,18 @@ export class SubagentWatcher extends EventEmitter {
     private readonly readTranscript: ReadTranscript = readTranscriptBatch,
     private readonly transcriptViews: SubagentTranscriptViews = {
       history: (path, limit) => nativeOffice().officeReadSubagentHistory(path, limit),
-      parentDescriptions: (path) => nativeOffice().officeReadSubagentParentDescriptions(path),
+      parentPath: (project, session) => join(CLAUDE_PROJECTS_DIR, project, `${session}.jsonl`),
       files: (path) => nativeOffice().officeListSubagentFiles(path),
       file: (path, view) => nativeOffice().officeInspectSubagentFile(path, view),
       exists: (path) => nativeOffice().officeInspectSubagentFile(path, 'facts').then(() => true, () => false),
     },
     private readonly scanProcesses: (sessions: string[]) => Promise<NativeSubagentProcess[]> =
       (sessions) => nativeOffice().officeScanSubagentProcesses(sessions),
-    private readonly watchDirectory: (
-      path: string, listener: (change: NativeSubagentDirectoryChange) => void
-    ) => NativeSubagentDirectoryWatch = (path, listener) => nativeOffice().officeWatchSubagentDirectory(path, listener),
+    private readonly directoryRegistry?: DirectoryRegistry,
     private readonly clock: MonitorClock = nativeClock
   ) {
     super();
     this.setMaxListeners(50);
-  }
-
-  /**
-   * Check if a description matches internal Claude Code agent patterns.
-   * These are not real user-initiated subagents and should be filtered out.
-   * Also filters out very short descriptions that are likely internal or malformed.
-   */
-  private isInternalAgent(description: string | undefined): boolean {
-    if (!description) return false;
-    // Filter out very short descriptions (likely internal or malformed)
-    if (description.length < MIN_DESCRIPTION_LENGTH) return true;
-    return INTERNAL_AGENT_PATTERNS.some((pattern) => pattern.test(description));
   }
 
   /**
@@ -449,14 +426,7 @@ export class SubagentWatcher extends EventEmitter {
    */
   stop(): void {
     this.nativeSources?.clear();
-
-    for (const watcher of this.dirWatchers.values()) {
-      watcher.close();
-    }
-    this.dirWatchers.clear();
-
-    // Clear all state for clean restart
-    this.parentDescriptionCache.clear();
+    this.directoryRegistry?.clear();
   }
 
   private cleanupStaleAgents(): number {
@@ -545,10 +515,10 @@ export class SubagentWatcher extends EventEmitter {
     return {
       agentCount: this.sources.agentCount,
       fileDebouncerCount: this.sources.pendingFiles,
-      dirWatcherCount: this.dirWatchers.size,
+      dirWatcherCount: this.directories.watched,
       idleTimerCount: this.sources.pendingIdle,
       pendingToolCallsCount: this.sources.pendingToolCalls,
-      knownDirsCount: this.sources.watched,
+      knownDirsCount: this.directories.watched,
       filePositionsCount: this.sources.positions,
     };
   }
@@ -643,7 +613,9 @@ export class SubagentWatcher extends EventEmitter {
     if (!info) return [];
 
     try {
-      return JSON.parse(await this.transcriptViews.history(info.filePath, limit)) as SubagentTranscriptEntry[];
+      const history = await this.transcriptViews.history(info.filePath, limit);
+      if (!this.sources.current(info.filePath, info.generation)) return [];
+      return JSON.parse(history) as SubagentTranscriptEntry[];
     } catch {
       return [];
     }
@@ -701,127 +673,19 @@ export class SubagentWatcher extends EventEmitter {
     return workingDir.replace(/\//g, '-');
   }
 
-  /**
-   * Extract a smart, concise title from a task prompt
-   * Aims for ~40-50 chars that convey what the agent is doing
-   */
-  private extractSmartTitle(text: string): string {
-    const MAX_LEN = SMART_TITLE_MAX_LENGTH;
-
-    // Get first line/sentence
-    const title = text.split('\n')[0].trim();
-
-    // If already short enough, use it
-    if (title.length <= MAX_LEN) {
-      return title.replace(/[.!?,\s]+$/, '');
-    }
-
-    // Remove common filler phrases to condense
-    const fillers = [
-      /^(please |i need you to |i want you to |can you |could you )/i,
-      / (the|a|an) /gi,
-      / (in|at|on|to|for|of|with|from|by) the /gi,
-      / (including|related to|regarding|about) /gi,
-      /[""]/g,
-      / +/g, // multiple spaces to single
-    ];
-
-    let condensed = title;
-    for (const filler of fillers) {
-      condensed = condensed.replace(filler, (match) => {
-        // Keep single space for word boundaries
-        if (match.trim() === '') return ' ';
-        if (/^(the|a|an)$/i.test(match.trim())) return ' ';
-        if (/including|related to|regarding|about/i.test(match)) return ': ';
-        return ' ';
-      });
-    }
-    condensed = condensed.replace(/ +/g, ' ').trim();
-
-    // If condensed version is short enough, use it
-    if (condensed.length <= MAX_LEN) {
-      return condensed.replace(/[.!?,:\s]+$/, '');
-    }
-
-    // Try to cut at a natural boundary (colon, dash, comma)
-    const boundaryMatch = condensed.substring(0, MAX_LEN + 5).match(/^(.{20,}?)[:\-,]/);
-    if (boundaryMatch && boundaryMatch[1].length <= MAX_LEN) {
-      return boundaryMatch[1].trim();
-    }
-
-    // Last resort: truncate at word boundary
-    const truncated = condensed.substring(0, MAX_LEN);
-    const lastSpace = truncated.lastIndexOf(' ');
-    if (lastSpace > 20) {
-      return truncated.substring(0, lastSpace).replace(/[.!?,:\s]+$/, '');
-    }
-
-    return truncated.replace(/[.!?,:\s]+$/, '');
-  }
-
-  private async _resolveDescription(
-    projectHash: string,
-    sessionId: string,
-    agentId: string,
-    filePath: string,
-    fallbackText?: string
+  private async resolveDescription(
+    { projectHash, sessionId, agentId, filePath }: Pick<SubagentRegistration, 'projectHash' | 'sessionId' | 'agentId' | 'filePath'>,
+    current: () => boolean,
+    openingTitle?: string
   ): Promise<string | undefined> {
-    // First try parent transcript (most reliable)
-    const fromParent = await this.extractDescriptionFromParentTranscript(projectHash, sessionId, agentId);
-    if (fromParent) return fromParent;
-
-    // Fallback: the observed prompt or file extraction
-    if (fallbackText) {
-      return this.extractSmartTitle(fallbackText);
-    }
-    return this.extractDescriptionFromFile(filePath);
-  }
-
-  /**
-   * Extract the short description from the parent session's transcript.
-   * This is the most reliable method because it reads the actual Task tool result
-   * that spawned this agent, which contains the description directly.
-   *
-   * The parent transcript contains a 'user' entry with toolUseResult that has:
-   * - agentId: the spawned agent's ID
-   * - description: the Task description parameter
-   *
-   * We look for this format:
-   * { "type": "user", "toolUseResult": { "agentId": "xxx", "description": "..." } }
-   */
-  private async extractDescriptionFromParentTranscript(
-    projectHash: string,
-    sessionId: string,
-    agentId: string
-  ): Promise<string | undefined> {
-    const cacheKey = `${projectHash}/${sessionId}`;
-    const CACHE_TTL_MS = 5000;
-
-    // Check cache first (covers burst of simultaneous agent discoveries)
-    const cached = this.parentDescriptionCache.get(cacheKey);
-    if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
-      return cached.descriptions.get(agentId);
-    }
-
-    try {
-      const transcriptPath = join(CLAUDE_PROJECTS_DIR, projectHash, `${sessionId}.jsonl`);
-      const found = await this.transcriptViews.parentDescriptions(transcriptPath);
-      const descriptions = new Map(found.map(({ agent, description }) => [agent, description]));
-      this.parentDescriptionCache.set(cacheKey, { descriptions, timestamp: Date.now() });
-      return descriptions.get(agentId);
-    } catch {
-      // Failed to read transcript
-    }
-    return undefined;
-  }
-
-  /**
-   * Read the first user text selected by the native transcript view.
-   */
-  private async extractDescriptionFromFile(filePath: string): Promise<string | undefined> {
+    const path = this.transcriptViews.parentPath(projectHash, sessionId);
+    const parent = path && await this.sources.parentDescription(path, agentId);
+    if (!current()) return;
+    if (parent) return parent;
+    if (openingTitle !== undefined) return openingTitle;
     try {
       const { text } = await this.transcriptViews.file(filePath, 'opening');
-      return text ? this.extractSmartTitle(text) : undefined;
+      return text ? nativeOffice().officeSubagentPromptTitle(text) : undefined;
     } catch {
       return undefined;
     }
@@ -840,60 +704,39 @@ export class SubagentWatcher extends EventEmitter {
    */
   private async watchSubagentDir(source: SubagentDirectory, scan: MonitorPass): Promise<void> {
     const { path } = source;
-    if (!scan.current || !this.sources.watch(path)) return;
-
-    let watcher: NativeSubagentDirectoryWatch | undefined;
-    const current = () => watcher !== undefined && this.dirWatchers.get(path) === watcher;
-    const close = () => {
-      this.dirWatchers.delete(path);
-      this.sources.unwatch(path);
-      watcher?.close();
-    };
+    if (!scan.current) return;
+    const registry = this.directories;
+    let watch: NativeSubagentDirectoryWatch | null | undefined;
+    const current = () => watch?.current === true;
     try {
-      watcher = this.watchDirectory(path, (change) => {
-        if (!current()) return;
+      watch = registry.watchDirectory(path, (change) => {
+        if (!watch?.current) return;
         if (change.error || change.rescan) {
-          close();
+          registry.unwatchDirectory(watch);
           if (change.error) this.emit('subagent:error', new Error(change.error));
           return;
         }
         for (const file of change.files) this.queueDirectoryChange(source, file, current);
       });
-      this.dirWatchers.set(path, watcher);
+      if (!watch) return;
 
       for (const file of await this.transcriptViews.files(path)) {
         if (!current() || !scan.current) return;
-        const kind = nativeOffice().officeSubagentFile(file);
-        if (!kind) continue;
-        const filePath = join(path, file);
-        if (kind.metadata) {
-          await this.registerAgentMeta(filePath, source, current, true);
-        } else if (this.sources.source(filePath)) {
-          await this.handleFileChange(filePath);
-        } else {
-          await this.registerAgentFile(filePath, source, current, true);
-        }
+        await this.observeFile(source, file, current, true);
       }
     } catch {
-      if (current() || watcher === undefined) close();
+      if (watch) registry.unwatchDirectory(watch);
     }
   }
 
   private queueDirectoryChange(source: SubagentDirectory, file: string, current: () => boolean): void {
-    const kind = nativeOffice().officeSubagentFile(file);
-    if (!kind) return;
+    if (!nativeOffice().officeSubagentFile(file)) return;
     const path = join(source.path, file);
     const deadline = this.sources.scheduleChange(path);
     if (!deadline) return;
     this.clock.listen(deadline, () => {
       if (!this.sources.takeChange(path, deadline.id) || !current()) return;
-      if (kind.metadata) {
-        if (!this.sources.source(path)) this.registerAgentMeta(path, source, current).catch(() => {});
-      } else if (this.sources.source(path)) {
-        this.handleFileChange(path).catch(() => {});
-      } else {
-        this.registerAgentFile(path, source, current).catch(() => {});
-      }
+      this.observeFile(source, file, current, false).catch(() => {});
     });
   }
 
@@ -921,150 +764,59 @@ export class SubagentWatcher extends EventEmitter {
     }
 
     if (!info.description) {
-      const description = await this._resolveDescription(info.projectHash, info.sessionId, agentId, filePath);
+      const description = await this.resolveDescription(info, () => this.sources.current(filePath, context.generation));
       if (!this.sources.current(filePath, context.generation)) return;
       if (this.updateObservedDescription(info, description)) return;
     }
     this.resetIdleTimer(info);
   }
 
-  /**
-   * Register a specific agent transcript file (discovery + initial read).
-   * Does NOT create a per-file watcher — the directory watcher handles changes.
-   * @param filePath Path to the agent transcript file
-   * @param directory Original Claude project and session directory
-   * @param current Whether that directory subscription is still installed
-   * @param isInitialScan If true, skip files older than STARTUP_MAX_FILE_AGE_MS
-   */
-  private async registerAgentFile(
-    filePath: string,
-    directory: SubagentDirectory,
-    current: () => boolean,
-    isInitialScan: boolean = false
+  /** Sidecars can appear first. Prefer their sibling transcript when it already exists. */
+  private async observeFile(
+    directory: SubagentDirectory, file: string, current: () => boolean, initial: boolean
   ): Promise<void> {
+    const source = nativeOffice().officeSubagentFile(file);
+    if (!source) return;
     const { project: projectHash, session: sessionId } = directory;
-    if (this.sources.source(filePath)) return;
-    const source = nativeOffice().officeSubagentFile(basename(filePath));
-    if (!source || source.metadata) return;
-    const agentId = source.id;
+    const { id: agentId, metadata } = source;
+    const filePath = join(directory.path, file);
+    if (this.sources.source(filePath)) {
+      if (!metadata) await this.handleFileChange(filePath);
+      return;
+    }
+    if (metadata) {
+      if (this.sources.agent(agentId)) return;
+      const sibling = `agent-${agentId}.jsonl`;
+      const exists = await this.transcriptViews.exists(join(directory.path, sibling));
+      if (!current()) return;
+      if (exists) return this.observeFile(directory, sibling, current, initial);
+    }
 
-    // Initial info - handle race condition where file may be deleted between discovery and stat
-    let fileStat;
+    let facts;
     try {
-      fileStat = await this.transcriptViews.file(filePath, 'facts');
+      facts = await this.transcriptViews.file(filePath, metadata ? 'sidecar' : 'facts');
     } catch {
-      // File was deleted between discovery and stat - skip this agent
-      return;
+      return; // Removed between discovery and inspection.
     }
-
-    // On initial scan, skip old files to avoid loading stale historical data
-    if (isInitialScan) {
-      const fileAge = Date.now() - fileStat.modifiedAt;
-      if (fileAge > STARTUP_MAX_FILE_AGE_MS) {
-        return; // Skip old files on startup
-      }
-    }
-
-    // Extract description - prefer reading from parent transcript (most reliable)
-    const description = await this._resolveDescription(projectHash, sessionId, agentId, filePath);
-
-    // Skip internal Claude Code agents (e.g., suggestion mode) - not real subagents
-    if (this.isInternalAgent(description)) {
-      return;
-    }
-
-    const info: SubagentRegistration = {
-      agentId,
-      sessionId,
-      projectHash,
-      filePath,
-      startedAt: new Date(fileStat.bornAt).toISOString(),
-      lastActivityAt: fileStat.modifiedAt,
-      fileSize: fileStat.size,
-      description,
-      metadata: false,
-    };
-
+    if (!current() || !this.sources.admitDiscovery(initial, facts.modifiedAt, Date.now())) return;
+    const subject = { agentId, sessionId, projectHash, filePath };
+    const description = metadata ? facts.text ?? undefined : await this.resolveDescription(subject, current);
     if (!current()) return;
-    const registered = this.sources.registerAgent(info);
+    const registered = this.sources.registerAgent({
+      ...subject,
+      metadata,
+      startedAt: new Date(facts.bornAt).toISOString(),
+      lastActivityAt: facts.modifiedAt,
+      fileSize: facts.size,
+      description,
+    });
     if (!registered) return;
     this.publishRegistration(registered);
-
-    // Read existing content
+    if (metadata || !current()) return;
     this.tailFile({ path: filePath, generation: registered.row.generation })
       .catch((err) => {
-        // Log but don't throw - non-critical background operation
         console.warn(`[SubagentWatcher] Failed to read initial content for ${agentId}:`, err);
       });
-  }
-
-  /**
-   * Register a subagent discovered via its `agent-{id}.meta.json` sidecar.
-   *
-   * As of the 2026-06 Claude Code format change, TUI Task subagents write the
-   * `agent-{id}.meta.json` sidecar (`{ agentType, description, toolUseId }`) at
-   * spawn, a beat *before* the `agent-{id}.jsonl` transcript appears in the same
-   * dir. The legacy `.jsonl`-only discovery saw nothing in that window ("0
-   * tracked"); this surfaces the agent from the sidecar immediately. The
-   * transcript then lands within ~1s at the standard path and grows incrementally
-   * (empirically verified — it is fully tailable, NOT a dead end), so:
-   *   - if the `.jsonl` already exists, defer to registerAgentFile (richer); else
-   *   - register meta-only now, and when the sibling `.jsonl` arrives the dir
-   *     watcher routes it to registerAgentFile, which detects the prior meta-only
-   *     entry and *upgrades* it in place (re-points filePath, starts tailing).
-   *
-   * Edge case: if the transcript never materializes (e.g. an agent that dies
-   * before writing one), the agent stays meta-only — no live feed, status ages
-   * out via the idle timer / stale cleanup.
-   */
-  private async registerAgentMeta(
-    metaPath: string,
-    directory: SubagentDirectory,
-    current: () => boolean,
-    isInitialScan: boolean = false
-  ): Promise<void> {
-    const { project: projectHash, session: sessionId } = directory;
-    if (this.sources.source(metaPath)) return;
-    const source = nativeOffice().officeSubagentFile(basename(metaPath));
-    if (!source?.metadata) return;
-    const agentId = source.id;
-    if (this.sources.agent(agentId)) return;
-
-    // Prefer a real transcript if one was written alongside the sidecar.
-    const jsonlPath = join(dirname(metaPath), `agent-${agentId}.jsonl`);
-    if (await this.transcriptViews.exists(jsonlPath)) {
-      await this.registerAgentFile(jsonlPath, directory, current, isInitialScan);
-      return;
-    }
-
-    let fileStat;
-    try {
-      fileStat = await this.transcriptViews.file(metaPath, 'sidecar');
-    } catch {
-      return; // deleted between discovery and stat
-    }
-    if (isInitialScan && Date.now() - fileStat.modifiedAt > STARTUP_MAX_FILE_AGE_MS) {
-      return; // skip stale historical agents on startup
-    }
-
-    const description = fileStat.text ?? undefined;
-    if (this.isInternalAgent(description)) return;
-
-    const info: SubagentRegistration = {
-      agentId,
-      sessionId,
-      projectHash,
-      filePath: metaPath,
-      startedAt: new Date(fileStat.bornAt).toISOString(),
-      lastActivityAt: fileStat.modifiedAt,
-      fileSize: fileStat.size,
-      description,
-      metadata: true,
-    };
-
-    if (!current()) return;
-    const registered = this.sources.registerAgent(info);
-    if (registered) this.publishRegistration(registered);
   }
 
   private publishRegistration({ row, updated }: RegisteredSubagent): void {
@@ -1096,7 +848,7 @@ export class SubagentWatcher extends EventEmitter {
       if (!next) return;
       try {
         if (next.update) this.emit('subagent:updated', publicSubagent(next.update));
-        if (next.opening && await this.resolveOpening(scope, next)) return;
+        if (next.openingTitle !== undefined && await this.resolveOpening(scope, next)) return;
         const { agentId, sessionId, timestamp } = next;
         for (const { event, body, tool } of next.events) {
           if (!this.sources.current(scope.path, scope.generation)) return;
@@ -1113,20 +865,17 @@ export class SubagentWatcher extends EventEmitter {
   private async resolveOpening(scope: TranscriptRead, entry: NativeSubagentPublication): Promise<boolean> {
     const agent = this.sources.agent(entry.agentId);
     if (!agent || agent.generation !== scope.generation) return true;
-    const description = await this._resolveDescription(
-      agent.projectHash, agent.sessionId, agent.agentId, agent.filePath, entry.opening
+    const description = await this.resolveDescription(
+      agent, () => this.sources.current(scope.path, scope.generation), entry.openingTitle
     );
     return !this.sources.current(scope.path, scope.generation) || this.updateObservedDescription(agent, description);
   }
 
   private updateObservedDescription(agent: NativeSubagentRow, description: string | undefined): boolean {
     if (!description) return false;
-    if (this.isInternalAgent(description)) {
-      this.removeAgent(agent);
-      return true;
-    }
     const updated = this.sources.describeAgent(agent.agentId, agent.generation, description);
-    if (updated) this.emit('subagent:updated', publicSubagent(updated));
+    if (!updated) return true;
+    this.emit('subagent:updated', publicSubagent(updated));
     return false;
   }
 

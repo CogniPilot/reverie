@@ -228,6 +228,7 @@ describe('SubagentWatcher', () => {
     mockStatAsync.mockImplementation(async (path: string) => mockStatSync(path));
     mockReadFile.mockImplementation(async (path: string) => mockReadFileSync(path));
 
+    const watches = new Map<string, { current: boolean; close(): void }>();
     // Watcher fixtures have one session per project, with an optional workflow.
     watcher = new SubagentWatcher(async (root) => {
       const projects = await mockReaddir(root) as string[];
@@ -256,24 +257,37 @@ describe('SubagentWatcher', () => {
       history: (_path, limit) => historyPath
         ? nativeOffice().officeReadSubagentHistory(historyPath, limit)
         : Promise.resolve('[]'),
-      parentDescriptions: () => parentPath
-        ? nativeOffice().officeReadSubagentParentDescriptions(parentPath)
-        : Promise.resolve([]),
+      parentPath: () => parentPath,
       files: (path) => mockReaddir(path),
       file: fixtureFile,
       exists: async (path) => mockExistsSync(path),
-    }, scanProcesses, (directory, listener) => {
-      const handle = fs.watch(directory, (_event, name) => {
-        if (name) listener({ files: [String(name)], rescan: false });
-      });
-      const onError = (error: Error) => listener({ files: [], rescan: false, error: error.message });
-      handle.on('error', onError);
-      return {
-        close: () => {
-          handle.off('error', onError);
-          handle.close();
-        },
-      };
+    }, scanProcesses, {
+      get watched() { return watches.size; },
+      watchDirectory(directory, listener) {
+        if (watches.has(directory)) return;
+        const handle = fs.watch(directory, (_event, name) => {
+          if (name) listener({ files: [String(name)], rescan: false });
+        });
+        const onError = (error: Error) => listener({ files: [], rescan: false, error: error.message });
+        handle.on('error', onError);
+        const watch = {
+          current: true,
+          close() {
+            watch.current = false;
+            watches.delete(directory);
+            handle.off('error', onError);
+            handle.close();
+          },
+        };
+        watches.set(directory, watch);
+        return watch;
+      },
+      unwatchDirectory(watch) {
+        for (const handle of watches.values()) if (watch === handle) handle.close();
+      },
+      clear() {
+        for (const handle of watches.values()) handle.close();
+      },
     }, {
       // Only replace the clock. The real native monitor admits each callback,
       // including any ticks queued before stop.
@@ -388,6 +402,34 @@ describe('SubagentWatcher', () => {
       fileSize: 10,
       metadata: false,
     };
+
+    it('limits the four-hour cutoff to initial scans in a live monitor', () => {
+      const sources = new (nativeOffice().OfficeSubagentSources)();
+      const threshold = 4 * 60 * 60 * 1000;
+      expect(sources.admitDiscovery(false, 0, 0)).toBe(false);
+      sources.startMonitor();
+      expect(sources.admitDiscovery(true, 0, threshold)).toBe(true);
+      expect(sources.admitDiscovery(true, 0, threshold + 1)).toBe(false);
+      expect(sources.admitDiscovery(false, 0, threshold + 1)).toBe(true);
+      sources.clear();
+      expect(sources.admitDiscovery(true, 0, 0)).toBe(false);
+    });
+
+    it('filters internal descriptions without removing a replacement registration', () => {
+      const sources = new (nativeOffice().OfficeSubagentSources)();
+      const internal = '[Suggestion Mode] transient prompt';
+      expect(sources.registerAgent({ ...registration, description: internal })).toBeFalsy();
+      sources.startMonitor();
+      const { agentId, generation } = sources.registerAgent(registration)!.row;
+      sources.scheduleIdle(agentId, generation);
+      expect(sources.describeAgent(agentId, generation, internal)).toBeFalsy();
+      expect(sources.pendingIdle).toBe(0);
+      expect(sources.agent(agentId)).toBeFalsy();
+      const next = sources.registerAgent(registration)!.row;
+      expect(sources.describeAgent(agentId, generation, internal)).toBeFalsy();
+      expect(sources.agent(agentId)?.generation).toBe(next.generation);
+      sources.clear();
+    });
 
     it('rejects queued file callbacks after replacement, consumption or restart', () => {
       const sources = new (nativeOffice().OfficeSubagentSources)();
@@ -697,7 +739,7 @@ describe('SubagentWatcher', () => {
         size: 100,
       });
       // Mirror the passing discovery tests: leave createReadStream unmocked so
-      // _resolveDescription fails gracefully (undefined) and discovery still fires.
+      // Missing descriptions still permit discovery.
       mockReadFileSync.mockReturnValue('');
       const mockRl = createMockRl();
       mockCreateInterface.mockReturnValue(mockRl);
@@ -784,7 +826,7 @@ describe('SubagentWatcher', () => {
         input: { ...input, query: 'x'.repeat(100) + '...' },
       });
       const result = sources.observeEntry(batch, Date.now())!;
-      expect(result.opening).toBeUndefined();
+      expect(result.openingTitle).toBeUndefined();
       expect(result.events[0]).toMatchObject({ tool: 'Search', event: 'subagent:tool_result' });
       expect(JSON.parse(result.events[0].body)).toMatchObject({
         preview: '🌱\n' + 'x'.repeat(497), contentLength: 603,
@@ -1245,7 +1287,7 @@ describe('SubagentWatcher', () => {
       watcher.start();
       await flushAsyncScan();
 
-      // Resolve extractDescriptionFromFile
+      // Resolve the opening prompt
       descRl.emit('close');
       await vi.advanceTimersByTimeAsync(100);
 
@@ -1295,7 +1337,7 @@ describe('SubagentWatcher', () => {
       watcher.start();
       await flushAsyncScan();
 
-      // Resolve extractDescriptionFromFile
+      // Resolve the opening prompt
       descRl.emit('close');
       await vi.advanceTimersByTimeAsync(100);
 
@@ -1395,7 +1437,7 @@ describe('SubagentWatcher', () => {
       watcher.start();
       await flushAsyncScan();
 
-      // Resolve extractDescriptionFromFile
+      // Resolve the opening prompt
       descRl.emit('close');
       await vi.advanceTimersByTimeAsync(100);
 
@@ -1438,7 +1480,7 @@ describe('SubagentWatcher', () => {
       watcher.start();
       await flushAsyncScan();
 
-      // Resolve extractDescriptionFromFile
+      // Resolve the opening prompt
       descRl.emit('close');
       await vi.advanceTimersByTimeAsync(100);
 
@@ -1516,7 +1558,7 @@ describe('SubagentWatcher', () => {
       watcher.start();
       await flushAsyncScan();
 
-      // Resolve extractDescriptionFromFile
+      // Resolve the opening prompt
       descRl.emit('close');
       await vi.advanceTimersByTimeAsync(100);
 
@@ -1561,7 +1603,7 @@ describe('SubagentWatcher', () => {
       watcher.start();
       await flushAsyncScan();
 
-      // Resolve extractDescriptionFromFile
+      // Resolve the opening prompt
       descRl.emit('close');
       await vi.advanceTimersByTimeAsync(100);
 
@@ -1615,6 +1657,24 @@ describe('SubagentWatcher', () => {
   });
 
   describe('getTranscript', () => {
+    it('discards a history response after its registration retires', async () => {
+      const reader = createMockRl();
+      mockCreateInterface.mockReturnValue(reader);
+      mockCreateReadStream.mockReturnValue({ destroy: vi.fn() });
+      mockReaddirSync.mockImplementation((path: string) =>
+        path.endsWith('subagents') ? ['agent-history.jsonl'] : ['project1']);
+      historyPath = await transcriptFixture('prior.jsonl', createUserEntry('Prior transcript'));
+      watcher.start();
+      await finishInitialTranscript(reader);
+      expect(await watcher.getTranscript('history')).toHaveLength(1);
+      const pending = watcher.getTranscript('history');
+      watcher.stop();
+      watcher.start();
+      await finishInitialTranscript(reader);
+      expect(watcher.getSubagent('history')).toBeDefined();
+      expect(await pending).toEqual([]);
+    });
+
     it('should return transcript entries', async () => {
       const entries = [
         createUserEntry('Task 1'),
@@ -1796,7 +1856,7 @@ describe('SubagentWatcher', () => {
       expect(info.description).toContain('Create');
     });
 
-    it('should truncate long descriptions (extractSmartTitle)', async () => {
+    it('should truncate long descriptions', async () => {
       const longPrompt =
         'Please create a very detailed and comprehensive implementation of the feature ' +
         'including all edge cases, error handling, documentation, and thorough test coverage ' +
@@ -1889,6 +1949,43 @@ describe('SubagentWatcher', () => {
       const updatedInfo = updatedHandler.mock.calls[0][0] as SubagentInfo;
       expect(updatedInfo.description).toBeDefined();
       expect(updatedInfo.description).toContain('Create unit tests');
+    });
+
+    it('does not open an old transcript when its file check finishes after a restart', async () => {
+      let release!: () => void;
+      const barrier = new Promise<void>((resolve) => { release = resolve; });
+      mockStatAsync.mockImplementationOnce(async () => {
+        await barrier;
+        return { birthtime: new Date(), mtime: new Date(), size: 100 };
+      });
+      mockReaddirSync.mockImplementation((path: string) =>
+        path.endsWith('subagents') ? ['agent-old.jsonl'] : ['project1']);
+      mockCreateReadStream.mockReturnValue({ destroy: vi.fn() });
+      mockCreateInterface.mockReturnValue(createMockRl());
+      watcher.start();
+      await flushAsyncScan();
+      expect(mockStatAsync).toHaveBeenCalledOnce();
+      watcher.stop();
+      mockReaddirSync.mockReturnValue([]);
+      watcher.start();
+      release();
+      await flushAsyncScan();
+      expect(mockCreateReadStream).not.toHaveBeenCalled();
+    });
+
+    it('returns only the short title for an oversized opening prompt', () => {
+      const sources = new (nativeOffice().OfficeSubagentSources)();
+      const filePath = 'agent-prompt.jsonl';
+      const { generation } = sources.registerAgent({
+        filePath, agentId: 'prompt', sessionId: 'session', projectHash: 'project',
+        startedAt: new Date().toISOString(), lastActivityAt: Date.now(), fileSize: 10, metadata: false,
+      })!.row;
+      const claim = sources.beginRead(filePath, generation)!;
+      const batch = claim.parseLine(createUserEntry('Review terminal scheduling: ' + 'x'.repeat(64 * 1024)))!;
+      const result = sources.observeEntry(batch, Date.now())!;
+      expect(result.openingTitle).toBe('Review terminal scheduling');
+      expect(result.events).toEqual([]);
+      sources.clear();
     });
 
     it('should extract description from parent transcript toolUseResult', async () => {
@@ -2280,14 +2377,47 @@ describe('SubagentWatcher', () => {
       const directory = dirname(await transcriptFixture('unrelated.txt', 'ignored'));
       let observed!: (files: string[]) => void;
       const receipt = new Promise<string[]>((resolve) => { observed = resolve; });
-      const handle = nativeOffice().officeWatchSubagentDirectory(directory, (change) => {
+      const sources = new (nativeOffice().OfficeSubagentSources)();
+      sources.startMonitor();
+      const handle = sources.watchDirectory(directory, (change) => {
         if (change.files.includes('agent-native.jsonl')) observed(change.files);
       });
       try {
         await transcriptFixture('agent-native.jsonl', createUserEntry('Native notification'));
         await expect(receipt).resolves.toContain('agent-native.jsonl');
+        expect(handle?.current).toBe(true);
+        expect(sources.watched).toBe(1);
+        expect(sources.watchDirectory(directory, () => {})).toBeNull();
+        sources.unwatchDirectory(handle!);
+        const next = sources.watchDirectory(directory, () => {});
+        sources.unwatchDirectory(handle!);
+        expect(handle?.current).toBe(false);
+        expect(next?.current).toBe(true);
+        sources.clear();
+        expect(next?.current).toBe(false);
+        expect(sources.watched).toBe(0);
       } finally {
-        handle.close();
+        sources.clear();
+      }
+    });
+
+    it('shares a parent snapshot only until the monitor stops', async () => {
+      const record = (description: string) => JSON.stringify({
+        type: 'user', toolUseResult: { agentId: 'task', description },
+      });
+      const sources = new (nativeOffice().OfficeSubagentSources)();
+      const path = await transcriptFixture('shared.jsonl', record('Original snapshot'));
+      sources.startMonitor();
+      try {
+        expect(await sources.parentDescription(path, 'task')).toBe('Original snapshot');
+        await transcriptFixture('shared.jsonl', record('Replacement snapshot'));
+        expect(await sources.parentDescription(path, 'task')).toBe('Original snapshot');
+        sources.clear();
+        expect(await sources.parentDescription(path, 'task')).toBeNull();
+        sources.startMonitor();
+        expect(await sources.parentDescription(path, 'task')).toBe('Replacement snapshot');
+      } finally {
+        sources.clear();
       }
     });
 
@@ -2544,7 +2674,7 @@ describe('SubagentWatcher', () => {
       watcher.start();
       await flushAsyncScan();
 
-      // Resolve extractDescriptionFromFile
+      // Resolve the opening prompt
       descRl.emit('close');
       await vi.advanceTimersByTimeAsync(100);
 

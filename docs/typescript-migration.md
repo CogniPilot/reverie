@@ -950,10 +950,12 @@ of server TypeScript, 7,400 lines of browser source and 17,900 lines of tests.
 No Rust code existed only for these features, so none was removed.
 
 Rust owns the subagent roster, transcript read positions, live entry
-decoding, tool result matching, polling and idle deadlines. A retired read
-cannot update the next registration or consume its tool calls. The console
-still wires directory subscriptions, selects display titles, formats
-history and publishes events in `subagent-watcher.ts`. The task tracker and
+decoding, tool result matching, directory subscriptions, task descriptions,
+polling and idle deadlines. Stopping the monitor retires pending parent
+reads and queued directory callbacks. Retired reads cannot publish old
+history, update the next registration or consume its tool calls. The console still connects file
+observations to registrations, formats history and publishes events in
+`subagent-watcher.ts`. The task tracker and
 Bash parser also retain console adapters.
 
 Also kept because they are separate features that shared a name or a

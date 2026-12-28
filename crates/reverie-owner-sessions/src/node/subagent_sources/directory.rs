@@ -1,10 +1,11 @@
+use super::OfficeSubagentSources;
 use napi::{
     Error, Result, Status, bindgen_prelude::spawn, threadsafe_function::ThreadsafeFunction,
 };
 use napi_derive::napi;
+use reverie_application::office_sessions::subagent_monitor::Subscription;
 use reverie_host::subagent_discovery::notifications::{Changes, DirectoryWatch};
-use std::{path::Path, sync::Arc};
-use tokio::task::JoinHandle;
+use std::{path::PathBuf, sync::Arc};
 
 #[napi(object, object_from_js = false)]
 pub struct OfficeSubagentDirectoryChange {
@@ -23,40 +24,43 @@ type Listener = ThreadsafeFunction<
 >;
 
 #[napi]
-pub struct OfficeSubagentDirectoryWatch {
-    task: JoinHandle<()>,
-}
+pub struct OfficeSubagentDirectoryWatch(Subscription);
 
 #[napi]
 impl OfficeSubagentDirectoryWatch {
-    #[napi]
-    pub fn close(&self) {
-        self.task.abort();
-    }
-}
-
-impl Drop for OfficeSubagentDirectoryWatch {
-    fn drop(&mut self) {
-        self.close();
+    #[napi(getter)]
+    pub fn current(&self) -> bool {
+        self.0.current()
     }
 }
 
 #[napi]
-pub fn office_watch_subagent_directory(
-    path: String,
-    listener: Listener,
-) -> Result<OfficeSubagentDirectoryWatch> {
-    let path = Path::new(&path);
-    if !path.is_absolute() {
-        return Err(Error::from_reason(
-            "Expected an absolute subagent directory",
-        ));
+impl OfficeSubagentSources {
+    #[napi]
+    pub fn watch_directory(
+        &mut self,
+        path: String,
+        listener: Listener,
+    ) -> Result<Option<OfficeSubagentDirectoryWatch>> {
+        let path = PathBuf::from(path);
+        if !path.is_absolute() {
+            return Err(Error::from_reason(
+                "Expected an absolute subagent directory",
+            ));
+        }
+        self.1
+            .watch_directory(path, |path| {
+                let watch = DirectoryWatch::open(path)
+                    .map_err(|error| Error::from_reason(error.to_string()))?;
+                Ok(spawn(relay(watch, listener)))
+            })
+            .map(|watch| watch.map(OfficeSubagentDirectoryWatch))
     }
-    let watch =
-        DirectoryWatch::open(path).map_err(|error| Error::from_reason(error.to_string()))?;
-    Ok(OfficeSubagentDirectoryWatch {
-        task: spawn(relay(watch, listener)),
-    })
+
+    #[napi]
+    pub fn unwatch_directory(&mut self, watch: &OfficeSubagentDirectoryWatch) {
+        self.1.unwatch_directory(&watch.0);
+    }
 }
 
 async fn relay(watch: DirectoryWatch, listener: Listener) {

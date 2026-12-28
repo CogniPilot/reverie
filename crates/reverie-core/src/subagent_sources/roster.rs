@@ -125,6 +125,13 @@ impl SubagentSources {
     }
 
     pub fn register_agent(&mut self, info: AgentRegistration) -> Option<RegisteredAgent> {
+        if info
+            .description
+            .as_deref()
+            .is_some_and(super::description::internal)
+        {
+            return None;
+        }
         let previous = self.agents.get(&info.agent_id);
         if info.metadata && previous.is_some() {
             return None;

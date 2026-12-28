@@ -158,6 +158,10 @@ impl OfficeSubagentSources {
         generation: u32,
         description: Utf16String,
     ) -> Option<OfficeAgentRow> {
+        if reverie_core::subagent_sources::description::internal(&description) {
+            self.remove_agent(id, generation);
+            return None;
+        }
         let row = self.0.agent_current_mut(&id, generation)?;
         row.info.description = Some(description.to_vec());
         Some((&*row).into())

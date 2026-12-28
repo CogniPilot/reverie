@@ -100,7 +100,7 @@ fn links_each_result_once_in_physical_order_across_roles() {
         Some("Write".encode_utf16().collect())
     );
     assert!(replies.events[1].tool.is_none());
-    assert!(replies.opening.is_none());
+    assert!(replies.opening_title.is_none());
     assert_eq!(
         payload(&replies.events[0]),
         json!({"toolUseId":"t","preview":format!("😀\n{}", "a".repeat(497)),
@@ -144,13 +144,13 @@ fn previews_match_javascript_code_units_including_partial_pairs() {
     assert!(printed.events[0].body.contains("\\ud83c"));
     let request = publish(&mut sources, &claim, record("user", json!(long)));
     assert!(request.events.is_empty());
-    assert_eq!(request.opening.unwrap().len(), 501);
+    assert_eq!(request.opening_title.unwrap(), vec![u16::from(b'a'); 45]);
     let short = publish(
         &mut sources,
         &claim,
         record("user", json!("\u{feff}  text  ")),
     );
-    assert_eq!(short.opening, Some("text".encode_utf16().collect()));
+    assert_eq!(short.opening_title, Some("text".encode_utf16().collect()));
     assert_eq!(payload(&short.events[0])["text"], "text");
 }
 

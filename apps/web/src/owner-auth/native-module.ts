@@ -2246,7 +2246,7 @@ export interface NativeSubagentDirectoryChange {
 }
 
 export interface NativeSubagentDirectoryWatch {
-  close(): void;
+  readonly current: boolean;
 }
 
 export type NativeSubagentFileView = 'facts' | 'opening' | 'sidecar';
@@ -2528,11 +2528,10 @@ interface OfficeModule {
     remember(session: string, submitted: number, conversation: string): void;
   };
   officeReadSubagentHistory(path: string, limit?: number): Promise<string>;
-  officeReadSubagentParentDescriptions(path: string): Promise<Array<{ agent: string; description: string }>>;
+  officeSubagentPromptTitle(text: string): string;
   officeInspectSubagentFile(path: string, view: NativeSubagentFileView): Promise<NativeSubagentFileObservation>;
   officeListSubagentFiles(path: string): Promise<string[]>;
   officeScanSubagentProcesses(sessions: string[]): Promise<NativeSubagentProcess[]>;
-  officeWatchSubagentDirectory(path: string, listener: (change: NativeSubagentDirectoryChange) => void): NativeSubagentDirectoryWatch;
   officeSubagentFile(name: string): { id: string; metadata: boolean } | null | undefined;
   OfficeSessionTerminal: { readonly prototype: NativeSessionTerminal };
   officeCreateSessionControls(config: SessionPlacement, source: NativeSessionSource, runtime: NativeSessionRuntime): { terminal: NativeSessionTerminal; hooks: NativeHookAuthority };
@@ -3313,10 +3312,9 @@ export function nativeOffice(): OfficeModule {
     'officeMangleOmpDirectory', 'officeLatestOmpSession', 'officeClaimOmpSession', 'officeOmpHistory',
     'officeClaudeHistory',
     'officeFindClaudeTranscript', 'officeCorrelateClaudeTranscript', 'OfficeClaudePins',
-    'officeReadSubagentHistory', 'officeReadSubagentParentDescriptions',
+    'officeReadSubagentHistory', 'officeSubagentPromptTitle',
     'officeInspectSubagentFile', 'officeListSubagentFiles',
     'officeScanSubagentProcesses',
-    'officeWatchSubagentDirectory',
     'OfficeSessionTab', 'OfficeSessionStop', 'officeSelectCandidateStop', 'officeDeleteSelected', 'OfficeSettingsRestore', 'OfficeSessionArtifacts', 'OfficeSessionConversation', 'OfficeSessionRuntime',
     'officeSessionMode', 'officeDecodeRecoveryRequest', 'officeDecodeRuntimeRequest', 'officeDecodeInteractiveStart',
     'officeRunOwnerRestart',
@@ -3406,6 +3404,7 @@ export function nativeOffice(): OfficeModule {
   ]);
   // Older builds expose the same constructor but acknowledge a signal before exit.
   requireNativeMethods(candidate.OfficeSubagentSources, [
+    'parentDescription', 'watchDirectory', 'unwatchDirectory', 'admitDiscovery',
     'stopAgent', 'stopSessionAgents', 'admitAgentStop', 'finishAgentStop', 'beginRead', 'finishRead', 'observeEntry',
   ]);
   binding = candidate as OfficeModule;

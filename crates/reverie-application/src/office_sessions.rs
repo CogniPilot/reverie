@@ -12,6 +12,7 @@ pub mod laptop_reconnect;
 pub mod pane_waits;
 pub mod reboot_request;
 pub mod settings_restore;
+pub mod subagent_descriptions;
 pub mod subagent_monitor;
 pub mod subagent_transcript;
 pub mod transcripts;

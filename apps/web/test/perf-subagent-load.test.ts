@@ -642,7 +642,7 @@ describe('SubagentWatcher performance', () => {
         writeFileSync(join(projectsDir, `agent-${id}${agent}.jsonl`), lines.join('\n') + '\n');
       }
       const watcher = new SubagentWatcher(async () => [directory], undefined, {
-        parentDescriptions: async () => [],
+        parentPath: () => undefined,
         history: async () => '[]',
         exists: async () => true,
         files: (path) => native.officeListSubagentFiles(path),

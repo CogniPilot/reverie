@@ -1,8 +1,9 @@
 //! Source registration, read cursors and tool result custody for Claude transcripts.
 use indexmap::IndexMap;
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashMap, hash_map::Entry};
 use std::sync::Arc;
 
+pub mod description;
 mod liveness;
 mod roster;
 mod stop;
@@ -100,7 +101,6 @@ impl Source {
 
 #[derive(Default)]
 pub struct SubagentSources {
-    directories: HashSet<Text>,
     sources: HashMap<Text, Source>,
     agents: IndexMap<Text, AgentRow>,
     stops: HashMap<Text, std::sync::Weak<()>>,
@@ -108,18 +108,6 @@ pub struct SubagentSources {
 }
 
 impl SubagentSources {
-    pub fn watch(&mut self, directory: Text) -> bool {
-        self.directories.insert(directory)
-    }
-
-    pub fn unwatch(&mut self, directory: &[u16]) {
-        self.directories.remove(directory);
-    }
-
-    pub fn watched(&self) -> usize {
-        self.directories.len()
-    }
-
     pub fn registered_positions(&self) -> usize {
         self.sources
             .values()
@@ -223,7 +211,6 @@ impl SubagentSources {
     }
 
     pub fn clear(&mut self) {
-        self.directories.clear();
         self.sources.clear();
         self.agents.clear();
         self.stops.clear();

@@ -1,21 +1,23 @@
 use napi::{
     Env, Error, Result, Task,
-    bindgen_prelude::{AsyncTask, Utf16String},
+    bindgen_prelude::{AsyncTask, PromiseRaw, Utf16String},
 };
 use napi_derive::napi;
 use reverie_application::office_sessions::subagent_monitor::Monitor;
-use reverie_core::subagent_sources::{SubagentSources, file_name};
+use reverie_core::subagent_sources::{SubagentSources, description, file_name};
 use reverie_host::{
     subagent_discovery,
-    transcript_file::{self, DiscoveryView, FileObservation, ParentDescription, TranscriptFile},
+    transcript_file::{self, DiscoveryView, FileObservation, TranscriptFile},
 };
 use std::path::PathBuf;
 
 mod deadlines;
+mod directory;
 mod monitor;
 mod roster;
 mod stop;
 mod transcript;
+pub use directory::{OfficeSubagentDirectoryChange, OfficeSubagentDirectoryWatch};
 pub use monitor::{
     OfficeAgentFileCheck, OfficeAgentProcessCheck, OfficeSubagentPass, OfficeSubagentRun,
 };
@@ -81,42 +83,9 @@ impl Task for ReadHistory {
     }
 }
 
-#[napi(object, object_from_js = false)]
-pub struct OfficeSubagentParentDescription {
-    pub agent: Utf16String,
-    pub description: Utf16String,
-}
-
 #[napi]
-pub fn office_read_subagent_parent_descriptions(
-    path: String,
-) -> Result<AsyncTask<ReadParentDescriptions>> {
-    Ok(AsyncTask::new(ReadParentDescriptions(transcript_path(
-        path,
-    )?)))
-}
-
-pub struct ReadParentDescriptions(PathBuf);
-
-impl Task for ReadParentDescriptions {
-    type Output = Vec<ParentDescription>;
-    type JsValue = Vec<OfficeSubagentParentDescription>;
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        TranscriptFile::open(&self.0)
-            .and_then(|mut transcript| transcript.parent_descriptions())
-            .map_err(|error| Error::from_reason(error.to_string()))
-    }
-
-    fn resolve(&mut self, _env: Env, descriptions: Self::Output) -> Result<Self::JsValue> {
-        Ok(descriptions
-            .into_iter()
-            .map(|entry| OfficeSubagentParentDescription {
-                agent: entry.agent.into(),
-                description: entry.description.into(),
-            })
-            .collect())
-    }
+pub fn office_subagent_prompt_title(text: Utf16String) -> Utf16String {
+    description::prompt_title(&text).into()
 }
 
 fn transcript_path(path: String) -> Result<PathBuf> {
@@ -243,18 +212,27 @@ impl OfficeSubagentSources {
     }
 
     #[napi]
-    pub fn watch(&mut self, directory: Utf16String) -> bool {
-        self.0.watch(directory.to_vec())
-    }
-
-    #[napi]
-    pub fn unwatch(&mut self, directory: Utf16String) {
-        self.0.unwatch(&directory);
+    pub fn parent_description<'env>(
+        &mut self,
+        env: &'env Env,
+        path: String,
+        agent: Utf16String,
+    ) -> Result<Option<PromiseRaw<'env, Option<Utf16String>>>> {
+        let Some(read) = self.1.parent_read(transcript_path(path)?) else {
+            return Ok(None);
+        };
+        env.spawn_future(async move { Ok(read.description(&agent).await.map(Into::into)) })
+            .map(Some)
     }
 
     #[napi(getter)]
     pub fn watched(&self) -> u32 {
-        self.0.watched().try_into().unwrap_or(u32::MAX)
+        self.1.watched().try_into().unwrap_or(u32::MAX)
+    }
+
+    #[napi]
+    pub fn admit_discovery(&self, initial: bool, modified: f64, now: f64) -> bool {
+        self.1.admit_discovery(initial, modified, now)
     }
 
     #[napi(getter)]

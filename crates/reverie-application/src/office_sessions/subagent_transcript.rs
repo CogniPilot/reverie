@@ -3,7 +3,7 @@
 use reverie_contracts::js_json::{self, Object, Value};
 use reverie_core::{
     chat_message::trim,
-    subagent_sources::{AgentRow, ReadClaim, SubagentSources},
+    subagent_sources::{AgentRow, ReadClaim, SubagentSources, description::prompt_title},
 };
 
 type Text = Vec<u16>;
@@ -16,7 +16,7 @@ pub struct Entry {
     model: Option<Text>,
     input: Option<f64>,
     output: Option<f64>,
-    opening: Option<Text>,
+    opening_title: Option<Text>,
     blocks: Vec<Block>,
 }
 
@@ -25,7 +25,7 @@ pub struct Publication {
     pub session: Text,
     pub timestamp: Option<Text>,
     pub update: Option<AgentRow>,
-    pub opening: Option<Text>,
+    pub opening_title: Option<Text>,
     pub events: Vec<Event>,
 }
 
@@ -126,7 +126,9 @@ impl Entry {
             // A tool result has no prompt. It must never trigger a second file read
             // that could let the next tool call overtake its reply.
             if first {
-                self.opening = Some(value.to_vec());
+                // Keep the full prompt off the console thread. Message previews
+                // still use the original text and their independent limit.
+                self.opening_title = Some(prompt_title(value));
             }
             if value.len() >= MESSAGE_UNITS {
                 return;
@@ -157,7 +159,9 @@ impl Entry {
         let changed = self.model.is_some_and(|model| row.observe_model(model));
         row.observe_usage(self.input, self.output);
         row.count_entry();
-        let opening = self.opening.filter(|_| row.info.description.is_none());
+        let opening_title = self
+            .opening_title
+            .filter(|_| row.info.description.is_none());
         for block in &self.blocks {
             if matches!(&block.kind, Kind::Call { .. }) {
                 row.count_tool_call();
@@ -174,7 +178,7 @@ impl Entry {
             session,
             timestamp: self.timestamp,
             update,
-            opening,
+            opening_title,
             events,
         })
     }

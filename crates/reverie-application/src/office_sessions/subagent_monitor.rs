@@ -1,6 +1,9 @@
 //! One cancellable discovery and liveness schedule per transcript watcher.
 //! A callback can be queued on the console thread when the watcher stops.
+use super::subagent_descriptions::{ParentDescriptions, ParentRead};
 use std::{
+    collections::HashMap,
+    path::PathBuf,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -8,6 +11,9 @@ use tokio::{
     sync::watch,
     time::{Instant, MissedTickBehavior, interval_at},
 };
+
+mod directories;
+pub use directories::Subscription;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Poll {
@@ -27,6 +33,8 @@ impl Poll {
 #[derive(Default)]
 pub struct Monitor {
     active: Option<watch::Sender<()>>,
+    directories: HashMap<PathBuf, directories::Active>,
+    parents: ParentDescriptions,
 }
 
 pub struct Run {
@@ -59,6 +67,17 @@ impl Monitor {
         self.active.is_some()
     }
 
+    pub fn parent_read(&mut self, path: PathBuf) -> Option<ParentRead> {
+        self.running().then(|| self.parents.claim(path))
+    }
+
+    /// Only the initial directory list is subject to the four-hour history
+    /// cutoff. A new notification is evidence of activity in its own right.
+    pub fn admit_discovery(&self, initial: bool, modified: f64, now: f64) -> bool {
+        const MAX_AGE_MS: f64 = 4.0 * 60.0 * 60.0 * 1000.0;
+        self.running() && (!initial || now - modified <= MAX_AGE_MS)
+    }
+
     pub fn owns(&self, pass: &Pass, poll: Poll) -> bool {
         pass.poll == poll
             && self
@@ -69,6 +88,8 @@ impl Monitor {
 
     pub fn stop(&mut self) {
         self.active = None;
+        self.directories.clear();
+        self.parents.clear();
     }
 }
 

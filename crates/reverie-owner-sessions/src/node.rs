@@ -103,7 +103,6 @@ pub mod session_usage;
 pub mod session_wait_panes;
 pub mod session_waits;
 pub mod startup_view_restore;
-pub mod subagent_directory_watch;
 pub mod subagent_processes;
 pub mod subagent_sources;
 pub mod tab_layouts;
