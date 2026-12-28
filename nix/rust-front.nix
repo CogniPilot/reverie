@@ -10,13 +10,15 @@ let
     ];
     vendors = [ "rustpython-sre-engine" "rustpython-wtf8" ];
   };
-  dockerViewerExecutables = pkgs.writeText "docker-viewer-executables.json"
+  # Viewer evidence verifies the complete ancestry of a file within a store package.
+  manifestPath = "share/reverie/docker-viewer-executables.json";
+  dockerViewerExecutables = pkgs.writeTextDir manifestPath
     (builtins.toJSON (import ./docker-viewer-executables.nix { inherit pkgs; }));
 in
 pkgs.rustPlatform.buildRustPackage {
   # Packaging alone selects the Docker viewer executable manifest the terminal owner reads
   # (`reverie_host::docker_viewer_evidence`); the console package installs the same file.
-  REVERIE_FIXED_DOCKER_VIEWER_MANIFEST = "${dockerViewerExecutables}";
+  REVERIE_FIXED_DOCKER_VIEWER_MANIFEST = "${dockerViewerExecutables}/${manifestPath}";
   pname = "reverie-front";
   version = "0.1.0";
   src = workspace.source;

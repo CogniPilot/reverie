@@ -305,8 +305,15 @@
           in assert builtins.elem "worker-client-cli.ts" files && builtins.elem "types/index.ts" files;
             assert !(builtins.elem "session.ts" files) && !(builtins.elem "web/server.ts" files);
             pkgs.writeText "reverie-worker-client-sources.json" (builtins.toJSON files);
-          boxedWebsiteImage = pkgs.writeText "reverie-boxed-website-image-checks.json"
-            (builtins.toJSON (import ./tests/boxed_website_image_eval.nix));
+          boxedWebsiteImage = let
+            manifest = packages.rustFront.REVERIE_FIXED_DOCKER_VIEWER_MANIFEST;
+          # The viewer checks the parent package of the manifest alongside the
+          # pinned executables. A single-file store output has no such parent.
+          in assert pkgs.lib.assertMsg
+            (builtins.match "/nix/store/[^/]+/[^/].*" manifest != null)
+            "The Docker viewer manifest must be a file inside a Nix package";
+            pkgs.writeText "reverie-boxed-website-image-checks.json"
+              (builtins.toJSON (import ./tests/boxed_website_image_eval.nix));
 
           workerChildImageAnnexContexts = assert import ./tests/worker_child_image_annex_eval.nix;
             pkgs.runCommand "reverie-worker-child-annex-context-check" { } "touch $out";
