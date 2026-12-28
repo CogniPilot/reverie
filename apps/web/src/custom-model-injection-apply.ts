@@ -10,29 +10,26 @@
  * cli-registry changes" requirement it was written against.
  */
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, symlinkSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync, symlinkSync } from 'node:fs';
 import { homedir, platform } from 'node:os';
 import { join, dirname } from 'node:path';
-import { dataPath } from './config/instance.js';
+import { nativeOffice } from './owner-auth/native-module.js';
+import { sessionFileLocations } from './session-files.js';
+import { matchesPattern } from './config/cli-registry/patterns.js';
 import type { CliEntry } from './config/cli-registry/types.js';
 import {
   buildCustomModelInjection,
   type ConfigDirInjection,
+  type EnvInjection,
   type CustomModelEndpoint,
 } from './custom-model-injection.js';
 
 /**
- * Where a session's isolated `configDir`-kind files live: never the user's real CLI config path.
- *
- * On an isolated laptop (`REVERIE_WORKER_SOCKET`) the CLI runs in its own container, and the
- * broker mounts console-written CLI state into it ONLY for a `CLAUDE_CONFIG_DIR`/`CODEX_HOME`
- * under `<data>/accounts` (`account_mounts` in python/reverie/worker.py); anything else refuses
- * the whole launch, so claude on a local model could never start there. The dot-prefixed folder
- * can never collide with a subscription profile's `accounts/<id>`, whose ids start [a-z0-9].
+ * The host selects the isolated directory for both launch and cleanup. On a
+ * worker it lives under the mounted accounts directory, outside any profile.
  */
 export function customModelConfigDir(sessionId: string): string {
-  if (process.env.REVERIE_WORKER_SOCKET) return dataPath('accounts', '.custom-models', sessionId);
-  return join(dataPath('custom-model-configs'), sessionId);
+  return nativeOffice().officeSessionModelDirectory(sessionFileLocations(), sessionId);
 }
 
 /**
@@ -223,11 +220,13 @@ function seedSkipBypassPermissionsPrompt(configDir: string): void {
   }
 }
 
-/** Best-effort recursive removal of a previously-written configDir. Never throws. */
-export function removeConfigDir(dir: string | undefined): void {
-  if (!dir) return;
+/** Rust moves the original directory out of the way immediately and discards
+ * it off the Office thread. A saved path alone cannot authorize removal. */
+export function removeConfigDir(sessionId: string, reported: string | undefined): void {
+  if (!reported) return;
   try {
-    rmSync(dir, { recursive: true, force: true });
+    void nativeOffice().officeRetireSessionModelDirectory(sessionFileLocations(), sessionId, reported)
+      .catch(() => {});
   } catch {
     // best-effort cleanup only
   }
@@ -251,7 +250,7 @@ export interface AppliedCustomModel {
  * the API key, are re-derived from the endpoint store instead.
  */
 export function applyCustomModelInjection(
-  entry: Pick<CliEntry, 'capabilities'>,
+  entry: Pick<CliEntry, 'capabilities' | 'launch'>,
   endpoint: CustomModelEndpoint,
   modelId: string,
   sessionId: string,
@@ -264,8 +263,33 @@ export function applyCustomModelInjection(
    */
   workingDir?: string
 ): AppliedCustomModel | undefined {
+  const plan = prepareCustomModelInjection(entry, endpoint, modelId, contextLength);
+  return plan.kind === 'ready' ? plan.apply(sessionId, workingDir) : undefined;
+}
+
+/** Check the exact rendered launch argument before touching any existing files. */
+export function prepareCustomModelInjection(
+  entry: Pick<CliEntry, 'capabilities' | 'launch'>,
+  endpoint: CustomModelEndpoint,
+  modelId: string,
+  contextLength?: number,
+) {
   const injection = buildCustomModelInjection(entry, endpoint, modelId, contextLength);
-  if (injection.kind === 'unsupported') return undefined;
+  if (injection.kind === 'unsupported') return injection;
+  const model = entry.launch.params.model;
+  if (injection.launchModel !== undefined && model?.type === 'token' &&
+    !matchesPattern(model.pattern, injection.launchModel)) return { kind: 'invalid-model' } as const;
+  return {
+    kind: 'ready',
+    apply: (sessionId: string, workingDir?: string) => applyInjection(injection, sessionId, workingDir),
+  } as const;
+}
+
+function applyInjection(
+  injection: ConfigDirInjection | EnvInjection,
+  sessionId: string,
+  workingDir?: string,
+): AppliedCustomModel {
   if (injection.kind === 'env') {
     // `configDirVar` (claude's CLAUDE_CONFIG_DIR): point it at the same isolated,
     // per-session directory the `configDir` kind uses, but write no files into it — an

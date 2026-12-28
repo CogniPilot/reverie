@@ -1,6 +1,7 @@
 /** Map-compatible access to native live session registrations. */
 import { nativeOffice, type NativeSessionSource, type NativeSessionTerminal, type NativeSessionStop, type NativeUsageUpdate } from '../owner-auth/native-module.js';
 import type { Session } from '../session.js';
+import { sessionFileLocations, type SessionFileLocations } from '../session-files.js';
 import type { NativeSavedPaneRestore, NativeSavedSessions, NativeUsageHistory } from '../state-store.js';
 import { runSessionEffects, type NativeEffectDriver, type NativeEffectTurn, type SessionEffects } from './session-effects.js';
 import {
@@ -62,8 +63,8 @@ type NativeSessionVacancy = { readonly [sessionVacancy]: true };
 type RebuildSettlement = 'restored' | 'retain-held' | 'unconfirmed' | 'discard' | 'retry';
 declare const paneAdoption: unique symbol;
 type NativePaneAdoption = { readonly [paneAdoption]: true };
-declare const uploadInspection: unique symbol;
-type NativeUploadInspection = { readonly [uploadInspection]: true };
+declare const fileInspection: unique symbol;
+type NativeFileInspection = { readonly [fileInspection]: true };
 declare const sessionRegistration: unique symbol;
 type NativeSessionRegistration = { readonly [sessionRegistration]: true };
 declare const sessionListeners: unique symbol;
@@ -172,15 +173,16 @@ export interface NativeLiveSessions {
   releaseListeners(listeners: NativeSessionListeners): boolean;
   cleanupPending(id: string): boolean;
   protectsSavedRecord(id: string): boolean;
-  inspectUploads(
-    saved: NativeSavedSessions,
-    probed: string,
-    dataDir: string
-  ): Promise<NativeUploadInspection>;
-  retireUploads(
+  inspectSessionFiles(
     claim: NativeSessionCleanup,
     saved: NativeSavedSessions,
-    inspection: NativeUploadInspection
+    roots: SessionFileLocations,
+    probed?: string
+  ): Promise<NativeFileInspection>;
+  retireSessionFiles(
+    claim: NativeSessionCleanup,
+    saved: NativeSavedSessions,
+    inspection: NativeFileInspection
   ): Promise<void>;
   claimCleanup(id: string, killing: boolean): NativeSessionCleanup | null | undefined;
   reviewSessionDeletion(id: string, input: DeletionInput, saved: NativeSavedSessions): SingleReview;
@@ -227,7 +229,7 @@ export interface LiveSessionCleanup {
     Promise<boolean>;
   runRemoval(assertCurrent: () => void, effects: SessionEffects<SessionRemovalEffect>): Promise<boolean>;
   publish(): boolean;
-  retireUploads(currentSaved: () => NativeSavedSessions, probed: string, dataDir: string): Promise<void>;
+  retireFiles(currentSaved: () => NativeSavedSessions, probed: string | undefined): Promise<void>;
   retire(saved: NativeSavedSessions, history: NativeUsageHistory): SessionRetirement | undefined;
   publishSnapshot(saved: NativeSavedSessions, snapshot: SessionSnapshot, stopped: boolean): boolean;
   release(): boolean;
@@ -485,9 +487,10 @@ export class LiveSessionMap implements Map<string, Session> {
         if (publication.removedSlot != null) this.projections.delete(publication.removedSlot);
         return true;
       },
-      retireUploads: async (currentSaved, probed, dataDir) => {
-        const inspection = await this.records.inspectUploads(currentSaved(), probed, dataDir);
-        return this.records.retireUploads(claim, currentSaved(), inspection);
+      retireFiles: async (currentSaved, probed) => {
+        const roots = sessionFileLocations();
+        const inspection = await this.records.inspectSessionFiles(claim, currentSaved(), roots, probed);
+        return this.records.retireSessionFiles(claim, currentSaved(), inspection);
       },
       retire: (saved, history) => {
         const publication = this.records.publishRetiringCleanup(claim, saved, history, Date.now());

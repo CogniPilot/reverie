@@ -202,7 +202,7 @@ import { createRequire } from 'node:module';
 import { RunSummaries } from '../run-summary.js';
 import { getLifecycleLog } from '../session-lifecycle-log.js';
 import { versionBackupFailure, versionBackupWarning } from '../version-backup.js';
-import { applyWorkspaceHooks, pruneAgentSessionPreambles, removeAgentSessionPreamble } from '../hooks-config.js';
+import { applyWorkspaceHooks, pruneAgentSessionPreambles } from '../hooks-config.js';
 import { PushSubscriptionStore } from '../push-store.js';
 import webpush from 'web-push';
 import { sendChatPush } from '../chat-push.js';
@@ -3565,14 +3565,8 @@ export class WebServer extends EventEmitter {
 
   private async removeSessionFiles(session: Session, claim: LiveSessionCleanup, assertCurrent: () => void): Promise<void> {
     const root = await probeUploadWorkspace(session, { pastCap: true });
+    await this.store.retireSessionFiles(claim, root, assertCurrent);
     assertCurrent();
-    if (root) {
-      await this.store.retireSessionUploads(claim, root, getDataDir(), assertCurrent);
-      assertCurrent();
-    }
-    await removeAgentSessionPreamble(session.id);
-    assertCurrent();
-    removeConfigDir(customModelConfigDir(session.id));
   }
 
   private async renderIndexHtml(soloSessionId?: string): Promise<string> {
@@ -5622,7 +5616,7 @@ export class WebServer extends EventEmitter {
     // The per-session custom-model config dir carries the endpoint's API key, and
     // `before-spawn` may already have written it. Nothing else would ever remove
     // it: the stale sweep only touches state.json. A retry rewrites it.
-    if (!preserveHistoricalRuntime) removeConfigDir(customModelConfigDir(sessionId));
+    if (!preserveHistoricalRuntime) removeConfigDir(sessionId, customModelConfigDir(sessionId));
     session.removeAllListeners();
   }
 

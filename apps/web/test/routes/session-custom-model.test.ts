@@ -10,7 +10,7 @@ import { createRouteTestHarness } from './_route-test-utils.js';
 import { createMockSession } from '../mocks/index.js';
 import { getDataDir } from '../../src/config/instance.js';
 import { writeCustomModelHosts, type CustomModelHost } from '../../src/custom-model-hosts.js';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { webviewFetch } from '../../src/web/webview-egress.js';
 
@@ -201,13 +201,14 @@ describe('POST /api/sessions/:id/custom-model', () => {
   });
 
   it('refuses a model id the CLI cannot carry on its command line instead of launching without it', async () => {
-    const { app, ctx } = await setup();
-    const session = ctx.sessions.get('test-session-1')!;
+    const sessionId = 'test-invalid-first-model';
+    const { app, ctx } = await setup({ sessionId });
+    const session = ctx.sessions.get(sessionId)!;
     session.mode = 'pi';
 
     const res = await app.inject({
       method: 'POST',
-      url: '/api/sessions/test-session-1/custom-model',
+      url: `/api/sessions/${sessionId}/custom-model`,
       payload: { endpointId: 'ep1', modelId: 'qwen 3 with spaces' },
     });
 
@@ -215,8 +216,61 @@ describe('POST /api/sessions/:id/custom-model', () => {
     expect(res.json().errorCode).toBe('INVALID_INPUT');
     expect(session.setCustomModel).not.toHaveBeenCalled();
     expect(session.restartCli).not.toHaveBeenCalled();
-    // The config dir written before the check is cleaned up again.
-    expect(existsSync(join(getDataDir(), 'custom-model-configs', 'test-session-1'))).toBe(false);
+    expect(existsSync(join(getDataDir(), 'custom-model-configs', sessionId))).toBe(false);
+  });
+
+  it('rejecting a model name preserves the active model files', async () => {
+    const { app, ctx } = await setup();
+    const session = ctx.sessions.get('test-session-1')!;
+    session.mode = 'pi';
+    const apply = (modelId: string) => app.inject({
+      method: 'POST',
+      url: '/api/sessions/test-session-1/custom-model',
+      payload: { endpointId: 'ep1', modelId },
+    });
+    expect((await apply('qwen3')).statusCode).toBe(200);
+    const file = join(session.getCustomModelForPersist()!.configDir!, '.pi', 'agent', 'models.json');
+    const original = readFileSync(file, 'utf8');
+    expect((await apply('qwen 3 with spaces')).json().errorCode).toBe('INVALID_INPUT');
+    expect(readFileSync(file, 'utf8')).toBe(original);
+    expect(session.restartCli).toHaveBeenCalledTimes(1);
+  });
+
+  it('clear leaves a different session directory named in a stale record alone', async () => {
+    const { app, ctx } = await setup();
+    const session = ctx.sessions.get('test-session-1')!;
+    const sibling = join(getDataDir(), 'custom-model-configs', 'test-session-2');
+    mkdirSync(sibling, { recursive: true });
+    const marker = join(sibling, 'config');
+    writeFileSync(marker, 'keep');
+    session.setCustomModel.mockReturnValueOnce({ previousConfigDir: sibling, removedEnvKeys: [] });
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sessions/test-session-1/custom-model',
+      payload: { clear: true },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(readFileSync(marker, 'utf8')).toBe('keep');
+  });
+
+  it('keeps a replacement session intact if the endpoint lookup outlives its registration', async () => {
+    const { app, ctx } = await setup();
+    const original = ctx.sessions.get('test-session-1')!;
+    original.mode = 'pi';
+    fetchMock.mockImplementationOnce(async () => {
+      ctx.sessions.set(original.id, createMockSession(original.id));
+      return new Response('not found', { status: 404 });
+    });
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sessions/test-session-1/custom-model',
+      payload: { endpointId: 'ep1', modelId: 'qwen3' },
+    });
+    expect(ctx.sessions.get(original.id)).not.toBe(original);
+    expect(res.statusCode).toBe(409);
+    expect(res.json().errorCode).toBe('CONFLICT');
+    expect(original.setCustomModel).not.toHaveBeenCalled();
+    expect(original.restartCli).not.toHaveBeenCalled();
   });
 
   it('clear removes the previous config dir the session reports', async () => {

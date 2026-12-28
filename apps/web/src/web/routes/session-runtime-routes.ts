@@ -302,6 +302,7 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
         if (entry.capabilities.customModelInjection.kind === 'configDir') return fail(400, 'This harness needs a separate session to change local model profiles safely');
         // The discovered window drives claude's CLAUDE_CODE_MAX_CONTEXT_TOKENS, as on quick-start.
         const contextLength = host.modelContextLengths?.[resolved.customModel.modelId];
+        requireIntent();
         const applied = applyCustomModelInjection(entry, host, resolved.customModel.modelId, session.id, contextLength, session.workingDir);
         if (!applied) return fail(400, 'This harness cannot use the selected local profile');
         configDir = applied.configDir; env = applied.envOverrides;
@@ -376,9 +377,9 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
         if (selected()) ctx.persistSessionStateNow(session);
       }
       await intent?.rollback();
-      if (configDir) removeConfigDir(configDir);
       if (!registered()) return fail(409, 'The original session registration changed');
       if (!runtimeCurrent() || (rollback && !restored)) return fail(409, 'The original runtime selection changed');
+      if (configDir && session.getCustomModelForPersist()?.configDir !== configDir) removeConfigDir(id, configDir);
       if (error instanceof CompanyError) return fail(error.status, error.message);
       return preserveRecipe
         ? fail(409, 'Runtime start outcome is unconfirmed. Inspect the expert before another explicit action.')

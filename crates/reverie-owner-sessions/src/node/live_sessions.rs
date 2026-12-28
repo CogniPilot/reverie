@@ -1,10 +1,10 @@
 //! Adapt session registration slots to the console's in-process Session objects.
 mod deletion;
+mod files;
 mod pane_adoption;
 mod rebuild;
 mod removal;
 mod transcripts;
-mod uploads;
 mod usage;
 
 pub use deletion::{
@@ -12,13 +12,18 @@ pub use deletion::{
     OfficeDeletionSelection, OfficeDeletionTicket, OfficeSavedDeletion, OfficeSelectedDeletion,
     office_delete_selected,
 };
+pub use files::{
+    DiscardSessionFiles, InspectSessionFiles, OfficeSessionFileInspection,
+    OfficeSessionFileLocations, office_prune_agent_preambles,
+    office_retire_session_model_directory, office_seed_agent_preamble,
+    office_session_model_directory,
+};
 pub use pane_adoption::{
     OfficeAdoptionEffect, OfficePaneAdoption, OfficePaneAdoptionDriver, OfficePaneAdoptionTurn,
 };
 pub use rebuild::{OfficeRebuildDriver, OfficeRebuildSettlement, OfficeRebuildTurn};
 pub use removal::{OfficeRemovalDriver, OfficeRemovalTurn};
 pub use transcripts::OfficeTranscriptUpdate;
-pub use uploads::{DiscardUploads, InspectUploads, OfficeUploadInspection};
 pub use usage::{OfficeUsageSubscription, OfficeUsageTick};
 
 use super::{

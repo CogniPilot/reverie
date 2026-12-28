@@ -12,14 +12,16 @@
  *
  * Port: ephemeral
  */
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebServer } from '../src/web/server.js';
 import { Session } from '../src/session.js';
 import type { StateStore } from '../src/state-store.js';
 import { probePathKind } from '../src/utils/bounded-path-probe.js';
+import { customModelConfigDir } from '../src/custom-model-injection-apply.js';
+import { seedAgentSessionPreamble } from '../src/hooks-config.js';
 
 import { startBehindFront } from './helpers/front.js';
 vi.mock('../src/utils/bounded-path-probe.js', async (importOriginal) => {
@@ -55,6 +57,41 @@ describe('deleting a session that shares its working directory', () => {
   };
 
   const remove = (id: string) => fetch(`${base}/api/sessions/${id}`, { method: 'DELETE' });
+
+  it('never removes a model configuration through a linked parent', async () => {
+    const id = await create();
+    const parent = dirname(customModelConfigDir(id));
+    const other = mkdtempSync(join(workingDir, 'other-'));
+    const unrelated = join(other, id);
+    mkdirSync(unrelated);
+    mkdirSync(dirname(parent), { recursive: true });
+    symlinkSync(other, parent, 'dir');
+    try {
+      expect((await remove(id)).status).toBe(200);
+      expect(existsSync(unrelated)).toBe(true);
+    } finally {
+      unlinkSync(parent);
+    }
+  });
+
+  it('retires private files for a stopped session while keeping the detached session files', async () => {
+    const closing = await create();
+    const detached = await create();
+    const cache = process.env.XDG_CACHE_HOME!;
+    const preamble = (id: string) => join(cache, `reverie-agent-${id}.sh`);
+    for (const id of [closing, detached]) {
+      await seedAgentSessionPreamble(id);
+      mkdirSync(customModelConfigDir(id), { recursive: true });
+      writeFileSync(join(customModelConfigDir(id), 'config'), 'fixture');
+    }
+    expect((await fetch(`${base}/api/sessions/${detached}?killMux=false`, { method: 'DELETE' })).status).toBe(200);
+    expect((await remove(closing)).status).toBe(200);
+    expect(existsSync(preamble(closing))).toBe(false);
+    expect(existsSync(customModelConfigDir(closing))).toBe(false);
+    expect(existsSync(preamble(detached))).toBe(true);
+    expect(existsSync(join(customModelConfigDir(detached), 'config'))).toBe(true);
+    await remove(detached);
+  });
 
   it('keeps the uploads while a sibling is live, and removes them with the last session', async () => {
     const first = await create();

@@ -22,7 +22,6 @@ import {
   removeAgentSkillFrom,
   refreshUserAgentSkill,
   seedAgentSessionPreamble,
-  removeAgentSessionPreamble,
   pruneAgentSessionPreambles,
 } from '../src/hooks-config.js';
 
@@ -178,17 +177,17 @@ describe('preamble single-source (seed + §0 heredoc parity)', () => {
     }
   });
 
-  it('removeAgentSessionPreamble drops one session cache and shrugs at a missing one', async () => {
-    // Seeding writes one file per claude session and nothing used to remove them
-    // (236 leftovers measured on a working machine); session teardown calls this.
-    await withCacheDir(async (cacheDir) => {
-      await seedAgentSessionPreamble('gone-session');
-      expect(existsSync(join(cacheDir, 'reverie-agent-gone-session.sh'))).toBe(true);
-
-      await removeAgentSessionPreamble('gone-session');
-      expect(existsSync(join(cacheDir, 'reverie-agent-gone-session.sh'))).toBe(false);
-
-      await expect(removeAgentSessionPreamble('never-existed')).resolves.toBeUndefined();
+  it('seeds a private cache without writing through an existing link', async () => {
+    await withCacheDir(async cache => {
+      await mkdir(cache);
+      const original = join(casePath, 'original');
+      const target = join(cache, 'reverie-agent-linked.sh');
+      await writeFile(original, 'preserve me');
+      await symlink(original, target);
+      await seedAgentSessionPreamble('linked');
+      expect(await readFile(original, 'utf8')).toBe('preserve me');
+      expect(await readFile(target, 'utf8')).toMatch(/^# ---- Reverie agent preamble/);
+      expect((await stat(target)).mode & 0o777).toBe(0o600);
     });
   });
 

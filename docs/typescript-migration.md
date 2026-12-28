@@ -1329,6 +1329,17 @@ after publication. A failed-launch rollback can only publish its requested
 snapshot or remove its slot. It cannot retire the saved row or settle lifetime
 totals.
 
+Rust binds an asynchronous file inspection to the original stopped session
+and its removal operation. The console supplies the configured roots and
+the result of the bounded workspace probe. A missing probe keeps shared
+uploads protected. Before detaching the observed files, Rust checks the
+registration again and checks the live and saved users of shared workspaces.
+It discards retired files in a worker, so a replacement can reuse the public
+name. The same host code selects isolated model directories for launch and
+cleanup. A saved model path cannot redirect removal. Rust publishes the
+packaged startup preamble and sweeps unclaimed copies after seven days.
+The console still schedules the sweep after restore and writes provider settings.
+
 The Rust registry schedules a sample every five minutes and records the
 current registrations against one UTC instant. A rejected daily update
 preserves the unrecorded delta. A stale or repeated timer notification cannot

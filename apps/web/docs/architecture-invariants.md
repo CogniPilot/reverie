@@ -135,7 +135,7 @@ Further detail: `stop`/`blocked` now fire for **`claude` and `deepseek`** (`shel
 
 Injection is ADD-ONLY at create, marker-owned (`applyAgentSkill` in `hooks-config.ts` never touches an unmarked user copy) and refuses symlinks (this repo's own `.claude/skills/reverie` is a symlink to the source, which the injector must never write through). ⚠️ Claude Code loads a same-named USER-LEVEL skill (`~/.claude/skills/reverie`, written once by `reverie skill install` with no `--case`) over the per-case copy, and nothing used to refresh it: a stale Aug-9 user copy shadowed every fresh injection (2026-08-14: agents ran the old recipes, spawned workers serially and lost their lineage arcs), so session create now also refreshes a marker-owned user copy (`refreshUserAgentSkill`; refresh-only, never installs, foreign/symlink refused).
 
-Session create additionally pre-seeds the skill's §0 preamble cache (`seedAgentSessionPreamble` → `${XDG_CACHE_HOME:-~/.cache}/reverie-agent-<id>.sh`, local claude sessions only), single-sourced from `skills/reverie/preamble.sh` and pinned byte-identical to SKILL.md's §0 heredoc by `test/agent-skill.test.ts`, so the skill's bootstrap is a two-line loader instead of a ~150-line paste the model types out (~47 s of generation, measured live).
+Local sessions with the agent skill use the packaged `skills/reverie/preamble.sh`. Rust publishes a fresh private copy in the configured cache without writing through existing links. Detaching keeps it in place. Stopped-session cleanup and the seven-day boot sweep share the same file identity checks. The skill test still checks the packaged bytes against its fallback in SKILL.md.
 
 ### Auto-resume on usage limit
 

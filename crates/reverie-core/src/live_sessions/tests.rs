@@ -498,11 +498,18 @@ fn ordered_retirement_requires_the_original_stop_and_saved_publication() {
         assert_eq!(turn.effect(), expected);
         assert!(live.authorize_removal_turn(&claim, &turn));
         if expected == RemoveSessionFiles {
-            let scope = live.take_upload_retirement(&claim).unwrap();
+            let files = live.select_session_files(&claim, None).unwrap();
+            assert_eq!(
+                files.session_id(),
+                String::from_utf16(&id()).ok().as_deref()
+            );
+            assert!(live.select_session_files(&claim, None).is_none());
+            let scope = live.take_file_retirement(&claim, &files).unwrap();
             assert!(scope.closing_workspace().is_none());
             assert!(!scope.needs_workspace(&id()));
+            assert!(live.take_file_retirement(&claim, &files).is_none());
         }
-        assert!(live.take_upload_retirement(&claim).is_none());
+        assert!(live.select_session_files(&claim, None).is_none());
         assert!(
             live.publish_saved_cleanup::<(), ()>(&claim, |_, _| panic!("retired early"))
                 .unwrap()
@@ -529,30 +536,44 @@ fn ordered_retirement_requires_the_original_stop_and_saved_publication() {
     );
 }
 
+fn enter_file_turn(live: &mut LiveSessions, claim: &SessionCleanup) {
+    live.begin_removal(claim, false, false).unwrap();
+    let driver = live.reserve_removal_driver(claim).unwrap();
+    for turn in driver.take_turns().unwrap() {
+        assert!(live.authorize_removal_turn(claim, &turn));
+        if turn.effect() == RemovalEffect::RemoveSessionFiles {
+            return;
+        }
+    }
+    panic!("missing file-removal turn");
+}
+
 #[test]
 fn file_cleanup_cannot_cross_registries_or_outlive_the_original_claim() {
     fn reach_file_turn(live: &mut LiveSessions) -> SessionCleanup {
         live.register(test_session(id()), false).unwrap();
         let claim = live.claim_cleanup(id(), true).unwrap();
-        live.begin_removal(&claim, false, false).unwrap();
-        let driver = live.reserve_removal_driver(&claim).unwrap();
-        for turn in driver.take_turns().unwrap() {
-            assert!(live.authorize_removal_turn(&claim, &turn));
-            if turn.effect() == RemovalEffect::RemoveSessionFiles {
-                return claim;
-            }
-        }
-        panic!("missing file-removal turn");
+        enter_file_turn(live, &claim);
+        claim
     }
 
     let mut live = LiveSessions::default();
-    let foreign = reach_file_turn(&mut LiveSessions::default());
+    let mut other = LiveSessions::default();
+    let foreign = reach_file_turn(&mut other);
+    let unrelated = other.select_session_files(&foreign, None).unwrap();
     let claim = reach_file_turn(&mut live);
-    assert!(live.take_upload_retirement(&foreign).is_none());
+    assert!(live.select_session_files(&foreign, None).is_none());
+    let files = live.select_session_files(&claim, None).unwrap();
+    assert!(live.take_file_retirement(&claim, &unrelated).is_none());
+    assert!(live.take_file_retirement(&foreign, &files).is_none());
     assert!(live.release_cleanup(&claim));
     let next = live.claim_cleanup(id(), true).unwrap();
-    assert!(live.take_upload_retirement(&claim).is_none());
-    assert!(live.take_upload_retirement(&next).is_none());
+    assert!(live.take_file_retirement(&claim, &files).is_none());
+    assert!(live.select_session_files(&next, None).is_none());
+    enter_file_turn(&mut live, &next);
+    let fresh = live.select_session_files(&next, None).unwrap();
+    assert!(live.take_file_retirement(&next, &files).is_none());
+    assert!(live.take_file_retirement(&next, &fresh).is_some());
 }
 
 #[test]
@@ -568,7 +589,7 @@ fn guarded_removal_stops_first_and_a_replacement_revokes_completion() {
         let turn = turns.next().unwrap();
         assert_eq!(turn.effect(), expected);
         assert!(live.authorize_removal_turn(&claim, &turn));
-        assert!(live.take_upload_retirement(&claim).is_none());
+        assert!(live.select_session_files(&claim, None).is_none());
     }
     assert!(
         live.publish_saved_cleanup(&claim, |_, _| Ok::<_, ()>(()))

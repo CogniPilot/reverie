@@ -1,5 +1,11 @@
 //! Select complete new images and attachments in a session's working directory.
+mod files;
+pub mod preamble;
+mod retirement;
 pub mod uploads;
+
+pub use files::{FileInspection, FileLocations};
+pub use retirement::RetiredFiles;
 use std::{
     fs, io,
     path::{self, Component, Path, PathBuf},
@@ -154,6 +160,30 @@ impl SessionArtifacts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use reverie_core::live_sessions::{LiveSessions, RemovalEffect, SessionCleanup};
+
+    pub(super) fn file_turn(live: &mut LiveSessions, claim: &SessionCleanup) {
+        live.begin_removal(claim, false, false).unwrap();
+        let driver = live.reserve_removal_driver(claim).unwrap();
+        for turn in driver.take_turns().unwrap() {
+            assert!(live.authorize_removal_turn(claim, &turn));
+            if turn.effect() == RemovalEffect::RemoveSessionFiles {
+                return;
+            }
+        }
+        panic!("missing file-removal turn");
+    }
+
+    pub(super) fn register(live: &mut LiveSessions, id: u16, root: Option<&Path>) {
+        use reverie_core::live_sessions::{SessionIdentity, SessionOrigin};
+        let origin = SessionOrigin {
+            working_dir: root.map(|dir| dir.to_str().unwrap().encode_utf16().collect()),
+            ..Default::default()
+        };
+        let session = SessionIdentity::new(vec![id], origin, None, Default::default());
+        live.register(session, false).unwrap();
+    }
 
     pub(super) struct Tree(pub(super) PathBuf);
 

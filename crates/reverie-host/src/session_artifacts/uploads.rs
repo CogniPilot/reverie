@@ -1,13 +1,12 @@
 //! The public upload names can be reused as soon as another session registers.
 //! Move a last user's directories out of those names before yielding the Office
 //! thread. Recursive cleanup only receives the privately retired directories.
-use nix::unistd::mkdtemp;
-use reverie_core::live_sessions::UploadRetirement;
+use super::retirement::{RetiredFiles, Selected, same_object};
+use reverie_core::live_sessions::FileRetirement;
 use std::{
     collections::HashSet,
-    fs::{self, File, Metadata, OpenOptions},
+    fs::Metadata,
     io,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -58,45 +57,10 @@ pub fn directories(root: &Path, data_dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-fn same_directory(a: &Metadata, b: &Metadata) -> bool {
-    a.is_dir() && b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino()
-}
-
 fn possibly_shared(target: &Metadata, sibling: &Path) -> bool {
     match sibling.metadata() {
-        Ok(other) => same_directory(target, &other),
+        Ok(other) => same_object(target, &other),
         Err(error) => error.kind() != io::ErrorKind::NotFound,
-    }
-}
-
-struct Retired {
-    path: PathBuf,
-    original: File,
-}
-
-impl Retired {
-    fn detach(path: &Path, original: File) -> Option<Self> {
-        if !same_directory(&original.metadata().ok()?, &path.symlink_metadata().ok()?) {
-            return None;
-        }
-        let retired = mkdtemp(&path.parent()?.join(".reverie-retired-uploads-XXXXXX")).ok()?;
-        // POSIX directory rename can replace only an empty directory. Never
-        // sweep the public path by name, even on an error.
-        if fs::rename(path, &retired).is_err() {
-            let _ = fs::remove_dir(retired);
-            return None;
-        }
-        Some(Self {
-            path: retired,
-            original,
-        })
-    }
-
-    fn discard(self) -> io::Result<()> {
-        if same_directory(&self.original.metadata()?, &self.path.symlink_metadata()?) {
-            fs::remove_dir_all(self.path)?;
-        }
-        Ok(())
     }
 }
 
@@ -105,7 +69,7 @@ impl Retired {
 pub struct UploadInspection {
     probed: PathBuf,
     separate: HashSet<PathBuf>,
-    candidates: Vec<(PathBuf, File)>,
+    candidates: Vec<Selected>,
 }
 
 impl UploadInspection {
@@ -121,14 +85,7 @@ impl UploadInspection {
         let target = root.metadata().ok()?;
         let candidates: Vec<_> = directories(&root, data_dir)
             .into_iter()
-            .filter_map(|path| {
-                let original = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                    .open(&path)
-                    .ok()?;
-                Some((path, original))
-            })
+            .filter_map(Selected::directory)
             .collect();
         if candidates.is_empty() {
             return None;
@@ -144,7 +101,7 @@ impl UploadInspection {
 
     /// Recheck the actual users after inspection. Any new or unobserved
     /// workspace holds the files. Only a current file turn can spend this plan.
-    pub fn detach(self, scope: &UploadRetirement<'_>, saved: &[String]) -> RetiredUploads {
+    pub fn detach(self, scope: &FileRetirement<'_>, saved: &[String]) -> RetiredFiles {
         let protected = scope.closing_workspace().as_deref().map(Path::new)
             != Some(self.probed.as_path())
             || scope
@@ -154,58 +111,27 @@ impl UploadInspection {
                 .iter()
                 .any(|dir| !self.separate.contains(Path::new(dir)));
         if protected {
-            return RetiredUploads::default();
+            return RetiredFiles::default();
         }
-        RetiredUploads(
+        RetiredFiles(
             self.candidates
                 .into_iter()
-                .filter_map(|(path, original)| Retired::detach(&path, original))
+                .filter_map(Selected::detach)
                 .collect(),
         )
     }
 }
 
-/// Only directories already detached from a checked workspace can reach the disk worker.
-#[derive(Default)]
-pub struct RetiredUploads(Vec<Retired>);
-
-impl RetiredUploads {
-    pub fn discard(self) {
-        for directory in self.0 {
-            let _ = directory.discard();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{super::tests::Tree, *};
-    use reverie_core::live_sessions::{LiveSessions, RemovalEffect, SessionCleanup};
-    use std::os::unix::fs::symlink;
+    use super::{
+        super::tests::{Tree, file_turn, register},
+        *,
+    };
+    use reverie_core::live_sessions::LiveSessions;
+    use std::{fs, os::unix::fs::symlink};
 
-    fn file_turn(live: &mut LiveSessions, claim: &SessionCleanup) {
-        live.begin_removal(claim, false, false).unwrap();
-        let driver = live.reserve_removal_driver(claim).unwrap();
-        for turn in driver.take_turns().unwrap() {
-            assert!(live.authorize_removal_turn(claim, &turn));
-            if turn.effect() == RemovalEffect::RemoveSessionFiles {
-                return;
-            }
-        }
-        panic!("missing file-removal turn");
-    }
-
-    fn register(live: &mut LiveSessions, id: u16, root: Option<&Path>) {
-        use reverie_core::live_sessions::{SessionIdentity, SessionOrigin};
-        let origin = SessionOrigin {
-            working_dir: root.map(|dir| dir.to_str().unwrap().encode_utf16().collect()),
-            ..Default::default()
-        };
-        let session = SessionIdentity::new(vec![id], origin, None, Default::default());
-        live.register(session, false).unwrap();
-    }
-
-    fn retire(root: &Path, sibling: Option<PathBuf>, saved: &[String]) -> RetiredUploads {
+    fn retire(root: &Path, sibling: Option<PathBuf>, saved: &[String]) -> RetiredFiles {
         let mut live = LiveSessions::default();
         register(&mut live, 1, Some(root));
         if let Some(other) = sibling {
@@ -218,7 +144,8 @@ mod tests {
             .map(PathBuf::from)
             .chain(saved.iter().map(PathBuf::from));
         let inspection = UploadInspection::inspect(root, &root.join("data"), observed).unwrap();
-        let scope = live.take_upload_retirement(&claim).unwrap();
+        let selection = live.select_session_files(&claim, root.to_str()).unwrap();
+        let scope = live.take_file_retirement(&claim, &selection).unwrap();
         inspection.detach(&scope, saved)
     }
 
@@ -256,6 +183,34 @@ mod tests {
     }
 
     #[test]
+    fn missing_probe_does_not_release_shared_files_to_a_concurrent_close() {
+        let tree = Tree::new();
+        let dir = tree.0.join(NAMES[0]);
+        fs::create_dir(&dir).unwrap();
+        let mut live = LiveSessions::default();
+        for id in [1, 2] {
+            register(&mut live, id, Some(&tree.0));
+        }
+        let inspection = UploadInspection::inspect(
+            &tree.0,
+            &tree.0,
+            live.upload_workspaces().map(PathBuf::from),
+        )
+        .unwrap();
+        let [a, b] = [1, 2].map(|id| live.claim_cleanup(vec![id], true).unwrap());
+        file_turn(&mut live, &a);
+        let selection = live.select_session_files(&a, None).unwrap();
+        assert!(selection.workspace().is_none());
+        live.take_file_retirement(&a, &selection).unwrap();
+        file_turn(&mut live, &b);
+        let selection = live.select_session_files(&b, tree.0.to_str()).unwrap();
+        let scope = live.take_file_retirement(&b, &selection).unwrap();
+        assert!(scope.needs_workspace(&[1]));
+        inspection.detach(&scope, &[]).discard();
+        assert!(dir.is_dir());
+    }
+
+    #[test]
     fn concurrent_closes_keep_files_until_both_stops_have_finished() {
         let tree = Tree::new();
         let dir = tree.0.join(NAMES[0]);
@@ -274,12 +229,14 @@ mod tests {
         let (first, second) = (inspect(), inspect());
         let [a, b] = [1, 2].map(|id| live.claim_cleanup(vec![id], true).unwrap());
         file_turn(&mut live, &a);
-        let scope = live.take_upload_retirement(&a).unwrap();
+        let selection = live.select_session_files(&a, tree.0.to_str()).unwrap();
+        let scope = live.take_file_retirement(&a, &selection).unwrap();
         assert!(scope.needs_workspace(&[2]));
         first.detach(&scope, &[]).discard();
         assert!(dir.is_dir());
         file_turn(&mut live, &b);
-        let scope = live.take_upload_retirement(&b).unwrap();
+        let selection = live.select_session_files(&b, tree.0.to_str()).unwrap();
+        let scope = live.take_file_retirement(&b, &selection).unwrap();
         assert!(!scope.needs_workspace(&[1]));
         second.detach(&scope, &[]).discard();
         assert!(!dir.exists());
@@ -298,7 +255,8 @@ mod tests {
             }
             let claim = live.claim_cleanup(vec![1], true).unwrap();
             file_turn(&mut live, &claim);
-            let scope = live.take_upload_retirement(&claim).unwrap();
+            let selection = live.select_session_files(&claim, tree.0.to_str()).unwrap();
+            let scope = live.take_file_retirement(&claim, &selection).unwrap();
             UploadInspection::inspect(&tree.0, &tree.0, [])
                 .unwrap()
                 .detach(&scope, &[])
@@ -337,7 +295,8 @@ mod tests {
             } else {
                 register(&mut live, 2, Some(&tree.0));
             }
-            let scope = live.take_upload_retirement(&claim).unwrap();
+            let selection = live.select_session_files(&claim, tree.0.to_str()).unwrap();
+            let scope = live.take_file_retirement(&claim, &selection).unwrap();
             inspection.detach(&scope, &[]).discard();
             assert!(dir.is_dir());
         }

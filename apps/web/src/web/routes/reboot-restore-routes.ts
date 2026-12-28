@@ -268,9 +268,7 @@ export async function spendRebootRestore(
           const skillEnabled = skillDir && (await ctx.getAgentSkillEnabled());
           assertCurrent();
           if (skillEnabled) {
-            await seedAgentSessionPreamble(session.id).catch((err: unknown) =>
-              console.warn(`[agent-skill] preamble seed failed for ${session.id}: ${getErrorMessage(err)}`)
-            );
+            await seedAgentSessionPreamble(session.id);
           }
         },
         announce() {

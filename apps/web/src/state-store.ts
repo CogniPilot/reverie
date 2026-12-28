@@ -1362,17 +1362,16 @@ export class StateStore {
   }
 
   /** The native decision includes retained records from detached terminals. */
-  retireSessionUploads(
+  retireSessionFiles(
     cleanup: import('./rust-front/live-session-map.js').LiveSessionCleanup,
-    probed: string,
-    dataDir: string,
+    probed: string | undefined,
     assertCurrent: () => void
   ): Promise<void> {
-    return cleanup.retireUploads(() => {
+    return cleanup.retireFiles(() => {
       assertCurrent();
       this.assertMainPublication();
       return this.savedSessions;
-    }, probed, dataDir);
+    }, probed);
   }
 
   /** Commit saved retirement together with the original live registry removal. */

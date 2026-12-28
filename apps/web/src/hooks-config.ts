@@ -28,6 +28,8 @@
  * @module hooks-config
  */
 
+import { agentPreambleCacheDir } from './session-files.js';
+import { getErrorMessage } from './types.js';
 import { agentSkillSourceDir } from './agent-skill-source.js';
 import { randomBytes } from 'node:crypto';
 import { getSystemErrorName } from 'node:util';
@@ -1194,98 +1196,20 @@ export async function installAgentSkillInto(skillDir: string): Promise<AgentSkil
   });
 }
 
-/**
- * Seed a session's agent preamble file (`$XDG_CACHE_HOME/reverie-agent-<id>.sh`,
- * default `~/.cache/`) from the packaged `skills/reverie/preamble.sh`, so the agent
- * skill's §0 bootstrap collapses to a two-line loader instead of a ~150-line block the
- * model has to type out (measured live: that paste alone cost a spawn run ~47 s of
- * generation time). The path formula must match the skill's
- * `${XDG_CACHE_HOME:-$HOME/.cache}` exactly; sessions inherit the server's env, so
- * reading the server's own XDG_CACHE_HOME keeps the two in agreement (`||` mirrors the
- * shell's `:-`, treating empty as unset). Callers gate to LOCAL sessions whose CLI gets
- * the skill (`agentSkillDir()` non-null, any CLI: the preamble is bash + curl + jq, nothing
- * claude-specific; a remote or in-container HOME is not this filesystem) and treat it as
- * best-effort: the skill's §0 fallback block self-heals a missing or stale file. Codex
- * caveat: codex 0.162 runs tool commands in a shared app-server daemon whose
- * `REVERIE_SESSION_ID` is the starting session's, so its loader looks for that session's
- * file and its self id is wrong; the skill tells the agent how to notice.
- */
+/** Local sessions use a cached copy of the packaged skill's startup commands.
+ * A failed seed leaves the skill's built-in recovery path available. */
 export async function seedAgentSessionPreamble(sessionId: string): Promise<void> {
-  const content = await readFile(join(agentSkillSourceDir(), 'preamble.sh'), 'utf-8');
-  await mkdir(agentPreambleCacheDir(), { recursive: true });
-  await writeFile(agentPreamblePath(sessionId), content, { mode: 0o600 });
-}
-
-/** Where the preamble caches live. One formula, shared by seed / remove / prune. */
-function agentPreambleCacheDir(): string {
-  return process.env.XDG_CACHE_HOME || join(homedir(), '.cache');
-}
-
-/** `reverie-agent-<sessionId>.sh` in that directory. */
-function agentPreamblePath(sessionId: string): string {
-  return join(agentPreambleCacheDir(), `reverie-agent-${sessionId}.sh`);
-}
-
-/** Matches exactly what seedAgentSessionPreamble writes, and nothing else in ~/.cache. */
-const AGENT_PREAMBLE_FILE_PATTERN = /^reverie-agent-(.+)\.sh$/;
-
-/** How long a preamble cache with no live session behind it is kept before the sweep takes it. */
-export const AGENT_PREAMBLE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-
-/**
- * Drop one session's preamble cache. Called when a session is deleted, which is the
- * precise counterpart to seeding it at create: one file per claude session was being
- * written and nothing ever removed them (236 leftovers measured on a working machine,
- * the oldest three weeks old). Best-effort — a file that will not delete is litter,
- * never a reason to fail a teardown.
- */
-export async function removeAgentSessionPreamble(sessionId: string): Promise<void> {
-  await unlink(agentPreamblePath(sessionId)).catch(() => {});
-}
-
-/**
- * Sweep preamble caches left by sessions that are gone: the delete path above covers
- * an orderly teardown, and this covers everything else (a crash, a killed server, a
- * session deleted by an older build, another instance's leftovers).
- *
- * ⚠️ Two guards, and both matter: a file whose session is in `keepSessionIds` is never
- * touched however old it is, and everything else needs `maxAgeMs` of age on top. A live
- * session's cache is load-bearing — remove it and the skill's two-line loader fails its
- * version check mid-run — and the age floor is what keeps a session belonging to
- * ANOTHER instance (whose ids this process cannot see) out of the blast radius. Losing
- * one is degradation rather than breakage: the §0 fallback block rewrites it.
- *
- * Returns how many it removed. Best-effort throughout; a missing cache dir is 0.
- */
-export async function pruneAgentSessionPreambles(
-  keepSessionIds: Iterable<string>,
-  maxAgeMs: number = AGENT_PREAMBLE_MAX_AGE_MS
-): Promise<number> {
-  const cacheDir = agentPreambleCacheDir();
-  const keep = new Set(keepSessionIds);
-  const cutoff = Date.now() - maxAgeMs;
-  let removed = 0;
-
-  let entries: string[];
   try {
-    entries = await readdir(cacheDir);
-  } catch {
-    return 0;
+    await nativeOffice().officeSeedAgentPreamble(
+      agentPreambleCacheDir(), sessionId, join(agentSkillSourceDir(), 'preamble.sh'),
+    );
+  } catch (error) {
+    console.warn(`[agent-skill] preamble seed failed for ${sessionId}: ${getErrorMessage(error)}`);
   }
+}
 
-  for (const entry of entries) {
-    const sessionId = AGENT_PREAMBLE_FILE_PATTERN.exec(entry)?.[1];
-    if (!sessionId || keep.has(sessionId)) continue;
-    const path = join(cacheDir, entry);
-    try {
-      if ((await lstat(path)).mtimeMs > cutoff) continue;
-      await unlink(path);
-      removed++;
-    } catch {
-      /* best-effort — a vanished or unreadable file is not our problem */
-    }
-  }
-  return removed;
+export async function pruneAgentSessionPreambles(keepSessionIds: Iterable<string>): Promise<number> {
+  return nativeOffice().officePruneAgentPreambles(agentPreambleCacheDir(), [...keepSessionIds]);
 }
 
 /**

@@ -1,4 +1,5 @@
 import { realpathSync } from 'node:fs';
+import type { SessionFileLocations } from '../session-files.js';
 import { createRequire } from 'node:module';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { isExecutableRegularFile } from '../utils/executable-file.js';
@@ -2316,6 +2317,10 @@ interface OfficeModule {
     backgroundWakeTimeout: number;
   }): NativeClaudeWorkspaceHookRecipe;
   officeEditWorkspaceSettings(workspace: string, request: string): Promise<NativeWorkspaceSettingsResult>;
+  officeSessionModelDirectory(roots: SessionFileLocations, id: string): string;
+  officeRetireSessionModelDirectory(roots: SessionFileLocations, id: string, reported: string): Promise<void>;
+  officeSeedAgentPreamble(cache: string, id: string, source: string): Promise<void>;
+  officePruneAgentPreambles(cache: string, keep: string[]): Promise<number>;
   officeReadCodexWorkspaceHooks(workspace: string): Promise<{ text: string; realRoot?: string } | null | undefined>;
   officeClassifyCodexHookTrust(text: string, paths: string[], context: NativeHookContextScripts): string;
   officeCodexHookTrustArgument(trust: string): string | null | undefined;
@@ -3291,6 +3296,7 @@ export function nativeOffice(): OfficeModule {
     'OfficeSubmitFlow', 'officePastesInsteadOfKeys',
     'OfficeHookAuthority', 'OfficeWorkspaceHookPreparation', 'OfficeHookCredential', 'officeBoxedClaudeHookSettings',
     'officeClaudeHookRecipe', 'officeCodexHookRecipe', 'officeEditWorkspaceSettings',
+    'officeSessionModelDirectory', 'officeRetireSessionModelDirectory', 'officeSeedAgentPreamble', 'officePruneAgentPreambles',
     'officeReadCodexWorkspaceHooks', 'officeClassifyCodexHookTrust', 'officeCodexHookTrustArgument',
     'officeCodexWorkspaceTrustArgument',
     'officeClaudeWorkspaceHookRecipe', 'officePrepareClaudeWorkspaceHooks', 'officePrepareSelectedClaudeProfile',
@@ -3397,6 +3403,7 @@ export function nativeOffice(): OfficeModule {
   }
   requireNativeMethods(candidate.OfficeSessionStop, ['settleRegistration']);
   requireNativeMethods(candidate.OfficeLiveSessions, [
+    'inspectSessionFiles', 'retireSessionFiles',
     'settleRebuild', 'finishRebuildDiscard', 'reviewSessionDeletion', 'retireSavedDeletion', 'reviewBulkDeletion', 'bindDeletion',
   ]);
   requireNativeMethods(candidate.OfficeRebootPlan, [

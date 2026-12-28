@@ -1,5 +1,8 @@
 //! Order session removal around its original stop and publication.
-use super::effects::{Driver, Sequence, Turn};
+use super::{
+    effects::{Driver, Sequence, Turn},
+    files::FileStep,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemovalEffect {
@@ -60,7 +63,7 @@ impl CleanupLifecycle {
 pub(super) struct Removal {
     effects: Sequence<RemovalEffect>,
     current: Option<RemovalEffect>,
-    uploads_released: bool,
+    files: FileStep,
 }
 
 impl Removal {
@@ -100,7 +103,7 @@ impl Removal {
         Self {
             effects: Sequence::new(effects.into()),
             current: None,
-            uploads_released: false,
+            files: FileStep::Pending,
         }
     }
 
@@ -124,16 +127,17 @@ impl Removal {
         false
     }
 
-    pub(super) fn release_uploads(&mut self) -> bool {
-        if self.current != Some(RemovalEffect::RemoveSessionFiles) || self.uploads_released {
-            return false;
-        }
-        self.uploads_released = true;
-        true
+    pub(super) fn file_step(&mut self) -> Option<&mut FileStep> {
+        (self.current == Some(RemovalEffect::RemoveSessionFiles)).then_some(&mut self.files)
     }
 
     pub(super) fn uploads_released(&self) -> bool {
-        self.uploads_released
+        matches!(
+            self.files,
+            FileStep::Retired {
+                uploads_released: true
+            }
+        )
     }
 
     pub(super) fn allows_publication(&self, publication: RemovalEffect) -> bool {

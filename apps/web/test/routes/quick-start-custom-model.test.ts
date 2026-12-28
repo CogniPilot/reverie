@@ -343,7 +343,7 @@ describe('POST /api/quick-start: customModel (one-shot custom-model launch)', ()
     expect(restartSpy).not.toHaveBeenCalled();
   });
 
-  it('refuses a model id the CLI cannot carry on its command line, cleaning up any written config dir', async () => {
+  it('rejects a model id the CLI cannot carry before creating a model directory', async () => {
     const res = await quickStart({
       caseName: 'cm-badmodel',
       mode: 'pi',
@@ -351,6 +351,7 @@ describe('POST /api/quick-start: customModel (one-shot custom-model launch)', ()
     });
     expect(res.json().success).toBe(false);
     expect(res.json().errorCode).toBe('INVALID_INPUT');
+    expect(existsSync(join(getDataDir(), 'custom-model-configs'))).toBe(false);
   });
 
   it('keeps a retired remote case from falling through to a local custom-model launch', async () => {
