@@ -2785,7 +2785,9 @@ export function registerSessionRoutes(
     const query = req.query as { tail?: string; full?: string; lines?: string; alt?: string };
     const session = findSessionOrFail(ctx, id, req);
 
+    const settingsStartedAt = performance.now();
     const { tmuxHistoryLimit, terminalBufferMaxBytes } = await ctx.getTerminalHistoryConfig();
+    const settingsMs = performance.now() - settingsStartedAt;
     const replayQuery = {
       full: typeof query.full === 'string' ? query.full : undefined,
       lines: typeof query.lines === 'string' ? query.lines : undefined,
@@ -2853,7 +2855,15 @@ export function registerSessionRoutes(
       if (snapshot !== undefined) {
         reply.header('x-reverie-recorded-replay', snapshot);
         if (staged !== undefined) reply.header('x-reverie-recorded-capture', staged);
-        reply.header('Server-Timing', `capture;dur=${(captureFinishedAt - captureStartedAt).toFixed(1)}`);
+        // The front adds replay preparation and total time. Compare the total
+        // with handler time to distinguish delays outside the console route.
+        const snapshotFinishedAt = performance.now();
+        reply.header(
+          'Server-Timing',
+          `capture;dur=${(captureFinishedAt - captureStartedAt).toFixed(1)}, settings;dur=${settingsMs.toFixed(1)}, ` +
+            `snapshot;dur=${(snapshotFinishedAt - captureFinishedAt).toFixed(1)}, ` +
+            `handler;dur=${(snapshotFinishedAt - routeStartedAt).toFixed(1)}`
+        );
         return {
           success: true,
           data: {

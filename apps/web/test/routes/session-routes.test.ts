@@ -2237,6 +2237,36 @@ describe('session-routes', () => {
       expect(body.data.terminalBuffer).not.toContain(oldestMarker);
     });
 
+    it('separates settings, capture and snapshot time on paired terminal reads', async () => {
+      let now = 0;
+      const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+      try {
+        harness.ctx._session.mode = 'shell';
+        harness.ctx.getTerminalHistoryConfig = vi.fn(async () => {
+          now += 17;
+          return resolveTerminalHistoryConfig({});
+        });
+        (harness.ctx.mux as { captureActivePaneBuffer?: unknown }).captureActivePaneBuffer = vi.fn(() => {
+          now += 5;
+          return 'only the visible frame';
+        });
+        Object.assign(harness.ctx._session, { frontTerminalReplaySnapshot: () => {
+          now += 7;
+          return 'empty';
+        } });
+        const res = await harness.app.inject({
+          method: 'GET',
+          url: `/api/sessions/${harness.ctx._sessionId}/terminal?tail=4096`,
+          headers: { 'x-reverie-terminal-replay': '1' },
+        });
+        expect(res.statusCode).toBe(200);
+        expect(res.headers['x-reverie-recorded-replay']).toBe('empty');
+        expect(res.headers['server-timing']).toBe('capture;dur=5.0, settings;dur=17.0, snapshot;dur=7.0, handler;dur=29.0');
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
     it('keeps oversized captures on the local replay path even when paired', async () => {
       harness.ctx._session.mode = 'shell';
       const snapshot = vi.fn(() => 'empty');
@@ -2264,7 +2294,7 @@ describe('session-routes', () => {
     it('treats stale Codex scrollback config as TUI replay', async () => {
       harness.ctx._session.terminalBuffer = 'hello world\nlater accumulated history';
       harness.ctx._session.mode = 'codex';
-      harness.ctx._session.codexConfig = { renderMode: 'scrollback' } as any;
+      Object.assign(harness.ctx._session, { codexConfig: { renderMode: 'scrollback' } });
       (harness.ctx.mux as { captureActivePaneBuffer?: unknown }).captureActivePaneBuffer = vi.fn(
         () => 'visible tmux pane only\n› current prompt'
       );
