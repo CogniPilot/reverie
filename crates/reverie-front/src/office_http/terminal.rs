@@ -27,7 +27,7 @@ use reverie_contracts::js_json::{self, Object, Value};
 use reverie_contracts::terminal_api::{SESSION_PREFIX, SNAPSHOT_SUFFIX};
 use reverie_contracts::terminal_lane_v1::Registration;
 use reverie_core::terminal_response::{
-    ControlPolicy, ReplayCapture, ReplayInput, ReplayRequest, ReplayResponse,
+    ControlPolicy, ReplayCapture, ReplayInput, ReplayRequest, ReplayResponse, ReplayText,
 };
 use reverie_host::tmux_observation::{
     PaneCaptures, PaneFrame, RegisteredPane, ReplayMode, office_socket_name, registered_live_pane,
@@ -440,9 +440,9 @@ fn render(
     let units: Vec<_> = text.encode_utf16().collect();
     drop(text);
     let replay = request.compose(ReplayInput {
-        recording: &[],
+        recording: ReplayText::Units(&[]),
         capture: Some(ReplayCapture {
-            text: &units,
+            text: ReplayText::Units(&units),
             size: geometry.as_ref().map(|size| (size.cols, size.rows)),
             history_lines: geometry.and_then(|size| size.history_lines),
         }),

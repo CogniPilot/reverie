@@ -74,6 +74,13 @@ impl ControlPolicy {
         self.strip_with(buffer, |_, _| {});
     }
 
+    /// No removable control contains a space or a line break. After all
+    /// passes, either proves a partial control from earlier text cannot
+    /// reach the following tail, even when stripping joins two fragments.
+    pub(crate) fn independent_tail(self, prefix: &[u16]) -> bool {
+        self == Self::Preserve || prefix.iter().any(|unit| matches!(*unit, 10 | 13 | 32))
+    }
+
     fn strip_with(self, buffer: &mut Vec<u16>, tracking: impl FnMut(u8, bool)) {
         if self == Self::Preserve {
             return;

@@ -5,7 +5,7 @@ use napi::{Env, Result, Task};
 use napi_derive::napi;
 use reverie_core::terminal_buffer::TerminalBuffer;
 use reverie_core::terminal_response::{
-    ControlPolicy, ReplayCapture, ReplayInput, ReplayRequest, ReplayResponse,
+    ControlPolicy, ReplayCapture, ReplayInput, ReplayRequest, ReplayResponse, ReplayText,
 };
 
 #[napi(object)]
@@ -138,17 +138,17 @@ impl Task for ComposeReplay {
     fn compute(&mut self) -> Result<Self::Output> {
         let input = &self.input;
         let capture = input.capture.as_ref().map(|frame| ReplayCapture {
-            text: &frame.text,
+            text: ReplayText::Units(&frame.text),
             size: frame.cols.zip(frame.rows),
             history_lines: frame.history_lines,
         });
-        let snapshot = self.buffer.take().map(|buffer| buffer.tail(buffer.len()));
+        let snapshot = self.buffer.take();
         Ok(self.request.compose(ReplayInput {
             capture,
-            recording: snapshot
-                .as_deref()
-                .or(input.recording.as_deref())
-                .unwrap_or_default(),
+            recording: snapshot.as_ref().map_or_else(
+                || ReplayText::Units(input.recording.as_deref().unwrap_or_default()),
+                ReplayText::Blocks,
+            ),
             remote: input.remote,
             controls: ControlPolicy::for_cli(input.alternate_screen.as_deref(), input.uses_mux),
             collapse_redraws: input.collapse_redraws,

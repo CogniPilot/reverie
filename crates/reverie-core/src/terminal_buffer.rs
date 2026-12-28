@@ -3,7 +3,7 @@ use crate::chat_message::whitespace;
 use std::{collections::VecDeque, iter::Peekable, sync::Arc};
 
 const BLOCK_UNITS: usize = 4096;
-const LINE_SEARCH_UNITS: usize = 4096;
+pub(crate) const LINE_SEARCH_UNITS: usize = 4096;
 
 /// Batches small writes into blocks and retains the suffix across trims.
 #[derive(Clone)]
@@ -79,10 +79,15 @@ impl TerminalBuffer {
 
     /// Copy only the requested suffix. Older blocks' text is never joined.
     pub fn tail(&self, limit: usize) -> Vec<u16> {
+        let mut result = Vec::with_capacity(limit.min(self.len));
+        self.extend_tail(&mut result, limit);
+        result
+    }
+
+    pub(crate) fn extend_tail(&self, result: &mut Vec<u16>, limit: usize) {
         let take = limit.min(self.len);
-        let mut result = Vec::with_capacity(take);
         if take == 0 {
-            return result;
+            return;
         }
         let mut first_take = take;
         let mut blocks = self.blocks.iter();
@@ -94,12 +99,11 @@ impl TerminalBuffer {
         }
         let skip = blocks.len();
         if let Some(first) = self.blocks.get(skip) {
-            first.extend_tail(&mut result, first_take);
+            first.extend_tail(result, first_take);
         }
         for block in self.blocks.iter().skip(skip + 1) {
-            block.extend_tail(&mut result, block.len());
+            block.extend_tail(result, block.len());
         }
-        result
     }
 
     /// Copy a bounded window of the retained recording.

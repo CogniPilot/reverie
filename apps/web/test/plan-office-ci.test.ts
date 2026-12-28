@@ -796,6 +796,9 @@ it('requires both core timing checks before publishing either release output', (
   const reads = jobs.check.steps.find((step) => step.id === 'terminal-reads');
   expect(reads?.if).toBeUndefined();
   expect(reads?.run).toContain('memory_reads_stay_under_a_millisecond_at_two_thousand_a_second');
+  expect(reads?.run).toContain('terminal_response::tests::timing::large_terminal_replays_stay_under_one_second');
+  expect(reads?.run).toContain('2>&1 | tee -a "$log"');
+  expect(reads?.run).toContain(' -eq 2');
   expect(reads?.run).toContain('test result: ok. 1 passed; 0 failed;');
   const browser = jobs['worker-browser'].steps.find((step) => step.run?.includes('core action timings'));
   expect(browser?.if).toBeUndefined();

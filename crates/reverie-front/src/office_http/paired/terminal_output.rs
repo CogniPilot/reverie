@@ -88,9 +88,7 @@ impl Route {
         };
         let body = body.to_bytes();
         let Ok(Some(body)) = tokio::task::spawn_blocking(move || {
-            let recording = snapshot.map_or_else(Vec::new, |buffer| buffer.tail(buffer.len()));
-            let capture = capture.map(|buffer| buffer.tail(buffer.len()));
-            self.encode(&body, recording, capture.as_deref())
+            self.encode(&body, snapshot.as_ref(), capture.as_ref())
         })
         .await
         else {
@@ -126,7 +124,12 @@ impl Route {
         take_snapshot(terminals, handle).map(Some).ok_or(())
     }
 
-    fn encode(self, body: &[u8], recording: Vec<u16>, capture: Option<&[u16]>) -> Option<Bytes> {
+    fn encode(
+        self,
+        body: &[u8],
+        recording: Option<&TerminalBuffer>,
+        capture: Option<&TerminalBuffer>,
+    ) -> Option<Bytes> {
         let body = std::str::from_utf8(body).ok()?;
         let Value::Object(mut response) = js_json::parse(body, 128).ok()? else {
             return None;
@@ -139,9 +142,10 @@ impl Route {
                 let field @ Value::String(_) = data.get_mut("textOutput")? else {
                     return None;
                 };
-                *field = Value::String(recording);
+                let output = recording?;
+                *field = Value::String(output.tail(output.len()));
             }
-            Self::Replay => *data = replay::compose(data, &recording, capture)?,
+            Self::Replay => *data = replay::compose(data, recording, capture)?,
         }
         let mut encoded = String::new();
         js_json::stringify(&Value::Object(response), &mut encoded);

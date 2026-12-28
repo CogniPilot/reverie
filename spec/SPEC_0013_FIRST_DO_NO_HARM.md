@@ -105,7 +105,13 @@ The Rust CI job runs a real console child at 2,000 reads per second with
 output flowing and then blocked. Both the published state and the request
 channel must answer every read within one second. Published state must also
 stay below one millisecond at P99. The `terminal-read-timings` artifact
-reports the four cases in microseconds.
+reports the four cases in microseconds. It also records release-build replay
+preparation in milliseconds for a recording with 33,554,432 UTF-16 units. Measure 21
+reads each for a 4,096-unit tail and the browser's 1,048,576-unit tail from
+the recording alone, the recording with a visible pane, and a full pane
+capture. Include redraw and control filtering and verify the selected source,
+size and truncation. Fail on any sample over one second. These measurements
+exclude mux capture, HTTP transfer and rendering.
 
 The container image and offline release bundle both require `check` and
 `worker-browser` to pass on the tagged commit. Each required browser action

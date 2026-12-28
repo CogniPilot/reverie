@@ -3,7 +3,9 @@ use crate::chat_message::whitespace;
 use crate::terminal_buffer::line_boundary_discard;
 
 mod filters;
+mod text;
 pub use crate::terminal_control::ControlPolicy;
+pub use text::ReplayText;
 
 const CLEAR_VIEWPORT: &[u16] = &[27, 91, 72, 27, 91, 50, 74];
 
@@ -16,14 +18,16 @@ pub struct ReplayRequest {
     prefer_recording: bool,
 }
 
+#[derive(Clone, Copy)]
 pub struct ReplayCapture<'a> {
-    pub text: &'a [u16],
+    pub text: ReplayText<'a>,
     pub size: Option<(u32, u32)>,
     pub history_lines: Option<u32>,
 }
 
+#[derive(Clone, Copy)]
 pub struct ReplayInput<'a> {
-    pub recording: &'a [u16],
+    pub recording: ReplayText<'a>,
     pub capture: Option<ReplayCapture<'a>>,
     pub remote: bool,
     pub controls: ControlPolicy,
@@ -62,6 +66,7 @@ impl Truncation {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
 pub struct ReplayResponse {
     pub buffer: Vec<u16>,
     pub source: ReplaySource,
@@ -109,7 +114,7 @@ impl ReplayRequest {
     }
 
     pub fn compose(&self, input: ReplayInput<'_>) -> ReplayResponse {
-        let capture = input.capture.filter(|capture| !capture.text.is_empty());
+        let capture = input.capture.filter(|capture| capture.text.len() != 0);
         let source = match (&capture, self.lines) {
             (None, _) => ReplaySource::History,
             (Some(_), None) => ReplaySource::Visible,
@@ -125,30 +130,17 @@ impl ReplayRequest {
         let recording = if self.uses_recording(capture.is_some()) {
             input.recording
         } else {
-            &[]
+            ReplayText::Units(&[])
         };
-        let chunks = replay_chunks(recording, capture.as_ref());
-        let full_size = chunks.iter().map(|part| part.len()).sum::<usize>();
-        let after_cap = if self.max_units == 0 {
-            full_size
+        let chunks = text::Chunks::new(recording, capture.map(|frame| frame.text), self.max_units);
+        let full_size = chunks.full_size();
+        let mut buffer =
+            chunks.filtered(self.tail, !full && input.collapse_redraws, input.controls);
+        let mut truncation = if chunks.capped() {
+            Some(Truncation::Capped)
         } else {
-            full_size.min(self.max_units)
+            history_lines_cut.then_some(Truncation::Tail)
         };
-        let mut buffer: Vec<_> = chunks
-            .into_iter()
-            .flatten()
-            .copied()
-            .skip(full_size - after_cap)
-            .collect();
-        let mut truncation = history_lines_cut.then_some(Truncation::Tail);
-        if after_cap < full_size {
-            align_tail(&mut buffer);
-            truncation = Some(Truncation::Capped);
-        }
-        if !full && input.collapse_redraws {
-            filters::collapse_redraws(&mut buffer);
-        }
-        input.controls.strip(&mut buffer);
         if self.tail > 0 && self.tail < buffer.len() {
             let prefix = buffer.len() - self.tail;
             discard_prefix(&mut buffer, prefix);
@@ -171,14 +163,6 @@ impl ReplayRequest {
             capture_size: capture.and_then(|frame| frame.size),
             pane_history_lines: history_lines.filter(|_| !input.remote),
         }
-    }
-}
-
-fn replay_chunks<'a>(recording: &'a [u16], capture: Option<&ReplayCapture<'a>>) -> [&'a [u16]; 3] {
-    match capture {
-        Some(capture) if recording.is_empty() => [capture.text, &[], &[]],
-        Some(capture) => [recording, CLEAR_VIEWPORT, capture.text],
-        None => [recording, &[], &[]],
     }
 }
 

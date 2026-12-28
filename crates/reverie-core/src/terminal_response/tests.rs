@@ -1,12 +1,15 @@
 use super::*;
 
+mod timing;
+mod windows;
+
 fn utf16(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
 
 fn capture(text: &[u16]) -> ReplayCapture<'_> {
     ReplayCapture {
-        text,
+        text: ReplayText::Units(text),
         size: Some((80, 24)),
         history_lines: Some(100),
     }
@@ -14,7 +17,7 @@ fn capture(text: &[u16]) -> ReplayCapture<'_> {
 
 fn input<'a>(recording: &'a [u16], frame: Option<&'a [u16]>) -> ReplayInput<'a> {
     ReplayInput {
-        recording,
+        recording: ReplayText::Units(recording),
         capture: frame.map(capture),
         remote: false,
         controls: ControlPolicy::Preserve,

@@ -1,11 +1,14 @@
 use crate::office_http::terminal::response_fields;
 use reverie_contracts::js_json::{Object, Value};
-use reverie_core::terminal_response::{ControlPolicy, ReplayCapture, ReplayInput, ReplayRequest};
+use reverie_core::terminal_buffer::TerminalBuffer;
+use reverie_core::terminal_response::{
+    ControlPolicy, ReplayCapture, ReplayInput, ReplayRequest, ReplayText,
+};
 
 pub(super) fn compose(
     data: &Object,
-    recording: &[u16],
-    staged_capture: Option<&[u16]>,
+    recording: Option<&TerminalBuffer>,
+    staged_capture: Option<&TerminalBuffer>,
 ) -> Option<Object> {
     let Value::Object(query) = data.get("query")? else {
         return None;
@@ -19,7 +22,7 @@ pub(super) fn compose(
         count(data, "maxUnits")? as usize,
     );
     let mut fields = response_fields(request.compose(ReplayInput {
-        recording,
+        recording: recording.map_or(ReplayText::Units(&[]), ReplayText::Blocks),
         capture: capture(data, staged_capture),
         remote: data.get("remote") == Some(&Value::Bool(true)),
         controls: ControlPolicy::for_cli(
@@ -32,12 +35,14 @@ pub(super) fn compose(
     Some(fields)
 }
 
-fn capture<'a>(data: &'a Object, staged: Option<&'a [u16]>) -> Option<ReplayCapture<'a>> {
+fn capture<'a>(data: &'a Object, staged: Option<&'a TerminalBuffer>) -> Option<ReplayCapture<'a>> {
     let Value::Object(frame) = data.get("capture")? else {
         return None;
     };
     Some(ReplayCapture {
-        text: staged.or_else(|| units(frame, "text"))?,
+        text: staged
+            .map(ReplayText::Blocks)
+            .or_else(|| units(frame, "text").map(ReplayText::Units))?,
         size: count(frame, "cols").zip(count(frame, "rows")),
         history_lines: count(frame, "historyLines"),
     })

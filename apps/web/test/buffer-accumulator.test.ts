@@ -79,6 +79,10 @@ describe('Rust terminal recording', () => {
     let recording: FrontTerminalRecording;
     let streamAllowed = true;
     let stagedCapture: number | undefined;
+    const visible = {
+      capture: { text: 'pane \ud800', cols: 80, rows: 24, historyLines: 60 },
+      remote: false, usesMux: false, collapseRedraws: false,
+    };
     app.get('/api/sessions/fixture/output', (req, reply) => {
       if (req.headers.authorization !== 'Fixture allowed') return reply.code(403).send({ success: false });
       const snapshot = recording.openSnapshot();
@@ -96,9 +100,8 @@ describe('Rust terminal recording', () => {
       return {
         success: true,
         data: {
-          query: {}, historyLimit: 1_000, maxUnits: 160_000, status: 'idle',
-          capture: { text: 'pane \ud800', cols: 80, rows: 24, historyLines: 60 },
-          remote: false, usesMux: false, collapseRedraws: false,
+          query: req.query, historyLimit: 1_000, maxUnits: 160_000, status: 'idle',
+          ...visible,
         },
       };
     });
@@ -144,11 +147,15 @@ describe('Rust terminal recording', () => {
       expect(replay.status).toBe(200);
       expect(replay.headers.has('x-reverie-recorded-replay')).toBe(false);
       expect(replay.headers.get('server-timing')).toMatch(/^capture;dur=1\.0, prepare;dur=\d+\.\d, total;dur=\d+\.\d$/);
-      const expected = await new office.OfficeTerminalReplay({}, 1_000, 160_000).compose({
-        capture: { text: 'pane \ud800', cols: 80, rows: 24, historyLines: 60 },
-        remote: false, usesMux: false, collapseRedraws: false,
-      }, local);
+      const expected = await new office.OfficeTerminalReplay({}, 1_000, 160_000).compose(visible, local);
       expect(await replay.json()).toEqual({ success: true, data: { ...expected, status: 'idle' } });
+      expect(buffer.length).toBe(0);
+
+      buffer.replace(local.value);
+      const short = await fetch(`${terminal}?tail=4096`, { headers: { authorization: 'Fixture allowed' } });
+      const fromSnapshot = await new office.OfficeTerminalReplay({ tail: '4096' }, 1_000, 160_000).compose(visible, local);
+      expect(fromSnapshot.terminalBuffer).toEqual(expected.terminalBuffer.slice(-4096));
+      expect(await short.json()).toEqual({ success: true, data: { ...fromSnapshot, status: 'idle' } });
       expect(buffer.length).toBe(0);
 
       const large = `${'stage-capture\r\n'.repeat(22_000)}FINAL_STAGED_ROW`;
@@ -158,6 +165,12 @@ describe('Rust terminal recording', () => {
       expect(staged.status).toBe(200);
       expect(staged.headers.has('x-reverie-recorded-capture')).toBe(false);
       expect((await staged.json()).data.terminalBuffer).toContain('FINAL_STAGED_ROW');
+
+      stagedCapture = await stageReplayCapture(large, () => true);
+      const tail = await fetch(`${terminal}?full=1&tail=4096`, { headers: { authorization: 'Fixture allowed' } });
+      const data = (await tail.json()).data;
+      expect(data).toMatchObject({ source: 'mux-full-history', fullSize: large.length, truncationReason: 'capped' });
+      expect(data.terminalBuffer).toBe(large.slice(-4096).replace(/^[^\n]*\n/, ''));
 
       const streamUrl = `${terminal}/stream?view=browser`;
       expect((await fetch(streamUrl, { headers: { 'x-reverie-terminal-view': '1' } })).status).toBe(403);
