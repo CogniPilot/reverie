@@ -151,9 +151,13 @@ A session match cannot select a single agent when several share that
 session. Session cleanup checks the project and requires one distinct
 process per active transcript. Completion waits for exit on the original
 process descriptors and a fresh check of the registered agents.
-Rust installs directory notifications before
-the console lists the existing files and requests reconciliation after an
-event queue overflow. The console still publishes entries and applies
+Rust installs directory notifications before the console lists the
+existing files and requests reconciliation after an event queue overflow.
+Rust schedules discovery and liveness checks, coalesces file notifications
+and cancels idle timers when registrations retire. Stopping the monitor
+revokes outstanding checks. A late process census cannot complete an agent
+whose transcript has changed since the check began. The console still
+connects the directory watches, parses and publishes entries and applies
 application events. Directory listings, file timestamps, opening prompts
 and metadata sidecars also use the native file views.
 Rust groups eligible pinned sessions by owner in the order of the original

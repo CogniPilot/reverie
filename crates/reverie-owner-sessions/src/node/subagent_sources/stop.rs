@@ -54,6 +54,9 @@ impl OfficeSubagentSources {
         exited: Vec<u32>,
     ) -> Option<Vec<OfficeAgentRow>> {
         let rows = stop.0.take()?.finish(&mut self.0, &exited)?;
+        for row in &rows {
+            self.2.done(row);
+        }
         Some(rows.iter().map(Into::into).collect())
     }
 }

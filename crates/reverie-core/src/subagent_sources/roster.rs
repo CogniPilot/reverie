@@ -37,6 +37,7 @@ pub struct AgentRow {
     pub input_tokens: Option<f64>,
     pub output_tokens: Option<f64>,
     pub pid: Option<u32>,
+    pub(super) census: Option<std::sync::Weak<()>>,
 }
 
 pub struct RegisteredAgent {
@@ -51,6 +52,7 @@ impl AgentRow {
     }
 
     pub fn observe_file(&mut self, now: f64, bytes: f64) {
+        self.census = None;
         self.info.last_activity_at = now;
         self.info.file_size = bytes;
         self.status = AgentStatus::Active;
@@ -83,6 +85,7 @@ impl AgentRow {
     }
 
     pub fn count_entry(&mut self) {
+        self.census = None;
         self.entry_count = self.entry_count.saturating_add(1);
     }
 
@@ -153,6 +156,7 @@ impl SubagentSources {
             input_tokens: None,
             output_tokens: None,
             pid: None,
+            census: None,
         };
         if let Some(previous) = self.agents.insert(row.info.agent_id.clone(), row.clone()) {
             self.remove(&previous.info.file_path);
@@ -217,7 +221,7 @@ impl SubagentSources {
             .collect()
     }
 
-    pub fn complete_agent(&mut self, agent: &[u16], generation: u32) -> Option<AgentRow> {
+    pub(super) fn complete_agent(&mut self, agent: &[u16], generation: u32) -> Option<AgentRow> {
         // A concurrent liveness scan cannot settle a pending process stop.
         if self.stopping(&self.agent(agent)?.info.session_id) {
             return None;

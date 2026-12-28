@@ -3,6 +3,7 @@ use napi::{
     bindgen_prelude::{AsyncTask, Utf16String},
 };
 use napi_derive::napi;
+use reverie_application::office_sessions::subagent_monitor::Monitor;
 use reverie_core::subagent_sources::{SubagentSources, file_name};
 use reverie_host::{
     subagent_discovery,
@@ -12,8 +13,13 @@ use reverie_host::{
 };
 use std::path::PathBuf;
 
+mod deadlines;
+mod monitor;
 mod roster;
 mod stop;
+pub use monitor::{
+    OfficeAgentFileCheck, OfficeAgentProcessCheck, OfficeSubagentPass, OfficeSubagentRun,
+};
 pub use roster::{
     OfficeAgentRegistration, OfficeAgentRow, OfficeAgentStatus, OfficeRegisteredAgent,
 };
@@ -21,7 +27,7 @@ pub use stop::OfficeAgentStop;
 
 #[napi]
 #[derive(Default)]
-pub struct OfficeSubagentSources(SubagentSources);
+pub struct OfficeSubagentSources(SubagentSources, Monitor, deadlines::Pending);
 
 #[napi(object, object_from_js = false)]
 pub struct OfficeSubagentFile {
@@ -384,6 +390,8 @@ impl OfficeSubagentSources {
 
     #[napi]
     pub fn clear(&mut self) {
+        self.1.stop();
+        self.2.clear();
         self.0.clear();
     }
 }

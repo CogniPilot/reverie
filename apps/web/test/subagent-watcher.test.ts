@@ -124,6 +124,16 @@ function createMockRl() {
   return rl;
 }
 
+// These fixtures reuse one emitter for the opening prompt and initial tail.
+// Simulate EOF on both reads before looking for a stale transcript.
+async function finishInitialTranscript(reader: EventEmitter): Promise<void> {
+  for (let read = 0; read < 2; read++) {
+    await flushAsyncScan();
+    expect(reader.emit('close')).toBe(true);
+  }
+  await flushAsyncScan();
+}
+
 describe('SubagentWatcher', () => {
   let watcher: SubagentWatcher;
   let mockExistsSync: Mock;
@@ -196,7 +206,7 @@ describe('SubagentWatcher', () => {
     mockWatch = fs.watch as Mock;
     mockCreateReadStream = (fs as unknown as { createReadStream: Mock }).createReadStream;
     mockCreateInterface = createInterface as Mock;
-    scanProcesses.mockResolvedValue([]);
+    scanProcesses.mockReset().mockResolvedValue([]);
     mockReaddir = fsPromises.readdir as Mock;
     mockStatAsync = fsPromises.stat as Mock;
     mockReadFile = fsPromises.readFile as Mock;
@@ -261,6 +271,16 @@ describe('SubagentWatcher', () => {
           handle.close();
         },
       };
+    }, {
+      // Only replace the clock. The real native monitor admits each callback,
+      // including any ticks queued before stop.
+      subscribe(_run, scan, check) {
+        setInterval(scan, 5000);
+        setInterval(check, 10000);
+      },
+      listen(deadline, elapsed) {
+        setTimeout(elapsed, deadline.delayMs);
+      },
     });
   });
 
@@ -313,6 +333,146 @@ describe('SubagentWatcher', () => {
       watcher.start(); // Should be no-op
 
       expect(watcher.isRunning()).toBe(true);
+    });
+
+    it('revokes late directory scans and failures when the watcher is restarted', async () => {
+      let fail!: (error: Error) => void;
+      mockReaddir.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+      const error = vi.fn();
+      watcher.on('subagent:error', error);
+      watcher.start();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(mockReaddir).toHaveBeenCalledTimes(1);
+      watcher.stop();
+      watcher.start();
+      await flushAsyncScan();
+      expect(mockReaddir).toHaveBeenCalledTimes(2);
+      fail(new Error('Old directory was removed'));
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(error).not.toHaveBeenCalled();
+      expect(mockReaddir).toHaveBeenCalledTimes(3);
+    });
+
+    it('releases native discovery and liveness claims on close and invalidates them on stop', () => {
+      const sources = new (nativeOffice().OfficeSubagentSources)();
+      const first = sources.startMonitor()!;
+      const scan = first.scan()!;
+      const check = first.check()!;
+      expect(first.scan()).toBeFalsy();
+      expect(first.check()).toBeFalsy();
+      expect(scan.current && check.current).toBe(true);
+      scan.close();
+      expect(scan.current).toBe(false);
+      const later = first.scan()!;
+      sources.clear();
+      expect(later.current || check.current).toBe(false);
+      const next = sources.startMonitor()!;
+      const ongoing = next.check()!;
+      check.close();
+      expect(first.check()).toBeFalsy();
+      expect(next.check()).toBeFalsy();
+      expect(ongoing.current).toBe(true);
+      sources.clear();
+    });
+
+    const registration = {
+      agentId: 'fixture',
+      sessionId: 'session1',
+      projectHash: 'project1',
+      filePath: 'agent-fixture.jsonl',
+      startedAt: '2026-01-01T00:00:00.000Z',
+      lastActivityAt: 10,
+      fileSize: 10,
+      metadata: false,
+    };
+
+    it('rejects queued file callbacks after replacement, consumption or restart', () => {
+      const sources = new (nativeOffice().OfficeSubagentSources)();
+      const path = registration.filePath;
+      expect(sources.scheduleChange(path)).toBeFalsy();
+      sources.startMonitor();
+      const first = sources.scheduleChange(path)!;
+      const next = sources.scheduleChange(path)!;
+      expect(next.delayMs).toBe(100);
+      expect(sources.takeChange(path, first.id)).toBe(false);
+      expect(sources.takeChange('another', next.id)).toBe(false);
+      expect(sources.pendingFiles).toBe(1);
+      expect(sources.takeChange(path, next.id)).toBe(true);
+      expect(sources.takeChange(path, next.id)).toBe(false);
+      const old = sources.scheduleChange(path)!;
+      sources.clear();
+      expect(sources.pendingFiles).toBe(0);
+      sources.startMonitor();
+      const reopened = sources.scheduleChange(path)!;
+      expect(sources.takeChange(path, old.id)).toBe(false);
+      expect(sources.takeChange(path, reopened.id)).toBe(true);
+      sources.clear();
+    });
+
+    it('retires file and idle timers with the original registration', () => {
+      const sources = new (nativeOffice().OfficeSubagentSources)();
+      const { agentId } = registration;
+      const filePath = 'agent-fixture.meta.json';
+      sources.startMonitor();
+      const previous = sources.registerAgent({ ...registration, filePath, metadata: true })!.row;
+      sources.scheduleChange(filePath);
+      sources.scheduleIdle(agentId, previous.generation);
+      expect([sources.pendingFiles, sources.pendingIdle]).toEqual([1, 1]);
+      const { generation } = sources.registerAgent(registration)!.row;
+      expect([sources.pendingFiles, sources.pendingIdle]).toEqual([0, 0]);
+      expect(sources.scheduleIdle(agentId, previous.generation)).toBeFalsy();
+      const first = sources.scheduleIdle(agentId, generation)!;
+      const last = sources.scheduleIdle(agentId, generation)!;
+      expect(last.delayMs).toBe(30000);
+      sources.finishIdle(agentId, generation, first.id);
+      sources.finishIdle('another', generation, last.id);
+      sources.finishIdle(agentId, previous.generation, last.id);
+      expect(sources.agent(agentId)?.status).toBe('active');
+      expect(sources.pendingIdle).toBe(1);
+      sources.finishIdle(agentId, generation, last.id);
+      expect(sources.agent(agentId)?.status).toBe('idle');
+      expect(sources.pendingIdle).toBe(0);
+      sources.clear();
+    });
+
+    it('waits for queued writes and in-flight transcript reads before starting a new census', () => {
+      const sources = new (nativeOffice().OfficeSubagentSources)();
+      const run = sources.startMonitor()!;
+      const { generation, filePath } = sources.registerAgent(registration)!.row;
+      const checks = () => {
+        const pass = run.check()!;
+        const count = sources.livenessChecks(pass).length;
+        pass.close();
+        return count;
+      };
+      const change = sources.scheduleChange(filePath)!;
+      expect(checks()).toBe(0);
+      expect(sources.takeChange(filePath, change.id)).toBe(true);
+      const read = sources.beginRead(filePath, generation)!;
+      expect(checks()).toBe(0);
+      sources.finishRead(filePath, generation, read.ticket, 23);
+      expect(checks()).toBe(1);
+      sources.clear();
+    });
+
+    it('rejects liveness results after pass close and cancels idle work on completion', () => {
+      const sources = new (nativeOffice().OfficeSubagentSources)();
+      const run = sources.startMonitor()!;
+      const { agentId, generation } = sources.registerAgent(registration)!.row;
+      sources.scheduleIdle(agentId, generation);
+      const old = run.check()!;
+      const check = sources.livenessChecks(old)[0].checkProcess(40000, 1)!;
+      old.close();
+      const current = run.check()!;
+      expect(sources.settleLiveness(check)).toBeFalsy();
+      expect(sources.pendingIdle).toBe(1);
+      const file = sources.livenessChecks(current)[0];
+      const fresh = file.checkProcess(40000, 1)!;
+      expect(file.checkProcess(40000, 1)).toBeFalsy();
+      expect(sources.settleLiveness(fresh)?.status).toBe('completed');
+      expect(sources.settleLiveness(fresh)).toBeFalsy();
+      expect(sources.pendingIdle).toBe(0);
+      sources.clear();
     });
   });
 
@@ -787,7 +947,7 @@ describe('SubagentWatcher', () => {
         // Trigger file change
         watchCallback('change', 'agent-reactive.jsonl');
 
-        // Advance past the fileDeb debounce (100ms) so handleFileChange runs
+        // Deliver the native file deadline so handleFileChange runs
         await vi.advanceTimersByTimeAsync(150);
 
         // Complete the new readline (tailFile)
@@ -797,6 +957,68 @@ describe('SubagentWatcher', () => {
         // Should be active again
         expect(watcher.getSubagents()[0].status).toBe('active');
       }
+    });
+
+    async function watchStaleTranscript(): Promise<void> {
+      const stream = createMockRl();
+      mockCreateInterface.mockReturnValue(stream);
+      mockCreateReadStream.mockReturnValue({ destroy: vi.fn() });
+      mockExistsSync.mockReturnValue(true);
+      mockReaddirSync.mockImplementation((path: string) => {
+        if (path.endsWith('subagents')) return ['agent-retained.jsonl'];
+        return path.endsWith('projects') ? ['project1'] : [];
+      });
+      const stale = new Date(Date.now() - 120000);
+      mockStatSync.mockReturnValue({ birthtime: stale, mtime: stale, size: 100 });
+      watcher.start();
+      await finishInitialTranscript(stream);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(watcher.getSubagents()[0]?.status).toBe('active');
+    }
+
+    it('resumes liveness checks after restart even while an old census is pending', async () => {
+      let release!: (processes: NativeSubagentProcess[]) => void;
+      scanProcesses.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+      const completed = vi.fn();
+      watcher.on('subagent:completed', completed);
+      await watchStaleTranscript();
+      await vi.advanceTimersByTimeAsync(20100);
+      expect(scanProcesses).toHaveBeenCalledTimes(1);
+      watcher.stop();
+      await watchStaleTranscript();
+      await vi.advanceTimersByTimeAsync(10100);
+      release([]);
+      await flushAsyncScan();
+      expect(scanProcesses).toHaveBeenCalledTimes(2);
+      expect(completed).toHaveBeenCalledTimes(1);
+      expect(watcher.getSubagents()[0]?.status).toBe('completed');
+    });
+
+    it.each(['queued', 'read'])('rejects a late process census after a transcript change is %s', async phase => {
+      let release!: (processes: NativeSubagentProcess[]) => void;
+      scanProcesses.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+      const completed = vi.fn();
+      watcher.on('subagent:completed', completed);
+      await watchStaleTranscript();
+      await vi.advanceTimersByTimeAsync(10100);
+      expect(scanProcesses).toHaveBeenCalledTimes(1);
+      const stream = createMockRl();
+      mockCreateInterface.mockReturnValue(stream);
+      mockStatSync.mockReturnValue({ birthtime: new Date(), mtime: new Date(), size: 120 });
+      mockWatch.mock.calls[0][1]('change', 'agent-retained.jsonl');
+      if (phase === 'queued') {
+        release([]);
+        await flushAsyncScan();
+        expect(completed).not.toHaveBeenCalled();
+      }
+      await vi.advanceTimersByTimeAsync(150);
+      stream.emit('close');
+      await vi.advanceTimersByTimeAsync(100);
+      expect(watcher.getSubagents()[0]?.fileSize).toBe(120);
+      if (phase === 'read') release([]);
+      await flushAsyncScan();
+      expect(completed).not.toHaveBeenCalled();
+      expect(watcher.getSubagents()[0]?.status).toBe('active');
     });
 
     it('requires a successful process census before marking a stale transcript completed', async () => {
@@ -826,8 +1048,7 @@ describe('SubagentWatcher', () => {
       watcher.on('subagent:completed', completedHandler);
 
       watcher.start();
-      await flushAsyncScan();
-      mockRl.emit('close');
+      await finishInitialTranscript(mockRl);
 
       await vi.advanceTimersByTimeAsync(100);
 
@@ -1706,9 +1927,7 @@ describe('SubagentWatcher', () => {
       mockReadFileSync.mockReturnValue(createUserEntry('Test subagent task'));
 
       watcher.start();
-      await flushAsyncScan();
-      mockRl.emit('close');
-
+      await finishInitialTranscript(mockRl);
       await vi.advanceTimersByTimeAsync(100);
 
       // Wait for liveness check to mark as completed

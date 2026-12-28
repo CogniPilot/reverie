@@ -18,7 +18,7 @@
  * Parses JSONL entries: user/assistant messages, tool_use/tool_result blocks, progress events.
  * Tracks per-agent: status, token counts, model, description, tool call count, liveness (PID).
  *
- * @dependencies Native subagent sources and roster, CleanupManager, KeyedDebouncer
+ * @dependencies Native subagent monitor, sources and roster
  * @consumedby web/server (SSE broadcast), session (subagent-session correlation)
  * @emits subagent:discovered, subagent:updated, subagent:tool_call, subagent:tool_result,
  *   subagent:progress, subagent:message, subagent:completed
@@ -29,9 +29,9 @@
 import { EventEmitter } from 'node:events';
 import { homedir } from 'node:os';
 import { join, basename, dirname } from 'node:path';
-import { CleanupManager, KeyedDebouncer } from './utils/index.js';
 import {
   nativeOffice,
+  type NativePaneDeadline,
   type NativeSubagentDirectoryChange,
   type NativeSubagentDirectoryWatch,
   type NativeSubagentFileObservation,
@@ -138,11 +138,6 @@ export interface SubagentToolResult {
 // ========== Constants ==========
 
 const CLAUDE_PROJECTS_DIR = join(homedir(), '.claude/projects');
-const IDLE_TIMEOUT_MS = 30000; // Consider agent idle after 30s of no activity
-const POLL_INTERVAL_MS = 1000; // Base poll interval (lightweight checks)
-const FULL_SCAN_EVERY_N_POLLS = 5; // Full directory traversal every 5th poll (5s)
-const LIVENESS_CHECK_MS = 10000; // Check if subagent processes are still alive every 10s
-const FILE_ALIVE_THRESHOLD_MS = 30000; // File mtime within 30s = agent alive (primary check)
 const STARTUP_MAX_FILE_AGE_MS = 4 * 60 * 60 * 1000; // Only load files modified in last 4 hours on startup
 
 // Internal Claude Code agent patterns to filter out (not real user-initiated subagents)
@@ -164,7 +159,6 @@ const SMART_TITLE_MAX_LENGTH = 45; // Max length for smart title extraction
 const MESSAGE_TEXT_LIMIT = 500; // Max length for message text content
 const COMMAND_DISPLAY_LENGTH = 60; // Max length for command display
 const INPUT_TRUNCATE_LENGTH = 100; // Max length for input value truncation
-const FILE_CONTENT_DEBOUNCE_MS = 100; // Debounce delay for file content updates
 
 interface TranscriptSource {
   agent: string;
@@ -212,7 +206,6 @@ type SubagentRegistration = Pick<SubagentInfo,
 interface RegisteredSubagent {
   row: NativeSubagentRow;
   updated: boolean;
-  retired: NativeSubagentRow[];
 }
 
 function publicSubagent({ generation: _generation, ...info }: NativeSubagentRow): SubagentInfo {
@@ -224,7 +217,42 @@ interface NativeAgentStop {
   close(): void;
 }
 
+interface MonitorPass {
+  readonly current: boolean;
+  close(): void;
+}
+
+interface MonitorRun {
+  listen(directories: () => void, liveness: () => void): void;
+  scan(): MonitorPass | null | undefined;
+  check(): MonitorPass | null | undefined;
+}
+
+interface MonitorClock {
+  subscribe(run: MonitorRun, directories: () => void, liveness: () => void): void;
+  listen(deadline: NativePaneDeadline, elapsed: () => void): void;
+}
+
+const nativeClock: MonitorClock = {
+  subscribe: (run, directories, liveness) => run.listen(directories, liveness),
+  listen: (deadline, elapsed) => deadline.listen(elapsed),
+};
+
+interface ProcessCheck {
+  readonly processCheck: unique symbol;
+  readonly sessionId?: string | null;
+}
+
+interface FileCheck {
+  readonly path?: string | null;
+  checkProcess(now: number, modified?: number): ProcessCheck | null | undefined;
+}
+
 export interface NativeSubagentSources {
+  readonly running: boolean;
+  startMonitor(): MonitorRun | null | undefined;
+  livenessChecks(pass: MonitorPass): FileCheck[];
+  settleLiveness(check: ProcessCheck, pid?: number): NativeSubagentRow | null | undefined;
   stopAgent(id: string): NativeAgentStop | null | undefined;
   stopSessionAgents(project: string, session: string): NativeAgentStop | null | undefined;
   admitAgentStop(stop: NativeAgentStop, pids: number[]): boolean;
@@ -244,13 +272,15 @@ export interface NativeSubagentSources {
   agent(id: string): NativeSubagentRow | null | undefined;
   agents(): NativeSubagentRow[];
   registerAgent(request: SubagentRegistration): RegisteredSubagent | null | undefined;
-  removeAgent(id: string, generation: number): NativeSubagentRow | null | undefined;
-  pruneAgents(now: number): NativeSubagentRow[];
-  agentActive(id: string, generation: number): boolean;
-  completeAgent(id: string, generation: number): NativeSubagentRow | null | undefined;
-  observeAgentPid(id: string, generation: number, pid: number): void;
+  removeAgent(id: string, generation: number): void;
+  pruneAgents(now: number): number;
+  readonly pendingFiles: number;
+  readonly pendingIdle: number;
+  scheduleChange(path: string): NativePaneDeadline | null | undefined;
+  takeChange(path: string, ticket: number): boolean;
+  scheduleIdle(id: string, generation: number): NativePaneDeadline | null | undefined;
+  finishIdle(id: string, generation: number, ticket: number): void;
   observeAgentFile(id: string, generation: number, now: number, size: number): NativeSubagentRow | null | undefined;
-  idleAgent(id: string, generation: number): void;
   describeAgent(id: string, generation: number, description: string): NativeSubagentRow | null | undefined;
   observeAgentModel(id: string, generation: number, model: string): NativeSubagentRow | null | undefined;
   observeAgentUsage(id: string, generation: number, input?: number, output?: number): void;
@@ -264,16 +294,6 @@ export interface NativeSubagentSources {
 export class SubagentWatcher extends EventEmitter {
   private nativeSources?: NativeSubagentSources;
   private dirWatchers = new Map<string, NativeSubagentDirectoryWatch>();
-  // Per-file debouncer for directory watcher (replaces per-file FSWatchers)
-  private fileDeb = new KeyedDebouncer(FILE_CONTENT_DEBOUNCE_MS);
-  private idleDeb = new KeyedDebouncer(IDLE_TIMEOUT_MS);
-  private cleanup = new CleanupManager();
-  private _isRunning = false;
-  private directoryScan?: symbol;
-  // Guard to prevent concurrent liveness checks (prevents duplicate completed events)
-  private _isCheckingLiveness = false;
-  // Counter for throttling full directory scans (only scan every FULL_SCAN_EVERY_N_POLLS)
-  private _pollCount = 0;
   // Short-lived cache for parsed parent transcript descriptions (TTL: 5s)
   // Key: "{projectHash}/{sessionId}", Value: { descriptions: Map<agentId, description>, timestamp }
   private parentDescriptionCache = new Map<string, { descriptions: Map<string, string>; timestamp: number }>();
@@ -296,7 +316,8 @@ export class SubagentWatcher extends EventEmitter {
       (sessions) => nativeOffice().officeScanSubagentProcesses(sessions),
     private readonly watchDirectory: (
       path: string, listener: (change: NativeSubagentDirectoryChange) => void
-    ) => NativeSubagentDirectoryWatch = (path, listener) => nativeOffice().officeWatchSubagentDirectory(path, listener)
+    ) => NativeSubagentDirectoryWatch = (path, listener) => nativeOffice().officeWatchSubagentDirectory(path, listener),
+    private readonly clock: MonitorClock = nativeClock
   ) {
     super();
     this.setMaxListeners(50);
@@ -312,11 +333,6 @@ export class SubagentWatcher extends EventEmitter {
     // Filter out very short descriptions (likely internal or malformed)
     if (description.length < MIN_DESCRIPTION_LENGTH) return true;
     return INTERNAL_AGENT_PATTERNS.some((pattern) => pattern.test(description));
-  }
-
-  private markSubagentAsCompleted(info: NativeSubagentRow): void {
-    const row = this.sources.completeAgent(info.agentId, info.generation);
-    if (row) this.emit('subagent:completed', publicSubagent(row));
   }
 
   /**
@@ -371,76 +387,49 @@ export class SubagentWatcher extends EventEmitter {
    * Start watching for subagent activity
    */
   start(): void {
-    if (this._isRunning) return;
-    this._isRunning = true;
-
-    // Initial scan (always runs immediately)
-    this._pollCount = 0;
-    this.scanForSubagents().catch((err) => this.emit('subagent:error', err as Error));
-
-    // Periodic scan for new subagent directories
-    // Full directory traversal only every FULL_SCAN_EVERY_N_POLLS polls (~5s)
-    // Native subscriptions handle known directories between full scans.
-    this.cleanup.setInterval(
-      () => {
-        this._pollCount++;
-        if (this._pollCount % FULL_SCAN_EVERY_N_POLLS === 0) {
-          this.scanForSubagents().catch((err) => this.emit('subagent:error', err as Error));
-        }
-      },
-      POLL_INTERVAL_MS,
-      { description: 'subagent directory poll' }
-    );
-
-    // Periodic liveness check for active subagents
-    this.startLivenessChecker();
+    const run = this.sources.startMonitor();
+    if (!run) return;
+    const scan = () => this.observe(run.scan(), pass => this.scanForSubagents(pass));
+    const check = () => this.observe(run.check(), pass => this.checkLiveness(pass));
+    try {
+      this.clock.subscribe(run, scan, check);
+    } catch (error) {
+      this.stop();
+      throw error;
+    }
+    scan();
   }
 
-  /**
-   * Start periodic liveness checker
-   * Detects when subagent processes have exited but status is still active/idle.
-   *
-   * Use recent transcript writes first and batch the remaining process observations.
-   */
-  private startLivenessChecker(): void {
-    this.cleanup.setInterval(
-      async () => {
-        // Guard: prevent concurrent liveness checks (avoids duplicate completed events)
-        if (this._isCheckingLiveness) return;
-        this._isCheckingLiveness = true;
-
-        try {
-          const needsFullScan: NativeSubagentRow[] = [];
-
-          for (const info of this.sources.agents()) {
-            if (info.status !== 'active' && info.status !== 'idle') continue;
-            if (!(await this.checkSubagentFileAlive(info))) needsFullScan.push(info);
-          }
-
-          if (needsFullScan.length > 0) {
-            await this.withProcesses(needsFullScan.map(info => info.sessionId), (processes) => {
-              for (const info of needsFullScan) {
-                if (!this.agentStillActive(info)) continue;
-                const current = processes.find((process) => process.matches(info.sessionId));
-                if (current) this.sources.observeAgentPid(info.agentId, info.generation, current.pid);
-                else this.markSubagentAsCompleted(info);
-              }
-            });
-          }
-
-          // Retire agents and pending tool calls that exceeded native retention.
-          this.cleanupStaleAgents();
-        } finally {
-          this._isCheckingLiveness = false;
-        }
-      },
-      LIVENESS_CHECK_MS,
-      { description: 'subagent liveness check' }
-    );
+  private observe(pass: MonitorPass | null | undefined, read: (pass: MonitorPass) => Promise<void>): void {
+    if (!pass) return;
+    void read(pass).catch(error => {
+      if (pass.current) this.emit('subagent:error', error);
+    }).finally(() => pass.close());
   }
 
-  private agentStillActive(info: NativeSubagentRow): boolean {
-    return this.sources.agentActive(info.agentId, info.generation);
+  private async checkLiveness(pass: MonitorPass): Promise<void> {
+    const pending: { session: string; check: ProcessCheck }[] = [];
+    for (const file of this.sources.livenessChecks(pass)) {
+      if (!pass.current) return;
+      const path = file.path;
+      if (!path) continue;
+      const facts = await this.transcriptViews.file(path, 'facts').catch(() => undefined);
+      if (!pass.current) return;
+      const check = file.checkProcess(Date.now(), facts?.modifiedAt);
+      const session = check?.sessionId;
+      if (check && session) pending.push({ session, check });
+    }
+    if (pass.current && pending.length) {
+      await this.withProcesses(pending.map(item => item.session), processes => {
+        for (const { session, check } of pending) {
+          if (!pass.current) return;
+          const process = processes.find(entry => entry.matches(session));
+          const row = this.sources.settleLiveness(check, process?.pid);
+          if (row) this.emit('subagent:completed', publicSubagent(row));
+        }
+      });
+    }
+    if (pass.current) this.cleanupStaleAgents();
   }
 
   private async withProcesses<T>(
@@ -457,38 +446,16 @@ export class SubagentWatcher extends EventEmitter {
   }
 
   /**
-   * Check if a subagent's transcript file was recently modified.
-   * Primary liveness signal — transcript files are written to continuously while agent is active.
-   */
-  private async checkSubagentFileAlive(info: SubagentInfo): Promise<boolean> {
-    try {
-      const file = await this.transcriptViews.file(info.filePath, 'facts');
-      return Date.now() - file.modifiedAt < FILE_ALIVE_THRESHOLD_MS;
-    } catch {
-      return false;
-    }
-  }
-
-  /**
    * Check if the watcher is currently running
    */
   isRunning(): boolean {
-    return this._isRunning;
+    return this.nativeSources?.running ?? false;
   }
 
   /**
    * Stop watching and clean up all state
    */
   stop(): void {
-    this._isRunning = false;
-    this.directoryScan = undefined;
-
-    // Dispose poll and liveness intervals, then re-create for potential restart
-    this.cleanup.dispose();
-    this.cleanup = new CleanupManager();
-
-    // Clear file debouncers
-    this.fileDeb.dispose();
     this.nativeSources?.clear();
 
     for (const watcher of this.dirWatchers.values()) {
@@ -496,27 +463,16 @@ export class SubagentWatcher extends EventEmitter {
     }
     this.dirWatchers.clear();
 
-    this.idleDeb.dispose();
-
     // Clear all state for clean restart
     this.parentDescriptionCache.clear();
-    this._pollCount = 0;
   }
 
   private cleanupStaleAgents(): number {
-    const retired = this.sources.pruneAgents(Date.now());
-    for (const row of retired) this.cancelAgentCallbacks(row);
-    return retired.length;
+    return this.sources.pruneAgents(Date.now());
   }
 
   private removeAgent(info: NativeSubagentRow): void {
-    const retired = this.sources.removeAgent(info.agentId, info.generation);
-    if (retired) this.cancelAgentCallbacks(retired);
-  }
-
-  private cancelAgentCallbacks(info: NativeSubagentRow): void {
-    this.fileDeb.cancelKey(info.filePath);
-    this.idleDeb.cancelKey(info.agentId);
+    this.sources.removeAgent(info.agentId, info.generation);
   }
 
   /**
@@ -596,9 +552,9 @@ export class SubagentWatcher extends EventEmitter {
   } {
     return {
       agentCount: this.sources.agentCount,
-      fileDebouncerCount: this.fileDeb.size,
+      fileDebouncerCount: this.sources.pendingFiles,
       dirWatcherCount: this.dirWatchers.size,
-      idleTimerCount: this.idleDeb.size,
+      idleTimerCount: this.sources.pendingIdle,
       pendingToolCallsCount: this.sources.pendingToolCalls,
       knownDirsCount: this.sources.watched,
       filePositionsCount: this.sources.positions,
@@ -880,25 +836,19 @@ export class SubagentWatcher extends EventEmitter {
   }
 
   /** Attach to the flat and workflow directories selected by the native scan. */
-  private async scanForSubagents(): Promise<void> {
-    if (!this._isRunning || this.directoryScan) return;
-    const scan = this.directoryScan = Symbol();
-    try {
-      for (const source of await this.discoverDirectories(CLAUDE_PROJECTS_DIR)) {
-        if (this.directoryScan !== scan) return;
-        await this.watchSubagentDir(source, scan);
-      }
-    } finally {
-      if (this.directoryScan === scan) this.directoryScan = undefined;
+  private async scanForSubagents(scan: MonitorPass): Promise<void> {
+    for (const source of await this.discoverDirectories(CLAUDE_PROJECTS_DIR)) {
+      if (!scan.current) return;
+      await this.watchSubagentDir(source, scan);
     }
   }
 
   /**
    * Subscribe before listing, so a transcript created during discovery is observed.
    */
-  private async watchSubagentDir(source: SubagentDirectory, scan: symbol): Promise<void> {
+  private async watchSubagentDir(source: SubagentDirectory, scan: MonitorPass): Promise<void> {
     const { path } = source;
-    if (this.directoryScan !== scan || !this.sources.watch(path)) return;
+    if (!scan.current || !this.sources.watch(path)) return;
 
     let watcher: NativeSubagentDirectoryWatch | undefined;
     const current = () => watcher !== undefined && this.dirWatchers.get(path) === watcher;
@@ -920,7 +870,7 @@ export class SubagentWatcher extends EventEmitter {
       this.dirWatchers.set(path, watcher);
 
       for (const file of await this.transcriptViews.files(path)) {
-        if (!current() || this.directoryScan !== scan) return;
+        if (!current() || !scan.current) return;
         const kind = nativeOffice().officeSubagentFile(file);
         if (!kind) continue;
         const filePath = join(path, file);
@@ -941,8 +891,10 @@ export class SubagentWatcher extends EventEmitter {
     const kind = nativeOffice().officeSubagentFile(file);
     if (!kind) return;
     const path = join(source.path, file);
-    this.fileDeb.schedule(path, () => {
-      if (!current()) return;
+    const deadline = this.sources.scheduleChange(path);
+    if (!deadline) return;
+    this.clock.listen(deadline, () => {
+      if (!this.sources.takeChange(path, deadline.id) || !current()) return;
       if (kind.metadata) {
         if (!this.sources.source(path)) this.registerAgentMeta(path, source, current).catch(() => {});
       } else if (this.sources.source(path)) {
@@ -1123,8 +1075,7 @@ export class SubagentWatcher extends EventEmitter {
     if (registered) this.publishRegistration(registered);
   }
 
-  private publishRegistration({ row, updated, retired }: RegisteredSubagent): void {
-    for (const previous of retired) this.cancelAgentCallbacks(previous);
+  private publishRegistration({ row, updated }: RegisteredSubagent): void {
     this.resetIdleTimer(row);
     this.emit(updated ? 'subagent:updated' : 'subagent:discovered', publicSubagent(row));
   }
@@ -1360,8 +1311,8 @@ export class SubagentWatcher extends EventEmitter {
    * Reset idle timer for an agent
    */
   private resetIdleTimer({ agentId, generation }: NativeSubagentRow): void {
-    if (!this.sources.agentActive(agentId, generation)) return;
-    this.idleDeb.schedule(agentId, () => this.sources.idleAgent(agentId, generation));
+    const deadline = this.sources.scheduleIdle(agentId, generation);
+    if (deadline) this.clock.listen(deadline, () => this.sources.finishIdle(agentId, generation, deadline.id));
   }
 
   /**

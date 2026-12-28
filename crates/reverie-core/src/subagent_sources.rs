@@ -2,8 +2,10 @@
 use indexmap::IndexMap;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
+mod liveness;
 mod roster;
 mod stop;
+pub use liveness::{FileCheck, ProcessCheck};
 pub use roster::{AgentRegistration, AgentRow, AgentStatus, RegisteredAgent};
 pub use stop::AgentStop;
 
@@ -124,6 +126,7 @@ impl SubagentSources {
         });
         let position = source.position();
         self.sequence = ticket;
+        self.notice_change(path);
         Some(ReadClaim { ticket, position })
     }
 

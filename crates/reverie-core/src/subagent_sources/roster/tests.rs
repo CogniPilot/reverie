@@ -19,6 +19,104 @@ fn input(id: &str, file: &str, metadata: bool) -> AgentRegistration {
 }
 
 #[test]
+fn liveness_requires_old_files_and_a_census_for_the_unchanged_transcript() {
+    let mut sources = SubagentSources::default();
+    let id = text("a");
+    let row = sources
+        .register_agent(input("a", "agent-a.jsonl", false))
+        .unwrap()
+        .row;
+    let check = |sources: &mut SubagentSources| sources.liveness_checks().pop().unwrap();
+    let recent = check(&mut sources);
+    assert_eq!(recent.path(), text("agent-a.jsonl"));
+    assert!(recent.check_process(30_000.0, Some(1.0)).is_none());
+    let check_stale =
+        |sources: &mut SubagentSources| check(sources).check_process(30_000.0, Some(0.0)).unwrap();
+    let unavailable = check(&mut sources).check_process(30_000.0, None).unwrap();
+    assert_eq!(unavailable.session(), text("session"));
+    drop(unavailable);
+    assert!(sources.agent(&id).unwrap().active());
+    let queued = check_stale(&mut sources);
+    sources.notice_change(&text("agent-a.jsonl"));
+    assert!(queued.settle(&mut sources, None).is_none());
+    let before = check_stale(&mut sources);
+    sources
+        .agent_current_mut(&id, row.generation)
+        .unwrap()
+        .observe_file(10.0, 5.0);
+    assert!(before.settle(&mut sources, None).is_none());
+    let before = check_stale(&mut sources);
+    sources
+        .agent_current_mut(&id, row.generation)
+        .unwrap()
+        .count_entry();
+    assert!(before.settle(&mut sources, Some(42)).is_none());
+    assert_eq!(sources.agent(&id).unwrap().pid, None);
+    let superseded = check_stale(&mut sources);
+    let found = check_stale(&mut sources);
+    assert!(superseded.settle(&mut sources, None).is_none());
+    assert!(found.settle(&mut sources, Some(53)).is_none());
+    assert_eq!(sources.agent(&id).unwrap().pid, Some(53));
+    let complete = check_stale(&mut sources)
+        .settle(&mut sources, None)
+        .unwrap();
+    assert!(!complete.active());
+    assert!(sources.liveness_checks().is_empty());
+}
+
+#[test]
+fn a_read_overlapping_a_census_holds_completion_until_the_next_census() {
+    let mut sources = SubagentSources::default();
+    let row = sources
+        .register_agent(input("a", "agent-a.jsonl", false))
+        .unwrap()
+        .row;
+    let file = sources.liveness_checks().pop().unwrap();
+    let check = file.check_process(1.0, None).unwrap();
+    let path = &row.info.file_path;
+    let read = sources.begin_read(path, row.generation).unwrap();
+    assert!(sources.liveness_checks().is_empty());
+    assert_eq!(
+        sources.finish_read(path, row.generation, read.ticket, Some(15.0)),
+        Some(false)
+    );
+    assert!(check.settle(&mut sources, None).is_none());
+    assert_eq!(sources.liveness_checks().len(), 1);
+}
+
+#[test]
+fn process_checks_cannot_cross_rosters_restarts_or_pending_stops() {
+    let mut sources = SubagentSources::default();
+    let mut other = SubagentSources::default();
+    let register = |sources: &mut SubagentSources| {
+        sources
+            .register_agent(input("a", "agent-a.jsonl", false))
+            .unwrap();
+    };
+    let check = |sources: &mut SubagentSources| {
+        sources
+            .liveness_checks()
+            .pop()
+            .unwrap()
+            .check_process(1.0, None)
+            .unwrap()
+    };
+    register(&mut sources);
+    register(&mut other);
+    let original = check(&mut sources);
+    assert!(check(&mut other).settle(&mut sources, None).is_none());
+    sources.clear();
+    register(&mut sources);
+    let current = check(&mut sources);
+    assert!(original.settle(&mut sources, None).is_none());
+    let stop = sources.stop_agent(&text("a")).unwrap();
+    assert!(current.settle(&mut sources, None).is_none());
+    assert!(sources.agent(&text("a")).unwrap().active());
+    drop(stop);
+    assert!(check(&mut sources).settle(&mut sources, None).is_some());
+}
+
+#[test]
 fn a_sidecar_upgrade_retires_its_reader_and_fences_the_old_roster_receipt() {
     let mut sources = SubagentSources::default();
     let id = text("a");

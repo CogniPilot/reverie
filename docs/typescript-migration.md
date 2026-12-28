@@ -949,9 +949,12 @@ In all, 38 console routes and 51 SSE events are gone, with about 18,300 lines
 of server TypeScript, 7,400 lines of browser source and 17,900 lines of tests.
 No Rust code existed only for these features, so none was removed.
 
-Kept, and still to move to Rust with the subsystem: subagent tracking
-(`subagent-watcher.ts`), task tracking (`task-tracker.ts`) and the bash tool
-parser. Also kept because they are separate features that shared a name or a
+Rust owns the subagent roster, transcript read positions, polling and idle
+deadlines. The console still wires directory subscriptions, interprets
+transcript entries and publishes events in `subagent-watcher.ts`. The task
+tracker and Bash parser also retain console adapters.
+
+Also kept because they are separate features that shared a name or a
 screen with a retired one: the tmux pane respawn and its PTY-exit breaker,
 usage-limit auto-resume and the prompt cache readout (Session Options, now
 under Limits), the run summary, and the context auto-clear notice, which keeps
