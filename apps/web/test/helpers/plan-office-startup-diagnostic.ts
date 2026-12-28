@@ -125,6 +125,8 @@ export const PLAN_OFFICE_STARTUP_STAGES = [
   'team-viewer-watcher-lifecycle-in-progress',
   'team-viewer-late-reconnect',
   'team-viewer-provider',
+  'team-viewer-caller-limits',
+  'team-viewer-target-limits',
   'team-viewer-resources',
   'team-viewer-session',
   'team-viewer-mux',

@@ -45,6 +45,7 @@ import {
   parsePlanOfficeCpus,
   planOfficeInternalHostPreflight,
   planOfficeSession,
+  readPlanOfficeViewerPair,
   originalTerminalRecovered,
   planOfficeWorkerMounts,
   requirePlanOfficeRestartWorkers,
@@ -63,6 +64,29 @@ const sha = 'sha256:' + 'a'.repeat(64),
   oid = '44444444-4444-4444-8444-444444444444';
 const inputMount = { Type: 'bind' as const, Destination: '/inputs', Source: '/private/inputs', RW: false };
 const workMount = { Type: 'volume' as const, Destination: '/work', Source: '/private/work', RW: true };
+it('finishes one viewer observation before probing the shared pool for the other employee', async () => {
+  const order: string[] = [];
+  const pair = await readPlanOfficeViewerPair(async (who) => {
+    order.push(who);
+    await Promise.resolve();
+    order.push(who + '-observed');
+    return who + '-result';
+  });
+  expect(order).toEqual(['caller', 'caller-observed', 'target', 'target-observed']);
+  expect(pair).toEqual({ caller: 'caller-result', target: 'target-result' });
+});
+it('preserves the failing viewer observation without starting another probe or retrying', async () => {
+  const refused = Error('refused');
+  for (const side of ['caller', 'target']) {
+    const seen: string[] = [];
+    await expect(readPlanOfficeViewerPair(async (who) => {
+      seen.push(who);
+      if (who === side) throw refused;
+      return who;
+    })).rejects.toBe(refused);
+    expect(seen).toEqual(side === 'caller' ? ['caller'] : ['caller', 'target']);
+  }
+});
 it('compares the same mounts by their destinations without changing either observation', () => {
   const observed = [workMount, inputMount];
   expect(planOfficeWorkerMounts(observed)).toEqual(planOfficeWorkerMounts([inputMount, workMount]));

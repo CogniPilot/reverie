@@ -874,6 +874,11 @@ export function planOfficeCiFailureDiagnostic(child: unknown, observations: read
           : 'unavailable',
   };
 }
+/** Resource routes put the refusal under error.code. Only the closed diagnostic projection can publish a code. */
+function refusalCode(response: unknown): unknown {
+  const { errorCode, error } = diagnosticSnapshot(response, ['errorCode', 'error']);
+  return errorCode ?? diagnosticSnapshot(error, ['code']).code;
+}
 /** Fixed files in this run's owned fixture only. Missing/partial evidence is not a reason to replay or sign in. */
 export function readPlanOfficeCiFailureState(root: string, employeeId: string): unknown[] {
   if (!uuid.test(employeeId)) return [];
@@ -1034,14 +1039,12 @@ export function readPlanOfficeCiFailureState(root: string, employeeId: string): 
   // the set-up of a laptop usually outlasts that wait and is then only observed, so that entry alone is no failure.
   const begin = read('begin-unconfirmed-' + employeeId + '.json') as Json | undefined;
   if (begin && typeof begin === 'object' && !Array.isArray(begin)) {
-    const response = begin.response,
-      error = response && typeof response === 'object' ? (response as Json).error : undefined;
     result.push({
       kind: 'begin-unconfirmed',
       id: begin.operationId,
       employeeId,
       httpStatus: begin.httpStatus,
-      errorCode: error && typeof error === 'object' ? (error as Json).code : undefined,
+      errorCode: refusalCode(begin.response),
     });
   }
   const refusal = read('owner-api-refused.json') as Json | undefined;
@@ -1049,7 +1052,7 @@ export function readPlanOfficeCiFailureState(root: string, employeeId: string): 
     result.push({
       kind: 'owner-refusal',
       httpStatus: refusal.status,
-      errorCode: (refusal.response as Json | undefined)?.errorCode,
+      errorCode: refusalCode(refusal.response),
     });
   return result;
 }

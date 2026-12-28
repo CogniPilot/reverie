@@ -1892,6 +1892,11 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
   }
 }
 
+/** Both resource reads inspect the same pool. Finish each observation before another can change its checkpoint. */
+export async function readPlanOfficeViewerPair<T>(observe: (who: 'caller' | 'target') => Promise<T>) {
+  return { caller: await observe('caller'), target: await observe('target') };
+}
+
 /** Shared one-shot move adapter; the first self latch and per-operation return latches never replay. */
 async function runPlanOfficeTeamViewerRepair(p: {
   entered: PlanOfficeStartupCheckpoint;
@@ -2045,71 +2050,67 @@ async function runPlanOfficeTeamViewerRepair(p: {
     const chosen = selected(),
       state = readPrivate(path.join(evidence.root, 'data/state.json')) as Json;
     const rows = state.sessions as Record<string, SessionState>;
-    const records = await Promise.all(
-      (['caller', 'target'] as const).map(async (who) => {
-        const { row, current: employee } = chosen[who];
-        p.entered('team-viewer-provider');
-        const actual = DockerEmployeeInspect.parse(driver.inspect(row.destination!.containerId));
-        assert.equal(actual.State.Running, true);
-        const view = observeProvider(row);
-        assert.deepEqual(view, who === 'caller' ? callerNative : targetNative);
-        const limits = await data(
-          await owner.request('/api/company/employees/' + row.employeeId + '/docker-resources')
+    const records = await readPlanOfficeViewerPair(async (who) => {
+      const { row, current: employee } = chosen[who];
+      p.entered('team-viewer-provider');
+      const actual = DockerEmployeeInspect.parse(driver.inspect(row.destination!.containerId));
+      assert.equal(actual.State.Running, true);
+      const view = observeProvider(row);
+      assert.deepEqual(view, who === 'caller' ? callerNative : targetNative);
+      p.entered(who === 'caller' ? 'team-viewer-caller-limits' : 'team-viewer-target-limits');
+      const limits = await data(
+        await owner.request('/api/company/employees/' + row.employeeId + '/docker-resources')
+      );
+      p.entered('team-viewer-resources');
+      assert.equal(limits.enforcement, 'fresh-native-readback');
+      assert.equal(limits.actualMemoryHighBytes, row.policy.memoryHighBytes);
+      assert.equal(limits.memoryMaxBytes, row.policy.memoryMaxBytes);
+      const { pool: _pool, ...leafPolicy } = row.policy;
+      assert.deepEqual(limits.actualLimits, { ...leafPolicy, cpuQuota: 'unlimited' });
+      const session = await planOfficeSession(
+        await owner.request('/api/sessions/' + row.request.sessionId),
+        row.request.sessionId
+      );
+      p.entered('team-viewer-session');
+      assert.ok(planFixtureInputWritable(session));
+      const viewCurrent = z.boolean().parse(session.dockerProviderViewCurrent);
+      if (who === 'target' && requirePublishedView)
+        assert.equal(
+          viewCurrent,
+          true,
+          'The product must retain its actual published private Engine view after repair and caller revocation'
         );
-        p.entered('team-viewer-resources');
-        assert.equal(limits.enforcement, 'fresh-native-readback');
-        assert.equal(limits.actualMemoryHighBytes, row.policy.memoryHighBytes);
-        assert.equal(limits.memoryMaxBytes, row.policy.memoryMaxBytes);
-        const { pool: _pool, ...leafPolicy } = row.policy;
-        assert.deepEqual(limits.actualLimits, { ...leafPolicy, cpuQuota: 'unlimited' });
-        const session = await planOfficeSession(
-          await owner.request('/api/sessions/' + row.request.sessionId),
-          row.request.sessionId
-        );
-        p.entered('team-viewer-session');
-        assert.ok(planFixtureInputWritable(session));
-        const viewCurrent = z.boolean().parse(session.dockerProviderViewCurrent);
-        if (who === 'target' && requirePublishedView)
-          assert.equal(
-            viewCurrent,
-            true,
-            'The product must retain its actual published private Engine view after repair and caller revocation'
-          );
-        const saved = rows[row.request.sessionId]!;
-        assert.ok(saved);
-        return [
-          who,
-          {
-            scope: {
-              employeeId: row.employeeId,
-              sessionId: row.request.sessionId,
-              generation: row.request.sessionGeneration,
-              binding: employee.dockerBinding,
-              rowDigest: dockerContinuationDigest(row),
-              recipeDigest: dockerEmployeeProviderSourceDigest(EmployeeSchema.parse(employee), saved),
-            },
-            container: {
-              id: actual.Id,
-              image: actual.Image,
-              state: actual.State,
-              config: actual.Config,
-              host: actual.HostConfig,
-              mounts: planOfficeWorkerMounts(actual.Mounts),
-            },
-            native: view,
-            kernel: limits,
-            website: await website(who),
-            viewCurrent,
-            fences: {
-              publicTerminal: presence(session, 'terminalInputHeld'),
-              savedTerminal: presence(saved as unknown as Json, 'terminalInputHeld'),
-              publicProvider: presence(session, 'providerDispatchHeld'),
-              savedProvider: presence(saved as unknown as Json, 'providerDispatchHeld'),
-            },
-          },
-        ] as const;
-      })
-    );
+      const saved = rows[row.request.sessionId]!;
+      assert.ok(saved);
+      return {
+        scope: {
+          employeeId: row.employeeId,
+          sessionId: row.request.sessionId,
+          generation: row.request.sessionGeneration,
+          binding: employee.dockerBinding,
+          rowDigest: dockerContinuationDigest(row),
+          recipeDigest: dockerEmployeeProviderSourceDigest(EmployeeSchema.parse(employee), saved),
+        },
+        container: {
+          id: actual.Id,
+          image: actual.Image,
+          state: actual.State,
+          config: actual.Config,
+          host: actual.HostConfig,
+          mounts: planOfficeWorkerMounts(actual.Mounts),
+        },
+        native: view,
+        kernel: limits,
+        website: await website(who),
+        viewCurrent,
+        fences: {
+          publicTerminal: presence(session, 'terminalInputHeld'),
+          savedTerminal: presence(saved as unknown as Json, 'terminalInputHeld'),
+          publicProvider: presence(session, 'providerDispatchHeld'),
+          savedProvider: presence(saved as unknown as Json, 'providerDispatchHeld'),
+        },
+      };
+    });
     p.entered('team-viewer-check-draft');
     const output = captureTarget();
     assert.equal(output.split(draft).length - 1, 1, 'One unsubmitted native draft only');
@@ -2131,7 +2132,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
       'Both original paid launch histories required'
     );
     const result = {
-      records: Object.fromEntries(records),
+      records,
       draft: {
         occurrences: 1,
         nativeDraftSha256: planOfficeViewerDigest(draft),
@@ -2379,9 +2380,9 @@ async function runPlanOfficeTeamViewerRepair(p: {
       p.entered('team-viewer-preservation');
       assert.deepEqual(after.draft, before.draft);
       assert.deepEqual(after.journals, before.journals);
-      for (const who of ['caller', 'target']) {
-        const a = before.records[who]!,
-          b = after.records[who]!;
+      for (const who of ['caller', 'target'] as const) {
+        const a = before.records[who],
+          b = after.records[who];
         assert.deepEqual(
           { ...b, website: undefined, viewCurrent: undefined },
           { ...a, website: undefined, viewCurrent: undefined }
@@ -2417,7 +2418,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
     threadId,
     hookGenerationSha256: planOfficeViewerDigest(value.hooks.generation),
   });
-  const fences = before.records.target!.fences;
+  const fences = before.records.target.fences;
   p.entered('team-viewer-completion');
   const receipt = PlanOfficeViewerRepairCompletion.parse({
     version: 1,
@@ -2433,11 +2434,11 @@ async function runPlanOfficeTeamViewerRepair(p: {
     containerId: initial.target.row.destination!.containerId,
     callerNative: providerProjection(callerNative, caller.nativeThreadId),
     targetNative: providerProjection(targetNative, target.nativeThreadId),
-    oldWebsite: websiteProjection(before.records.target!.website),
+    oldWebsite: websiteProjection(before.records.target.website),
     beforeReconnect: result.beforeReconnect,
-    automaticWebsite: automatic === null ? null : websiteProjection(automatic.records.target!.website),
-    newWebsite: websiteProjection(after.records.target!.website),
-    afterRevokeWebsite: websiteProjection(revoked.records.target!.website),
+    automaticWebsite: automatic === null ? null : websiteProjection(automatic.records.target.website),
+    newWebsite: websiteProjection(after.records.target.website),
+    afterRevokeWebsite: websiteProjection(revoked.records.target.website),
     commands: [result.status, result.repaired, result.connected, result.denied],
     draft: {
       sha256: before.draft.nativeDraftSha256,
@@ -2458,9 +2459,9 @@ async function runPlanOfficeTeamViewerRepair(p: {
     oneWebsiteClientOnly: true,
     originalPaidProviderAndDraftRetained: true,
     grantRevokedAndReadBack: true,
-    currentAfterCallerGrantRevoked: revoked.records.target!.viewCurrent,
-    productViewCurrentAfterRepair: after.records.target!.viewCurrent,
-    productViewCurrentAfterCallerRevoke: revoked.records.target!.viewCurrent,
+    currentAfterCallerGrantRevoked: revoked.records.target.viewCurrent,
+    productViewCurrentAfterRepair: after.records.target.viewCurrent,
+    productViewCurrentAfterCallerRevoke: revoked.records.target.viewCurrent,
     limitation: 'External fake provider; no paid vendor/chat/self/website-restart recovery proof.',
   });
   evidence.save('team-viewer-repair-completed', receipt);

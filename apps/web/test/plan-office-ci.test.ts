@@ -656,6 +656,8 @@ it('projects only complete correlated startup stages/classes/codes and never hos
   for (const stage of [
     'team-viewer-caller-attachment',
     'team-viewer-target-launch',
+    'team-viewer-caller-limits',
+    'team-viewer-target-limits',
     'team-viewer-before-repair',
     'team-viewer-already-connected',
     'team-viewer-status-regressed',
@@ -1234,6 +1236,30 @@ it('reports exact target launch and recovery phases without publishing fixture f
     expect(JSON.stringify(project())).not.toContain(token);
     write(journal, { version: 1, session: sessionId, continuation: markerId, phase: 'finished' });
     expect(project().operations[0]).not.toHaveProperty('providerRecovery');
+  } finally {
+    fs.rmSync(root, { recursive: true });
+  }
+});
+it('retains the resource API refusal code without publishing the private owner reply', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-office-ci-resource-'));
+  const token = 'PRIVATE_OWNER_REPLY';
+  const project = (response: unknown) => {
+    fs.writeFileSync(path.join(root, 'owner-api-refused.json'), JSON.stringify({ status: 409, response }), {
+      mode: 0o600,
+    });
+    const report = planOfficeCiFailureDiagnostic({ status: 1 }, readPlanOfficeCiFailureState(root, employeeId));
+    expect(JSON.stringify(report)).not.toContain(token);
+    return report.operations;
+  };
+  try {
+    const refusal = { kind: 'owner-refusal', httpStatus: 409 };
+    const code = 'DOCKER_RESOURCE_REVISION_OTHER_LIMIT_CHANGED';
+    expect(project({ success: false, error: { code, message: token }, token })).toEqual([
+      { ...refusal, errorCode: code },
+    ]);
+    expect(project({ errorCode: 'CONFLICT', error: { code } })).toEqual([{ ...refusal, errorCode: 'CONFLICT' }]);
+    for (const error of [code, null, { message: code }, { code: token }, { code: [code] }])
+      expect(project({ success: false, error })).toEqual([refusal]);
   } finally {
     fs.rmSync(root, { recursive: true });
   }
