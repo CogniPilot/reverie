@@ -1,5 +1,6 @@
 use super::*;
 mod create;
+mod parts;
 mod respawn_environment;
 use reverie_contracts::terminal_lane_v1::Part;
 use std::{

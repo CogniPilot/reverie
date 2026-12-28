@@ -111,7 +111,10 @@ reads each for a 4,096-unit tail and the browser's 1,048,576-unit tail from
 the recording alone, the recording with a visible pane, and a full pane
 capture. Include redraw and control filtering and verify the selected source,
 size and truncation. Fail on any sample over one second. These measurements
-exclude mux capture, HTTP transfer and rendering.
+exclude mux capture, HTTP transfer and rendering. Separately, time the Rust
+owner dividing and serving all parts of 1, 8, 16 and 32 MiB captures in the
+workspace test build. Verify the byte and part counts, require the owner
+to release the text and fail on any transfer over one second.
 
 The container image and offline release bundle both require `check` and
 `worker-browser` to pass on the tagged commit. Each required browser action

@@ -7,7 +7,7 @@
 //! never a tmux command. See `reverie_contracts::terminal_lane_v1::Effect`.
 use reverie_contracts::terminal_lane_v1::{
     Effect, Effected, Ended, Geometry, Held, History, Keys, LaunchCreated, Outcome, Part, Process,
-    Refusal, Respawn, Text, Viewer, split,
+    Refusal, Respawn, Text, Viewer,
 };
 use reverie_host::{
     tmux_input::{self, BufferName, Input, InputOutcome},
@@ -21,6 +21,9 @@ use std::{
     pin::Pin,
     sync::{LazyLock, Mutex, PoisonError},
 };
+
+mod pending;
+use pending::Pending;
 
 #[cfg(test)]
 mod tests;
@@ -40,7 +43,7 @@ pub(super) struct HeldTexts(Mutex<Texts>);
 #[derive(Default)]
 struct Texts {
     last: u64,
-    texts: VecDeque<(Held, String)>,
+    texts: VecDeque<(Held, Pending)>,
 }
 
 impl Texts {
@@ -48,14 +51,14 @@ impl Texts {
         self.texts.iter().map(|(_, text)| text.len()).sum()
     }
 
-    fn keep(&mut self, held: Held, text: String) {
+    fn keep(&mut self, held: Held, text: Pending) {
         self.texts.push_back((held, text));
         while self.texts.len() > MAX_HELD || self.bytes() > MAX_HELD_BYTES {
             self.texts.pop_front();
         }
     }
 
-    fn remove(&mut self, held: Held) -> Option<String> {
+    fn remove(&mut self, held: Held) -> Option<Pending> {
         let at = self.texts.iter().position(|(id, _)| *id == held)?;
         self.texts.remove(at).map(|(_, text)| text)
     }
@@ -77,39 +80,36 @@ impl HeldTexts {
         let mut texts = self.texts();
         let (held, text) = match to {
             Some(held) => {
-                let mut text = texts.remove(held).ok_or(Refusal::INVALID)?;
+                let mut text = texts.remove(held).ok_or(Refusal::INVALID)?.join();
                 text.push_str(&part);
                 (held, text)
             }
             None => (texts.next(), part),
         };
-        texts.keep(held, text);
+        texts.keep(held, Pending::new(text));
         Ok(Outcome::Held(held))
     }
 
     /// The next part of a long text the owner answered with.
     pub(super) fn take(&self, held: Held) -> Result<Outcome, Refusal> {
         let text = self.texts().remove(held).ok_or(Refusal::INVALID)?;
-        Ok(Outcome::Text(Some(self.part(text))))
+        Ok(Outcome::Text(Some(self.next_part(text))))
     }
 
     /// `text` as its first part, holding the rest when there is more.
-    fn part(&self, mut text: String) -> Part {
-        let (first, _) = split(&text);
-        if first.len() == text.len() {
-            return Part {
-                part: text,
-                rest: None,
-            };
-        }
-        let rest = text.split_off(first.len());
-        let mut texts = self.texts();
-        let held = texts.next();
-        texts.keep(held, rest);
-        Part {
-            part: text,
-            rest: Some(held),
-        }
+    fn part(&self, text: String) -> Part {
+        self.next_part(Pending::new(text))
+    }
+
+    fn next_part(&self, text: Pending) -> Part {
+        let (part, remaining) = text.advance();
+        let rest = remaining.map(|remaining| {
+            let mut texts = self.texts();
+            let held = texts.next();
+            texts.keep(held, remaining);
+            held
+        });
+        Part { part, rest }
     }
 
     /// The effect with every held text it names in place. Each is used once.
@@ -117,7 +117,7 @@ impl HeldTexts {
         let mut texts = self.texts();
         let mut place = |text: &mut Text| -> Result<(), Refusal> {
             if let Text::Held { held } = text {
-                *text = Text::Inline(texts.remove(*held).ok_or(Refusal::INVALID)?);
+                *text = Text::Inline(texts.remove(*held).ok_or(Refusal::INVALID)?.join());
             }
             Ok(())
         };
