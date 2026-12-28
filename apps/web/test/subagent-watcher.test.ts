@@ -238,16 +238,19 @@ describe('SubagentWatcher', () => {
         const nested = (mockReaddirSync(workflows) as string[]).filter((name) => name.startsWith('wf_'));
         return [{ path, project, session }, ...nested.map((name) => ({ path: join(workflows, name), project, session }))];
       });
-    }, (path, position, record) => new Promise((resolve) => {
+    }, (path, claim, publish) => new Promise((resolve, reject) => {
+      let position = claim.position;
+      let emitted = Promise.resolve();
       const reader = createInterface({ input: fs.createReadStream(path, { start: position }) });
       const onLine = (line: string) => {
         position += Buffer.byteLength(line) + 1;
-        record(line);
+        const entry = claim.parseLine(line);
+        if (entry) emitted = emitted.then(() => publish(entry));
       };
       reader.on('line', onLine);
       reader.once('close', () => {
         reader.off('line', onLine);
-        resolve({ position, more: false });
+        emitted.then(() => resolve({ position, more: false }), reject);
       });
     }), {
       history: (_path, limit) => historyPath
@@ -450,7 +453,7 @@ describe('SubagentWatcher', () => {
       expect(sources.takeChange(filePath, change.id)).toBe(true);
       const read = sources.beginRead(filePath, generation)!;
       expect(checks()).toBe(0);
-      sources.finishRead(filePath, generation, read.ticket, 23);
+      sources.finishRead(read, 23);
       expect(checks()).toBe(1);
       sources.clear();
     });
@@ -735,6 +738,68 @@ describe('SubagentWatcher', () => {
       }
     });
 
+    it('drains a native file once in order and revokes unpublished records on retirement', async () => {
+      const native = nativeOffice();
+      const sources = new native.OfficeSubagentSources();
+      const input = { query: 'x'.repeat(101), options: { safe: true } };
+      const records = [
+        '{broken',
+        JSON.stringify({
+          type: 'assistant', timestamp: 'start',
+          sessionId: 'other', agentId: 'other',
+          message: {
+            model: 'claude-sonnet-4', usage: { input_tokens: 9, output_tokens: 2 },
+            content: [{ type: 'tool_use', name: 'Search', id: 'first', input }],
+          },
+        }),
+        JSON.stringify({
+          type: 'user', message: { content: [{
+            type: 'tool_result', tool_use_id: 'first',
+            content: [{ type: 'text', text: '🌱' }, { type: 'text', text: 'x'.repeat(600) }],
+          }] },
+        }),
+        createProgressEntry('hook_progress', { hookEvent: 'PreToolUse', tool_name: 'Search' }),
+        createToolUseEntry('Retired', {}, 'end', 'last'),
+      ].join('\r\n') + '\r\n';
+      const path = await transcriptFixture('agent-reader.jsonl', records);
+      const registration = {
+        agentId: 'reader', sessionId: 'session', projectHash: 'project', filePath: path,
+        startedAt: new Date().toISOString(), lastActivityAt: Date.now(), fileSize: Buffer.byteLength(records),
+        metadata: false,
+      };
+      const { generation } = sources.registerAgent(registration)!.row;
+      const claim = sources.beginRead(path, generation)!;
+      const batch = await native.officeReadSubagentTranscript(claim);
+      const other = new native.OfficeSubagentSources();
+      other.registerAgent(registration);
+      other.beginRead(path, generation);
+      expect(other.observeEntry(batch, Date.now())).toBeFalsy();
+      const call = sources.observeEntry(batch, Date.now())!;
+      expect(call).toMatchObject({
+        agentId: 'reader', sessionId: 'session', timestamp: 'start',
+        update: { modelShort: 'sonnet', totalInputTokens: 9, totalOutputTokens: 2, toolCallCount: 1 },
+      });
+      expect(JSON.parse(call.events[0].body)).toEqual({
+        tool: 'Search', toolUseId: 'first', fullInput: input,
+        input: { ...input, query: 'x'.repeat(100) + '...' },
+      });
+      const result = sources.observeEntry(batch, Date.now())!;
+      expect(result.opening).toBeUndefined();
+      expect(result.events[0]).toMatchObject({ tool: 'Search', event: 'subagent:tool_result' });
+      expect(JSON.parse(result.events[0].body)).toMatchObject({
+        preview: '🌱\n' + 'x'.repeat(497), contentLength: 603,
+      });
+      const progress = sources.observeEntry(batch, Date.now())!;
+      expect(JSON.parse(progress.events[0].body).hookName).toBe('PreToolUse:Search');
+      expect(sources.agent('reader')?.entryCount).toBe(3);
+      sources.removeAgent('reader', generation);
+      const replacement = sources.registerAgent(registration)!.row;
+      expect(sources.observeEntry(batch, Date.now())).toBeFalsy();
+      expect(sources.finishRead(claim, batch.position)).toBeFalsy();
+      expect(sources.agent('reader')).toEqual(replacement);
+      expect(sources.pendingToolCalls).toBe(0);
+    });
+
     it('serializes native transcript reads and leaves a partial record at its exact byte offset', async () => {
       const real = await vi.importActual<typeof fs>('fs');
       const root = real.mkdtempSync(join(tmpdir(), 'reverie-agent-read-'));
@@ -756,16 +821,25 @@ describe('SubagentWatcher', () => {
         })!;
         const first = sources.beginRead(path, generation)!;
         expect(sources.beginRead(path, generation)).toBeFalsy();
-        const batch = await native.officeReadSubagentTranscript(path, first.position);
-        expect(batch).toEqual({ lines: ['"first 🌱"\r'], position: Buffer.byteLength(prefix), more: false });
-        expect(sources.finishRead(path, generation, first.ticket, batch.position)).toBe(true);
+        const batch = await native.officeReadSubagentTranscript(first);
+        expect(batch.position).toBe(Buffer.byteLength(prefix));
+        expect(batch.more).toBe(false);
+        expect(sources.observeEntry(batch, Date.now())?.events).toEqual([]);
+        expect(sources.observeEntry(batch, Date.now())).toBeFalsy();
+        expect(() => native.officeReadSubagentTranscript(first)).toThrow();
+        expect(() => first.parseLine('{}')).toThrow();
+        expect(sources.finishRead(first, batch.position)).toBe(true);
 
         real.appendFileSync(path, '"finished"}\n');
         const second = sources.beginRead(path, generation)!;
-        expect(sources.finishRead(path, generation, first.ticket, 0)).toBeFalsy();
-        const completed = await native.officeReadSubagentTranscript(path, second.position);
-        expect(completed.lines).toEqual(['{"message":"finished"}']);
-        expect(sources.finishRead(path, generation, second.ticket, completed.position)).toBe(false);
+        expect(sources.finishRead(first, 0)).toBeFalsy();
+        const completed = await native.officeReadSubagentTranscript(second);
+        expect(second.position).toBe(Buffer.byteLength(prefix));
+        expect(completed.position).toBe(Buffer.byteLength(prefix + '{"message":"finished"}\n'));
+        expect(sources.observeEntry(completed, Date.now())?.events).toEqual([]);
+        expect(sources.observeEntry(completed, Date.now())).toBeFalsy();
+        expect(sources.agent('fixture')?.entryCount).toBe(2);
+        expect(sources.finishRead(second, completed.position)).toBe(false);
       } finally {
         real.rmSync(root, { recursive: true, force: true });
       }
@@ -1076,6 +1150,69 @@ describe('SubagentWatcher', () => {
   });
 
   describe('Transcript Extraction', () => {
+    function transcriptReaders() {
+      const opening = createMockRl(), tail = createMockRl(), secondOpening = createMockRl();
+      mockCreateInterface.mockReturnValueOnce(opening).mockReturnValueOnce(tail).mockReturnValue(secondOpening);
+      mockCreateReadStream.mockReturnValue({ destroy: vi.fn() });
+      mockExistsSync.mockReturnValue(true);
+      mockReaddirSync.mockImplementation((path: string) => {
+        if (path.endsWith('/subagents')) return ['agent-ordered.jsonl'];
+        if (path.endsWith('/projects')) return ['project1'];
+        return [];
+      });
+      return { opening, tail, secondOpening };
+    }
+
+    it('continues after a listener fails but stops delivery as soon as a listener retires the watcher', async () => {
+      const { opening, tail } = transcriptReaders();
+      const seen: string[] = [];
+      watcher.on('subagent:message', ({ text }) => {
+        seen.push(text);
+        if (text === 'first') throw new Error('listener failure');
+        watcher.stop();
+      });
+      watcher.start();
+      await flushAsyncScan();
+      opening.emit('close');
+      await vi.advanceTimersByTimeAsync(100);
+      tail.emit('line', createAssistantTextEntry('first'));
+      tail.emit('line', JSON.stringify({
+        type: 'assistant',
+        message: { content: [{ type: 'text', text: 'stop' }, { type: 'text', text: 'retired' }] },
+      }));
+      tail.emit('line', createAssistantTextEntry('also retired'));
+      tail.emit('close');
+      await vi.advanceTimersByTimeAsync(50);
+      expect(seen).toEqual(['first', 'stop']);
+      expect(watcher.getSubagents()).toEqual([]);
+    });
+
+    it('links a user tool result before a later call reuses the id, without reopening the file', async () => {
+      const { opening, tail, secondOpening } = transcriptReaders();
+      const events: string[] = [];
+      watcher.on('subagent:tool_call', ({ tool }) => events.push('call ' + tool));
+      watcher.on('subagent:tool_result', ({ tool }) => events.push('result ' + tool));
+      watcher.start();
+      await flushAsyncScan();
+      opening.emit('close');
+      await vi.advanceTimersByTimeAsync(100);
+      const result = JSON.stringify({
+        type: 'user', timestamp: new Date().toISOString(),
+        message: { content: [{ type: 'tool_result', tool_use_id: 'again', content: 'done' }] },
+      });
+      expect(tail.emit('line', createToolUseEntry('Read', {}, undefined, 'again'))).toBe(true);
+      tail.emit('line', result);
+      tail.emit('line', createToolUseEntry('Edit', {}, undefined, 'again'));
+      tail.emit('line', result);
+      tail.emit('close');
+      await vi.advanceTimersByTimeAsync(50);
+      secondOpening.emit('close');
+      await vi.advanceTimersByTimeAsync(50);
+      expect(events).toEqual(['call Read', 'result Read', 'call Edit', 'result Edit']);
+      expect(watcher.getStats().pendingToolCallsCount).toBe(0);
+      expect(mockCreateInterface).toHaveBeenCalledTimes(2);
+    });
+
     it('associates a tool result with its original call once', async () => {
       const toolEntry = createToolUseEntry('WebSearch', { query: 'test query' }, undefined, 'call-1');
       const resultEntry = createToolResultEntry('search result', undefined, 'call-1');
@@ -1702,7 +1839,7 @@ describe('SubagentWatcher', () => {
       expect(info.description!.length).toBeLessThanOrEqual(45);
     });
 
-    it('should emit subagent:updated when description is extracted from processEntry', async () => {
+    it('emits subagent:updated when a prompt first arrives on the live reader', async () => {
       const mockRl = createMockRl();
       mockCreateInterface.mockReturnValue(mockRl);
       mockCreateReadStream.mockReturnValue({ destroy: vi.fn() });

@@ -949,10 +949,12 @@ In all, 38 console routes and 51 SSE events are gone, with about 18,300 lines
 of server TypeScript, 7,400 lines of browser source and 17,900 lines of tests.
 No Rust code existed only for these features, so none was removed.
 
-Rust owns the subagent roster, transcript read positions, polling and idle
-deadlines. The console still wires directory subscriptions, interprets
-transcript entries and publishes events in `subagent-watcher.ts`. The task
-tracker and Bash parser also retain console adapters.
+Rust owns the subagent roster, transcript read positions, live entry
+decoding, tool result matching, polling and idle deadlines. A retired read
+cannot update the next registration or consume its tool calls. The console
+still wires directory subscriptions, selects display titles, formats
+history and publishes events in `subagent-watcher.ts`. The task tracker and
+Bash parser also retain console adapters.
 
 Also kept because they are separate features that shared a name or a
 screen with a retired one: the tmux pane respawn and its PTY-exit breaker,

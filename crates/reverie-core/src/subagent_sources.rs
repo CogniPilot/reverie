@@ -1,6 +1,7 @@
 //! Source registration, read cursors and tool result custody for Claude transcripts.
 use indexmap::IndexMap;
 use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::sync::Arc;
 
 mod liveness;
 mod roster;
@@ -44,13 +45,46 @@ pub struct Source {
 }
 
 pub struct ReadClaim {
-    pub ticket: u32,
     pub position: f64,
+    subject: Arc<Reader>,
+}
+
+struct Reader {
+    path: Text,
+    generation: u32,
 }
 
 struct PendingRead {
-    ticket: u32,
+    subject: Arc<Reader>,
     again: bool,
+}
+
+impl ReadClaim {
+    pub fn path(&self) -> &[u16] {
+        &self.subject.path
+    }
+
+    /// Generations can coincide in two independent watchers. A read belongs to
+    /// the exact registration that admitted it, through its original EOF.
+    pub fn current<'a>(&self, sources: &'a SubagentSources) -> Option<&'a Source> {
+        let source = sources.source(self.path())?;
+        let pending = source.read.as_ref()?;
+        Arc::ptr_eq(&pending.subject, &self.subject).then_some(source)
+    }
+
+    pub fn finish(&self, sources: &mut SubagentSources, position: Option<f64>) -> Option<bool> {
+        let source = sources.current_mut(self.path(), self.subject.generation)?;
+        if !Arc::ptr_eq(&source.read.as_ref()?.subject, &self.subject) {
+            return None;
+        }
+        let read = source.read.take()?;
+        if let Some(position) =
+            position.filter(|value| value.is_finite() && *value >= 0.0 && value.fract() == 0.0)
+        {
+            source.position = Some(source.position().max(position));
+        }
+        Some(read.again)
+    }
 }
 
 struct PendingToolCall {
@@ -114,38 +148,22 @@ impl SubagentSources {
     }
 
     pub fn begin_read(&mut self, path: &[u16], generation: u32) -> Option<ReadClaim> {
-        let ticket = self.sequence.checked_add(1)?;
         let source = self.current_mut(path, generation)?;
         if let Some(read) = &mut source.read {
             read.again = true;
             return None;
         }
+        let subject = Arc::new(Reader {
+            path: path.to_vec(),
+            generation,
+        });
         source.read = Some(PendingRead {
-            ticket,
+            subject: Arc::clone(&subject),
             again: false,
         });
         let position = source.position();
-        self.sequence = ticket;
         self.notice_change(path);
-        Some(ReadClaim { ticket, position })
-    }
-
-    pub fn finish_read(
-        &mut self,
-        path: &[u16],
-        generation: u32,
-        ticket: u32,
-        position: Option<f64>,
-    ) -> Option<bool> {
-        let source = self.current_mut(path, generation)?;
-        if source.read.as_ref()?.ticket != ticket {
-            return None;
-        }
-        let read = source.read.take()?;
-        if let Some(position) = position.filter(|value| value.is_finite() && *value >= 0.0) {
-            source.position = Some(source.position().max(position));
-        }
-        Some(read.again)
+        Some(ReadClaim { position, subject })
     }
 
     pub fn record_tool_call(
@@ -157,6 +175,8 @@ impl SubagentSources {
         observed_at: f64,
     ) {
         if let Some(source) = self.current_mut(path, generation) {
+            // Reusing an id refreshes its position without evicting a different call.
+            source.tool_calls.shift_remove(&id);
             if source.tool_calls.len() >= TOOL_CALL_LIMIT {
                 source.tool_calls.shift_remove_index(0);
             }
@@ -215,6 +235,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_read_is_bound_to_one_pending_reader_in_one_watcher() {
+        let mut original = SubagentSources::default();
+        let mut other = SubagentSources::default();
+        let path = vec![1];
+        let open = |s: &mut SubagentSources| {
+            let generation = s.register(path.clone(), vec![2], vec![3]).unwrap();
+            s.begin_read(&path, generation).unwrap()
+        };
+        let read = open(&mut original);
+        let second = open(&mut other);
+        assert_eq!(read.subject.generation, second.subject.generation);
+        assert!(read.current(&other).is_none());
+        assert_eq!(read.finish(&mut other, Some(15.0)), None);
+        assert_eq!(second.finish(&mut other, Some(1.0)), Some(false));
+        assert!(read.current(&original).is_some());
+        assert_eq!(read.finish(&mut original, Some(7.0)), Some(false));
+        assert!(read.current(&original).is_none());
+        let next = original.begin_read(&path, read.subject.generation).unwrap();
+        assert_eq!(next.position, 7.0);
+        assert!(read.current(&original).is_none());
+        original.clear();
+        assert!(next.current(&original).is_none());
+    }
+
+    #[test]
+    fn a_repeated_tool_id_at_capacity_does_not_displace_an_unrelated_call() {
+        let mut sources = SubagentSources::default();
+        let generation = sources.register(vec![1], vec![2], vec![3]).unwrap();
+        for id in 0..TOOL_CALL_LIMIT as u16 {
+            sources.record_tool_call(&[1], generation, vec![id], vec![id], 1.0);
+        }
+        sources.record_tool_call(&[1], generation, vec![2], vec![4], 2.0);
+        assert_eq!(sources.pending_tool_calls(), TOOL_CALL_LIMIT);
+        assert_eq!(
+            sources.take_tool_call(&[1], generation, &[0]),
+            Some(vec![0])
+        );
+        assert_eq!(
+            sources.take_tool_call(&[1], generation, &[2]),
+            Some(vec![4])
+        );
+    }
+
+    #[test]
     fn a_late_reader_cannot_change_a_reopened_transcript() {
         let path: Vec<_> = "agent-a.jsonl".encode_utf16().collect();
         let id = file_name(&path).unwrap().id;
@@ -225,25 +289,13 @@ mod tests {
         sources.clear();
         let second = sources.register(path.clone(), id, vec![]).unwrap();
         let initial = sources.begin_read(&path, second).unwrap();
-        assert_eq!(
-            sources.finish_read(&path, first, old.ticket, Some(30.0)),
-            None
-        );
-        assert_eq!(
-            sources.finish_read(&path, second, initial.ticket, Some(10.0)),
-            Some(false)
-        );
+        assert_eq!(old.finish(&mut sources, Some(30.0)), None);
+        assert_eq!(initial.finish(&mut sources, Some(10.0)), Some(false));
         let next = sources.begin_read(&path, second).unwrap();
         assert_eq!(next.position, 10.0);
         assert!(sources.begin_read(&path, second).is_none());
-        assert_eq!(
-            sources.finish_read(&path, second, initial.ticket, Some(30.0)),
-            None
-        );
-        assert_eq!(
-            sources.finish_read(&path, second, next.ticket, Some(5.0)),
-            Some(true)
-        );
+        assert_eq!(initial.finish(&mut sources, Some(30.0)), None);
+        assert_eq!(next.finish(&mut sources, Some(5.0)), Some(true));
         assert_eq!(sources.source(&path).unwrap().position(), 10.0);
     }
 

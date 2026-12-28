@@ -20,7 +20,7 @@ import type { NativeRunSummaries } from '../run-summary.js';
 import type { NativeRuntimeFlights, RestartEvidence } from '../session-restart-policy.js';
 import type { OwnerRestartEffect, OwnerRestartFeedback } from '../session-owner-restart.js';
 import type { NativeViewerRepairs } from '../worker-viewer-reconnect.js';
-import type { NativeSubagentSources, SubagentDirectory } from '../subagent-watcher.js';
+import type { NativeSubagentBatch, NativeSubagentReadClaim, NativeSubagentSources, SubagentDirectory } from '../subagent-watcher.js';
 import type { NativeLaunchFlights } from '../web/session-launch-claims.js';
 import type { NativeCreationAdmission } from './session-create-admission.js';
 import type { ChatMessage, ChatRoom } from '../chatroom-store.js';
@@ -2489,7 +2489,7 @@ interface OfficeModule {
     readonly prototype: NativeSubagentSources;
   };
   officeDiscoverSubagentDirectories(root: string): Promise<SubagentDirectory[]>;
-  officeReadSubagentTranscript(path: string, position: number): Promise<{ lines: string[]; position: number; more: boolean }>;
+  officeReadSubagentTranscript(claim: NativeSubagentReadClaim): Promise<NativeSubagentBatch>;
   officeReadClaudeResponse(path: string, context: 'latest' | 'turn' | 'full'): Promise<string>;
   OfficeCodexRollouts: new () => {
     response(home: string, pane: {
@@ -3405,7 +3405,9 @@ export function nativeOffice(): OfficeModule {
     'review', 'settle', 'selected', 'automaticPass', 'nextAutomatic', 'laptopAttachments', 'laptopConnected',
   ]);
   // Older builds expose the same constructor but acknowledge a signal before exit.
-  requireNativeMethods(candidate.OfficeSubagentSources, ['stopAgent', 'stopSessionAgents', 'admitAgentStop', 'finishAgentStop']);
+  requireNativeMethods(candidate.OfficeSubagentSources, [
+    'stopAgent', 'stopSessionAgents', 'admitAgentStop', 'finishAgentStop', 'beginRead', 'finishRead', 'observeEntry',
+  ]);
   binding = candidate as OfficeModule;
   return binding;
 }

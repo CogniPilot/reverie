@@ -7,9 +7,7 @@ use reverie_application::office_sessions::subagent_monitor::Monitor;
 use reverie_core::subagent_sources::{SubagentSources, file_name};
 use reverie_host::{
     subagent_discovery,
-    transcript_file::{
-        self, DiscoveryView, FileObservation, ParentDescription, Records, TranscriptFile,
-    },
+    transcript_file::{self, DiscoveryView, FileObservation, ParentDescription, TranscriptFile},
 };
 use std::path::PathBuf;
 
@@ -17,6 +15,7 @@ mod deadlines;
 mod monitor;
 mod roster;
 mod stop;
+mod transcript;
 pub use monitor::{
     OfficeAgentFileCheck, OfficeAgentProcessCheck, OfficeSubagentPass, OfficeSubagentRun,
 };
@@ -24,6 +23,10 @@ pub use roster::{
     OfficeAgentRegistration, OfficeAgentRow, OfficeAgentStatus, OfficeRegisteredAgent,
 };
 pub use stop::OfficeAgentStop;
+pub use transcript::{
+    OfficeSubagentBatch, OfficeSubagentEvent, OfficeSubagentPublication, OfficeSubagentReadClaim,
+    ReadTranscript, office_read_subagent_transcript,
+};
 
 #[napi]
 #[derive(Default)]
@@ -48,63 +51,6 @@ pub struct OfficeSubagentDirectory {
     pub path: String,
     pub project: String,
     pub session: String,
-}
-
-#[napi(object, object_from_js = false)]
-pub struct OfficeSubagentReadClaim {
-    pub ticket: u32,
-    pub position: f64,
-}
-
-#[napi(object, object_from_js = false)]
-pub struct OfficeSubagentBatch {
-    pub lines: Vec<String>,
-    pub position: f64,
-    pub more: bool,
-}
-
-const MAX_SAFE_POSITION: f64 = 9_007_199_254_740_991.0;
-
-#[napi]
-pub fn office_read_subagent_transcript(
-    path: String,
-    position: f64,
-) -> Result<AsyncTask<ReadTranscript>> {
-    let path = PathBuf::from(path);
-    if !path.is_absolute()
-        || !(0.0..=MAX_SAFE_POSITION).contains(&position)
-        || position.fract() != 0.0
-    {
-        return Err(Error::from_reason("Invalid subagent transcript read"));
-    }
-    Ok(AsyncTask::new(ReadTranscript(path, position as u64)))
-}
-
-pub struct ReadTranscript(PathBuf, u64);
-
-impl Task for ReadTranscript {
-    type Output = Records;
-    type JsValue = OfficeSubagentBatch;
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        TranscriptFile::open(&self.0)
-            .and_then(|mut transcript| transcript.records_at(self.1))
-            .map_err(|error| Error::from_reason(error.to_string()))
-    }
-
-    fn resolve(&mut self, _env: Env, records: Records) -> Result<Self::JsValue> {
-        let position = records.position as f64;
-        if position > MAX_SAFE_POSITION {
-            return Err(Error::from_reason(
-                "Subagent transcript position is too large",
-            ));
-        }
-        Ok(OfficeSubagentBatch {
-            lines: records.lines,
-            position,
-            more: records.more,
-        })
-    }
 }
 
 #[napi]
@@ -331,56 +277,6 @@ impl OfficeSubagentSources {
         self.0
             .source(&path)
             .is_some_and(|source| source.generation == generation)
-    }
-
-    #[napi]
-    pub fn begin_read(
-        &mut self,
-        path: Utf16String,
-        generation: u32,
-    ) -> Option<OfficeSubagentReadClaim> {
-        self.0
-            .begin_read(&path, generation)
-            .map(|claim| OfficeSubagentReadClaim {
-                ticket: claim.ticket,
-                position: claim.position,
-            })
-    }
-
-    #[napi]
-    pub fn finish_read(
-        &mut self,
-        path: Utf16String,
-        generation: u32,
-        ticket: u32,
-        position: Option<f64>,
-    ) -> Option<bool> {
-        self.0.finish_read(&path, generation, ticket, position)
-    }
-
-    #[napi]
-    pub fn record_tool_call(
-        &mut self,
-        path: Utf16String,
-        generation: u32,
-        id: Utf16String,
-        name: Utf16String,
-        observed_at: f64,
-    ) {
-        self.0
-            .record_tool_call(&path, generation, id.to_vec(), name.to_vec(), observed_at);
-    }
-
-    #[napi]
-    pub fn take_tool_call(
-        &mut self,
-        path: Utf16String,
-        generation: u32,
-        id: Utf16String,
-    ) -> Option<Utf16String> {
-        self.0
-            .take_tool_call(&path, generation, &id)
-            .map(Into::into)
     }
 
     #[napi(getter)]

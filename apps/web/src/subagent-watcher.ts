@@ -15,7 +15,7 @@
  * Watched patterns: `~/.claude/projects/{project}/{session}/subagents/agent-{id}.jsonl`
  *   plus the `agent-{id}.meta.json` discovery sidecar (2026-06 format) and nested
  *   workflow agents under `subagents/workflows/{workflowId}/agent-{id}.jsonl`.
- * Parses JSONL entries: user/assistant messages, tool_use/tool_result blocks, progress events.
+ * Relays ordered messages, tool calls, results and progress from the native transcript reader.
  * Tracks per-agent: status, token counts, model, description, tool call count, liveness (PID).
  *
  * @dependencies Native subagent monitor, sources and roster
@@ -156,9 +156,7 @@ const MIN_DESCRIPTION_LENGTH = 5;
 const TEXT_PREVIEW_LENGTH = 200; // Length for text previews in tool results
 const USER_TEXT_PREVIEW_LENGTH = 80; // Length for user message previews
 const SMART_TITLE_MAX_LENGTH = 45; // Max length for smart title extraction
-const MESSAGE_TEXT_LIMIT = 500; // Max length for message text content
 const COMMAND_DISPLAY_LENGTH = 60; // Max length for command display
-const INPUT_TRUNCATE_LENGTH = 100; // Max length for input value truncation
 
 interface TranscriptSource {
   agent: string;
@@ -167,18 +165,41 @@ interface TranscriptSource {
   position: number;
 }
 
-type TranscriptRead = Omit<TranscriptSource, 'position'> & { path: string };
+type TranscriptRead = { path: string; generation: number };
 type TranscriptReadResult = { position: number; more: boolean };
+
+export interface NativeSubagentBatch extends Readonly<TranscriptReadResult> {
+  readonly transcriptBatch: unique symbol;
+}
+
+export interface NativeSubagentReadClaim {
+  readonly position: number;
+  parseLine(line: string): NativeSubagentBatch | null | undefined;
+}
+
+interface NativeSubagentPublication {
+  agentId: string;
+  sessionId: string;
+  timestamp?: string;
+  opening?: string;
+  update?: NativeSubagentRow;
+  events: Array<{
+    event: 'subagent:tool_call' | 'subagent:tool_result' | 'subagent:message' | 'subagent:progress';
+    body: string;
+    tool?: string;
+  }>;
+}
+
 type ReadTranscript = (
   path: string,
-  position: number,
-  record: (line: string) => void
+  claim: NativeSubagentReadClaim,
+  publish: (batch: NativeSubagentBatch) => Promise<void>
 ) => Promise<TranscriptReadResult>;
 
-const readTranscriptBatch: ReadTranscript = async (path, position, record) => {
-  const batch = await nativeOffice().officeReadSubagentTranscript(path, position);
-  for (const line of batch.lines) record(line);
-  return { position: batch.position, more: batch.more };
+const readTranscriptBatch: ReadTranscript = async (_path, claim, publish) => {
+  const batch = await nativeOffice().officeReadSubagentTranscript(claim);
+  await publish(batch);
+  return batch;
 };
 
 interface SubagentTranscriptViews {
@@ -263,10 +284,9 @@ export interface NativeSubagentSources {
   unwatch(directory: string): void;
   source(path: string): TranscriptSource | null | undefined;
   current(path: string, generation: number): boolean;
-  beginRead(path: string, generation: number): { ticket: number; position: number } | null | undefined;
-  finishRead(path: string, generation: number, ticket: number, position?: number): boolean | null | undefined;
-  recordToolCall(path: string, generation: number, id: string, name: string, now: number): void;
-  takeToolCall(path: string, generation: number, id: string): string | null | undefined;
+  beginRead(path: string, generation: number): NativeSubagentReadClaim | null | undefined;
+  finishRead(claim: NativeSubagentReadClaim, position?: number): boolean | null | undefined;
+  observeEntry(batch: NativeSubagentBatch, now: number): NativeSubagentPublication | null | undefined;
   readonly pendingToolCalls: number;
   readonly agentCount: number;
   agent(id: string): NativeSubagentRow | null | undefined;
@@ -282,10 +302,6 @@ export interface NativeSubagentSources {
   finishIdle(id: string, generation: number, ticket: number): void;
   observeAgentFile(id: string, generation: number, now: number, size: number): NativeSubagentRow | null | undefined;
   describeAgent(id: string, generation: number, description: string): NativeSubagentRow | null | undefined;
-  observeAgentModel(id: string, generation: number, model: string): NativeSubagentRow | null | undefined;
-  observeAgentUsage(id: string, generation: number, input?: number, output?: number): void;
-  countAgentEntry(id: string, generation: number): void;
-  countAgentToolCall(id: string, generation: number): void;
   clear(): void;
 }
 
@@ -355,30 +371,6 @@ export class SubagentWatcher extends EventEmitter {
       }
     }
     return undefined;
-  }
-
-  /**
-   * Process a tool_result content block: look up pending tool call, emit tool_result event.
-   */
-  private emitToolResult(
-    content: { tool_use_id: string; content?: string | Array<{ type: string; text?: string }>; is_error?: boolean },
-    scope: TranscriptRead,
-    timestamp: string
-  ): void {
-    const resultContent = this.extractToolResultContent(content.content);
-    const toolName = this.sources.takeToolCall(scope.path, scope.generation, content.tool_use_id) ?? undefined;
-
-    const toolResult: SubagentToolResult = {
-      agentId: scope.agent,
-      sessionId: scope.session,
-      timestamp,
-      toolUseId: content.tool_use_id,
-      tool: toolName,
-      preview: resultContent.substring(0, MESSAGE_TEXT_LIMIT),
-      contentLength: resultContent.length,
-      isError: content.is_error || false,
-    };
-    this.emit('subagent:tool_result', toolResult);
   }
 
   // ========== Public API ==========
@@ -778,7 +770,7 @@ export class SubagentWatcher extends EventEmitter {
     const fromParent = await this.extractDescriptionFromParentTranscript(projectHash, sessionId, agentId);
     if (fromParent) return fromParent;
 
-    // Fallback: inline text (from processEntry) or file extraction
+    // Fallback: the observed prompt or file extraction
     if (fallbackText) {
       return this.extractSmartTitle(fallbackText);
     }
@@ -914,7 +906,7 @@ export class SubagentWatcher extends EventEmitter {
     if (!context) return;
 
     const agentId = context.agent;
-    await this.tailFile({ path: filePath, agent: agentId, session: context.session, generation: context.generation });
+    await this.tailFile({ path: filePath, generation: context.generation });
     if (!this.sources.current(filePath, context.generation)) return;
 
     let info = this.sources.agent(agentId);
@@ -999,7 +991,7 @@ export class SubagentWatcher extends EventEmitter {
     this.publishRegistration(registered);
 
     // Read existing content
-    this.tailFile({ path: filePath, agent: agentId, session: sessionId, generation: registered.row.generation })
+    this.tailFile({ path: filePath, generation: registered.row.generation })
       .catch((err) => {
         // Log but don't throw - non-critical background operation
         console.warn(`[SubagentWatcher] Failed to read initial content for ${agentId}:`, err);
@@ -1088,62 +1080,43 @@ export class SubagentWatcher extends EventEmitter {
       if (!claim) return;
       let batch: TranscriptReadResult | undefined;
       try {
-        batch = await this.readTranscript(path, claim.position, (line) => this.publishTranscriptLine(scope, line));
+        batch = await this.readTranscript(path, claim, (entries) => this.publishTranscriptBatch(scope, entries));
       } finally {
-        const changed = this.sources.finishRead(path, generation, claim.ticket, batch?.position);
+        const changed = this.sources.finishRead(claim, batch?.position);
         again = changed != null && (changed || batch?.more === true);
       }
     } while (again);
   }
 
-  private publishTranscriptLine(scope: TranscriptRead, line: string): void {
-    if (!this.sources.current(scope.path, scope.generation)) return;
-    try {
-      const entry = JSON.parse(line) as SubagentTranscriptEntry;
-      void this.processEntry(entry, scope).catch(() => {});
-      this.sources.countAgentEntry(scope.agent, scope.generation);
-    } catch {
-      // The native cursor advances over malformed complete records.
+  private async publishTranscriptBatch(scope: TranscriptRead, batch: NativeSubagentBatch): Promise<void> {
+    // A description lookup may suspend. Drain this reader in order, rechecking
+    // registration after each lookup and any listener that can retire the agent.
+    for (;;) {
+      const next = this.sources.observeEntry(batch, Date.now());
+      if (!next) return;
+      try {
+        if (next.update) this.emit('subagent:updated', publicSubagent(next.update));
+        if (next.opening && await this.resolveOpening(scope, next)) return;
+        const { agentId, sessionId, timestamp } = next;
+        for (const { event, body, tool } of next.events) {
+          if (!this.sources.current(scope.path, scope.generation)) return;
+          const payload = JSON.parse(body);
+          if (tool !== undefined) payload.tool = tool;
+          this.emit(event, { ...payload, agentId, sessionId, timestamp });
+        }
+      } catch {
+        // A failed listener must not force a replay of previously delivered entries.
+      }
     }
   }
 
-  /**
-   * Process a transcript entry and emit appropriate events
-   */
-  private async processEntry(entry: SubagentTranscriptEntry, scope: TranscriptRead): Promise<void> {
-    const { agent: agentId, session: sessionId, generation } = scope;
-    const info = this.sources.agent(agentId);
-    if (!info || info.generation !== generation) return;
-    if (entry.type === 'assistant' && typeof entry.message?.model === 'string') {
-      const updated = this.sources.observeAgentModel(agentId, generation, entry.message.model);
-      if (updated) this.emit('subagent:updated', publicSubagent(updated));
-    }
-    const usage = entry.message?.usage;
-    if (usage) this.sources.observeAgentUsage(agentId, generation, usage.input_tokens, usage.output_tokens);
-    if (await this._processDescription(entry, scope, info)) return;
-
-    if (!this.sources.current(scope.path, scope.generation)) return;
-    if (entry.type === 'progress' && entry.data) {
-      const progress: SubagentProgress = {
-        agentId,
-        sessionId,
-        timestamp: entry.timestamp,
-        progressType: entry.data.type,
-        query: entry.data.query,
-        resultCount: entry.data.resultCount,
-        hookEvent: entry.data.hookEvent,
-        hookName:
-          entry.data.hookName ||
-          (entry.data.hookEvent && entry.data.tool_name
-            ? `${entry.data.hookEvent}:${entry.data.tool_name}`
-            : undefined),
-      };
-      this.emit('subagent:progress', progress);
-    } else if (entry.type === 'assistant' && entry.message?.content) {
-      this._processAssistantContent(entry, scope);
-    } else if (entry.type === 'user' && entry.message?.content) {
-      this._processUserContent(entry, scope);
-    }
+  private async resolveOpening(scope: TranscriptRead, entry: NativeSubagentPublication): Promise<boolean> {
+    const agent = this.sources.agent(entry.agentId);
+    if (!agent || agent.generation !== scope.generation) return true;
+    const description = await this._resolveDescription(
+      agent.projectHash, agent.sessionId, agent.agentId, agent.filePath, entry.opening
+    );
+    return !this.sources.current(scope.path, scope.generation) || this.updateObservedDescription(agent, description);
   }
 
   private updateObservedDescription(agent: NativeSubagentRow, description: string | undefined): boolean {
@@ -1155,156 +1128,6 @@ export class SubagentWatcher extends EventEmitter {
     const updated = this.sources.describeAgent(agent.agentId, agent.generation, description);
     if (updated) this.emit('subagent:updated', publicSubagent(updated));
     return false;
-  }
-
-  private async _processDescription(
-    entry: SubagentTranscriptEntry,
-    scope: TranscriptRead,
-    agent: NativeSubagentRow
-  ): Promise<boolean> {
-    if (agent.description || entry.type !== 'user' || !entry.message?.content) return false;
-
-    const fallbackText = this.extractFirstTextContent(entry.message.content);
-    const description = await this._resolveDescription(
-      agent.projectHash,
-      agent.sessionId,
-      scope.agent,
-      agent.filePath,
-      fallbackText
-    );
-    if (!this.sources.current(scope.path, scope.generation)) return true;
-    return this.updateObservedDescription(agent, description);
-  }
-
-  private _processAssistantContent(entry: SubagentTranscriptEntry, scope: TranscriptRead): void {
-    const { agent: agentId, session: sessionId } = scope;
-    const messageContent = entry.message!.content;
-    if (typeof messageContent === 'string') {
-      const text = messageContent.trim();
-      if (text.length > 0) {
-        const message: SubagentMessage = {
-          agentId,
-          sessionId,
-          timestamp: entry.timestamp,
-          role: 'assistant',
-          text: text.substring(0, MESSAGE_TEXT_LIMIT),
-        };
-        this.emit('subagent:message', message);
-      }
-    } else {
-      for (const content of messageContent) {
-        if (!this.sources.current(scope.path, scope.generation)) return;
-        if (content.type === 'tool_use' && content.name) {
-          if (typeof content.id === 'string' && content.id && typeof content.name === 'string') {
-            this.sources.recordToolCall(scope.path, scope.generation, content.id, content.name, Date.now());
-          }
-
-          const toolCall: SubagentToolCall = {
-            agentId,
-            sessionId,
-            timestamp: entry.timestamp,
-            tool: content.name,
-            input: this.getTruncatedInput(content.name, content.input || {}),
-            toolUseId: content.id,
-            fullInput: content.input || {},
-          };
-          this.emit('subagent:tool_call', toolCall);
-
-          this.sources.countAgentToolCall(agentId, scope.generation);
-        } else if (content.type === 'tool_result' && typeof content.tool_use_id === 'string' && content.tool_use_id) {
-          this.emitToolResult(
-            { tool_use_id: content.tool_use_id, content: content.content, is_error: content.is_error },
-            scope,
-            entry.timestamp
-          );
-        } else if (content.type === 'text' && content.text) {
-          const text = content.text.trim();
-          if (text.length > 0) {
-            const message: SubagentMessage = {
-              agentId,
-              sessionId,
-              timestamp: entry.timestamp,
-              role: 'assistant',
-              text: text.substring(0, MESSAGE_TEXT_LIMIT),
-            };
-            this.emit('subagent:message', message);
-          }
-        }
-      }
-    }
-  }
-
-  private _processUserContent(entry: SubagentTranscriptEntry, scope: TranscriptRead): void {
-    const { agent: agentId, session: sessionId } = scope;
-    const messageContent = entry.message!.content;
-    if (typeof messageContent === 'string') {
-      const userText = messageContent.trim();
-      if (userText.length > 0 && userText.length < 500) {
-        const message: SubagentMessage = {
-          agentId,
-          sessionId,
-          timestamp: entry.timestamp,
-          role: 'user',
-          text: userText,
-        };
-        this.emit('subagent:message', message);
-      }
-    } else {
-      // Check for tool_result blocks in user messages (common pattern)
-      for (const content of messageContent) {
-        if (!this.sources.current(scope.path, scope.generation)) return;
-        if (content.type === 'tool_result' && typeof content.tool_use_id === 'string' && content.tool_use_id) {
-          this.emitToolResult(
-            { tool_use_id: content.tool_use_id, content: content.content, is_error: content.is_error },
-            scope,
-            entry.timestamp
-          );
-        } else if (content.type === 'text' && content.text) {
-          const userText = content.text.trim();
-          if (userText.length > 0 && userText.length < 500) {
-            const message: SubagentMessage = {
-              agentId,
-              sessionId,
-              timestamp: entry.timestamp,
-              role: 'user',
-              text: userText,
-            };
-            this.emit('subagent:message', message);
-          }
-        }
-      }
-    }
-  }
-
-  /**
-   * Extract text content from tool_result content field
-   */
-  private extractToolResultContent(content: string | Array<{ type: string; text?: string }> | undefined): string {
-    if (!content) return '';
-    if (typeof content === 'string') return content;
-    if (Array.isArray(content)) {
-      return content
-        .filter((c) => c.type === 'text' && c.text)
-        .map((c) => c.text)
-        .join('\n');
-    }
-    return '';
-  }
-
-  /**
-   * Get truncated input for display (keeps primary param, truncates large content)
-   */
-  private getTruncatedInput(_tool: string, input: Record<string, unknown>): Record<string, unknown> {
-    const truncated: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(input)) {
-      if (typeof value === 'string' && value.length > INPUT_TRUNCATE_LENGTH) {
-        // Keep short preview of long strings
-        truncated[key] = value.substring(0, INPUT_TRUNCATE_LENGTH) + '...';
-      } else {
-        truncated[key] = value;
-      }
-    }
-    return truncated;
   }
 
   /**

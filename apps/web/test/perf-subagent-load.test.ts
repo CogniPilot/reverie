@@ -11,10 +11,11 @@
  * Port: none (no server needed — unit-level perf tests)
  */
 
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { SubagentWatcher } from '../src/subagent-watcher.js';
 
 // ========== Helpers ==========
@@ -629,56 +630,64 @@ describe('SubagentWatcher performance', () => {
     });
   });
 
-  describe('transcript JSON.parse line-by-line cost', () => {
-    it('should measure synchronous JSON.parse cost for transcript tailing', () => {
-      // tailFile does JSON.parse(line) for every line in the stream
-      // When a subagent first appears, tailFile reads from position 0 = entire file
-      // With 1000 entry files, that's 1000 synchronous JSON.parse calls
-
-      const lines = Array.from({ length: 1000 }, (_, i) =>
-        makeTranscriptEntry(i % 2 === 0 ? 'user' : 'assistant', `Content for line ${i}`)
-      );
-
-      // Measure synchronous JSON.parse of all lines (what tailFile does)
-      const start = performance.now();
-      let parsed = 0;
-      for (const line of lines) {
-        JSON.parse(line);
-        parsed++;
+  describe('live transcript delivery', () => {
+    it.each([[1, 1000], [10, 500]])('delivers %i transcript(s) of %i lines while the event loop stays responsive', async (count, length) => {
+      const native = nativeOffice();
+      const id = 'fixture';
+      const directory = { project: 'project', session: 'session', path: projectsDir };
+      for (let agent = 0; agent < count; agent++) {
+        const lines = Array.from({ length }, (_, line) =>
+          makeTranscriptEntry(line % 2 === 0 ? 'user' : 'assistant', `Agent ${agent} message ${line}`)
+        );
+        writeFileSync(join(projectsDir, `agent-${id}${agent}.jsonl`), lines.join('\n') + '\n');
       }
-      const elapsed = performance.now() - start;
-
-      console.log(`[JSON.parse × ${parsed} lines] ${elapsed.toFixed(2)}ms (${(elapsed / parsed * 1000).toFixed(1)}µs/line)`);
-
-      // 1000 lines should be fast, but 10 agents × 1000 lines = 10000 parses
-      // all happening synchronously on the event loop during initial tail
-    });
-
-    it('should measure cumulative cost when 10 agents are tailed simultaneously', () => {
-      // When 10 subagents are discovered at once, all 10 call tailFile from position 0
-      // Each agent file has ~500 lines → 5000 JSON.parse calls
-
-      const agentFiles = Array.from({ length: 10 }, () =>
-        Array.from({ length: 500 }, (_, i) =>
-          makeTranscriptEntry(i % 2 === 0 ? 'user' : 'assistant', `Agent content ${i}`)
-        )
-      );
-
+      const watcher = new SubagentWatcher(async () => [directory], undefined, {
+        parentDescriptions: async () => [],
+        history: async () => '[]',
+        exists: async () => true,
+        files: (path) => native.officeListSubagentFiles(path),
+        file: (path, view) => native.officeInspectSubagentFile(path, view),
+      }, async () => []);
+      const seen = new Map<string, number>();
+      let messages = 0;
+      let wrongOrder = false;
+      let timeout: ReturnType<typeof setTimeout>;
+      const delivered = new Promise<void>((resolve, reject) => {
+        timeout = setTimeout(() => reject(new Error(`Received only ${messages} messages`)), 5000);
+        watcher.on('subagent:error', reject);
+        watcher.on('subagent:message', ({ agentId, text }) => {
+          const index = seen.get(agentId) ?? 0;
+          if (text !== `Agent ${agentId.slice(id.length)} message ${index}`) wrongOrder = true;
+          seen.set(agentId, index + 1);
+          if (++messages === count * length) resolve();
+        });
+      });
       const start = performance.now();
-      let totalParsed = 0;
-      for (const lines of agentFiles) {
-        for (const line of lines) {
-          JSON.parse(line);
-          totalParsed++;
-        }
+      let last = start;
+      let maxPause = 0;
+      const sample = () => {
+        const now = performance.now();
+        maxPause = Math.max(maxPause, now - last);
+        last = now;
+      };
+      const heartbeat = setInterval(sample, 2);
+      try {
+        watcher.start();
+        await delivered;
+        sample();
+        const elapsed = last - start;
+        console.log(`[live transcripts] ${messages} messages in ${elapsed.toFixed(1)}ms, longest interval ${maxPause.toFixed(1)}ms`);
+        expect(wrongOrder).toBe(false);
+        expect(seen.size).toBe(count);
+        expect([...seen.values()]).toEqual(Array(count).fill(length));
+        expect(watcher.getSubagents().every(row => row.entryCount === length)).toBe(true);
+        expect(elapsed).toBeLessThan(1000);
+        expect(maxPause).toBeLessThan(100);
+      } finally {
+        clearInterval(heartbeat);
+        clearTimeout(timeout!);
+        watcher.stop();
       }
-      const elapsed = performance.now() - start;
-
-      console.log(`[10 agents × 500 lines] ${totalParsed} parses in ${elapsed.toFixed(1)}ms`);
-
-      // This all happens synchronously — the event loop is completely blocked
-      // during this time. No SSE events, no API responses, no terminal data.
-      expect(elapsed).toBeLessThan(100); // Should be fast enough
     });
   });
 });

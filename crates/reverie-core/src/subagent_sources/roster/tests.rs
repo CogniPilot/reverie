@@ -76,10 +76,7 @@ fn a_read_overlapping_a_census_holds_completion_until_the_next_census() {
     let path = &row.info.file_path;
     let read = sources.begin_read(path, row.generation).unwrap();
     assert!(sources.liveness_checks().is_empty());
-    assert_eq!(
-        sources.finish_read(path, row.generation, read.ticket, Some(15.0)),
-        Some(false)
-    );
+    assert_eq!(read.finish(&mut sources, Some(15.0)), Some(false));
     assert!(check.settle(&mut sources, None).is_none());
     assert_eq!(sources.liveness_checks().len(), 1);
 }
@@ -133,11 +130,7 @@ fn a_sidecar_upgrade_retires_its_reader_and_fences_the_old_roster_receipt() {
     assert!(upgraded.updated);
     assert_eq!(upgraded.retired.len(), 1);
     assert_eq!(upgraded.retired[0].generation, generation);
-    assert!(
-        sources
-            .finish_read(&sidecar, generation, read.ticket, Some(70.0))
-            .is_none()
-    );
+    assert!(read.finish(&mut sources, Some(70.0)).is_none());
     assert!(sources.complete_agent(&id, generation).is_none());
     assert!(sources.remove_agent(&id, generation).is_none());
     assert!(

@@ -162,42 +162,4 @@ impl OfficeSubagentSources {
         row.info.description = Some(description.to_vec());
         Some((&*row).into())
     }
-
-    #[napi]
-    pub fn observe_agent_model(
-        &mut self,
-        id: Utf16String,
-        generation: u32,
-        model: Utf16String,
-    ) -> Option<OfficeAgentRow> {
-        let row = self.0.agent_current_mut(&id, generation)?;
-        row.observe_model(model.to_vec()).then(|| (&*row).into())
-    }
-
-    #[napi]
-    pub fn observe_agent_usage(
-        &mut self,
-        id: Utf16String,
-        generation: u32,
-        input: Option<f64>,
-        output: Option<f64>,
-    ) {
-        if let Some(row) = self.0.agent_current_mut(&id, generation) {
-            row.observe_usage(input, output);
-        }
-    }
-
-    #[napi]
-    pub fn count_agent_entry(&mut self, id: Utf16String, generation: u32) {
-        if let Some(row) = self.0.agent_current_mut(&id, generation) {
-            row.count_entry();
-        }
-    }
-
-    #[napi]
-    pub fn count_agent_tool_call(&mut self, id: Utf16String, generation: u32) {
-        if let Some(row) = self.0.agent_current_mut(&id, generation) {
-            row.count_tool_call();
-        }
-    }
 }

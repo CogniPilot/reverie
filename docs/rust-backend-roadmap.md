@@ -156,10 +156,13 @@ existing files and requests reconciliation after an event queue overflow.
 Rust schedules discovery and liveness checks, coalesces file notifications
 and cancels idle timers when registrations retire. Stopping the monitor
 revokes outstanding checks. A late process census cannot complete an agent
-whose transcript has changed since the check began. The console still
-connects the directory watches, parses and publishes entries and applies
-application events. Directory listings, file timestamps, opening prompts
-and metadata sidecars also use the native file views.
+whose transcript has changed since the check began. Rust workers parse
+complete records off the console event loop. Only the watcher that opened
+the read can drain its events. Rust applies usage, counts and tool links in
+file order, even when a tool ID is reused. The console connects directory
+watches, resolves display titles and relays events. Directory listings,
+file timestamps, opening prompts and metadata sidecars also use the
+native file views.
 Rust groups eligible pinned sessions by owner in the order of the original
 reboot offer. Replacing, resetting or expiring the offer stops the old pass
 even if the replacement has identical session IDs. The console checks
