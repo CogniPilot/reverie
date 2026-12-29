@@ -51,12 +51,26 @@ struct Writer {
     running: bool,
 }
 
+impl Writer {
+    /// Reserve the drain under the same lock as the request or retry.
+    fn reserve(&mut self) -> Option<Write> {
+        if self.running {
+            return None;
+        }
+        let write = self.queue.next_write()?;
+        self.running = true;
+        Some(write)
+    }
+}
+
 struct Shared {
     /// The runtime the writes run on. A request may come from a thread outside it.
     runtime: tokio::runtime::Handle,
     root: PathBuf,
     resource: String,
     writer: Mutex<Writer>,
+    /// Refresh the terminal state page before reporting a background status change.
+    republish: Arc<dyn Fn() + Send + Sync>,
     /// The newest status notice and whether a drain is running.
     changed: watch::Sender<(Option<Status>, bool)>,
 }
@@ -101,6 +115,13 @@ impl MetadataPublisher {
     /// A writer of the `mux-sessions.json` at `file`, with a writer id of its own. Must be
     /// called inside the Tokio runtime its writes are to run on.
     pub fn new(file: &Path) -> io::Result<Self> {
+        Self::publishing(file, Arc::new(|| {}))
+    }
+
+    pub(super) fn publishing(
+        file: &Path,
+        republish: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Self> {
         let root = file
             .parent()
             .filter(|root| root.is_absolute())
@@ -110,6 +131,7 @@ impl MetadataPublisher {
             runtime: tokio::runtime::Handle::try_current().map_err(io::Error::other)?,
             root: root.to_owned(),
             resource: Queue::resource_id(&file.to_string_lossy()),
+            republish,
             writer: Mutex::new(Writer {
                 queue,
                 running: false,
@@ -144,16 +166,18 @@ impl MetadataPublisher {
     /// in the order the registry changed. The lock order is therefore registry, then writer,
     /// and nothing in this module may read the registry while it holds the writer.
     pub fn request(&self, document: Option<String>) {
-        let transition = self.writer().queue.request(document);
+        let (transition, first) = {
+            let mut writer = self.writer();
+            let transition = writer.queue.request(document);
+            (transition, writer.reserve())
+        };
         self.dispatch(transition);
-        self.start();
+        self.start(first);
     }
 
     /// Wait until no write is in flight, then report whether the file holds the registry.
     pub async fn flush(&self) -> Result<(), Unsaved> {
-        self.idle().await;
-        let writer = self.writer();
-        let Some(failure) = writer.queue.failure().cloned() else {
+        let Some(failure) = self.idle().await.queue.failure().cloned() else {
             return Ok(());
         };
         Err(if failure.uncertain {
@@ -163,37 +187,55 @@ impl MetadataPublisher {
         })
     }
 
-    async fn idle(&self) {
-        let mut changed = self.0.changed.subscribe();
-        // The sender lives in `self`, so the wait can only end by its condition.
-        let _ = changed.wait_for(|(_, running)| !running).await;
+    fn idle_writer(&self) -> Option<MutexGuard<'_, Writer>> {
+        let writer = self.writer();
+        (!writer.running).then_some(writer)
     }
 
-    fn start(&self) {
-        let mut writer = self.writer();
-        if writer.running {
-            return;
+    /// A notice from an earlier drain can arrive after another writer started.
+    /// Subscribe before checking and keep the lock through the caller's decision.
+    async fn idle(&self) -> MutexGuard<'_, Writer> {
+        let mut changed = self.0.changed.subscribe();
+        loop {
+            if let Some(writer) = self.idle_writer() {
+                return writer;
+            }
+            // The sender lives in self.
+            let _ = changed.changed().await;
         }
-        let Some(write) = writer.queue.next_write() else {
-            return;
-        };
-        writer.running = true;
-        drop(writer);
-        self.0.changed.send_modify(|(_, running)| *running = true);
-        self.0.runtime.spawn(self.clone().drain(write));
+    }
+
+    fn activity(&self) {
+        self.0
+            .changed
+            .send_modify(|(_, running)| *running = self.writer().running);
+    }
+
+    fn start(&self, first: Option<Write>) {
+        if let Some(write) = first {
+            self.activity();
+            self.0.runtime.spawn(self.clone().drain(write));
+        }
     }
 
     async fn drain(self, first: Write) {
         let mut next = Some(first);
         while let Some(write) = next {
             let failed = self.publish(write.json.to_string(), None).await;
+            let refused = failed.is_some();
             let transition = self.writer().queue.settle(write.ticket, failed);
+            // A retry can change the delay or clear a hold without a registry
+            // mutation. The page reader takes both locks, so release the writer
+            // before publishing. Ordinary successful writes need no extra copy.
+            if refused || transition.notice.is_some() {
+                (self.0.republish)();
+            }
             self.dispatch(transition);
             let mut writer = self.writer();
             next = writer.queue.next_write();
             writer.running = next.is_some();
         }
-        self.0.changed.send_modify(|(_, running)| *running = false);
+        self.activity();
     }
 
     /// One write on a blocking thread. `current` is asked under the document lock, before
@@ -225,9 +267,14 @@ impl MetadataPublisher {
 
     async fn retry(self, retry: Retry) {
         tokio::time::sleep(Duration::from_millis(retry.delay_ms.into())).await;
-        if self.writer().queue.wake(retry.ticket) {
-            self.start();
-        }
+        let first = {
+            let mut writer = self.writer();
+            if !writer.queue.wake(retry.ticket) {
+                return;
+            }
+            writer.reserve()
+        };
+        self.start(first);
     }
 
     fn notify(&self, status: Status) {
@@ -322,9 +369,9 @@ impl Repair {
     /// The repair write: whether it is confirmed, and its failure when it has one.
     async fn write(self: Arc<Self>) -> (bool, Option<Failure>) {
         let publisher = self.publisher.clone();
-        publisher.idle().await;
         if !publisher
-            .writer()
+            .idle()
+            .await
             .queue
             .capture_repair(self.ticket, (self.admitted)())
         {

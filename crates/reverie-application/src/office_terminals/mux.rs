@@ -307,7 +307,7 @@ struct Inner {
     registry: Mutex<Registry>,
     publisher: MetadataPublisher,
     /// Called after every change the published state shows.
-    changed: Box<dyn Fn() + Send + Sync>,
+    changed: Arc<dyn Fn() + Send + Sync>,
     /// Counts finished pane exit reads, for the event feed.
     reads: watch::Sender<u64>,
     /// Counts the sessions the owner ended on its own account, for the event feed.
@@ -338,7 +338,8 @@ impl Mux {
         host: impl Host,
         changed: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        let publisher = MetadataPublisher::new(file)?;
+        let changed: Arc<dyn Fn() + Send + Sync> = Arc::new(changed);
+        let publisher = MetadataPublisher::publishing(file, Arc::clone(&changed))?;
         let root = file
             .parent()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "metadata path"))?;
@@ -361,7 +362,7 @@ impl Mux {
                 ended: VecDeque::new(),
             }),
             publisher,
-            changed: Box::new(changed),
+            changed,
             reads: watch::Sender::new(0),
             ends: watch::Sender::new(0),
             watcher: Mutex::new(None),

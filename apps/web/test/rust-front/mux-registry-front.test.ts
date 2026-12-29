@@ -58,6 +58,19 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
   /** A manager as the server builds it: on the lane, with the owner's registry. */
   const manager = () => new TmuxManager(terminalOwner(lane));
 
+  // A definite pre-rename refusal keeps the latest snapshot queued. Wait
+  // for the owner's automatic retry, then require a confirmed flush before
+  // inspecting the file or restarting. An uncertain write fails immediately.
+  async function waitForSavedRegistry() {
+    try {
+      await mux.flushSessionMetadata();
+    } catch (error) {
+      if (!(error instanceof MuxMetadataPublicationDeferredError)) throw error;
+      await expect.poll(() => mux.getMuxMetadataPublicationStatus().kind, { timeout: 5000 }).not.toBe('retrying');
+      await mux.flushSessionMetadata();
+    }
+  }
+
   /** Start a front on the data directory and build a manager behind it. */
   const attach = async () => {
     await startBehindFront({
@@ -123,7 +136,7 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
     expect(mux.updateSessionName('a11ce001', 'Named')).toBe(true);
     expect(mux.getSession('a11ce001')).toBe(session);
     expect(session.name).toBe('Named');
-    await mux.flushSessionMetadata();
+    await waitForSavedRegistry();
     const rows = JSON.parse(readFileSync(file, 'utf8')) as Array<Record<string, unknown>>;
     expect(rows[0]).toEqual({ ...JSON.parse(saved)[0], name: 'Named' });
     expect(Object.keys(rows[0]).at(-1)).toBe('name');
@@ -141,7 +154,7 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
     expect(session.name).toBe('Theirs');
     expect(session.attached).toBe(false);
     mux.setAttached('a11ce001', false);
-    await mux.flushSessionMetadata();
+    await waitForSavedRegistry();
     const [row] = JSON.parse(readFileSync(file, 'utf8')) as Array<Record<string, unknown>>;
     expect(row).toEqual({ ...JSON.parse(saved)[0], attached: false, name: 'Theirs' });
     expect(manager().getSession('a11ce001')).toEqual(session);
@@ -167,7 +180,7 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
       name: 'Restored: reverie-0dd0c0de',
       discovered: true,
     });
-    await mux.flushSessionMetadata();
+    await waitForSavedRegistry();
     expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(JSON.parse(JSON.stringify(mux.getSessions())));
     // Reconciling asked tmux and changed nothing there.
     for (const [name, pid] of Object.entries(panes)) expect(pane(name)).toBe(pid);
@@ -280,7 +293,7 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
   });
 
   it('holds the same sessions after the front restarts, and leaves their panes alone', async () => {
-    await mux.flushSessionMetadata();
+    await waitForSavedRegistry();
     const screens = Object.keys(panes).map(screen);
     const before = JSON.parse(JSON.stringify(mux.getSessions())) as MuxSession[];
     expect(before.map((session) => session.sessionId)).toEqual(['a11ce001', 'restored-0dd0c0de']);
@@ -324,7 +337,7 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
       await expect(client.writeConfirmed('first durable input\n', tag)).resolves.toBe(true);
       await expect.poll(() => screen(muxName)).toContain('first durable input');
       await client.end();
-      await mux.flushSessionMetadata();
+      await waitForSavedRegistry();
       lane.close();
       await channel.finish(10_000);
       // Model an interrupted writer behind a stopped Office. Use the subject
@@ -414,7 +427,7 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
       await expect(key(interrupted, { stage: { text: 'interrupted paste', buffer: legacyBuffer } })).resolves.toEqual({ key: { effect: 'applied' } });
       await expect(bindSession().writeViaMux('direct write blocked by pending receipt\r')).resolves.toBe(false);
       await client.end();
-      await mux.flushSessionMetadata();
+      await waitForSavedRegistry();
       lane.close();
       await channel.finish(10_000);
       expect(buffers()).toContain(`reverie-${interrupted}`);
@@ -458,13 +471,7 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
   it('saves the bytes the console saved for the same rows and the same changes', async () => {
     const expectSaved = async (name: string) => {
       const expected = fixture(name);
-      try {
-        await mux.flushSessionMetadata();
-      } catch (error) {
-        if (!(error instanceof MuxMetadataPublicationDeferredError)) throw error;
-        // A pre-rename refusal leaves the current snapshot queued for automatic retry.
-        await expect.poll(() => readFileSync(file, 'utf8')).toBe(expected);
-      }
+      await waitForSavedRegistry();
       expect(readFileSync(file, 'utf8')).toBe(expected);
     };
     for (const session of mux.getSessions()) expect(await mux.killSession(session.sessionId)).toBe(true);
@@ -495,7 +502,7 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
     expect(mux.getSession(sessionId)).toBe(session);
     expect(manager().getSession(sessionId)).toStrictEqual(session);
     expect(pane(muxName)).toBe(pid);
-    await mux.flushSessionMetadata();
+    await waitForSavedRegistry();
     expect(JSON.parse(readFileSync(file, 'utf8'))).toContainEqual(session);
   });
 });

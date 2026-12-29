@@ -282,6 +282,24 @@ async fn starts_empty_without_a_saved_file_and_writes_none() {
 }
 
 #[tokio::test]
+async fn a_deferred_save_and_its_recovery_refresh_the_page_without_a_registry_change() {
+    let fixture = fixture(None);
+    let publisher = &fixture.mux.0.publisher;
+    // Refuse the malformed document before replacing the saved file.
+    publisher.request(Some("{".into()));
+    assert_eq!(fixture.mux.flush().await, Flushed::Deferred);
+    let deferred = fixture.published.load(Ordering::SeqCst);
+    publisher.request(Some(CREATED.into()));
+    assert_eq!(fixture.saved().await, CREATED);
+    let resumed = fixture.published.load(Ordering::SeqCst);
+    assert!(deferred > 0, "the page missed the automatic retry");
+    assert!(
+        resumed > deferred,
+        "the page still reports a retry after the save"
+    );
+}
+
+#[tokio::test]
 async fn a_claimed_respawn_keeps_the_original_row() {
     let fixture = fixture(None);
     let json = r#"{"sessionId":"11111111-aaaa","muxName":"reverie-11111111","pid":10,"mode":"claude","attached":false}"#;

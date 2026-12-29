@@ -61,6 +61,26 @@ async fn the_file_holds_the_requested_document_byte_for_byte_and_the_newest_wins
 }
 
 #[tokio::test]
+async fn an_old_idle_notice_cannot_acknowledge_a_newer_write() {
+    let saved = Saved::new("mux-metadata-idle");
+    let publisher = &saved.publisher;
+    publisher.request(Some(CREATED.into()));
+    // The previous drain released the writer, then sent its last idle notice
+    // after the new drain had started. No task has yielded to the writer yet.
+    publisher
+        .0
+        .changed
+        .send_modify(|(_, running)| *running = false);
+    tokio::select! {
+        biased;
+        outcome = publisher.flush() => panic!("acknowledged an active write: {outcome:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(publisher.flush().await, Ok(()));
+    assert_eq!(saved.file().as_deref(), Some(CREATED));
+}
+
+#[tokio::test]
 async fn a_write_that_fails_before_it_replaces_the_file_is_tried_again_by_itself() {
     let saved = Saved::new("mux-metadata-retry");
     saved.publisher.request(Some(CREATED.into()));
