@@ -749,6 +749,9 @@ const providerRecoveryPhases = new Set([
 ]);
 const providerRecoveryLaunches = new Set(['resume-decision', 'other-resume', 'fresh-session', 'fresh-recovery']);
 const providerRecoverySavedStates = new Set(['unavailable', 'changed', 'idle', 'busy', 'stopped', 'held', 'unknown']);
+const pendingProbeStages = new Set([
+  'hook-stop', 'hook-wake', 'hook-prompt', 'hook-context', 'plans', 'move-list', 'move-status', 'move-approve',
+]);
 const diagnosticKinds = new Set([
   'recovery-status',
   'request-status',
@@ -816,6 +819,8 @@ export function planOfficeCiFailureDiagnostic(child: unknown, observations: read
       'providerRecovery',
       'providerLaunches',
       'providerRecoverySavedState',
+      'notified',
+      'pendingProbe',
     ]);
     if (typeof v.kind !== 'string' || !diagnosticKinds.has(v.kind)) return [];
     const result: Json = { kind: v.kind };
@@ -836,6 +841,17 @@ export function planOfficeCiFailureDiagnostic(child: unknown, observations: read
       const reason = closedMoveFailure(closed ? v.error.slice(supervisorClosePrefix.length) : v.error);
       if (reason) result.failureReason = reason;
       if (closed) result.supervisorClosed = true;
+    }
+    if (v.kind === 'canonical-request' && result.phase === 'pending' && result.sessionId && result.employeeId && result.id) {
+      if (typeof v.notified === 'boolean') result.notified = v.notified;
+      const { stage, state, exitCode } = diagnosticSnapshot(v.pendingProbe, ['stage', 'state', 'exitCode']);
+      if (typeof stage === 'string' && pendingProbeStages.has(stage) &&
+          (state === 'issued' || state === 'returned' || state === 'failed'))
+        result.pendingProbe = {
+          stage, state,
+          ...(stage === 'hook-wake' && state === 'returned' && (exitCode === 0 || exitCode === 2)
+            ? { wakeOffered: exitCode === 2 } : {}),
+        };
     }
     if (v.kind === 'canonical-move') {
       if (typeof v.moveMilestone === 'string' && moveMilestones.has(v.moveMilestone))
@@ -964,6 +980,43 @@ export function readPlanOfficeCiFailureState(root: string, employeeId: string): 
         : {}),
     };
   };
+  // Keep only the last callback of the publication that produced this target's turn.
+  // A replacement can reuse a PID. Never choose between publications by file age.
+  const pendingProbe = (session: unknown) => {
+    if (typeof session !== 'string' || !uuid.test(session)) return;
+    const fixture = 'workers/' + employeeId + '/home/.fixture';
+    const directory = path.join(root, fixture);
+    try {
+      assert.equal(fs.realpathSync(directory), directory);
+      const names = fs.readdirSync(directory);
+      if (names.length > 512) return;
+      const prefix = 'plan-turn-' + session + '-';
+      const publishers = new Map<string, string>();
+      for (const name of names) {
+        if (!name.startsWith(prefix)) continue;
+        const match = /^([1-9]\d{0,9})-([a-f0-9-]{36})-(?:0|[1-9]\d{0,9})\.json$/.exec(name.slice(prefix.length));
+        if (!match || !uuid.test(match[2]!)) continue;
+        publishers.set(match[1] + '-' + match[2], name);
+      }
+      if (publishers.size !== 1) return;
+      const [publisher, turn] = [...publishers][0]!;
+      const row = diagnosticSnapshot(read(fixture + '/' + turn), ['version', 'purpose', 'employeeId', 'sessionId', 'namespacePid']);
+      if (row.version !== 1 || row.purpose !== 'synthetic-plan-provider-turn-v1' || row.employeeId !== employeeId ||
+          row.sessionId !== session || row.namespacePid !== Number(publisher.split('-')[0])) return;
+      const marker = 'plan-diagnostic-' + publisher + '-';
+      const probes = names.filter((name) => name.startsWith(marker) && /^(?:0|[1-9]\d{0,9})\.json$/.test(name.slice(marker.length)));
+      const sequence = (name: string) => Number(name.slice(marker.length, -5));
+      const latest = probes.sort((a, b) => sequence(b) - sequence(a))[0];
+      if (!latest) return;
+      const probe = diagnosticSnapshot(read(fixture + '/' + latest),
+        ['version', 'purpose', 'namespacePid', 'stage', 'state', 'exitCode']);
+      if (probe.version === 1 && probe.purpose === 'synthetic-plan-provider-diagnostic-v1' &&
+          probe.namespacePid === row.namespacePid) return probe;
+    } catch {
+      // Missing or changing observations cannot confirm a callback.
+    }
+    return undefined;
+  };
   const add = (raw: unknown, kind: string) => {
     if (!raw || typeof raw !== 'object') return;
     const v = raw as Json,
@@ -986,6 +1039,8 @@ export function readPlanOfficeCiFailureState(root: string, employeeId: string): 
       httpStatus: v.httpStatus,
       error: v.error,
       ...(kind === 'canonical-move' ? observeMove(v) : {}),
+      ...(kind === 'canonical-request' && v.phase === 'pending'
+        ? { notified: v.notified, pendingProbe: pendingProbe(v.sessionId) } : {}),
       errorCode:
         operation?.code ?? operation?.errorCode ?? v.errorCode ?? v.code ?? (v.startRefusal as Json | undefined)?.code,
     });

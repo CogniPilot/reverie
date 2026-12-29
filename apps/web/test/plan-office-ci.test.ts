@@ -1152,6 +1152,46 @@ it('keeps the original fixed refusal and the last move milestone after automatic
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+it('limits pending plan observations to the original target and the last callback from its unique publication', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-office-ci-pending-'));
+  const id = '44444444-4444-4444-8444-444444444444';
+  const sessionId = '22222222-2222-4222-8222-222222222222';
+  const publication = '33333333-3333-4333-8333-333333333333';
+  const request = { id, employeeId, sessionId, phase: 'pending', notified: false };
+  const target = path.join(root, 'workers', employeeId, 'home', '.fixture');
+  const turn = { version: 1, purpose: 'synthetic-plan-provider-turn-v1', employeeId, sessionId, namespacePid: 7 };
+  const row = {
+    version: 1, purpose: 'synthetic-plan-provider-diagnostic-v1', namespacePid: 7,
+    stage: 'hook-wake', state: 'returned', exitCode: 0, stderrSha256: 'PRIVATE_VALUE',
+  };
+  const put = (name: string, value: unknown) =>
+    fs.writeFileSync(path.join(target, name + '.json'), JSON.stringify(value), { mode: 0o600 });
+  const read = () => planOfficeCiFailureDiagnostic({ status: 1 }, readPlanOfficeCiFailureState(root, employeeId)).operations;
+  const base = { kind: 'canonical-request', ...request };
+  try {
+    fs.mkdirSync(path.join(root, 'data'));
+    fs.mkdirSync(target, { recursive: true });
+    fs.writeFileSync(path.join(root, 'data', 'plan-requests.json'), JSON.stringify([request]), { mode: 0o600 });
+    put('plan-turn-' + sessionId + '-7-' + publication + '-5', turn);
+    put('plan-diagnostic-7-' + publication + '-9', { ...row, state: 'issued' });
+    put('plan-diagnostic-7-' + publication + '-10', row);
+    // The same namespace PID in a different publication cannot supply newer evidence.
+    put('plan-diagnostic-7-' + id + '-15', { ...row, stage: 'move-approve' });
+    expect(read()).toEqual([{ ...base, pendingProbe: { stage: 'hook-wake', state: 'returned', wakeOffered: false } }]);
+    put('plan-diagnostic-7-' + publication + '-11', { ...row, exitCode: 2 });
+    expect(read()).toEqual([{ ...base, pendingProbe: { stage: 'hook-wake', state: 'returned', wakeOffered: true } }]);
+    put('plan-diagnostic-7-' + publication + '-12', { ...row, stage: 'PRIVATE_VALUE' });
+    expect(read()).toEqual([base]);
+    put('plan-diagnostic-7-' + publication + '-13', { ...row, namespacePid: 8 });
+    expect(read()).toEqual([base]);
+    put('plan-diagnostic-7-' + publication + '-14', { ...row, stage: 'move-list', state: 'failed' });
+    expect(read()).toEqual([{ ...base, pendingProbe: { stage: 'move-list', state: 'failed' } }]);
+    put('plan-turn-' + sessionId + '-7-' + id + '-5', turn);
+    expect(read()).toEqual([base]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 it('reports a published target waiting on readiness without requiring a recovery launch', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-office-ci-published-'));
   const id = '44444444-4444-4444-8444-444444444444';
