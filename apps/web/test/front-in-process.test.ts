@@ -3,16 +3,47 @@
  * Rust has taken over, the server here answers the rest, and the next server gets a front of its own.
  */
 import { afterEach, expect, it } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { connect, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { request } from 'node:https';
 import { X509Certificate } from 'node:crypto';
 import { dataPath } from '../src/config/instance.js';
 import { WebServer } from '../src/web/server.js';
-import { startBehindFront } from './helpers/front.js';
+import { sessionWire, startBehindFront } from './helpers/front.js';
 
 const servers: WebServer[] = [];
 afterEach(async () => {
   for (const server of servers.splice(0)) await server.stop().catch(() => undefined);
+});
+
+it('waits for the relay to connect before releasing the first synchronous request', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rvf-'));
+  const path = join(dir, 'session');
+  let peer: Socket | undefined;
+  let lane: Awaited<ReturnType<typeof sessionWire>> | undefined;
+  try {
+    lane = await sessionWire(path);
+    // Deliberately keep the relay disconnected until the next turn.
+    const first = Buffer.from([1]);
+    let sent = false;
+    const request = lane.connection.then((wire) => {
+      sent = true;
+      return wire.write(first, 0, first.length);
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(sent).toBe(false);
+    peer = connect(path);
+    const received = once(peer, 'data');
+    expect(await request).toBe(first.length);
+    expect((await received)[0]).toEqual(first);
+  } finally {
+    peer?.destroy();
+    await lane?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 async function served(): Promise<WebServer> {

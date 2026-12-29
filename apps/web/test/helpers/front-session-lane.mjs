@@ -44,6 +44,7 @@ const server = createServer((connection) => {
   });
   connection.on('error', closed);
   connection.on('close', closed);
+  parentPort.postMessage('connected');
 });
 server.listen(workerData.path, () => parentPort.postMessage('listening'));
 
@@ -54,5 +55,6 @@ parentPort.on('message', (message) => {
   } else if (message === 'close') {
     socket?.destroy();
     server.close();
-  } else socket?.write(message);
+  } else if (socket) socket.write(message);
+  else closed();
 });

@@ -103,16 +103,20 @@ function listen(path: string): Promise<{ server: Server; connection: Promise<Soc
 }
 
 /** The session lane as the server's synchronous wire, backed by the worker thread that owns its socket. */
-async function sessionWire(path: string): Promise<{ wire: SessionWire; close(): Promise<void> }> {
+export async function sessionWire(path: string): Promise<{ connection: Promise<SessionWire>; close(): Promise<void> }> {
   const shared = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT + SESSION_BUFFER_BYTES);
   const state = new Int32Array(shared, 0, 1);
   const bytes = new Uint8Array(shared, Int32Array.BYTES_PER_ELEMENT);
   const worker = new Worker(sessionLane, { workerData: { shared, path } });
   worker.unref();
-  await new Promise<void>((resolve, reject) => {
+  const waitFor = (event: 'listening' | 'connected') => new Promise<void>((resolve, reject) => {
     worker.once('error', reject);
-    worker.once('message', () => resolve());
+    worker.once('message', (message) => {
+      if (message === event) resolve();
+      else reject(new Error(`Expected session worker event: ${event}`));
+    });
   });
+  await waitFor('listening');
   let rest: Buffer = Buffer.alloc(0);
   const wire: SessionWire = {
     write(buffer, offset, length) {
@@ -138,7 +142,10 @@ async function sessionWire(path: string): Promise<{ wire: SessionWire; close(): 
       worker.postMessage('close');
     },
   };
-  return { wire, close: async () => void (await worker.terminate()) };
+  // Listening is enough to spawn the relay. Its other sockets can connect
+  // before this worker accepts its peer, so keep the wire private until then.
+  const connection = waitFor('connected').then(() => wire);
+  return { connection, close: async () => void (await worker.terminate()) };
 }
 
 function exitOf(front: ChildProcess): Promise<void> {
@@ -220,10 +227,11 @@ async function attachFront(): Promise<Attachment> {
     rmSync(directory, { recursive: true, force: true });
   };
   let streamSocket: Socket, accountSocket: Socket | undefined, terminalSocket: Socket | undefined;
+  let ownerWire: SessionWire, terminalWire: SessionWire | undefined;
   try {
     let timer: NodeJS.Timeout | undefined;
-    [streamSocket, accountSocket, terminalSocket] = await Promise.race([
-      Promise.all([stream.connection, account?.connection, terminal?.connection]),
+    [streamSocket, accountSocket, terminalSocket, ownerWire, terminalWire] = await Promise.race([
+      Promise.all([stream.connection, account?.connection, terminal?.connection, lane.connection, reads?.connection]),
       new Promise<never>((_, reject) => {
         front.once('error', reject);
         front.once('exit', (code, signal) =>
@@ -253,10 +261,10 @@ async function attachFront(): Promise<Attachment> {
   };
   const before = Object.fromEntries(Object.keys(flags).map((key) => [key, process.env[key]]));
   Object.assign(process.env, flags);
-  const restoreSessions = sessions.useOwnerSessionWire(lane.wire);
+  const restoreSessions = sessions.useOwnerSessionWire(ownerWire);
   const restoreMutations = accountSocket ? mutations.useOwnerMutationSocket(() => accountSocket!) : () => undefined;
   const restoreTerminals = terminalSocket ? terminals.useTerminalLaneSocket(() => terminalSocket!) : () => undefined;
-  const restoreReads = reads ? terminals.useTerminalReadWire(reads.wire) : () => undefined;
+  const restoreReads = terminalWire ? terminals.useTerminalReadWire(terminalWire) : () => undefined;
   // The relay child named the owner's published state before it connected its sockets.
   const stateFile = accountLane ? openSync(join(directory, 'terminal-state'), 'r') : undefined;
   const restoreState =

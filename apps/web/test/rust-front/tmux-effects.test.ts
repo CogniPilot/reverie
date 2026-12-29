@@ -143,7 +143,8 @@ const tmuxPresent = (() => {
 })();
 
 describe.runIf(process.platform === 'linux' && tmuxPresent)('tmux effects of a front\'s terminal owner', () => {
-  const socket = `reverie-effects-${process.pid}-${Date.now()}`;
+  // The suite already has a private TMUX_TMPDIR. Leave room for its path.
+  const socket = `lane-effects-${process.pid}`;
   let front: FrontTmuxEffects;
   beforeAll(async () => {
     front = await frontTmuxEffects(socket);
