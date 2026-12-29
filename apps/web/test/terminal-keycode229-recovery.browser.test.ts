@@ -23,30 +23,38 @@
  * Port: ephemeral
  */
 
+import { randomBytes } from 'node:crypto';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { terminalChromiumOptions } from './helpers/terminal-chromium.js';
-import { WebServer } from '../src/web/server.js';
-
-import { startBehindFront } from './helpers/front.js';
-let baseUrl: string;
+import { createIsolatedOffice, type IsolatedOffice } from './helpers/isolated-office.js';
+import { claimOwner, closeCoveredBrowser, closeCoveredPage, contextFor, observeOffice } from './helpers/office-browser.js';
 
 describe('orphaned terminal input recovery wiring', () => {
-  let server: WebServer;
+  let office: IsolatedOffice;
   let browser: Browser;
   let page: Page;
 
   beforeAll(async () => {
-    server = new WebServer(0, false, true);
-    await startBehindFront(server);
-    baseUrl = `http://localhost:${server.boundPort}`;
+    office = await createIsolatedOffice({ ownerSetup: true });
+    const baseUrl = office.origin();
     browser = await chromium.launch(terminalChromiumOptions());
-    page = await browser.newPage();
+    const context = await browser.newContext();
+    await contextFor(context, baseUrl, []);
+    const setup = await context.newPage();
+    await observeOffice(setup, 'keyboard-owner-setup');
+    await claimOwner(setup, baseUrl, 'fixture-owner', 'Synthetic-' + randomBytes(18).toString('hex'));
+    await closeCoveredPage(setup);
+    page = await context.newPage();
     // Open the terminal workspace with grid support. Chat hides the primary
     // xterm, and single-session debug hides the tile mount.
-    await page.goto(`${baseUrl}/?legacy=1`, { waitUntil: 'domcontentloaded' });
-    // Terminal setup precedes the initial session snapshot. With no real sessions,
-    // handleInit clears activeSessionId and can swallow our first synthetic key.
+    // An unauthenticated filter change triggers a stream replacement. Its empty
+    // session snapshot would clear the synthetic selection during a keystroke.
+    const [subscription] = await Promise.all([
+      page.waitForResponse(`${baseUrl}/api/events/subscribe`),
+      page.goto(`${baseUrl}/?legacy=1`, { waitUntil: 'domcontentloaded' }),
+    ]);
+    expect(subscription.status()).toBe(204);
     await page.waitForFunction(() => {
       const app = (window as any).app;
       return app?.terminal && app._keyCode229Recovery && app._initGeneration > 0;
@@ -71,8 +79,11 @@ describe('orphaned terminal input recovery wiring', () => {
   }, 90000);
 
   afterAll(async () => {
-    if (browser) await browser.close();
-    if (server) await server.stop();
+    try {
+      if (browser) await closeCoveredBrowser(browser);
+    } finally {
+      if (office) await office.close();
+    }
   }, 60000);
 
   /**

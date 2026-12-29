@@ -515,6 +515,8 @@ async function fixture(options: Options = {}) {
     { mode: 0o600 }
   );
   const state = new StateStore(stateFile);
+  // A rejected preview can leave a debounced session edit. Drain it before removing its directory.
+  cleanups.push(() => state.saveNowAsync());
   const store = new CompanyDockerContinuationStore(company, (id) => state.getSession(id) ?? undefined);
   const engine = new FakeEngine();
   engine.image(workerImage);
