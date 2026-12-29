@@ -24,8 +24,8 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import type { Browser, Page } from 'playwright';
-import { launchTerminalBrowser } from './helpers/terminal-chromium.js';
+import { chromium, type Browser, type Page } from 'playwright';
+import { terminalChromiumOptions } from './helpers/terminal-chromium.js';
 import { WebServer } from '../src/web/server.js';
 
 import { startBehindFront } from './helpers/front.js';
@@ -40,13 +40,17 @@ describe('orphaned terminal input recovery wiring', () => {
     server = new WebServer(0, false, true);
     await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
-    browser = await launchTerminalBrowser();
+    browser = await chromium.launch(terminalChromiumOptions());
     page = await browser.newPage();
     // Open the terminal workspace with grid support. Chat hides the primary
     // xterm, and single-session debug hides the tile mount.
     await page.goto(`${baseUrl}/?legacy=1`, { waitUntil: 'domcontentloaded' });
-    await page.waitForFunction(() => (window as any).app?.terminal, null, { timeout: 30000 });
-    await page.waitForFunction(() => (window as any).app?._keyCode229Recovery, null, { timeout: 30000 });
+    // Terminal setup precedes the initial session snapshot. With no real sessions,
+    // handleInit clears activeSessionId and can swallow our first synthetic key.
+    await page.waitForFunction(() => {
+      const app = (window as any).app;
+      return app?.terminal && app._keyCode229Recovery && app._initGeneration > 0;
+    }, null, { timeout: 30000 });
     await page.evaluate(async () => {
       const w = window as any;
       if (!(await w.app._inputJournalReady)) throw new Error('Input journal unavailable');
@@ -123,6 +127,7 @@ describe('orphaned terminal input recovery wiring', () => {
         }
 
         await new Promise((resolve) => setTimeout(resolve, 60));
+        if (app.activeSessionId !== 'cod388-browser-regression') throw new Error('Keyboard test session changed');
         return { sent, xtermEmitted };
       } finally {
         app.activeSessionId = originalSessionId;

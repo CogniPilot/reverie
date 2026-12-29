@@ -1,10 +1,10 @@
-import { chromium } from 'playwright';
+import type { LaunchOptions } from 'playwright';
 
-/** Use the supplied browser for both CI and the native development shell. */
-export function launchTerminalBrowser() {
-  return chromium.launch({
+/** Each suite imports the driver directly so the browser exclusion check sees it. */
+export function terminalChromiumOptions(): LaunchOptions {
+  return {
     headless: true,
     chromiumSandbox: true,
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
-  });
+  };
 }

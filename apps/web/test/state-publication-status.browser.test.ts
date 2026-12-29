@@ -7,8 +7,8 @@ import type { MuxMetadataPublicationStatus } from '../src/rust-front/mux-publica
 import * as asyncFs from 'node:fs/promises';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { BrowserContext, Page } from 'playwright';
-import { launchTerminalBrowser } from './helpers/terminal-chromium.js';
+import { chromium, type BrowserContext, type Page } from 'playwright';
+import { terminalChromiumOptions } from './helpers/terminal-chromium.js';
 import { expect, it, vi } from 'vitest';
 import { createIsolatedOffice } from './helpers/isolated-office.js';
 import {
@@ -53,7 +53,7 @@ async function nativeTerminalStatus(backend: string, origin: string, sessionId: 
 
 it('uses the paired terminal stream when WebSockets are unavailable and follows the selected tab', async () => {
   const office = await createIsolatedOffice({ ownerSetup: true });
-  const browser = await launchTerminalBrowser();
+  const browser = await chromium.launch(terminalChromiumOptions());
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   try {
     await contextFor(context, office.origin(), []);
@@ -119,7 +119,7 @@ for (const authentication of ['unacknowledged-public', 'rotated-owner-login', 'l
         });
       },
     });
-    const browser = await launchTerminalBrowser();
+    const browser = await chromium.launch(terminalChromiumOptions());
     let context: BrowserContext | undefined, page: Page | undefined;
     const blocked: string[] = [],
       errors: string[] = [],
@@ -347,7 +347,7 @@ for (const authentication of ['unacknowledged-public', 'rotated-owner-login', 'l
 it('shows a known subscription authentication refusal without navigating or spending the editable draft', async () => {
   vi.resetModules();
   const office = await createIsolatedOffice();
-  const browser = await launchTerminalBrowser();
+  const browser = await chromium.launch(terminalChromiumOptions());
   let context: BrowserContext | undefined, page: Page | undefined;
   const blocked: string[] = [],
     errors: string[] = [];
@@ -504,7 +504,7 @@ async function visible(page: Page) {
 it('keeps an actual publication warning visible in phone and desktop chat/Company views across stale init', async () => {
   vi.resetModules();
   const office = await createIsolatedOffice();
-  const browser = await launchTerminalBrowser();
+  const browser = await chromium.launch(terminalChromiumOptions());
   const contexts: BrowserContext[] = [],
     pages: Page[] = [],
     blocked: string[] = [],
@@ -848,7 +848,7 @@ it('keeps an actual publication warning visible in phone and desktop chat/Compan
 it('keeps the genuine Config publication failure visible above Terminal settings without losing its independent draft', async () => {
   vi.resetModules();
   const office = await createIsolatedOffice();
-  const browser = await launchTerminalBrowser();
+  const browser = await chromium.launch(terminalChromiumOptions());
   const contexts: BrowserContext[] = [],
     pages: Page[] = [],
     blocked: string[] = [],
@@ -975,7 +975,7 @@ it('reconciles a Rust owner mux incident after a lost HTTP reply and ignores an 
     return { kind: 'reconciled', receipt: { ...receipt } };
   });
   const office = await createIsolatedOffice();
-  const browser = await launchTerminalBrowser();
+  const browser = await chromium.launch(terminalChromiumOptions());
   const contexts: BrowserContext[] = [],
     pages: Page[] = [],
     blocked: string[] = [],

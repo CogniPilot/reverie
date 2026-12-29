@@ -2,8 +2,8 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import type { Browser, Page } from 'playwright';
-import { launchTerminalBrowser } from './helpers/terminal-chromium.js';
+import { chromium, type Browser, type Page } from 'playwright';
+import { terminalChromiumOptions } from './helpers/terminal-chromium.js';
 import { createServer, member, room } from './helpers/chat-app-harness.mjs';
 import { checkTimings, pasteFixture, samples } from './helpers/action-timings.js';
 
@@ -17,7 +17,7 @@ describe('minimal agent terminal in Chromium', () => {
   let page: Page;
   let errors: string[];
   beforeAll(async () => {
-    browser = await launchTerminalBrowser();
+    browser = await chromium.launch(terminalChromiumOptions());
   });
   afterEach(async () => {
     await page?.close();

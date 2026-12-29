@@ -2,8 +2,8 @@
 import { readFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import type { Page } from 'playwright';
-import { launchTerminalBrowser } from './helpers/terminal-chromium.js';
+import { chromium, type Page } from 'playwright';
+import { terminalChromiumOptions } from './helpers/terminal-chromium.js';
 import { expect, it } from 'vitest';
 
 const root = resolve(import.meta.dirname, '../src/web/public');
@@ -142,7 +142,7 @@ it.each([
   { state: 'held', auto: true },
   { state: 'clear', auto: true },
 ] as const)('recovers a scoped browser hold without resending (Office: $state, automatic: $auto)', async ({ state, auto }) => {
-  const browser = await launchTerminalBrowser();
+  const browser = await chromium.launch(terminalChromiumOptions());
   try {
     const page = await browser.newPage();
     const f = await fixture(page, false, false, state);
@@ -200,7 +200,7 @@ it.each([
 });
 
 it('leaves the original input held when the Office still owns an in-flight operation', async () => {
-  const browser = await launchTerminalBrowser();
+  const browser = await chromium.launch(terminalChromiumOptions());
   try {
     const page = await browser.newPage();
     const f = await fixture(page, false, true, 'in-flight');
@@ -244,7 +244,7 @@ it('leaves the original input held when the Office still owns an in-flight opera
 });
 
 it.each([false, true])('shows a persistent read-only diagnostic with narrow layouts, startup=%s', async (startup) => {
-  const browser = await launchTerminalBrowser();
+  const browser = await chromium.launch(terminalChromiumOptions());
   try {
     const page = await browser.newPage();
     const f = await fixture(page, startup);
@@ -271,7 +271,7 @@ it.each([false, true])('shows a persistent read-only diagnostic with narrow layo
 });
 
 it('keeps recovery status and focused controls visible in Debug terminal through refused refreshes', async () => {
-  const browser = await launchTerminalBrowser();
+  const browser = await chromium.launch(terminalChromiumOptions());
   try {
     const page = await browser.newPage();
     const f = await fixture(page);
@@ -301,7 +301,7 @@ it('keeps recovery status and focused controls visible in Debug terminal through
 });
 
 it('updates the displayed recovery reason without replacing its focused control or losing the draft', async () => {
-  const browser = await launchTerminalBrowser();
+  const browser = await chromium.launch(terminalChromiumOptions());
   try {
     const page = await browser.newPage({ viewport: { width: 320, height: 640 } });
     const f = await fixture(page);
@@ -345,7 +345,7 @@ it('updates the displayed recovery reason without replacing its focused control 
 });
 
 it('retains a startup diagnostic learned from status without overwriting newer session metadata', async () => {
-  const browser = await launchTerminalBrowser();
+  const browser = await chromium.launch(terminalChromiumOptions());
   try {
     const page = await browser.newPage();
     const f = await fixture(page);
@@ -386,7 +386,7 @@ it('retains a startup diagnostic learned from status without overwriting newer s
 });
 
 it('restores the journal hold and retained input records across a reload without replay', async () => {
-  const browser = await launchTerminalBrowser();
+  const browser = await chromium.launch(terminalChromiumOptions());
   try {
     const page = await browser.newPage();
     const f = await fixture(page, false, false);
@@ -442,7 +442,7 @@ it('restores the journal hold and retained input records across a reload without
 it.each([false, true])(
   'cannot clear observed denial or overwrite newer metadata with a status read, startup=%s',
   async (startup) => {
-    const browser = await launchTerminalBrowser();
+    const browser = await chromium.launch(terminalChromiumOptions());
     try {
       const page = await browser.newPage();
       const f = await fixture(page, startup);
@@ -485,7 +485,7 @@ it.each([false, true])(
 );
 
 it('retains a pending IME draft when the server holds input before its actual delayed flush', async () => {
-  const browser = await launchTerminalBrowser();
+  const browser = await chromium.launch(terminalChromiumOptions());
   try {
     const page = await browser.newPage();
     await page.clock.install();
