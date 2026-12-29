@@ -117,9 +117,15 @@ the backup. An unreadable or ambiguous primary holds writes even when the
 backup can supply a view. A new writable Office requires both files to be
 absent. Rust assembles the saved session table, private provider launch
 history, usage counters, tab order and layouts from the native records.
-It rejects a second copy of any of those fields in application metadata.
-The console still reads file bytes, runs the timer, serializes callbacks
-and supplies the remaining application state.
+Rust also keeps configuration, scheduled jobs and run history. The console
+selects a field before it encodes an edit. Rust refuses that edit if the
+field changed in the meantime, even if its contents look identical. When
+a checked save fails, Rust restores both scheduler tables together only
+if neither has changed since the attempted save. Backup recovery takes
+delivery evidence directly from those tables. Retired fields and unknown
+extensions pass through without taking changes from console views.
+The console still reads file bytes, runs the timer, queues callbacks
+and coordinates publication and reconciliation.
 
 Rust selects the caller's live registration for each tab setting. A closing
 session remains readable while edits are held. Only a stopped pin can reach

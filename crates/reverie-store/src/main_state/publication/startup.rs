@@ -7,7 +7,9 @@ mod watchers;
 use super::{DecodeFailure, MainStatePublication, ObservedRevision, decode};
 use crate::{
     error::{Result, StoreError, StoreFault, need},
-    main_state::{SessionFragments, tab_layout::state::Layouts, usage::UsageHistory, wire},
+    main_state::{
+        ApplicationFields, SessionFragments, tab_layout::state::Layouts, usage::UsageHistory, wire,
+    },
 };
 use reverie_contracts::{
     js_json::{Object, Value},
@@ -34,7 +36,7 @@ pub struct MainStateImport {
     pub sessions: SessionFragments,
     pub layouts: Layouts,
     pub usage: UsageHistory,
-    pub metadata: String,
+    pub metadata: ApplicationFields,
     pub history: Option<String>,
     pub origin: StateOrigin,
 }
@@ -125,12 +127,16 @@ impl MainStateImport {
 
     /// Explicit restoration keeps current watch and delivery evidence. It does
     /// not replace the running writer's original disk revision.
-    pub fn from_backup(defaults: &str, backup: &[u8], retained: &str) -> Result<Self> {
+    pub fn from_backup(
+        defaults: &str,
+        backup: &[u8],
+        retained: &ApplicationFields,
+    ) -> Result<Self> {
         restore(
             &object(defaults)?,
             backup,
             StateOrigin::Backup,
-            Some(object(retained)?),
+            Some(retained.watcher_records()),
         )
     }
 }
@@ -210,7 +216,7 @@ fn assemble(initial: &Object, mut saved: Object, origin: StateOrigin) -> Result<
             metadata.remove_named("tabLayouts"),
         ),
         usage: UsageHistory::from_values(global, history_stats),
-        metadata: wire(&Value::Object(metadata)),
+        metadata: ApplicationFields::from_import(metadata),
         history,
         origin,
     })

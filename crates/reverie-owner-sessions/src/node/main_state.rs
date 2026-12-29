@@ -3,8 +3,8 @@ use napi::bindgen_prelude::{ClassInstance, Utf16String};
 use napi_derive::napi;
 use reverie_core::live_sessions::{LiveSessions, deletion::DetachedDeletion};
 use reverie_store::main_state::{
-    DetachedRetirement, SavedCodexThreadRepair, SavedDeletion, SavedPaneRestore, SavedPin,
-    SessionFragments, SessionRetirement, StaleSession, StaleSessionSweep, tab_layout,
+    ApplicationFields, DetachedRetirement, SavedCodexThreadRepair, SavedDeletion, SavedPaneRestore,
+    SavedPin, SessionFragments, SessionRetirement, StaleSession, StaleSessionSweep, tab_layout,
 };
 use std::sync::Arc;
 
@@ -13,6 +13,7 @@ use super::{
     tab_layouts::OfficeTabLayouts, usage_history::OfficeUsageHistory,
 };
 
+pub mod fields;
 pub mod publication;
 pub use publication::OfficeMainStateProblem;
 
@@ -170,7 +171,7 @@ pub fn office_place_created_tab(
 
 #[napi]
 #[derive(Default)]
-pub struct OfficeStateSessions(SessionFragments);
+pub struct OfficeStateSessions(SessionFragments, ApplicationFields);
 
 #[napi]
 pub struct OfficeSavedPin(SavedPin);
@@ -431,13 +432,12 @@ impl OfficeStateSessions {
     #[napi]
     pub fn snapshot(
         &self,
-        metadata: String,
         launches: &OfficeProviderLaunchHistory,
         usage: &OfficeUsageHistory,
         layouts: &OfficeTabLayouts,
     ) -> napi::Result<String> {
         self.0
-            .snapshot(&metadata, &launches.0, &usage.0, &layouts.0.borrow())
+            .snapshot(&self.1, &launches.0, &usage.0, &layouts.0.borrow())
             .ok_or_else(|| napi::Error::from_reason("Main state assembly is incomplete"))
     }
 }

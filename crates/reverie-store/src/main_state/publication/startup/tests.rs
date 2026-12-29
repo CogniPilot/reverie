@@ -28,7 +28,7 @@ fn healthy_primary_never_requests_backup_and_projects_only_metadata() {
         Some(r#"{"id":"\ud800","legacy":true}"#)
     );
     assert_eq!(
-        import.metadata,
+        import.metadata.json(),
         r#"{"config":{"extra":3,"mode":"custom","pin":true},"tasks":{},"__proto__":{"keep":true}}"#
     );
 }
@@ -70,7 +70,7 @@ fn a_backup_can_supply_a_view_but_never_overwrite_an_ambiguous_primary() {
 fn null_tasks_from_a_legacy_file_open_as_an_empty_table() {
     let (_, row) = open(file(r#"{"tasks":null}"#), InitialFile::Missing);
     assert_eq!(row.origin, StateOrigin::Main);
-    let metadata: serde_json::Value = serde_json::from_str(&row.metadata).unwrap();
+    let metadata: serde_json::Value = serde_json::from_str(&row.metadata.json()).unwrap();
     assert_eq!(metadata["tasks"], serde_json::json!({}));
 }
 
@@ -91,8 +91,9 @@ fn recovery_keeps_both_revisions_until_the_first_acknowledgement() {
 fn explicit_recovery_retains_only_the_current_jobs_run_evidence_and_fences_all_jobs() {
     let backup = br#"{"cronJobs":{"old":{"id":"old","watchGeneration":"stale"},"live":{"id":"live","cursor":1}}}"#;
     let live = r#"{"cronJobs":{"live":{"id":"live","cursor":2,"watchGeneration":"current","enabled":true}},"cronJobRuns":{"r":{"id":"r","cronJobId":"live"},"orphan":{"id":"orphan","cronJobId":"old"}}}"#;
-    let data = MainStateImport::from_backup(DEFAULTS, backup, live).unwrap();
-    let saved: serde_json::Value = serde_json::from_str(&data.metadata).unwrap();
+    let live = ApplicationFields::from_import(object(live).unwrap());
+    let data = MainStateImport::from_backup(DEFAULTS, backup, &live).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&data.metadata.json()).unwrap();
     assert_eq!(saved["cronJobs"]["live"]["cursor"], 2);
     assert_eq!(saved["cronJobRuns"]["r"]["id"], "r");
     assert!(saved["cronJobRuns"].get("orphan").is_none());
@@ -103,5 +104,5 @@ fn explicit_recovery_retains_only_the_current_jobs_run_evidence_and_fences_all_j
         assert!(job.get("watchGeneration").is_none());
         assert!(job["nextRunAt"].is_null());
     }
-    assert!(MainStateImport::from_backup(DEFAULTS, br#"{"sessions":"bad"}"#, live).is_err());
+    assert!(MainStateImport::from_backup(DEFAULTS, br#"{"sessions":"bad"}"#, &live).is_err());
 }

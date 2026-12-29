@@ -4,10 +4,9 @@
  * Persists application state with debounced writes (500ms) to prevent excessive disk I/O.
  * State lives in `~/.reverie/state.json` (sessions, config, global stats).
  *
- * Data of retired features is kept as saved (SPEC_0007): the `tasks` and `ralphLoop`
- * keys, `respawn` and `ralphEnabled` inside `config`, and the per-session fields in
- * Retired session fields are written back with the values the file holds. The
- * neighbouring `state-inner.json` (per-session Ralph data) is no longer opened.
+ * Rust preserves retired feature data (SPEC_0007), including `tasks`, `ralphLoop`,
+ * `respawn`, `ralphEnabled` and retired session fields. Edits to detached views
+ * cannot replace the saved rows. The neighbouring `state-inner.json` is left alone.
  *
  * Key exports:
  * - `StateStore` class — singleton store with circuit breaker for save failures
@@ -37,6 +36,7 @@ import {
 import type { DeletionEndpoint, DeletionInput, DetachedSessionRetirement, LiveSessionMap, NativeSavedDeletion } from './rust-front/live-session-map.js';
 import { dataPath } from './config/instance.js';
 import type { TabLayout } from './tab-layout.js';
+import type { CronJob, CronJobRun } from './types/cron.js';
 import type { TabLayoutOrderProjection, TabLayoutPublication } from './tab-layout-persistence.js';
 import { Session, NativeProviderRetirementRequiredError, ProviderDispatchUnconfirmedError } from './session.js';
 import { legacyThreadBinding } from './legacy-thread-binding.js';
@@ -162,7 +162,20 @@ export interface NativeTabLayouts {
   commit(layouts: string, publication: string): string;
 }
 
+type ScheduleKey = 'cronJobs' | 'cronJobRuns';
+type ApplicationKey = 'config' | ScheduleKey;
+type FieldGroup = 'watcher' | 'config';
+interface NativeFieldEdit { readonly edit: unique symbol }
+interface NativeFieldCheckpoint { readonly checkpoint: unique symbol }
+interface NativeFieldRollback { readonly rollback: unique symbol }
+
 export interface NativeSavedSessions {
+  readField(key: ApplicationKey, row?: string): string | null | undefined;
+  selectField(key: ApplicationKey, row?: string): NativeFieldEdit;
+  patchField(edit: NativeFieldEdit, json?: string): void;
+  checkpointFields(scope: FieldGroup): NativeFieldCheckpoint;
+  sealFields(checkpoint: NativeFieldCheckpoint): NativeFieldRollback;
+  rollbackFields(rollback: NativeFieldRollback): boolean;
   set(id: string, json: string): void;
   setFromOwner(id: string, owner: string | undefined, snapshot: string, supplied: string[]): void;
   delete(id: string): void;
@@ -183,7 +196,7 @@ export interface NativeSavedSessions {
   ): { cleaned: StaleSession[]; projection?: string };
   get(id: string): string | null | undefined;
   sessionsJson(): string;
-  snapshot(metadata: string, launches: NativeProviderLaunchHistory, usage: NativeUsageHistory, layouts: NativeTabLayouts): string;
+  snapshot(launches: NativeProviderLaunchHistory, usage: NativeUsageHistory, layouts: NativeTabLayouts): string;
 }
 
 export interface NativeSavedPaneRestore {
@@ -220,9 +233,37 @@ function storedView<T>(wire: string | null | undefined): T | undefined {
   return wire == null ? undefined : JSON.parse(wire) as T;
 }
 
+function scheduleView(sessions: NativeSavedSessions, key: ScheduleKey): PropertyDescriptor {
+  return {
+    enumerable: true,
+    get: () => storedView<AppState[ScheduleKey]>(sessions.readField(key)),
+    set: (rows: AppState[ScheduleKey]) => {
+      const edit = sessions.selectField(key);
+      sessions.patchField(edit, JSON.stringify(rows));
+    },
+  };
+}
+
+function configView(sessions: NativeSavedSessions, initial: AppState['config']): PropertyDescriptor {
+  let encoded = JSON.stringify(initial);
+  sessions.patchField(sessions.selectField('config'), encoded);
+  let current = Object.freeze(initial);
+  return {
+    enumerable: true,
+    get: () => {
+      const wire = sessions.readField('config');
+      if (wire == null) throw new Error('Missing application configuration');
+      if (encoded !== wire) {
+        current = Object.freeze(JSON.parse(wire) as AppState['config']);
+        encoded = wire;
+      }
+      return current;
+    },
+  };
+}
+
 export class StateStore {
   private tabRecords!: NativeTabLayouts;
-  private projectedKeys!: ReadonlySet<string>;
   private usage!: NativeUsageHistory;
   #stoppedProviderWrites = new WeakMap<EmployeeRecoveryAttempt, StoppedProviderWrite>();
   #stoppedProviderRetirements = new WeakMap<
@@ -635,6 +676,9 @@ export class StateStore {
     state.config.stateFilePath = this.filePath;
     const { usage, layouts: records, sessions } = loaded;
     const views = {
+      config: configView(sessions, state.config),
+      cronJobs: scheduleView(sessions, 'cronJobs'),
+      cronJobRuns: scheduleView(sessions, 'cronJobRuns'),
       globalStats: {
         configurable: false,
         enumerable: true,
@@ -664,7 +708,6 @@ export class StateStore {
       },
     };
     Object.defineProperties(state, views);
-    this.projectedKeys = new Set([...Object.keys(views), PROVIDER_LAUNCH_DISK_KEY]);
     this.usage = usage;
     this.tabRecords = records;
     this.savedSessions = sessions;
@@ -744,19 +787,33 @@ export class StateStore {
   }
   /** Existing state file, not a second ledger. The callback fences current job generation at commit. */
   async commitCronWatch(mutate: () => void): Promise<void> {
-    return this.serializeWrite(() =>
-      this.acknowledgeMainState(
-        mutate,
-        () => {},
-        (before) => {
-          const previous = JSON.parse(before) as AppState;
-          this.state.cronJobs = previous.cronJobs;
-          this.state.cronJobRuns = previous.cronJobRuns;
-        },
-        'watcher'
-      )
-    );
+    return this.serializeWrite(() => this.acknowledgeFields('watcher', mutate));
   }
+
+  private acknowledgeFields<T>(scope: FieldGroup, mutate: () => T): T {
+    let result!: T;
+    let rollback: NativeFieldRollback | undefined;
+    this.acknowledgeMainState(
+      () => {
+        const previous = this.savedSessions.checkpointFields(scope);
+        try {
+          result = mutate();
+        } finally {
+          // Bind rollback to the completed mutation, before any publication callbacks.
+          rollback = this.savedSessions.sealFields(previous);
+        }
+      },
+      () => {},
+      () => {
+        if (!rollback || !this.savedSessions.rollbackFields(rollback)) {
+          throw new Error('Application fields changed before rollback');
+        }
+      },
+      scope,
+    );
+    return result;
+  }
+
   async commitDockerPlanTarget(
     saved: AppState['sessions'][string],
     project: (before: string) => string,
@@ -1026,13 +1083,11 @@ export class StateStore {
 
   /** Leave projected fields in their native owners, including during backup repair. */
   private assembleStateJson(): string {
-    const state = this.state;
-    const metadata = Object.fromEntries(
-      Object.keys(state).filter(key => !this.projectedKeys.has(key)).map(key => [key, Reflect.get(state, key)])
-    );
-    return this.#providerLaunchHistory.assembleMainState(
-      JSON.stringify(metadata), this.savedSessions, this.usage, this.tabRecords,
-    );
+    const custom = Object.getOwnPropertyDescriptor(this.state, 'toJSON');
+    if (custom?.get || typeof custom?.value === 'function') {
+      throw new Error('Refusing a custom main state serializer');
+    }
+    return this.#providerLaunchHistory.assembleMainState(this.savedSessions, this.usage, this.tabRecords);
   }
 
   private serializeState(): string | null {
@@ -1123,9 +1178,8 @@ export class StateStore {
     try {
       const bytes = this.readStateBytes(true);
       if (!bytes) return false;
-      const retained = { cronJobs: this.state.cronJobs, cronJobRuns: this.state.cronJobRuns };
       const loaded = this.#mainPublication.importBackup(
-        JSON.stringify(createInitialState()), bytes, JSON.stringify(retained),
+        JSON.stringify(createInitialState()), bytes, this.savedSessions,
       );
       this.state = this.adoptState(loaded);
       this.#mainPublication.cancelSaves();
@@ -1328,77 +1382,64 @@ export class StateStore {
 
   // ========== Cron Job Methods ==========
 
-  /** Returns all scheduled jobs keyed by job ID. */
-  getCronJobs(): Record<string, import('./types/cron.js').CronJob> {
-    if (!this.state.cronJobs) this.state.cronJobs = {};
-    return this.state.cronJobs;
+  /** Detached views keep unsubmitted edits out of later saves. */
+  getCronJobs(): Record<string, CronJob> {
+    return storedView<Record<string, CronJob>>(this.savedSessions.readField('cronJobs')) ?? {};
   }
 
-  /** Returns a scheduled job by ID, or null if not found. */
-  getCronJob(id: string): import('./types/cron.js').CronJob | null {
-    return this.state.cronJobs?.[id] ?? null;
+  getCronJob(id: string): CronJob | null {
+    return storedView<CronJob>(this.savedSessions.readField('cronJobs', id)) ?? null;
   }
 
-  /** Sets a scheduled job and triggers a debounced save. */
-  setCronJob(id: string, job: import('./types/cron.js').CronJob): void {
-    if (!this.state.cronJobs) this.state.cronJobs = {};
-    this.state.cronJobs[id] = job;
-    this.save();
+  setCronJob(id: string, job: CronJob): void {
+    this.changeSchedule('cronJobs', id, job);
   }
 
-  /** Removes a scheduled job and triggers a debounced save. */
   removeCronJob(id: string): void {
-    if (this.state.cronJobs) delete this.state.cronJobs[id];
-    this.save();
+    this.changeSchedule('cronJobs', id);
   }
 
-  /** Returns all scheduled job runs keyed by run ID. */
-  getCronJobRuns(): Record<string, import('./types/cron.js').CronJobRun> {
-    if (!this.state.cronJobRuns) this.state.cronJobRuns = {};
-    return this.state.cronJobRuns;
+  getCronJobRuns(): Record<string, CronJobRun> {
+    return storedView<Record<string, CronJobRun>>(this.savedSessions.readField('cronJobRuns')) ?? {};
   }
 
-  /** Sets a scheduled job run (history record) and triggers a debounced save. */
-  setCronJobRun(id: string, run: import('./types/cron.js').CronJobRun): void {
-    if (!this.state.cronJobRuns) this.state.cronJobRuns = {};
-    this.state.cronJobRuns[id] = run;
-    this.save();
+  setCronJobRun(id: string, run: CronJobRun): void {
+    this.changeSchedule('cronJobRuns', id, run);
   }
 
-  /** Removes a scheduled job run and triggers a debounced save. */
   removeCronJobRun(id: string): void {
-    if (this.state.cronJobRuns) delete this.state.cronJobRuns[id];
+    this.changeSchedule('cronJobRuns', id);
+  }
+
+  private changeSchedule<K extends ScheduleKey>(key: K, id: string, value?: NonNullable<AppState[K]>[string]) {
+    const edit = this.savedSessions.selectField(key, id);
+    const json = JSON.stringify(value);
+    if (value !== undefined && json === undefined) throw new Error('Invalid schedule record');
+    this.savedSessions.patchField(edit, json);
     this.save();
   }
 
-  /** Returns the application configuration. */
-  getConfig() {
-    return this.state.config;
+  getConfig(): AppState['config'] {
+    const config = storedView<AppState['config']>(this.savedSessions.readField('config'));
+    if (!config) throw new Error('Missing application configuration');
+    return config;
   }
 
-  /** Explicit configuration saves join the canonical writer and acknowledge only checked publication. */
+  private patchConfig(patch: ConfigPatch): AppState['config'] {
+    const edit = this.savedSessions.selectField('config');
+    const wire = JSON.stringify({ ...this.getConfig(), ...patch });
+    this.savedSessions.patchField(edit, wire);
+    return JSON.parse(wire) as AppState['config'];
+  }
+
+  /** Acknowledge the exact configuration that was submitted, even after a later edit. */
   commitConfig(config: ConfigPatch): Promise<AppState['config']> {
     const patch = structuredClone(config);
-    return this.serializeWrite(() => {
-      const previous = this.state.config;
-      this.acknowledgeMainState(
-        () => {
-          this.state.config = { ...previous, ...patch };
-        },
-        () => {},
-        () => {
-          this.state.config = previous;
-        },
-        'config'
-      );
-      // A later observer/configuration update cannot alter this acknowledgement.
-      return structuredClone(this.state.config);
-    });
+    return this.serializeWrite(() => this.acknowledgeFields('config', () => this.patchConfig(patch)));
   }
 
-  /** Updates configuration (partial merge) and triggers a debounced save. */
-  setConfig(config: Partial<AppState['config']>) {
-    this.state.config = { ...this.state.config, ...config };
+  setConfig(config: ConfigPatch) {
+    this.patchConfig(config);
     this.save();
   }
 

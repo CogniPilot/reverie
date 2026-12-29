@@ -304,7 +304,7 @@ export class ProviderLaunchHistory {
     }
   }
 
-  assembleMainState(metadata: string, sessions: NativeSavedSessions, usage: NativeUsageHistory, layouts: NativeTabLayouts): string {
-    return sessions.snapshot(metadata, this.#native, usage, layouts);
+  assembleMainState(sessions: NativeSavedSessions, usage: NativeUsageHistory, layouts: NativeTabLayouts): string {
+    return sessions.snapshot(this.#native, usage, layouts);
   }
 }

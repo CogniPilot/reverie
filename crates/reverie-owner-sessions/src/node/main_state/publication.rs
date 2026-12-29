@@ -46,11 +46,12 @@ pub struct OfficeMainStateImport {
 
 impl From<MainStateImport> for OfficeMainStateImport {
     fn from(import: MainStateImport) -> Self {
+        let metadata = import.metadata.json();
         Self {
-            sessions: OfficeStateSessions(import.sessions),
+            sessions: OfficeStateSessions(import.sessions, import.metadata),
             layouts: OfficeTabLayouts(RefCell::new(import.layouts)),
             usage: OfficeUsageHistory(import.usage),
-            metadata: import.metadata,
+            metadata,
             history: import.history,
             origin: match import.origin {
                 StateOrigin::New => "new",
@@ -104,9 +105,9 @@ impl OfficeMainStatePublication {
         &self,
         defaults: String,
         bytes: Buffer,
-        retained: String,
+        retained: &OfficeStateSessions,
     ) -> napi::Result<OfficeMainStateImport> {
-        MainStateImport::from_backup(&defaults, &bytes, &retained)
+        MainStateImport::from_backup(&defaults, &bytes, &retained.1)
             .map(Into::into)
             .map_err(import_error)
     }

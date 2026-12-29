@@ -2118,7 +2118,7 @@ export interface NativeMainStateImport {
 export interface NativeMainStatePublication {
   open(defaults: string, read: (backup: boolean) => Buffer | null | undefined): NativeMainStateImport;
   fresh(defaults: string): NativeMainStateImport;
-  importBackup(defaults: string, bytes: Buffer, retained: string): NativeMainStateImport;
+  importBackup(defaults: string, bytes: Buffer, retained: NativeSavedSessions): NativeMainStateImport;
   matchesObserved(bytes?: Buffer): boolean;
   recordAcknowledged(json: string): boolean;
   recordFailure(nowMs: number): { wake: NativeSaveWake; opened: boolean };
@@ -2394,7 +2394,7 @@ interface OfficeModule {
     recorded?: { attemptId: string; socket: string }
   ): PtyWorkerCommand;
   OfficeProviderLaunch: new (wire: string) => NativeProviderLaunch;
-  OfficeStateSessions: new () => NativeSavedSessions;
+  OfficeStateSessions: { new (): NativeSavedSessions; readonly prototype: NativeSavedSessions };
   OfficeTabLayouts: new (order: string | undefined, layouts: string | undefined) => NativeTabLayouts;
   officeTabLayoutLimits(): { groups: number; nameUnits: number; refs: number };
   officeValidateTabLayout(json: string, repairDuplicates: boolean): string;
@@ -3425,6 +3425,9 @@ export function nativeOffice(): OfficeModule {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');
   }
   requireNativeMethods(candidate.OfficeMainStatePublication, ['open', 'fresh', 'importBackup']);
+  requireNativeMethods(candidate.OfficeStateSessions, [
+    'readField', 'selectField', 'patchField', 'checkpointFields', 'sealFields', 'rollbackFields', 'snapshot',
+  ]);
   requireNativeMethods(candidate.OfficeSessionStop, ['settleRegistration']);
   requireNativeMethods(candidate.OfficeLiveSessions, [
     'inspectSessionFiles', 'retireSessionFiles',

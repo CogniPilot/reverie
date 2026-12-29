@@ -41,7 +41,7 @@ pub(super) enum DecodeFailure {
 /// from the backup. An unfamiliar shape or encoding is preserved as found.
 pub(super) fn decode(bytes: &[u8]) -> std::result::Result<Object, DecodeFailure> {
     let wire = std::str::from_utf8(bytes).map_err(|_| DecodeFailure::Unsupported)?;
-    match js_json::parse_unique(wire, 128) {
+    match js_json::parse_unique(wire, super::MAX_DEPTH) {
         Ok(Value::Object(state)) => Ok(state),
         Err(UniqueParseError::Json(ParseError::Syntax)) => Err(DecodeFailure::Malformed),
         _ => Err(DecodeFailure::Unsupported),

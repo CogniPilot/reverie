@@ -1,9 +1,13 @@
 //! One transaction for the Office's whole-file snapshots.
+mod fields;
 mod publication;
 mod records;
 pub mod tab_layout;
 pub mod usage;
 
+pub use fields::{
+    ApplicationFields, ApplicationKey, FieldCheckpoint, FieldEdit, FieldGroup, FieldRollback,
+};
 pub use publication::{
     CheckedBase, InitialFile, MainStateImport, MainStatePublication, MainStateWrite, SaveDecision,
     SaveRetry, SaveWake, StateOrigin, StateStartup,
@@ -23,6 +27,7 @@ use reverie_contracts::{
 use std::{fs::File, path::Path, time::Duration};
 
 pub(crate) const MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DEPTH: usize = 128;
 
 fn wire(value: &Value) -> String {
     let mut result = String::new();

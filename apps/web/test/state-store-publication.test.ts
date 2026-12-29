@@ -63,6 +63,153 @@ async function pending(file = join(fs.mkdtempSync(join(tmpdir(), 'publication-')
   return { file, store, acknowledge };
 }
 
+it('persists only explicitly submitted job changes, including nested receipt state', async () => {
+  const { store, file } = await pending();
+  const job = store.getCronJob('watch')!;
+  job.name = 'submitted';
+  store.setCronJob(job.id, job);
+  job.name = 'after submission';
+  store.getCronJobs().watch.name = 'table view';
+  delete store.getCronJob(job.id)!.watchState;
+  store.setConfig({ maxConcurrentSessions: 12 });
+  await store.saveNowAsync();
+  for (const saved of [store, new StateStore(file)]) {
+    expect(saved.getCronJob(job.id)?.name).toBe('submitted');
+    expect(saved.getCronJob(job.id)?.watchState?.pending?.receipt).toBe('one');
+  }
+});
+
+it('keeps cron keys as own data even when an id has a prototype name', async () => {
+  const { store, file } = await pending();
+  expect(store.getCronJob('constructor')).toBeNull();
+  const job = { ...store.getCronJob('watch')!, id: '__proto__' };
+  store.setCronJob(job.id, job);
+  await store.saveNowAsync();
+  const reopened = new StateStore(file);
+  expect(Object.hasOwn(reopened.getCronJobs(), job.id)).toBe(true);
+  expect(reopened.getCronJob(job.id)?.name).toBe(job.name);
+  reopened.removeCronJob(job.id);
+  await reopened.saveNowAsync();
+  expect(new StateStore(file).getCronJob(job.id)).toBeNull();
+});
+
+it('rejects an older config patch when serialization selects a newer revision', async () => {
+  const { store, file } = await pending();
+  const initial = store.getConfig();
+  const patch = {
+    get pollIntervalMs() {
+      store.setConfig({ maxConcurrentSessions: 11 });
+      return initial.pollIntervalMs + 10;
+    },
+  };
+  expect(() => store.setConfig(patch)).toThrow(/changed/i);
+  await store.saveNowAsync();
+  expect(new StateStore(file).getConfig()).toEqual({ ...initial, maxConcurrentSessions: 11 });
+});
+
+it('rejects an old job patch even after a byte-identical replacement during serialization', async () => {
+  const { store, file } = await pending();
+  const current = store.getCronJob('watch')!;
+  const update = {
+    ...current,
+    get name() {
+      store.setCronJob(current.id, current);
+      return 'stale';
+    },
+  };
+  expect(() => store.setCronJob(current.id, update)).toThrow(/changed/i);
+  await store.saveNowAsync();
+  expect(new StateStore(file).getCronJob(current.id)?.name).toBe(current.name);
+});
+
+it('acknowledges the selected configuration even if a later edit arrives before the reply', async () => {
+  const { store, file } = await pending();
+  vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+    writer.publishStateFile(...args);
+    store.setConfig({ maxConcurrentSessions: 13 });
+  });
+  const accepted = await store.commitConfig({ maxConcurrentSessions: 12 });
+  expect(accepted.maxConcurrentSessions).toBe(12);
+  expect(new StateStore(file).getConfig().maxConcurrentSessions).toBe(12);
+  expect(store.getConfig().maxConcurrentSessions).toBe(13);
+  await store.saveNowAsync();
+  expect(new StateStore(file).getConfig().maxConcurrentSessions).toBe(13);
+});
+
+it('refuses to roll back a newer job after an older checked publication fails', async () => {
+  const { store, file, acknowledge } = await pending();
+  vi.mocked(stateFile.publishStateFile).mockImplementationOnce(() => {
+    store.setCronJob('watch', { ...store.getCronJob('watch')!, name: 'newer' });
+    throw new StateFileWriteError(false, new Error('synthetic refusal after later edit'));
+  });
+  await expect(store.commitCronWatch(acknowledge)).rejects.toBeInstanceOf(StatePublicationUnconfirmedError);
+  expect(store.statePublicationHeld).toBe(true);
+  expect(store.getCronJob('watch')?.name).toBe('newer');
+  expect(new StateStore(file).getCronJob('watch')?.watchState?.pending?.receipt).toBe('one');
+});
+
+it('preserves retired and extension records independently of the console view', async () => {
+  const file = join(fs.mkdtempSync(join(tmpdir(), 'retained-fields-')), 'state.json');
+  const wire = { tasks: { one: { name: 'kept' } }, ralphLoop: { data: 3 }, extension: { value: 'kept' } };
+  fs.writeFileSync(file, JSON.stringify(wire));
+  const store = new StateStore(file);
+  owned.push(store);
+  Object.assign(store.getState(), { tasks: {}, ralphLoop: null, extension: { value: 'overwritten' } });
+  store.setConfig({ maxConcurrentSessions: 42 });
+  await store.saveNowAsync();
+  expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toMatchObject(wire);
+});
+
+it('retains submitted run history and the live watcher during explicit backup recovery', async () => {
+  const { store, file } = await pending();
+  const run = {
+    id: 'r', cronJobId: 'watch', sessionId: null, sessionName: null,
+    startedAt: 1, finishedAt: 2, status: 'posted' as const,
+    triggerType: 'scheduled' as const, createdSessionUrl: null,
+  };
+  store.setCronJobRun(run.id, run);
+  run.finishedAt = 3;
+  store.getCronJobRuns().r.finishedAt = 4;
+  delete store.getState().cronJobs!.watch;
+  expect(store.recoverFromBackup()).toBe(true);
+  await store.saveNowAsync();
+  const restored = new StateStore(file);
+  expect(restored.getCronJobRuns().r.finishedAt).toBe(2);
+  expect(restored.getCronJob('watch')?.watchState?.pending?.receipt).toBe('one');
+  expect(restored.getCronJob('watch')?.enabled).toBe(false);
+});
+
+it('rejects a pre-reset job edit selected during serialization', async () => {
+  const { store, file } = await pending();
+  const current = store.getCronJob('watch')!;
+  const job = {
+    ...current,
+    get name() {
+      store.reset();
+      return 'stale';
+    },
+  };
+  expect(() => store.setCronJob('watch', job)).toThrow(/changed/i);
+  await store.saveNowAsync();
+  expect(new StateStore(file).getCronJob('watch')).toBeNull();
+});
+
+it('consumes each native edit, checkpoint and rollback ticket at most once', async () => {
+  const { store } = await pending();
+  const records = store['savedSessions'];
+  const previous = records.checkpointFields('watcher');
+  const edit = records.selectField('cronJobs', 'watch');
+  expect(() => records.patchField(edit, '[]')).toThrow();
+  expect(() => records.patchField(edit)).toThrow();
+  expect(store.getCronJob('watch')).toBeTruthy();
+  store.removeCronJob('watch');
+  const rollback = records.sealFields(previous);
+  expect(() => records.sealFields(previous)).toThrow();
+  expect(records.rollbackFields(rollback)).toBe(true);
+  expect(records.rollbackFields(rollback)).toBe(false);
+  expect(store.getCronJob('watch')?.watchState?.pending?.receipt).toBe('one');
+});
+
 it('acknowledges the replacement only after the queued main-state save and its own checked write', async () => {
   const { file, store } = await pending();
   const target = new Session({ workingDir: '/synthetic', name: 'replacement', mode: 'claude' }).toState();
@@ -347,7 +494,7 @@ it('holds ordinary saves when the checked mutation cannot be rolled back', async
   const before = fs.readFileSync(file, 'utf8');
   store.setConfig({ maxConcurrentSessions: 73 });
   const failure = await store.commitCronWatch(() => {
-    Object.freeze(store.getState());
+    vi.spyOn(store['savedSessions'], 'rollbackFields').mockReturnValueOnce(false);
     throw new Error('synthetic mutation failure');
   }).catch((error: unknown) => error);
   expect(failure).toBeInstanceOf(StatePublicationUnconfirmedError);

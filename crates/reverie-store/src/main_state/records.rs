@@ -290,7 +290,11 @@ fn unique_fields(wire: &str) -> Option<IndexMap<Vec<u16>, &str>> {
 }
 
 /// JS emits array-index keys first, then the other keys in insertion order.
-fn write_fields(json: &mut String, mut fields: IndexMap<Vec<u16>, &str>, mut comma: bool) {
+pub(super) fn write_fields(
+    json: &mut String,
+    mut fields: IndexMap<Vec<u16>, &str>,
+    mut comma: bool,
+) {
     fields.sort_by_cached_key(|key, _| js_json::array_index(key).unwrap_or(u32::MAX));
     for (key, value) in fields {
         if comma {
@@ -574,8 +578,15 @@ mod tests {
                 .unwrap();
         let usage = crate::main_state::usage::UsageHistory::read("{}", None).unwrap();
         assert_eq!(
-            rows.snapshot(r#"{"config":{}}"#, &Default::default(), &usage, &layouts)
-                .as_deref(),
+            rows.snapshot(
+                &crate::main_state::MainStateImport::fresh("{}")
+                    .unwrap()
+                    .metadata,
+                &Default::default(),
+                &usage,
+                &layouts
+            )
+            .as_deref(),
             Some(
                 r#"{"sessions":{"42":{},"\ud800":{"unknown":{"flag":true},"name":"\ud801"}},"config":{},"__providerLaunchIntentsV1":{"version":1,"kind":"observed","rows":{}},"globalStats":{},"sessionOrder":["42","\ud800"]}"#
             )
