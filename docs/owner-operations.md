@@ -3626,13 +3626,11 @@ qualification on a real Engine is still required.
 
 ## Remove superseded laptop leftovers
 
-Every laptop set-up leaves three stopped one-shot helpers behind, and every
-laptop image the office has run stays on the host while one of them exists,
-because Docker does not delete an image a container was created from. This
-operation removes the helpers of laptop generations the office has retired,
-and then the laptop images nothing refers to any more. It is the only supported
-way to do that; do not prune containers or images by hand, because the office
-reads several stopped containers again (below).
+Laptop setup leaves stopped helpers that keep their images on the host.
+The Office can remove superseded setup helpers, storage holders that have
+ended and are no longer referenced, and unused laptop images. Use the
+supported cleanup operation. The Office still reads some stopped containers,
+so pruning them by hand can interrupt recovery.
 
 Both calls are owner-only: a signed-in owner request without parent-session,
 worker-identity or service-token headers, and the second one same-origin. No
@@ -3675,7 +3673,8 @@ step only removes, so repeating converges.
 
 ### What counts as superseded
 
-A helper is removed only when all of this holds:
+The Office removes an ephemeral-directory helper, identity installer or
+leaf writer only when all of these conditions hold.
 
 - A laptop record in `retiredDockerEmployeeContinuations` names that exact
   container. The office writes such an entry only after the Engine positively
@@ -3695,11 +3694,19 @@ A helper is removed only when all of this holds:
   fact of its own, so the others stay until that one is back.
 - For a leaf writer: the laptop it wrote to is neither listed nor recorded.
 
-Kept, always, with these reasons:
+Storage holders have a separate rule. An abandoned setup can leave one
+without a retired laptop record. The holder must belong to this box, have
+the expected name and employee and operation labels, and be exited or
+created with no running process. The Office keeps paused, restarting or
+dead containers. It also keeps holders referenced by a current record,
+binding or pending operation, and holders whose employee has work in
+flight. Removing a holder leaves the employee's bind-mounted files intact.
+
+The report explains why it kept each container.
 
 | Reason | What it covers |
 | --- | --- |
-| `storage-holder` | Every `reverie-boxed-storage-*` container, current or superseded. A holder keeps read-only handles on an employee's home and Nix store, and the office reads the log of a stopped one again. |
+| `storage-holder` | The Office could not confirm that the storage holder had ended. A running holder keeps the employee's directories identified. |
 | `shared-pool` | The pool anchor and pool writers. Pool reconciliation reads their logs again. |
 | `laptop` | Laptops and their never-started sources, running or not. Only the laptop rebuild removes one. |
 | `current-operation` | A helper that a laptop on record still names. The office reads its exit state and log again, and can start an ephemeral helper again. |
@@ -3726,8 +3733,8 @@ Removing a leaf writer changes the box-wide listing of leaf writers. A resource
 observation of another employee that runs at that same moment can be refused
 once (`DOCKER_RESOURCE_LEAF_CENSUS_CHANGED`) and succeeds when repeated.
 
-Current gaps: superseded storage holders keep running; the deployment tool's
-own stopped containers (`reverie-before-front-*`, `reverie-candidate-*`) and
-the office images they pin are outside this operation and outside
-`prune-deployments`; the retired-record journal itself is append-only and
-capped at 256 entries; and there is no GUI control.
+The cleanup leaves running storage holders alone. It also excludes the
+deployment tool's stopped containers (`reverie-before-front-*` and
+`reverie-candidate-*`) and their Office images, which are outside the scope
+of `prune-deployments`. The retired-record journal is append-only and
+holds at most 256 entries.
