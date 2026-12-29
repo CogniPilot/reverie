@@ -1,10 +1,12 @@
-//! Select complete new images and attachments in a session's working directory.
+//! Observe a session's original workspace and the artifacts in it.
 mod files;
 pub mod preamble;
+mod restore;
 mod retirement;
 pub mod uploads;
 
 pub use files::{FileInspection, FileLocations};
+pub use restore::RestoreWorkspace;
 pub use retirement::RetiredFiles;
 use std::{
     fs, io,

@@ -2896,7 +2896,6 @@ interface OfficeModule {
     conversations: string[],
   ): boolean[];
   officeAdmitRebootRequest(entry: string, observations: RebootObservations): RebootAdmission;
-  officeRebootWorkspaceAdmission(capacityAvailable: () => boolean, workspaceExists: () => boolean): RebootAdmission;
   OfficeBoardIssues: { open(wire: string): NativeBoardIssues };
   officeLoadBoard(path: string): Promise<NativeBoardRevision>;
   officeLoadBoardNow(path: string): NativeBoardRevision;
@@ -3302,7 +3301,7 @@ export function nativeOffice(): OfficeModule {
     'officeDockerRecipeFields', 'officeDockerSource', 'officeDockerRecipeDigest', 'officeNativeThreadRead',
     'officeNativeThreadLaunch', 'officeNativeRebootSelection',
     'officeSuggestsReboot', 'officePlanRebootRestore', 'officeRebootRestoreConflicts', 'OfficeRebootPlan',
-    'officeAdmitRebootRequest', 'officeRebootWorkspaceAdmission',
+    'officeAdmitRebootRequest',
     'officeBootSessionConfig', 'officeRebootSessionConfig',
     'OfficeBoardIssues', 'officeLoadBoard', 'officeLoadBoardNow', 'officeBoardIssue', 'officeBoardTrack', 'officeBoardDecision', 'officeBoardEntry', 'officeBoardIdentity', 'officeBoardCapabilities', 'officeBoardDecisionExact', 'officeBoardNote',
     'officeBoardWaiting', 'officeBoardImport',
@@ -3445,6 +3444,7 @@ export function nativeOffice(): OfficeModule {
   ]);
   requireNativeMethods(candidate.OfficeSessionStop, ['settleRegistration']);
   requireNativeMethods(candidate.OfficeLiveSessions, [
+    'admitRebuildWorkspace', 'rebuildWorkspaceCurrent',
     'inspectSessionFiles', 'retireSessionFiles',
     'selectSessionRead', 'sessionReadCurrent', 'selectSessionList', 'publishSessionList', 'clearSessionList',
     'selectSessionSetting', 'allowsStoppedPin',

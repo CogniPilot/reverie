@@ -17,6 +17,9 @@
  * It also covers the session caps, because those too are only reachable once the
  * route is actually willing to build something.
  */
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it, expect, afterEach, vi, beforeEach } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyCookie from '@fastify/cookie';
@@ -189,6 +192,54 @@ describe('a rebuild that fails after the session is registered', () => {
       await app.close();
     }
   });
+});
+
+describe('the original reboot workspace', () => {
+  it.each(['file', 'configuration', 'listeners', 'dispatch'] as const)(
+    'keeps the offer and starts nothing when the directory changes at %s',
+    async (phase) => {
+      const root = mkdtempSync(join(tmpdir(), 'restore-dir-'));
+      const dir = join(root, 'workspace');
+      const original = join(root, 'original');
+      const entry = offerEntry('saved');
+      entry.workingDir = dir;
+      entry.state.workingDir = dir;
+      const ctx = createMockRebootRestoreContext({ workspaceHooksEnabled: false });
+      const app = await createHarness(ctx);
+      try {
+        mkdirSync(dir);
+        rebootRestoreRegistry.set([entry]);
+        const replace = () => {
+          renameSync(dir, original);
+          if (phase === 'file') writeFileSync(dir, 'regular file');
+          else mkdirSync(dir);
+        };
+        if (phase === 'file') replace();
+        else if (phase === 'configuration') {
+          ctx.getClaudeModeConfig.mockImplementationOnce(async () => { replace(); return {}; });
+        } else if (phase === 'listeners') {
+          ctx.setupSessionListeners.mockImplementationOnce(async () => { replace(); });
+        } else beforeDispatch = replace;
+        const restore = () => app.inject({ method: 'POST', url: '/api/reboot-restore/restore', payload: {} });
+        expect((await restore()).json().data).toEqual({
+          restored: [],
+          skipped: [{ sessionId: 'saved', reason: 'workspace-missing' }],
+        });
+        expect(callOrder).not.toContain('startInteractive');
+        expect(ctx.sessions.has('saved')).toBe(false);
+        expect(ctx.persistSessionStateNow).not.toHaveBeenCalled();
+        if (phase === 'file' || phase === 'configuration') expect(ctx.addSession).not.toHaveBeenCalled();
+        beforeDispatch = undefined;
+        renameSync(dir, join(root, 'replacement'));
+        renameSync(original, dir);
+        expect((await restore()).json().data.restored).toMatchObject([{ id: 'saved' }]);
+        expect(callOrder.filter(step => step === 'startInteractive')).toHaveLength(1);
+      } finally {
+        await app.close();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe('a conversation resumed while a restore is running', () => {

@@ -122,6 +122,12 @@ pub struct SessionVacancy {
     generation: u32,
 }
 
+impl SessionVacancy {
+    pub fn id(&self) -> &[u16] {
+        &self.id
+    }
+}
+
 enum VacancyPhase {
     Pending,
     Published(Assignment),

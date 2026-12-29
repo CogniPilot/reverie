@@ -46,6 +46,7 @@ use reverie_core::live_sessions::{
     SessionRegistration, capacity::SessionCapacity,
 };
 use reverie_core::reboot_plan::rebuild::{Effect, Rebuild};
+use reverie_host::session_artifacts::RestoreWorkspace;
 use reverie_store::main_state::SessionRetirement;
 
 #[napi]
@@ -56,6 +57,13 @@ pub struct OfficeLiveSessions(
     Option<usage::Sampler>,
     reads::ReadState,
 );
+
+impl OfficeLiveSessions {
+    fn session_capacity(&self, owner: Option<&[u16]>, limit: Option<f64>) -> SessionCapacity {
+        self.0
+            .capacity(owner.filter(|name| !name.is_empty()).zip(limit))
+    }
+}
 
 #[napi(object, object_from_js = false)]
 pub struct OfficeLiveSlot {
@@ -144,7 +152,13 @@ pub struct OfficeListenerSetup {
 }
 
 #[napi]
-pub struct OfficeSessionVacancy(Rebuild);
+pub struct OfficeSessionVacancy(Rebuild, Option<RestoreWorkspace>);
+
+impl OfficeSessionVacancy {
+    fn workspace_current(&self) -> bool {
+        self.1.as_ref().is_some_and(RestoreWorkspace::current)
+    }
+}
 
 #[napi(string_enum = "kebab-case")]
 pub enum OfficeRebuildEffect {
@@ -260,13 +274,7 @@ impl OfficeLiveSessions {
         owner: Option<Utf16String>,
         configured_limit: Option<f64>,
     ) -> OfficeSessionCapacity {
-        self.0
-            .capacity(
-                owner
-                    .as_deref()
-                    .filter(|name| !name.is_empty())
-                    .zip(configured_limit),
-            )
+        self.session_capacity(owner.as_deref(), configured_limit)
             .into()
     }
 
@@ -303,7 +311,7 @@ impl OfficeLiveSessions {
     pub fn claim_vacancy(&mut self, id: Utf16String) -> Option<OfficeSessionVacancy> {
         self.0
             .claim_vacancy(id.to_vec())
-            .map(|claim| OfficeSessionVacancy(Rebuild::new(claim)))
+            .map(|claim| OfficeSessionVacancy(Rebuild::new(claim), None))
     }
 
     #[napi]
@@ -313,7 +321,7 @@ impl OfficeLiveSessions {
         owner_current: bool,
         offer_current: bool,
     ) -> bool {
-        vacancy.0.current(&self.0, owner_current, offer_current)
+        vacancy.0.current(&self.0, owner_current, offer_current) && vacancy.workspace_current()
     }
 
     #[napi]
@@ -358,8 +366,15 @@ impl OfficeLiveSessions {
     }
 
     #[napi]
-    pub fn release_vacancy(&mut self, vacancy: &OfficeSessionVacancy) -> bool {
-        self.0.release_vacancy(vacancy.0.vacancy())
+    pub fn release_vacancy(
+        &mut self,
+        mut vacancy: ClassInstance<'_, OfficeSessionVacancy>,
+    ) -> bool {
+        let released = self.0.release_vacancy(vacancy.0.vacancy());
+        if released {
+            vacancy.1 = None;
+        }
+        released
     }
 
     #[napi]

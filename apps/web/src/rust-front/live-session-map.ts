@@ -1,6 +1,7 @@
 /** Map-compatible access to native live session registrations. */
 import { nativeOffice, type NativeSessionEdit, type NativeSessionSource, type NativeSessionTerminal, type NativeSessionStop, type NativeUsageUpdate } from '../owner-auth/native-module.js';
 import type { Session } from '../session.js';
+import type { RebootAdmission, RebootRestoreEntry } from '../reboot-restore.js';
 import { sessionFileLocations, type SessionFileLocations } from '../session-files.js';
 import { sessionCaller, type CodexPane, type SessionReadObservation, type SessionResponseRead } from './session-reads.js';
 import type { AuthUser } from '../types/user.js';
@@ -172,6 +173,8 @@ export interface NativeLiveSessions {
   recordUsageSample(tick: UsageTick, history: NativeUsageHistory, now: number): NativeUsageUpdate | null | undefined;
   remove(id: string): number | null | undefined;
   claimVacancy(id: string): NativeSessionVacancy | null | undefined;
+  admitRebuildWorkspace(vacancy: NativeSessionVacancy, entry: string, limit?: number): RebootAdmission;
+  rebuildWorkspaceCurrent(vacancy: NativeSessionVacancy): boolean;
   rebuildCurrent(vacancy: NativeSessionVacancy, ownerCurrent: boolean, offerCurrent: boolean): boolean;
   reserveRebuild(vacancy: NativeSessionVacancy): NativeEffectDriver<SessionRebuildEffect> | null | undefined;
   authorizeRebuildTurn(
@@ -268,6 +271,8 @@ export interface LiveSessionCleanup {
 export interface LiveSessionVacancy {
   current(): boolean;
   published(): boolean;
+  admitRebuildWorkspace(entry: RebootRestoreEntry): RebootAdmission;
+  rebuildWorkspaceCurrent(): boolean;
   rebuildCurrent(ownerCurrent: boolean, offerCurrent: boolean): boolean;
   runRebuild(ownerCurrent: () => boolean, offerCurrent: () => boolean, effects: SessionEffects<SessionRebuildEffect>): Promise<boolean>;
   settleRebuild(providerHeld: boolean, ownerCurrent: boolean | undefined): RebuildSettlement;
@@ -437,6 +442,8 @@ export class LiveSessionMap implements Map<string, Session> {
     return {
       current: () => this.records.vacancyCurrent(vacancy),
       published: () => this.records.vacancyPublished(vacancy),
+      admitRebuildWorkspace: entry => this.records.admitRebuildWorkspace(vacancy, JSON.stringify(entry), sessionOwnerLimit()),
+      rebuildWorkspaceCurrent: () => this.records.rebuildWorkspaceCurrent(vacancy),
       rebuildCurrent: (ownerCurrent, offerCurrent) => this.records.rebuildCurrent(vacancy, ownerCurrent, offerCurrent),
       runRebuild: (ownerCurrent, offerCurrent, effects) => runSessionEffects(
         this.records.reserveRebuild(vacancy),

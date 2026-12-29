@@ -24,7 +24,6 @@
 
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { SessionCapacityError } from '../../session-capacity.js';
-import { existsSync } from 'node:fs';
 import { ApiErrorCode, createErrorResponse, getErrorMessage } from '../../types.js';
 import { isMultiUserMode } from '../../config/multiuser.js';
 import {
@@ -32,7 +31,6 @@ import {
   getAuthUser,
   ownerFor,
   isWorkingDirAllowedForUsername,
-  sessionCapacityMessage,
 } from '../route-helpers.js';
 import { rebootRestoreRegistry, type RebootClaim, type RebootOperation } from '../reboot-restore-registry.js';
 import {
@@ -165,12 +163,6 @@ export async function spendRebootRestore(
     if (admission === 'ready') {
       admission = admit({ ownerCurrent: owner, live: liveRebootPanes(ctx) });
     }
-    if (admission === 'ready') {
-      admission = nativeOffice().officeRebootWorkspaceAdmission(
-        () => !sessionCapacityMessage(ctx.sessions, entry.owner),
-        () => existsSync(entry.workingDir),
-      );
-    }
     if (admission !== 'ready') {
       failures.push({ sessionId: entry.sessionId, reason: admission });
       continue;
@@ -192,6 +184,11 @@ export async function spendRebootRestore(
       return false;
     };
     const rebuild = async () => {
+      const workspace = vacancy.admitRebuildWorkspace(entry);
+      if (workspace !== 'ready') {
+        refusal = workspace;
+        return;
+      }
       // The saved owner's workspace grant still applies when another user spends the offer.
       if (!(await isWorkingDirAllowedForUsername(entry.owner, entry.workingDir))) {
         refusal = 'workspace-forbidden';
@@ -205,7 +202,7 @@ export async function spendRebootRestore(
       // Revalidate the current protocol after awaited grant/config checks and
       // before constructing a session. The retained offer is not launch authority.
       const launch = rebootRestoreLaunchConfig(saved, entry.resumeConversationId);
-      if (!vacancy.current() || !available())
+      if (!vacancy.current() || !available() || !vacancy.rebuildWorkspaceCurrent())
         throw new Error('Recovery canceled or the original session vacancy changed');
       const session = new Session({
         ...rebootSessionConfig(saved),
@@ -285,6 +282,7 @@ export async function spendRebootRestore(
         await rebuild();
       } catch (error) {
         failure = { error };
+        if (!refusal && !vacancy.rebuildWorkspaceCurrent()) refusal = 'workspace-missing';
       }
       let currentOwner: boolean | undefined;
       try {

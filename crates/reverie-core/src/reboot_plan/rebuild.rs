@@ -32,6 +32,12 @@ const REBUILD_EFFECTS: &[Effect] = &[
 ];
 
 impl Effect {
+    /// History and persistence must still settle a completed launch when
+    /// the workspace disappears. Hook installation writes to the directory.
+    pub fn needs_workspace(self) -> bool {
+        self.needs_offer() || matches!(self, Self::InstallHooks | Self::SeedPreamble)
+    }
+
     fn needs_offer(self) -> bool {
         matches!(
             self,

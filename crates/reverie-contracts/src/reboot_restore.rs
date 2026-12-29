@@ -41,6 +41,7 @@ impl OfferSnapshot {
         let owner = snapshot_owner(&entry)?;
         if !matches!(state.get("id"), Some(Value::String(saved)) if saved == id)
             || owner != snapshot_owner(state)?
+            || entry.get("workingDir") != state.get("workingDir")
         {
             return Err(ParseError::Syntax);
         }
@@ -77,6 +78,13 @@ impl OfferSnapshot {
 
     pub fn owner(&self) -> Option<&[u16]> {
         self.owner.as_deref()
+    }
+
+    pub fn workspace(&self) -> Option<&[u16]> {
+        match self.banner.get("workingDir")? {
+            Value::String(path) if !path.is_empty() => Some(path),
+            _ => None,
+        }
     }
 
     pub fn automatic(&self) -> bool {
@@ -323,6 +331,18 @@ impl Evidence {
 #[cfg(test)]
 mod tests {
     use super::{LiveSessions, OfferSnapshot, RebuildAdmission};
+
+    #[test]
+    fn reboot_workspace_must_match_the_record_used_for_launch() {
+        let wire =
+            r#"{"sessionId":"s","workingDir":"/shown","state":{"id":"s","workingDir":"/used"}}"#;
+        assert!(OfferSnapshot::capture(wire.into()).is_err());
+        let (_, entry) = OfferSnapshot::capture(wire.replace("/used", "/shown")).unwrap();
+        assert_eq!(
+            entry.workspace(),
+            Some("/shown".encode_utf16().collect::<Vec<_>>().as_slice())
+        );
+    }
 
     #[test]
     fn held_rebuild_uses_the_saved_hold_and_the_current_owner() {

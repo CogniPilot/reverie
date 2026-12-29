@@ -214,20 +214,6 @@ pub fn office_admit_reboot_request(
 }
 
 #[napi]
-pub fn office_reboot_workspace_admission(
-    capacity_available: Function<'_, (), bool>,
-    workspace_exists: Function<'_, (), bool>,
-) -> Result<OfficeRebootAdmission> {
-    if !capacity_available.call(())? {
-        return Ok(OfficeRebootAdmission::CapacityReached);
-    }
-    if !workspace_exists.call(())? {
-        return Ok(OfficeRebootAdmission::WorkspaceMissing);
-    }
-    Ok(OfficeRebootAdmission::Ready)
-}
-
-#[napi]
 pub fn office_reboot_restore_conflicts(
     offers: Vec<OfficeRestoreOfferIdentity>,
     sessions: Vec<Utf16String>,
