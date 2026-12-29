@@ -93,12 +93,31 @@ fn live_socket_is_refused_and_kept() {
 
 #[test]
 fn refused_socket_is_removed() {
+    use nix::sys::socket::{self, AddressFamily, SockFlag, SockType, UnixAddr};
+
     let root = scratch("stale");
     let path = root.join("broker.sock");
-    drop(UnixListener::bind(&path).unwrap());
-    assert!(path.exists() || fs::symlink_metadata(&path).is_ok());
+    // Bind without listening. A concurrent fork can retain a listener until
+    // exec, even after the test has dropped its copy of the descriptor.
+    let socket = socket::socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::SOCK_CLOEXEC,
+        None,
+    )
+    .unwrap();
+    socket::bind(socket.as_raw_fd(), &UnixAddr::new(&path).unwrap()).unwrap();
+    drop(socket);
+    assert!(fs::symlink_metadata(&path).unwrap().file_type().is_socket());
+    assert_eq!(
+        UnixStream::connect(&path).unwrap_err().kind(),
+        io::ErrorKind::ConnectionRefused
+    );
     clear_stale(&path).unwrap();
-    assert!(fs::symlink_metadata(&path).is_err());
+    assert_eq!(
+        fs::symlink_metadata(&path).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
 }
 
 #[test]
