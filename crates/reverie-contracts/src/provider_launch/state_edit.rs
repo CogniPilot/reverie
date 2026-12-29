@@ -1,9 +1,27 @@
 //! Edits of the existing Office launch history and its associated session row.
+mod absent;
+pub use absent::{AbsentLaptop, clear_absent};
+
 use super::{InvalidLaunchHistory, LaunchHistory, STATE_KEY, text, units, valid_row};
 use crate::{
     docker_worker_credential::hex32,
     js_json::{self, Object, Value},
 };
+
+/// A plain snapshot can retain additional denials after a failed preparation.
+/// Only a checked edit of the selected row may replace or remove a denial.
+pub fn retained_history(
+    state: &str,
+    previous: &LaunchHistory,
+    selected: Option<&[u16]>,
+) -> Result<LaunchHistory, InvalidLaunchHistory> {
+    let next = LaunchHistory::from_json(Members::read(state)?.named(STATE_KEY)?)?;
+    require(previous.observed() || !next.observed())?;
+    require(previous.rows.entries().iter().all(|(id, value)| {
+        Some(id.as_slice()) == selected || next.rows.get_units(id) == Some(value)
+    }))?;
+    Ok(next)
+}
 
 /// Saved evidence for one session. Callers still have to prove live custody.
 pub struct SavedProviderSession {
@@ -102,6 +120,14 @@ pub fn project(
             history.rows.remove(id);
         }
     }
+    assemble(state, sessions, history)
+}
+
+fn assemble(
+    state: Members<'_>,
+    sessions: Option<String>,
+    history: LaunchHistory,
+) -> Result<String, InvalidLaunchHistory> {
     let history = history.into_json();
     let mut state = Members(state.0);
     if let Some(sessions) = sessions.as_deref() {

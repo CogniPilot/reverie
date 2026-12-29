@@ -16,6 +16,75 @@ fn id() -> Vec<u16> {
 }
 
 #[test]
+fn retaining_a_denial_protects_other_rows_and_the_unconfirmed_marker() {
+    let mut old = LaunchHistory::default();
+    let other: Vec<_> = "other".encode_utf16().collect();
+    old.set_row(id(), &row(ATTEMPT)).unwrap();
+    old.set_row(other.clone(), &row(OLDER).replace(ID, "other"))
+        .unwrap();
+    let wire = |history: LaunchHistory| format!(r#"{{"{STATE_KEY}":{}}}"#, history.into_json());
+    let same = wire(old.clone());
+    assert!(retained_history(&same, &old, None).is_ok());
+    let mut next = old.clone();
+    next.remove_row(&id());
+    let edited = wire(next);
+    assert!(retained_history(&edited, &old, None).is_err());
+    assert!(retained_history(&edited, &old, Some(&other)).is_err());
+    assert!(retained_history(&edited, &old, Some(&id())).is_ok());
+    assert!(retained_history(&same.replace(ATTEMPT, OLDER), &old, Some(&other)).is_err());
+    old.hold();
+    assert!(retained_history(&same, &old, None).is_err());
+    assert!(retained_history(&wire(old.clone()), &old, None).is_ok());
+}
+
+#[test]
+fn clearing_a_missing_laptop_requires_its_exact_local_view() {
+    let snapshot = SESSION.replace(
+        r#""opaque""#,
+        r#""docker":{"hostId":"boxed-runtime","engine":"docker","owned":false,"containerName":"gone","continuation":{"employeeId":"worker"}},"viewerInputHeld":true,"opaque""#,
+    );
+    let current = row(ATTEMPT);
+    let state = project(
+        r#"{"sessions":{"other":{"retained":true}}}"#,
+        &id(),
+        None,
+        Change::Launch {
+            intent: &current,
+            snapshot: &snapshot,
+        },
+    )
+    .unwrap();
+    let employee: Vec<_> = "worker".encode_utf16().collect();
+    let missing = AbsentLaptop {
+        session: &id(),
+        employee: &employee,
+        owner: Some(&[0xd800]),
+        containers: &["gone".to_owned()],
+    };
+    let clear = |state: &str| clear_absent(state, &missing, Some(&current));
+    for wrong in ["gone", "worker", "boxed-runtime", "docker"] {
+        assert!(clear(&state.replace(wrong, "foreign")).is_err());
+    }
+    assert!(clear_absent(&state, &missing, None).is_err());
+    let native = "native-ordinary";
+    assert!(
+        clear_absent(
+            &state.replace("local-mux", native),
+            &missing,
+            Some(&current.replace("local-mux", native))
+        )
+        .is_err()
+    );
+    let (edited, saved) = clear(&state).unwrap();
+    assert!(edited.contains(r#""other":{"retained":true}"#));
+    assert!(saved.contains(r#""opaque":"\ud801""#));
+    assert!(saved.contains(r#""status":"stopped""#));
+    assert!(!saved.contains("viewerInputHeld"));
+    assert!(!saved.contains("docker"));
+    assert!(!read_session(&edited, &id()).unwrap().unwrap().launch_held);
+}
+
+#[test]
 fn updates_one_session_and_retains_unrelated_values_byte_for_byte() {
     let nested = format!("{}0{}", "[".repeat(300), "]".repeat(300));
     let base = format!(

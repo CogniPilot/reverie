@@ -15,7 +15,9 @@ pub use startup::{MainStateImport, StateOrigin};
 use super::SaveKind;
 use crate::error::{Result, StoreError, StoreFault, need};
 use reverie_contracts::js_json::{self, Object, ParseError, UniqueParseError, Value};
+use reverie_contracts::provider_launch::LaunchHistory;
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -141,7 +143,8 @@ pub struct MainStatePublication {
     path: PathBuf,
     // Retained across ordinary saves, replaced on a backup import.
     launch_owner: Arc<()>,
-    loaded_launches: Option<reverie_contracts::provider_launch::LaunchHistory>,
+    denials: LaunchHistory,
+    loaded_launches: BTreeSet<Vec<u16>>,
     epoch: Arc<()>,
     revision: ObservedRevision,
     retry: RetryWindow,
@@ -155,7 +158,8 @@ impl MainStatePublication {
         Self {
             path,
             launch_owner: Arc::new(()),
-            loaded_launches: None,
+            denials: LaunchHistory::default(),
+            loaded_launches: BTreeSet::new(),
             epoch: Arc::new(()),
             revision: ObservedRevision::Unobserved,
             retry: RetryWindow::default(),

@@ -95,7 +95,7 @@ impl MainStatePublication {
         self.revision = ObservedRevision::Recovered { main, backup };
         self.epoch = Arc::new(());
         self.launch_owner = Arc::new(());
-        self.loaded_launches = None;
+        self.import_denials(&state);
         Ok(state)
     }
 
@@ -152,7 +152,11 @@ impl MainStatePublication {
     }
 
     pub(super) fn require_observed_launch(&self, id: &[u16], expected: Option<&str>) -> Result<()> {
-        Self::require_launch(self.observed()?.map(AsRef::as_ref), id, expected)
+        self.observed()?;
+        need(
+            self.denials.observed() && self.denials.row_json(id).as_deref() == expected,
+            StoreFault::Changed,
+        )
     }
 
     fn require_launch(bytes: Option<&[u8]>, id: &[u16], expected: Option<&str>) -> Result<()> {

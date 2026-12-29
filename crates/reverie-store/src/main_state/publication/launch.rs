@@ -13,24 +13,33 @@ pub(super) enum ProviderEffect {
         intent: String,
         prior: Option<String>,
     },
-    Retire(Retirement),
-    RetireLoaded(Vec<u16>),
+    Retire {
+        id: Vec<u16>,
+        removal: Retirement,
+    },
+    RetireSaved(Vec<u16>),
 }
 
 impl ProviderEffect {
+    pub(super) fn session(&self) -> &[u16] {
+        match self {
+            Self::Publish { id, .. } | Self::Retire { id, .. } | Self::RetireSaved(id) => id,
+        }
+    }
+
     pub(super) fn committed(self, owner: &mut MainStatePublication) {
+        owner.loaded_launches.remove(self.session());
         match self {
             Self::Publish {
                 admission,
-                id,
                 intent,
                 prior,
+                ..
             } => {
-                owner.forget_loaded(&id);
                 admission.committed_to(owner.launch_owner.clone(), intent, prior);
             }
-            Self::Retire(removal) => removal.committed(),
-            Self::RetireLoaded(id) => owner.forget_loaded(&id),
+            Self::Retire { removal, .. } => removal.committed(),
+            Self::RetireSaved(_) => {}
         }
     }
 }
@@ -40,10 +49,22 @@ fn changed(_: impl Sized) -> StoreError {
 }
 
 impl MainStatePublication {
-    fn forget_loaded(&mut self, id: &[u16]) {
-        if let Some(history) = &mut self.loaded_launches {
-            history.remove_row(id);
-        }
+    /// Only a projection of the named absent view can remove its denial.
+    /// The owner rechecks the Company retirement before and after publication.
+    pub fn submit_absent(
+        &mut self,
+        base: &str,
+        target: &state_edit::AbsentLaptop<'_>,
+    ) -> Result<(Submission, String, String)> {
+        let original = self.denials.row_json(target.session);
+        let (json, saved) =
+            state_edit::clear_absent(base, target, original.as_deref()).map_err(changed)?;
+        let ticket = self.submit_snapshot(
+            json.clone(),
+            TransferKind::Save(PublicationKind::Checked),
+            original.map(|_| ProviderEffect::RetireSaved(target.session.to_vec())),
+        )?;
+        Ok((ticket, json, saved))
     }
 
     /// The original writer supplies both rows. The caller can check the
@@ -66,7 +87,10 @@ impl MainStatePublication {
         let ticket = self.submit_snapshot(
             json.clone(),
             TransferKind::Save(PublicationKind::Checked),
-            Some(ProviderEffect::Retire(removal)),
+            Some(ProviderEffect::Retire {
+                id: id.to_vec(),
+                removal,
+            }),
         )?;
         Ok((ticket, json))
     }
@@ -88,15 +112,15 @@ impl MainStatePublication {
                 .retained_intent(&self.launch_owner)
                 .ok_or(StoreError::Refused(StoreFault::Changed))?;
             need(Some(intent) == original, StoreFault::Changed)?;
-            Some(ProviderEffect::Retire(
-                launch.reserve_stopped().map_err(changed)?,
-            ))
-        } else if let Some(intent) = original {
+            Some(ProviderEffect::Retire {
+                id: id.to_vec(),
+                removal: launch.reserve_stopped().map_err(changed)?,
+            })
+        } else if original.is_some() {
             // Dropping the live handle must never turn a new launch into a
             // denial observed on startup. Only that initial row can use this path.
-            let loaded = self.loaded_launches.as_ref().and_then(|h| h.row_json(id));
-            need(loaded.as_deref() == Some(intent), StoreFault::Changed)?;
-            Some(ProviderEffect::RetireLoaded(id.to_vec()))
+            need(self.loaded_launches.contains(id), StoreFault::Changed)?;
+            Some(ProviderEffect::RetireSaved(id.to_vec()))
         } else {
             None
         };

@@ -1,13 +1,15 @@
 //! Sync and off-thread transports of the same checked native state writer.
 
 use super::{OfficeStateSessions, OfficeTabLayouts, OfficeUsageHistory};
-use crate::node::provider_launch::OfficeProviderLaunch;
+use crate::node::{
+    plan_move_company::OfficePlanCompanyPublication, provider_launch::OfficeProviderLaunch,
+};
 use napi::{
     Env, Task,
     bindgen_prelude::{AsyncTask, Either, Function, Utf16String},
 };
 use napi_derive::napi;
-use reverie_contracts::provider_launch::LaunchScope;
+use reverie_contracts::provider_launch::{LaunchScope, state_edit::AbsentLaptop};
 use reverie_core::provider_launch::WriterAdmission;
 use reverie_store::{
     StoreError,
@@ -44,12 +46,26 @@ impl OfficeStateSubmission {
 pub struct OfficeProviderWrite(Option<LaunchWrite>);
 
 #[napi(object, object_from_js = false)]
-pub struct OfficeLaunchSubmission {
+pub struct OfficeProjectedSubmission {
     pub ticket: OfficeStateSubmission,
     pub attempted: String,
 }
 
-impl From<(Submission, String)> for OfficeLaunchSubmission {
+#[napi(object, object_to_js = false)]
+pub struct OfficeAbsentLaptop {
+    pub session_id: Utf16String,
+    pub employee_id: Utf16String,
+    pub owner: Option<Utf16String>,
+    pub absent: Vec<String>,
+}
+
+#[napi(object, object_from_js = false)]
+pub struct OfficeAbsentSubmission {
+    pub submission: OfficeProjectedSubmission,
+    pub saved: String,
+}
+
+impl From<(Submission, String)> for OfficeProjectedSubmission {
     fn from((ticket, attempted): (Submission, String)) -> Self {
         Self {
             ticket: OfficeStateSubmission(ticket),
@@ -213,7 +229,7 @@ impl OfficeMainStatePublication {
     pub fn submit(&self, json: String, purpose: String) -> napi::Result<OfficeStateSubmission> {
         let kind = match purpose.as_str() {
             "ordinary" => PublicationKind::Ordinary,
-            "config" | "watcher" | "plan-target" => PublicationKind::Checked,
+            "config" | "watcher" => PublicationKind::Checked,
             "boxed-adoption" => PublicationKind::BoxedAdoption,
             _ => return Err(napi::Error::from_reason("Invalid state publication")),
         };
@@ -225,6 +241,20 @@ impl OfficeMainStatePublication {
     }
 
     #[napi]
+    pub fn submit_plan_target(
+        &self,
+        issued: &OfficePlanCompanyPublication,
+        base: String,
+        saved: String,
+    ) -> napi::Result<OfficeProjectedSubmission> {
+        issued
+            .0
+            .submit_session(&mut self.0.borrow_mut(), &base, &saved)
+            .map(Into::into)
+            .map_err(napi::Error::from_reason)
+    }
+
+    #[napi]
     pub fn submit_launch(
         &self,
         admission: &mut OfficeProviderWrite,
@@ -232,7 +262,7 @@ impl OfficeMainStatePublication {
         id: Utf16String,
         snapshot: String,
         previous: Option<String>,
-    ) -> napi::Result<OfficeLaunchSubmission> {
+    ) -> napi::Result<OfficeProjectedSubmission> {
         let write = admission.0.take().ok_or_else(|| {
             napi::Error::from_reason("Original provider writer admission required")
         })?;
@@ -250,7 +280,7 @@ impl OfficeMainStatePublication {
         base: String,
         id: Utf16String,
         expected_prior: Option<String>,
-    ) -> napi::Result<OfficeLaunchSubmission> {
+    ) -> napi::Result<OfficeProjectedSubmission> {
         self.0
             .borrow_mut()
             .submit_unused(
@@ -264,13 +294,36 @@ impl OfficeMainStatePublication {
     }
 
     #[napi]
+    pub fn submit_absent(
+        &self,
+        base: String,
+        scope: OfficeAbsentLaptop,
+    ) -> napi::Result<OfficeAbsentSubmission> {
+        let target = AbsentLaptop {
+            session: &scope.session_id,
+            employee: &scope.employee_id,
+            owner: scope.owner.as_deref(),
+            containers: &scope.absent,
+        };
+        let (ticket, attempted, saved) = self
+            .0
+            .borrow_mut()
+            .submit_absent(&base, &target)
+            .map_err(import_error)?;
+        Ok(OfficeAbsentSubmission {
+            submission: (ticket, attempted).into(),
+            saved,
+        })
+    }
+
+    #[napi]
     pub fn submit_stopped(
         &self,
         recovery: &OfficeStoppedRevision,
         base: String,
         snapshot: String,
         launch: Option<&mut OfficeProviderLaunch>,
-    ) -> napi::Result<OfficeLaunchSubmission> {
+    ) -> napi::Result<OfficeProjectedSubmission> {
         self.0
             .borrow_mut()
             .submit_stopped(

@@ -13,7 +13,7 @@ use crate::{
 };
 use reverie_contracts::{
     js_json::{Object, Value},
-    provider_launch::{LaunchHistory, STATE_KEY},
+    provider_launch::STATE_KEY,
 };
 use std::sync::Arc;
 
@@ -58,12 +58,23 @@ impl MainStatePublication {
             StoreFault::Changed,
         )?;
         self.revision = startup.revision;
-        if startup.state.origin == StateOrigin::Main {
-            self.loaded_launches = LaunchHistory::from_json(startup.state.history.as_deref())
-                .ok()
-                .filter(LaunchHistory::observed);
-        }
+        self.import_denials(&startup.state);
         Ok(startup.state)
+    }
+
+    pub(super) fn import_denials(&mut self, state: &MainStateImport) {
+        self.loaded_launches.clear();
+        let fallback = matches!(state.origin, StateOrigin::Backup | StateOrigin::HeldBackup);
+        let imported = self
+            .denials
+            .observe_saved(state.history.as_deref(), fallback);
+        if matches!(state.origin, StateOrigin::Held | StateOrigin::HeldBackup) {
+            self.denials.hold();
+        }
+        if state.origin == StateOrigin::Main && self.denials.observed() {
+            self.loaded_launches
+                .extend(imported.into_iter().map(|(id, _)| id));
+        }
     }
 }
 

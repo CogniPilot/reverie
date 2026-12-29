@@ -1396,12 +1396,7 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
   }
 
   async #saveTargetSession(journal: PlanMoveDockerJournal, saved: SessionState): Promise<void> {
-    const issued = companyPublication(journal.read()), savedWire = JSON.stringify(saved);
-    await this.#d.ctx.store.commitDockerPlanTarget(
-      saved,
-      (before) => publicationEffect(() => issued.projectSession(before, savedWire)),
-      () => journal.current()
-    );
+    await this.#d.ctx.store.commitDockerPlanTarget(saved, companyPublication(journal.read()), () => journal.current());
   }
 
   async #replaceTargetRooms(

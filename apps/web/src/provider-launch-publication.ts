@@ -259,6 +259,10 @@ export class ProviderLaunchHistory {
     return this.#native.observed;
   }
 
+  canClearAbsent(id: string, boxed: boolean, owner?: string): boolean {
+    return this.#native.canClearAbsent(id, boxed, owner);
+  }
+
   hold(): void {
     this.#native.hold();
   }

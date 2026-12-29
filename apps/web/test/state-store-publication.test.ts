@@ -13,6 +13,7 @@ import {
   requireDockerPlanSourceRetirement,
 } from '../src/docker-plan-source-retirement.js';
 import { dockerPlanRetirementFixture } from './helpers/docker-plan-retirement-fixture.js';
+import { planTarget } from './helpers/plan-target.js';
 import { sessionTerminal } from './helpers/session-terminal.js';
 import { StateStore, StatePublicationUnconfirmedError } from '../src/state-store.js';
 import { Session } from '../src/session.js';
@@ -276,14 +277,56 @@ it('consumes each native edit, checkpoint and rollback ticket at most once', asy
   expect(store.getCronJob('watch')?.watchState?.pending?.receipt).toBe('one');
 });
 
+it('keeps a plan target invisible until its own state ticket settles', async () => {
+  const { store } = await pending();
+  const { target, issued } = planTarget();
+  const observed: unknown[] = [];
+  await store.commitDockerPlanTarget(target, issued, () => observed.push(store.getSession(target.id)));
+  expect(observed.length).toBeGreaterThanOrEqual(3);
+  expect(observed.every((value) => value === null)).toBe(true);
+  expect(store.getSession(target.id)?.name).toBe('replacement');
+});
+
+it('pins a queued plan target to the same wire in memory and on disk', async () => {
+  const { store, file } = await pending();
+  const { target, issued } = planTarget();
+  const writing = store.commitDockerPlanTarget(target, issued, () => {});
+  target.name = 'changed while queued';
+  await writing;
+  expect(JSON.parse(fs.readFileSync(file, 'utf8')).sessions[target.id].name).toBe('replacement');
+  expect(store.getSession(target.id)?.name).toBe('replacement');
+});
+
+it('preserves a target introduced by the guard instead of rolling it back or overwriting it', async () => {
+  const { store, file } = await pending();
+  const { target, issued } = planTarget();
+  const before = fs.readFileSync(file, 'utf8');
+  let checks = 0;
+  await expect(store.commitDockerPlanTarget(target, issued, () => {
+    if (++checks === 2) store.setSession(target.id, { ...target, name: 'later occupant' });
+  })).rejects.toThrow('Target saved session publication unconfirmed');
+  expect(store.getSession(target.id)?.name).toBe('later occupant');
+  expect(fs.readFileSync(file, 'utf8')).toBe(before);
+});
+
+it('re-observes the exact published target and refuses a changed target or a foreign session', async () => {
+  const { store, file } = await pending();
+  const { target, issued } = planTarget();
+  const publish = (row: typeof target) => store.commitDockerPlanTarget(row, issued, () => {});
+  await publish(target);
+  const before = fs.readFileSync(file, 'utf8');
+  await publish(target);
+  for (const changed of [{ name: 'new occupant' }, { id: 'different-session' }, { owner: 'different-owner' }]) {
+    await expect(publish({ ...target, ...changed })).rejects.toThrow('Target saved session publication unconfirmed');
+  }
+  expect(store.getSession(target.id)?.name).toBe('replacement');
+  expect(store.getSession('different-session')).toBeNull();
+  expect(fs.readFileSync(file, 'utf8')).toBe(before);
+});
+
 it('acknowledges the replacement only after the queued main-state save and its own checked write', async () => {
   const { file, store } = await pending();
-  const target = new Session({ workingDir: '/synthetic', name: 'replacement', mode: 'claude' }).toState();
-  const project = (before: string) => {
-    const state = JSON.parse(before) as { sessions: Record<string, typeof target> };
-    state.sessions[target.id] = target;
-    return JSON.stringify(state);
-  };
+  const { target, issued } = planTarget();
   const release = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<void>();
   vi.mocked(stateFile.saveStateFile).mockImplementationOnce(async (...args) => {
@@ -297,7 +340,7 @@ it('acknowledges the replacement only after the queued main-state save and its o
   const acknowledge = vi.fn(() => {
     expect(JSON.parse(fs.readFileSync(file, 'utf8')).sessions[target.id]).toMatchObject({ id: target.id });
   });
-  const replacement = store.commitDockerPlanTarget(target, project, () => {}).then(acknowledge);
+  const replacement = store.commitDockerPlanTarget(target, issued, () => {}).then(acknowledge);
   try {
     await vi.advanceTimersByTimeAsync(0);
     expect(store.getSession(target.id)).toBeNull();
@@ -312,12 +355,12 @@ it('acknowledges the replacement only after the queued main-state save and its o
 
 it('holds the plan move and restores its in-memory target when the main write is refused', async () => {
   const { file, store } = await pending();
-  const target = new Session({ workingDir: '/synthetic', name: 'replacement', mode: 'claude' }).toState();
+  const { target, issued } = planTarget();
   const before = fs.readFileSync(file, 'utf8');
   vi.mocked(stateFile.publishStateFile).mockImplementationOnce(() => {
     throw new StateFileWriteError(false, new Error('synthetic state write refusal'));
   });
-  await expect(store.commitDockerPlanTarget(target, (state) => state, () => {}))
+  await expect(store.commitDockerPlanTarget(target, issued, () => {}))
     .rejects.toThrow('Target saved session publication unconfirmed');
   expect(store.getSession(target.id)).toBeNull();
   expect(fs.readFileSync(file, 'utf8')).toBe(before);
@@ -536,14 +579,9 @@ it('retains both exact states when a first intent may have committed before its 
 
 it('a checked write preserves an edit made by the native publication guard after the snapshot', async () => {
   const { store, file } = await pending();
-  const target = new Session({ workingDir: '/synthetic', name: 'registered', mode: 'claude' }).toState();
-  const project = (before: string) => {
-    const state = JSON.parse(before);
-    state.sessions[target.id] = target;
-    return JSON.stringify(state);
-  };
+  const { target, issued } = planTarget('registered');
   let checks = 0;
-  await store.commitDockerPlanTarget(target, project, () => {
+  await store.commitDockerPlanTarget(target, issued, () => {
     if (++checks === 2) store.setConfig({ maxConcurrentSessions: 73 });
   });
   expect(checks).toBeGreaterThanOrEqual(3);

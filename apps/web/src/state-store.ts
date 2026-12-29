@@ -49,12 +49,12 @@ import {
   requireDockerAbsentSessionRetirement,
 } from './docker-absent-reprovision-proof.js';
 import { DockerEmployeeContinuationError } from './docker-employee-continuation.js';
-import { nativeOffice, type NativeMainStateImport, type NativeProviderLaunchHistory, type NativeMainStatePublication, type CheckedStatePurpose, type NativeStateSubmission, type NativeStoppedRevision, type NativeSaveWake, type NativeUsageUpdate, type NativeLaunchSubmission } from './owner-auth/native-module.js';
+import {
+  nativeOffice, type NativeMainStateImport, type NativeProviderLaunchHistory, type NativeMainStatePublication,
+  type CheckedStatePurpose, type NativeStateSubmission, type NativeStoppedRevision, type NativeSaveWake,
+  type NativeUsageUpdate, type NativeProjectedSubmission, type NativePlanCompanyPublication,
+} from './owner-auth/native-module.js';
 import { publishStateFile, saveStateFile, StateFileWriteError } from './state-file-publication.js';
-/** A local denial was written inside an office container. It may be cleared
- * only together with a saved boxed view of a container proven absent: that
- * office incarnation, and any process it launched, no longer exists. */
-const DOCKER_ABSENT_LAUNCH_TRANSPORTS: readonly string[] = ['docker', 'local-mux', 'local-pty'];
 import { stageProviderLaunch, type ProviderLaunchSource, type ProviderLaunchIntent, ProviderLaunchHistory, ProviderLaunchPublication } from './provider-launch-publication.js';
 
 /**
@@ -134,9 +134,10 @@ interface StoppedProviderWrite {
 }
 
 type CheckedWrite =
-  | [purpose: Exclude<CheckedStatePurpose, 'provider' | 'recovery-stopped'>, project?: (before: string) => string]
-  | [purpose: 'provider', project: (before: string) => NativeLaunchSubmission | null]
-  | [purpose: 'recovery-stopped', project: (before: string) => NativeLaunchSubmission, recovery: NativeStoppedRevision];
+  | [purpose: CheckedStatePurpose]
+  | [purpose: 'provider', project: (before: string) => NativeProjectedSubmission | null]
+  | [purpose: 'absent-laptop' | 'plan-target', project: (before: string) => NativeProjectedSubmission]
+  | [purpose: 'recovery-stopped', project: (before: string) => NativeProjectedSubmission, recovery: NativeStoppedRevision];
 
 type ActiveUsage = Partial<Pick<Session, 'inputTokens' | 'outputTokens' | 'totalCost'>>;
 
@@ -763,23 +764,28 @@ export class StateStore {
 
   async commitDockerPlanTarget(
     saved: AppState['sessions'][string],
-    project: (before: string) => string,
+    issued: NativePlanCompanyPublication,
     current: () => void
   ): Promise<void> {
-    return this.serializeWrite(() =>
+    // Pin one snapshot before waiting for earlier writes. The native journal
+    // checks its target, owner and account before the writer can accept it.
+    const wire = JSON.stringify(saved);
+    const { id } = JSON.parse(wire) as AppState['sessions'][string];
+    return this.serializeWrite(() => {
+      const previous = this.savedSessions.get(id);
       this.acknowledgeMainState(
+        () => {},
         () => {
-          this.writeSavedSession(saved.id, saved);
+          current();
+          if (this.savedSessions.get(id) !== previous) throw Error('Target session changed during publication');
         },
-        current,
-        (before) => {
-          const previous = (JSON.parse(before) as AppState).sessions[saved.id];
-          this.writeSavedSession(saved.id, previous);
-        },
+        () => {},
         'plan-target',
-        project
-      )
-    );
+        (before) => this.#mainPublication.submitPlanTarget(issued, before, wire)
+      );
+      // A replay has already checked the existing row. Preserve its identity.
+      if (previous == null) this.savedSessions.set(id, wire);
+    });
   }
   /** Use the acknowledged saved-session writer for the verified replacement and its receipt. */
   async commitBoxedRecoveryAdoption(session: Session, offer: string, install: () => void, current: () => void): Promise<void> {
@@ -867,9 +873,7 @@ export class StateStore {
     const live = this.#providerLaunchOwners.get(sessionId)?.deref();
     if (
       row &&
-      (!DOCKER_ABSENT_LAUNCH_TRANSPORTS.includes(row.transport) ||
-        (row.transport !== 'docker' && !this.getSession(sessionId)?.docker) ||
-        row.owner !== (owner ?? null) ||
+      (!this.#providerLaunchHistory.canClearAbsent(sessionId, !!this.getSession(sessionId)?.docker, owner) ||
         (live && !(discardedViewer && live.owns(discardedViewer))))
     )
       return 'DOCKER_REPROVISION_LAUNCH_INTENT_FOREIGN';
@@ -896,13 +900,14 @@ export class StateStore {
   async commitDockerAbsentReprovision(proof: unknown): Promise<'cleared' | 'unchanged'> {
     return this.serializeWrite(() => {
       const scope = requireDockerAbsentSessionRetirement(proof);
+      const original = JSON.stringify(this.getSession(scope.sessionId));
+      const row = this.#providerLaunchHistory.get(scope.sessionId);
       const refuse = (code: string): never => {
         throw new DockerEmployeeContinuationError(code);
       };
       const validate = () => {
         requireDockerAbsentSessionRetirement(proof);
-        const saved = this.getSession(scope.sessionId),
-          row = this.#providerLaunchHistory.get(scope.sessionId);
+        const saved = this.getSession(scope.sessionId);
         if (!saved || saved.id !== scope.sessionId || saved.owner !== scope.owner || saved.remote)
           refuse('DOCKER_REPROVISION_SAVED_SESSION_REQUIRED');
         if (saved!.nativePlanRetiredBy !== undefined) refuse('DOCKER_REPROVISION_SESSION_RETIRED');
@@ -910,43 +915,29 @@ export class StateStore {
         if (saved!.docker && !stale) refuse('DOCKER_REPROVISION_SESSION_VIEW_FOREIGN');
         if (!stale && (saved!.providerDispatchHeld || saved!.terminalInputHeld))
           refuse('DOCKER_REPROVISION_SESSION_HELD');
-        if (!this.#providerLaunchHistory.observed) refuse('DOCKER_REPROVISION_LAUNCH_HISTORY_UNCONFIRMED');
-        if (
-          row &&
-          (!DOCKER_ABSENT_LAUNCH_TRANSPORTS.includes(row.transport) ||
-            (row.transport !== 'docker' && !stale) ||
-            row.owner !== (scope.owner ?? null) ||
-            this.#providerLaunchOwners.get(scope.sessionId)?.deref())
-        )
+        if (JSON.stringify(saved) !== original) refuse('DOCKER_REPROVISION_SESSION_VIEW_FOREIGN');
+        if (this.#providerLaunchHistory.get(scope.sessionId) !== row)
           refuse('DOCKER_REPROVISION_LAUNCH_INTENT_FOREIGN');
+        const blocker = this.dockerAbsentReprovisionBlocker(scope.sessionId, scope.owner);
+        if (blocker) refuse(blocker);
       };
       validate();
-      const before = this.getSession(scope.sessionId)!,
-        row = this.#providerLaunchHistory.get(scope.sessionId);
-      if (!before.docker && !row) return 'unchanged';
+      if (!this.getSession(scope.sessionId)!.docker && !row) return 'unchanged';
+      let saved!: string;
       this.acknowledgeMainState(
-        () => {
-          validate();
-          const next = { ...this.getSession(scope.sessionId)!, status: 'stopped' as const, pid: null };
-          if (next.docker) {
-            delete next.docker;
-            delete next.providerDispatchHeld;
-            delete next.terminalInputHeld;
-            delete next.viewerInputHeld;
-          }
-          this.writeSavedSession(scope.sessionId, next);
-          this.#providerLaunchHistory.remove(scope.sessionId);
-          this.#providerLaunchOwners.delete(scope.sessionId);
-        },
-        // After mutation only the canonical retirement remains to re-check.
-        () => void requireDockerAbsentSessionRetirement(proof),
-        (serialized) => {
-          const saved = (JSON.parse(serialized) as AppState).sessions[scope.sessionId];
-          this.writeSavedSession(scope.sessionId, saved);
-          if (row) this.#providerLaunchHistory.set(scope.sessionId, row);
-        },
-        'config'
+        () => {},
+        validate,
+        () => {},
+        'absent-laptop',
+        (base) => {
+          const result = this.#mainPublication.submitAbsent(base, scope);
+          saved = result.saved;
+          return result.submission;
+        }
       );
+      this.savedSessions.set(scope.sessionId, saved);
+      this.#providerLaunchHistory.remove(scope.sessionId);
+      this.#providerLaunchOwners.delete(scope.sessionId);
       return 'cleared';
     });
   }
@@ -957,7 +948,7 @@ export class StateStore {
     restore: (before: string) => void,
     ...write: CheckedWrite
   ): void {
-    const [purpose, projection, recovery] = write;
+    const [purpose, , recovery] = write;
     if (!this.#mainPublication.allowsRecovery(recovery)) throw this.#heldError;
     // An acknowledged write is never refused by the save breaker: it is rare, it reports its own failure to its
     // caller, and its success is the first proof that space has returned, which closes the breaker.
@@ -972,14 +963,14 @@ export class StateStore {
     try {
       mutate();
       this.ensureDir();
-      if (purpose === 'provider' || purpose === 'recovery-stopped') {
-        const projected = projection(before);
+      if (write.length === 1) {
+        attempted = this.serializeState();
+        if (attempted === null) throw new Error('Acknowledged state publication unavailable');
+        ticket = this.#mainPublication.submit(attempted, write[0]);
+      } else {
+        const projected = write[1](before);
         if (!projected) throw new Error('Acknowledged state publication unavailable');
         ({ attempted, ticket } = projected);
-      } else {
-        attempted = projection ? projection(before) : this.serializeState();
-        if (attempted === null) throw new Error('Acknowledged state publication unavailable');
-        ticket = this.#mainPublication.submit(attempted, purpose);
       }
       try {
         publishStateFile(this.filePath, ticket, this.#mainPublication, validate);
@@ -1006,6 +997,7 @@ export class StateStore {
         provider: 'Provider launch publication unconfirmed; dispatch refused',
         config: 'Configuration publication unconfirmed; save not acknowledged',
         'recovery-stopped': 'Configuration publication unconfirmed; save not acknowledged',
+        'absent-laptop': 'Laptop retirement unconfirmed; save not acknowledged',
         'plan-target': 'Target saved session publication unconfirmed; plan move held',
         'boxed-adoption': 'Boxed recovery publication unconfirmed; input held',
       }[purpose];

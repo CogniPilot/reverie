@@ -11,6 +11,7 @@ use super::{
     docker::validate_cursor,
     status::{encode, is_text, object},
 };
+use crate::main_state::{MainStatePublication, PublicationKind, Submission};
 use reverie_contracts::{
     docker_worker_source::runtime_recipe_digest,
     js_json::{self, Object, Value},
@@ -118,9 +119,22 @@ impl PlanCompanyPublication {
         self.saved_session_id(&saved).map(|_| ())
     }
 
-    /// Insert or re-observe only the reserved target. The caller publishes
-    /// under the main-state lock and fences the journal at the rename.
-    pub fn project_session(&self, state: &str, saved: &str) -> Result<String> {
+    /// Bind this journal's target to the checked write before exposing the
+    /// projected bytes. The caller still fences the journal at the rename.
+    pub fn submit_session(
+        &self,
+        writer: &mut MainStatePublication,
+        state: &str,
+        saved: &str,
+    ) -> Result<(Submission, String)> {
+        let attempted = self.project_session(state, saved)?;
+        let ticket = writer
+            .submit(attempted.clone(), PublicationKind::Checked)
+            .map_err(|_| PUBLICATION_CHANGED)?;
+        Ok((ticket, attempted))
+    }
+
+    fn project_session(&self, state: &str, saved: &str) -> Result<String> {
         if self.marker == Marker::Absent {
             return Err(PUBLICATION_CHANGED);
         }

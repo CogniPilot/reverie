@@ -10,6 +10,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { Session, ProviderDispatchUnconfirmedError } from '../src/session.js';
+import { planTarget } from './helpers/plan-target.js';
 import { StateStore, StatePublicationUnconfirmedError, AcknowledgedStateWriteError } from '../src/state-store.js';
 import * as storeModule from '../src/state-store.js';
 import { nativeOffice } from '../src/owner-auth/native-module.js';
@@ -461,6 +462,48 @@ function publishedLaunch(transport: 'local-pty' | 'native-ordinary' = 'local-pty
   expect(launch.acknowledgedUnused).toBe(true);
   return { publication, launch, sessionId, snapshot, attempted, intent };
 }
+it.each(['ordinary', 'config', 'watcher', 'plan-target', 'boxed-adoption'] as const)(
+  '%s saves cannot drop, replace or hide a published launch denial',
+  (purpose) => {
+    const { publication, sessionId, attempted } = publishedLaunch('native-ordinary');
+    const edited = { ...JSON.parse(attempted), unrelated: 'preserved' };
+    const key = PROVIDER_LAUNCH_DISK_KEY;
+    const history = edited[key];
+    const absent = { ...edited };
+    delete absent[key];
+    const changed = { ...history.rows[sessionId], attemptId: '319b1f81-56b6-435b-91f1-b3b99d47ebb3' };
+    if (purpose !== 'ordinary') publication.stageChecked();
+    const submit = (base: string) => {
+      if (purpose !== 'plan-target') return publication.submit(base, purpose);
+      const { target, issued } = planTarget();
+      return publication.submitPlanTarget(issued, base, JSON.stringify(target)).ticket;
+    };
+    for (const replacement of [
+      absent,
+      { ...edited, [key]: { ...history, rows: {} } },
+      { ...edited, [key]: { ...history, rows: { [sessionId]: changed } } },
+      { ...edited, [key]: { ...history, version: 99 } },
+    ]) {
+      expect(() => submit(JSON.stringify(replacement))).toThrow();
+    }
+    if (purpose === 'plan-target')
+      expect(() => Reflect.apply(publication.submit, publication, [JSON.stringify(edited), purpose])).toThrow();
+    const ticket = submit(JSON.stringify(edited));
+    expect(ticket.acknowledged).toBe(false);
+    expect(publication.rejectSubmission(false, ticket)).toBe(false);
+    expect(disk()[key].rows[sessionId]).toEqual(history.rows[sessionId]);
+  }
+);
+it('an ordinary rewrite cannot turn unconfirmed launch history into an empty observation', () => {
+  const key = PROVIDER_LAUNCH_DISK_KEY;
+  const state = { sessions: {}, [key]: { version: 1, kind: 'unconfirmed', rows: {} } };
+  fs.writeFileSync(file, JSON.stringify(state));
+  const publication = new (nativeOffice().OfficeMainStatePublication)(file);
+  publication.open('{}');
+  expect(() => publication.submit('{"sessions":{}}', 'ordinary')).toThrow();
+  const saved = publication.submit(JSON.stringify(state), 'ordinary');
+  expect(publication.rejectSubmission(false, saved)).toBe(false);
+});
 it.each(['retireUnused', 'retireStopped'] as const)(
   'a committed launch cannot %s on a boolean without publishing its removal',
   (method) => {

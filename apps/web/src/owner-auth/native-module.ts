@@ -2103,7 +2103,15 @@ export interface NativeSaveWake {
   readonly retry: boolean;
 }
 
-export type NativeProviderLaunchHistory = InstanceType<OfficeModule['OfficeProviderLaunchHistory']>;
+export interface NativeProviderLaunchHistory {
+  readonly observed: boolean;
+  hold(): void;
+  contains(id: string): boolean;
+  canClearAbsent(id: string, boxed: boolean, owner?: string): boolean;
+  setRow(id: string, wire: string): void;
+  removeRow(id: string): void;
+  observeSaved(wire: string | undefined, backup: boolean): Array<{ id: string; wire: string }>;
+}
 
 export interface NativeMainStateImport {
   readonly sessions: NativeSavedSessions;
@@ -2117,8 +2125,9 @@ export interface NativeMainStateImport {
 export interface NativeStoppedRevision { readonly stoppedRevision: unique symbol }
 export interface NativeStateSubmission { readonly submission: unique symbol; readonly acknowledged: boolean }
 export interface NativeProviderWrite { readonly providerWrite: unique symbol }
-export interface NativeLaunchSubmission { readonly ticket: NativeStateSubmission; readonly attempted: string }
-export type CheckedStatePurpose = 'watcher' | 'provider' | 'config' | 'recovery-stopped' | 'plan-target' | 'boxed-adoption';
+export interface NativeProjectedSubmission { readonly ticket: NativeStateSubmission; readonly attempted: string }
+export type CheckedStatePurpose = 'watcher' | 'config' | 'boxed-adoption';
+export type NativePlanCompanyPublication = ReturnType<OfficeModule['officePlanCompanyPublication']>;
 
 export interface NativeMainStatePublication {
   open(defaults: string): NativeMainStateImport;
@@ -2131,10 +2140,13 @@ export interface NativeMainStatePublication {
   checkStoppedRevision(revision?: NativeStoppedRevision): void;
   publicationHeld(): boolean;
   allowsRecovery(previous?: NativeStoppedRevision): boolean;
-  submit(json: string, purpose: Exclude<CheckedStatePurpose, 'provider' | 'recovery-stopped'> | 'ordinary'): NativeStateSubmission;
-  submitLaunch(write: NativeProviderWrite, base: string, id: string, snapshot: string, previous?: string): NativeLaunchSubmission;
-  submitUnused(launch: NativeProviderLaunch, base: string, id: string, expectedPrior?: string): NativeLaunchSubmission;
-  submitStopped(recovery: NativeStoppedRevision, base: string, snapshot: string, launch?: NativeProviderLaunch): NativeLaunchSubmission;
+  submit(json: string, purpose: CheckedStatePurpose | 'ordinary'): NativeStateSubmission;
+  submitPlanTarget(issued: NativePlanCompanyPublication, base: string, saved: string): NativeProjectedSubmission;
+  submitLaunch(write: NativeProviderWrite, base: string, id: string, snapshot: string, previous?: string): NativeProjectedSubmission;
+  submitUnused(launch: NativeProviderLaunch, base: string, id: string, expectedPrior?: string): NativeProjectedSubmission;
+  submitStopped(recovery: NativeStoppedRevision, base: string, snapshot: string, launch?: NativeProviderLaunch): NativeProjectedSubmission;
+  submitAbsent(base: string, scope: import('../docker-absent-reprovision-proof.js').DockerAbsentSessionScope):
+    { readonly submission: NativeProjectedSubmission; readonly saved: string };
   confirmBoxed(ticket: NativeStateSubmission): boolean;
   acknowledge(ticket: NativeStateSubmission): boolean;
   rejectSubmission(uncertain: boolean, ticket?: NativeStateSubmission): boolean;
@@ -2447,14 +2459,7 @@ interface OfficeModule {
   officeSaveMainState(
     path: string, ticket: NativeStateSubmission, publication: NativeMainStatePublication
   ): Promise<MainStateProblem | null | undefined>;
-  OfficeProviderLaunchHistory: new () => {
-    readonly observed: boolean;
-    hold(): void;
-    contains(id: string): boolean;
-    setRow(id: string, wire: string): void;
-    removeRow(id: string): void;
-    observeSaved(wire: string | undefined, backup: boolean): Array<{ id: string; wire: string }>;
-  };
+  OfficeProviderLaunchHistory: { new (): NativeProviderLaunchHistory; readonly prototype: NativeProviderLaunchHistory };
   officeProviderScreenEvidence(text: string, mark: string | undefined, working: boolean): ProviderScreenEvidence;
   OfficeTerminalReplay: new (
     query: { full?: string; lines?: string; tail?: string; alt?: string },
@@ -3000,7 +3005,6 @@ interface OfficeModule {
   officePlanCompanyPublication(wire: string): {
     requireSource(company: string): void;
     requireSession(saved: string): void;
-    projectSession(state: string, saved: string): string;
     requireRecipe(recipe: string, profile?: string): void;
     publish(company: string, recipe: string, profile?: string): string;
     ready(company: string): string;
@@ -3431,7 +3435,10 @@ export function nativeOffice(): OfficeModule {
   requireNativeMethods(candidate.OfficeMainStatePublication, [
     'open', 'fresh', 'importBackup', 'prepareDirectory', 'checkLaunch', 'checkRetiredLaunch', 'selectStoppedRevision', 'checkStoppedRevision',
     'stageChecked', 'publicationHeld', 'allowsRecovery', 'submit', 'submitLaunch', 'submitUnused', 'submitStopped',
-    'acknowledge', 'rejectSubmission', 'confirmBoxed',
+    'submitAbsent', 'submitPlanTarget', 'acknowledge', 'rejectSubmission', 'confirmBoxed',
+  ]);
+  requireNativeMethods(candidate.OfficeProviderLaunchHistory, [
+    'hold', 'contains', 'canClearAbsent', 'setRow', 'removeRow', 'observeSaved',
   ]);
   requireNativeMethods(candidate.OfficeStateSessions, [
     'readField', 'selectField', 'patchField', 'checkpointFields', 'sealFields', 'rollbackFields', 'snapshot',

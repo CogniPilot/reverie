@@ -10,7 +10,7 @@ use crate::{
     main_state::{confirm_revision, location},
 };
 use reverie_contracts::provider_launch::{
-    LaunchScope,
+    LaunchHistory, LaunchScope,
     state_edit::{self, Change},
 };
 use reverie_core::provider_launch::WriterAdmission;
@@ -85,6 +85,7 @@ struct Pending {
     receipt: Option<Arc<OnceLock<Outcome>>>,
     confirmed: bool,
     effect: Option<ProviderEffect>,
+    denials: LaunchHistory,
 }
 
 impl Pending {
@@ -208,9 +209,7 @@ impl MainStatePublication {
         snapshot: &str,
     ) -> Result<(Submission, String)> {
         need(Arc::ptr_eq(&self.epoch, &write.epoch), StoreFault::Changed)?;
-        if previous.is_some() {
-            self.require_observed_launch(id, previous)?;
-        }
+        self.require_observed_launch(id, previous)?;
         let change = Change::Launch {
             intent: &write.intent,
             snapshot,
@@ -241,6 +240,9 @@ impl MainStatePublication {
             StoreFault::Changed,
         )?;
         self.observed()?;
+        let selected = effect.as_ref().map(ProviderEffect::session);
+        let denials = state_edit::retained_history(&json, &self.denials, selected)
+            .map_err(|_| StoreError::Refused(StoreFault::Changed))?;
         match &kind {
             TransferKind::Save(PublicationKind::Ordinary) => self.require_idle()?,
             _ => self.seal_checked(kind.recovery())?,
@@ -253,6 +255,7 @@ impl MainStatePublication {
             receipt: None,
             confirmed: false,
             effect,
+            denials,
         });
         Ok(Submission(ticket))
     }
@@ -319,6 +322,7 @@ impl MainStatePublication {
         )?;
         let bytes = active.bytes.clone();
         let effect = active.effect.take();
+        self.denials = std::mem::take(&mut active.denials);
         self.publications = Publications::default();
         let closed = self.advance(bytes);
         if let Some(effect) = effect {

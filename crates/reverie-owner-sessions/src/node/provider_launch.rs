@@ -44,6 +44,16 @@ impl OfficeProviderLaunchHistory {
     }
 
     #[napi]
+    pub fn can_clear_absent(
+        &self,
+        id: Utf16String,
+        boxed: bool,
+        owner: Option<Utf16String>,
+    ) -> bool {
+        self.0.can_clear_absent(&id, owner.as_deref(), boxed)
+    }
+
+    #[napi]
     pub fn set_row(&mut self, id: Utf16String, wire: String) -> Result<()> {
         self.0
             .set_row(id.to_vec(), &wire)

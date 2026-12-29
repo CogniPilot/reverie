@@ -22,7 +22,7 @@ pub fn office_plan_company_publication(wire: String) -> Result<OfficePlanCompany
 }
 
 #[napi]
-pub struct OfficePlanCompanyPublication(PlanCompanyPublication);
+pub struct OfficePlanCompanyPublication(pub(super) PlanCompanyPublication);
 
 #[napi]
 impl OfficePlanCompanyPublication {
@@ -34,13 +34,6 @@ impl OfficePlanCompanyPublication {
     #[napi]
     pub fn require_session(&self, saved: String) -> Result<()> {
         self.0.require_session(&saved).map_err(Error::from_reason)
-    }
-
-    #[napi]
-    pub fn project_session(&self, state: String, saved: String) -> Result<String> {
-        self.0
-            .project_session(&state, &saved)
-            .map_err(Error::from_reason)
     }
 
     #[napi]
