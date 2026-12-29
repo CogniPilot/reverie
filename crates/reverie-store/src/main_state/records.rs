@@ -3,9 +3,11 @@ mod deletion;
 mod pin;
 mod reboot_offer;
 mod reboot_thread;
+mod snapshot;
 mod surviving_pane;
 
 pub use deletion::{DetachedRetirement, SavedDeletion};
+pub use pin::SavedPin;
 pub use reboot_offer::SavedBootOffer;
 pub use reboot_thread::SavedCodexThreadRepair;
 pub use surviving_pane::SavedPaneRestore;
@@ -134,23 +136,6 @@ impl SessionFragments {
         self.rows.shift_remove(id);
     }
 
-    /// Commit a pin update to the exact saved row the caller just authorized.
-    pub fn set_pin(
-        &mut self,
-        id: &[u16],
-        observed: &str,
-        pinned_at: Option<f64>,
-    ) -> Result<bool, &'static str> {
-        let Some(record) = self.rows.get_mut(id) else {
-            return Ok(false);
-        };
-        if record.get() != observed {
-            return Ok(false);
-        }
-        *record = Arc::from(pin::update(observed, pinned_at)?);
-        Ok(true)
-    }
-
     /// Demote or remove the exact row currently owned by the saved registry.
     pub fn retire(&mut self, id: &[u16]) -> Result<SessionRetirement, &'static str> {
         let Some(record) = self.rows.get(id) else {
@@ -272,20 +257,6 @@ impl SessionFragments {
         json
     }
 
-    /// Build the complete wire document in registry order. Publication remains
-    /// fenced by the exact originally observed disk revision.
-    pub fn snapshot(&self, metadata: &RawValue) -> Option<String> {
-        let fields = metadata.get().strip_prefix('{')?.strip_suffix('}')?;
-        let mut snapshot = String::from(r#"{"sessions":"#);
-        self.write_records(&mut snapshot);
-        if !fields.is_empty() {
-            snapshot.push(',');
-            snapshot.push_str(fields);
-        }
-        snapshot.push('}');
-        Some(snapshot)
-    }
-
     fn write_records(&self, json: &mut String) {
         json.push('{');
         for (index, (id, record)) in self.ordered_rows().into_iter().enumerate() {
@@ -304,6 +275,31 @@ impl SessionFragments {
         // Match ECMAScript own property order, including imported numeric session IDs.
         rows.sort_by_key(|(id, _)| js_json::array_index(id).unwrap_or(u32::MAX));
         rows
+    }
+}
+
+/// Check the field names without decoding unrelated legacy extensions.
+fn unique_fields(wire: &str) -> Option<IndexMap<Vec<u16>, &str>> {
+    let mut fields = IndexMap::new();
+    for (key, raw) in js_json::raw_members(wire).ok()? {
+        if fields.insert(key, raw).is_some() {
+            return None;
+        }
+    }
+    Some(fields)
+}
+
+/// JS emits array-index keys first, then the other keys in insertion order.
+fn write_fields(json: &mut String, mut fields: IndexMap<Vec<u16>, &str>, mut comma: bool) {
+    fields.sort_by_cached_key(|key, _| js_json::array_index(key).unwrap_or(u32::MAX));
+    for (key, value) in fields {
+        if comma {
+            json.push(',');
+        }
+        comma = true;
+        js_json::quote(json, &key);
+        json.push(':');
+        json.push_str(value);
     }
 }
 
@@ -400,14 +396,16 @@ mod tests {
             format!(r#"{{"name":"\ud801","pinHistory":{nested},"pinned":true,"pinnedAt":12}}"#);
         rows.set(id.clone(), legacy.clone()).unwrap();
 
-        assert!(!rows.set_pin(&id, "{}", None).unwrap());
+        let unpin = rows.prepare_pin(&id, None).unwrap().unwrap();
+        assert!(unpin.owner().is_none());
         assert_eq!(rows.get(&id), Some(legacy.as_str()));
-        assert!(rows.set_pin(&id, &legacy, None).unwrap());
+        assert!(rows.commit_pin(&unpin));
         let unpinned = format!(r#"{{"name":"\ud801","pinHistory":{nested}}}"#);
         assert_eq!(rows.get(&id), Some(unpinned.as_str()));
 
-        assert!(!rows.set_pin(&id, &legacy, Some(40.0)).unwrap());
-        assert!(rows.set_pin(&id, &unpinned, Some(42.0)).unwrap());
+        assert!(!rows.commit_pin(&unpin));
+        let pin = rows.prepare_pin(&id, Some(42.0)).unwrap().unwrap();
+        assert!(rows.commit_pin(&pin));
         let pinned =
             format!(r#"{{"name":"\ud801","pinHistory":{nested},"pinned":true,"pinnedAt":42}}"#);
         assert_eq!(rows.get(&id), Some(pinned.as_str()));
@@ -571,13 +569,15 @@ mod tests {
         )
         .unwrap();
         rows.set(other.clone(), "{}".into()).unwrap();
-        let metadata =
-            RawValue::from_string(r#"{"sessionOrder":["42","\ud800"],"config":{}}"#.into())
+        let layouts =
+            crate::main_state::tab_layout::state::Layouts::read(Some(r#"["42","\ud800"]"#), None)
                 .unwrap();
+        let usage = crate::main_state::usage::UsageHistory::read("{}", None).unwrap();
         assert_eq!(
-            rows.snapshot(&metadata).as_deref(),
+            rows.snapshot(r#"{"config":{}}"#, &Default::default(), &usage, &layouts)
+                .as_deref(),
             Some(
-                r#"{"sessions":{"42":{},"\ud800":{"unknown":{"flag":true},"name":"\ud801"}},"sessionOrder":["42","\ud800"],"config":{}}"#
+                r#"{"sessions":{"42":{},"\ud800":{"unknown":{"flag":true},"name":"\ud801"}},"config":{},"__providerLaunchIntentsV1":{"version":1,"kind":"observed","rows":{}},"globalStats":{},"sessionOrder":["42","\ud800"]}"#
             )
         );
         rows.remove(&other);

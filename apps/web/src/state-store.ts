@@ -31,7 +31,6 @@ import {
   AppState,
   createInitialState,
   GlobalStats,
-  createInitialGlobalStats,
   TokenStats,
   TokenUsageEntry,
 } from './types.js';
@@ -50,7 +49,7 @@ import {
   requireDockerAbsentSessionRetirement,
 } from './docker-absent-reprovision-proof.js';
 import { DockerEmployeeContinuationError } from './docker-employee-continuation.js';
-import { nativeOffice, type NativeMainStateImport, type NativeMainStatePublication, type NativeSaveWake, type NativeUsageUpdate, type ProviderWriterCheck } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeMainStateImport, type NativeProviderLaunchHistory, type NativeMainStatePublication, type NativeSaveWake, type NativeUsageUpdate, type ProviderWriterCheck } from './owner-auth/native-module.js';
 import { publishStateFile, saveStateFile, StateFileWriteError } from './state-file-publication.js';
 /** A local denial was written inside an office container. It may be cleared
  * only together with a saved boxed view of a container proven absent: that
@@ -168,7 +167,8 @@ export interface NativeSavedSessions {
   setFromOwner(id: string, owner: string | undefined, snapshot: string, supplied: string[]): void;
   delete(id: string): void;
   captureBootOffer(ids: string[]): NativeSavedBootOffer;
-  setPin(id: string, observed: string, pinnedAt?: number): boolean;
+  preparePin(id: string, pinnedAt?: number): NativeSavedPin | null | undefined;
+  commitPin(pin: NativeSavedPin): boolean;
   planSurvivingPane(id: string, mux: string, nestedResume: boolean): NativeSavedPaneRestore | null | undefined;
   survivingPaneRestoreCurrent(plan: NativeSavedPaneRestore): boolean;
   captureCodexThreadRepair(id: string): NativeSavedCodexThreadRepair | null | undefined;
@@ -183,12 +183,18 @@ export interface NativeSavedSessions {
   ): { cleaned: StaleSession[]; projection?: string };
   get(id: string): string | null | undefined;
   sessionsJson(): string;
-  snapshot(metadata: string): string;
+  snapshot(metadata: string, launches: NativeProviderLaunchHistory, usage: NativeUsageHistory, layouts: NativeTabLayouts): string;
 }
 
 export interface NativeSavedPaneRestore {
   readonly config: string;
   readonly saved: string | null | undefined;
+}
+
+declare const savedPin: unique symbol;
+interface NativeSavedPin {
+  readonly [savedPin]: true;
+  readonly owner?: string | null;
 }
 
 declare const codexThreadRepair: unique symbol;
@@ -216,6 +222,7 @@ function storedView<T>(wire: string | null | undefined): T | undefined {
 
 export class StateStore {
   private tabRecords!: NativeTabLayouts;
+  private projectedKeys!: ReadonlySet<string>;
   private usage!: NativeUsageHistory;
   #stoppedProviderWrites = new WeakMap<EmployeeRecoveryAttempt, StoppedProviderWrite>();
   #stoppedProviderRetirements = new WeakMap<
@@ -626,32 +633,8 @@ export class StateStore {
   private adoptState(loaded: NativeMainStateImport): AppState {
     const state = JSON.parse(loaded.metadata) as AppState;
     state.config.stateFilePath = this.filePath;
-    const result = this.withSessionRecords(state, loaded.sessions);
-    const fallback = loaded.origin === 'backup' || loaded.origin === 'held-backup';
-    try {
-      this.#providerLaunchHistory.observeSaved(loaded.history ?? undefined, fallback);
-    } catch {
-      this.#providerLaunchHistory.hold();
-    }
-    if (loaded.origin === 'held' || loaded.origin === 'held-backup') {
-      this.#providerLaunchHistory.hold();
-      this.holdMainPublication(Object.freeze({ operation: 'open', reason: 'unconfirmed state file' }));
-    }
-    if (fallback) {
-      try { console.warn('[StateStore] Recovered state from backup'); } catch { /* Already recovered. */ }
-    }
-    return result;
-  }
-
-  /** Project native session records through the existing AppState view. */
-  private withSessionRecords(state: AppState, sessions: NativeSavedSessions): AppState {
-    const records = new (nativeOffice().OfficeTabLayouts)(
-      JSON.stringify(state.sessionOrder), JSON.stringify(state.tabLayouts),
-    );
-    const usage = new (nativeOffice().OfficeUsageHistory)(
-      JSON.stringify(state.globalStats ?? createInitialGlobalStats()), JSON.stringify(state.tokenStats ?? undefined),
-    );
-    Object.defineProperties(state, {
+    const { usage, layouts: records, sessions } = loaded;
+    const views = {
       globalStats: {
         configurable: false,
         enumerable: true,
@@ -679,10 +662,25 @@ export class StateStore {
         get: () => storedView<AppState['tabLayouts']>(records.tabs()),
         set: (value: AppState['tabLayouts']) => records.replaceTabs(JSON.stringify(value)),
       },
-    });
+    };
+    Object.defineProperties(state, views);
+    this.projectedKeys = new Set([...Object.keys(views), PROVIDER_LAUNCH_DISK_KEY]);
     this.usage = usage;
     this.tabRecords = records;
     this.savedSessions = sessions;
+    const fallback = loaded.origin === 'backup' || loaded.origin === 'held-backup';
+    try {
+      this.#providerLaunchHistory.observeSaved(loaded.history ?? undefined, fallback);
+    } catch {
+      this.#providerLaunchHistory.hold();
+    }
+    if (loaded.origin === 'held' || loaded.origin === 'held-backup') {
+      this.#providerLaunchHistory.hold();
+      this.holdMainPublication(Object.freeze({ operation: 'open', reason: 'unconfirmed state file' }));
+    }
+    if (fallback) {
+      try { console.warn('[StateStore] Recovered state from backup'); } catch { /* Already recovered. */ }
+    }
     return state;
   }
 
@@ -1026,27 +1024,15 @@ export class StateStore {
     }
   }
 
-  /** Compose the native saved session table with the remaining console state. */
+  /** Leave projected fields in their native owners, including during backup repair. */
   private assembleStateJson(): string {
     const state = this.state;
-    const metadata = {
-      tasks: state.tasks,
-      ralphLoop: state.ralphLoop,
-      config: state.config,
-      [PROVIDER_LAUNCH_DISK_KEY]: this.#providerLaunchHistory.snapshot(),
-      globalStats: state.globalStats || undefined,
-      tokenStats: state.tokenStats || undefined,
-      cronJobs: state.cronJobs || undefined,
-      cronJobRuns: state.cronJobRuns || undefined,
-      sessionOrder: state.sessionOrder || undefined,
-      tabLayouts: state.tabLayouts,
-    };
-    const retainedFields = Object.fromEntries(
-      Object.keys(state)
-        .filter(key => key !== 'sessions' && !Object.hasOwn(metadata, key))
-        .map(key => [key, Reflect.get(state, key)])
+    const metadata = Object.fromEntries(
+      Object.keys(state).filter(key => !this.projectedKeys.has(key)).map(key => [key, Reflect.get(state, key)])
     );
-    return this.savedSessions.snapshot(JSON.stringify({ ...metadata, ...retainedFields }));
+    return this.#providerLaunchHistory.assembleMainState(
+      JSON.stringify(metadata), this.savedSessions, this.usage, this.tabRecords,
+    );
   }
 
   private serializeState(): string | null {
@@ -1241,11 +1227,9 @@ export class StateStore {
   setSavedSessionPin(
     id: string, pinned: boolean, mayAccess: (owner: string | undefined) => boolean
   ): { pinned: boolean; pinnedAt?: number } | null {
-    const observed = this.savedSessions.get(id);
-    const row = storedView<AppState['sessions'][string]>(observed);
-    if (observed == null || !row || !mayAccess(row.owner)) return null;
     const pinnedAt = pinned ? Date.now() : undefined;
-    if (!this.savedSessions.setPin(id, observed, pinnedAt)) return null;
+    const edit = this.savedSessions.preparePin(id, pinnedAt);
+    if (!edit || !mayAccess(edit.owner ?? undefined) || !this.savedSessions.commitPin(edit)) return null;
     this.save();
     return { pinned, pinnedAt };
   }
@@ -1420,12 +1404,12 @@ export class StateStore {
 
   /** Returns the global tab order (ordered sessionIds), [] if unset. COD-131. */
   getSessionOrder(): string[] {
-    return this.state.sessionOrder ?? [];
+    return storedView<string[]>(this.tabRecords.order()) ?? [];
   }
 
   /** Persists the global tab order (ordered sessionIds) and triggers a debounced save. COD-131. */
   setSessionOrder(order: string[]): void {
-    this.state.sessionOrder = order;
+    this.tabRecords.replaceOrder(JSON.stringify(order));
     this.save();
   }
 
@@ -1436,7 +1420,7 @@ export class StateStore {
 
   /** Returns a defensive snapshot of every stored owner layout. */
   getTabLayouts(): Record<string, TabLayout> {
-    return this.state.tabLayouts ?? {};
+    return storedView<Record<string, TabLayout>>(this.tabRecords.tabs()) ?? {};
   }
 
   /** Validates and atomically persists one owner layout. */
@@ -1461,8 +1445,7 @@ export class StateStore {
   reset(): void {
     this.assertMainPublication();
     if (this._saveInFlight) throw new Error('State write is in progress; reset refused');
-    this.state = this.withSessionRecords(createInitialState(), new (nativeOffice().OfficeStateSessions)());
-    this.state.config.stateFilePath = this.filePath;
+    this.state = this.adoptState(this.#mainPublication.fresh(JSON.stringify(createInitialState())));
     this.save();
     this.saveNow(); // Immediate save for reset operations
   }

@@ -431,10 +431,10 @@ describe('Stable HTTP contract (live server)', () => {
       internals.sse.removeClient(recipient);
       internals.sessions.clear();
       for (const [id, session] of previousSessions) internals.sessions.set(id, session);
-      if (previousSessionOrder) storeState.sessionOrder = [...previousSessionOrder];
-      else delete storeState.sessionOrder;
-      if (previousTabLayouts) storeState.tabLayouts = structuredClone(previousTabLayouts);
-      else delete storeState.tabLayouts;
+      // Restore through the native setters even when the original fields were
+      // absent. Deleting an accessor leaves the owner's layout behind.
+      storeState.sessionOrder = previousSessionOrder;
+      storeState.tabLayouts = previousTabLayouts;
       internals.store.save();
       commit.mockRestore();
       layoutEvent.mockRestore();
@@ -443,6 +443,7 @@ describe('Stable HTTP contract (live server)', () => {
 
     expect(internals.store.getSessionOrder()).toEqual(previousSessionOrder ?? []);
     expect(internals.store.getTabLayouts()).toEqual(previousTabLayouts ?? {});
+    expect(internals.store.getTabLayout('@single')).toEqual(previousTabLayouts?.['@single'] ?? null);
   });
 
   it('serves the same envelope on the /api/v1 alias', async () => {

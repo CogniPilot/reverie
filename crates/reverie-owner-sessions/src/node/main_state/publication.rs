@@ -1,6 +1,6 @@
 //! Sync and off-thread transports of the same checked native state writer.
 
-use super::OfficeStateSessions;
+use super::{OfficeStateSessions, OfficeTabLayouts, OfficeUsageHistory};
 use napi::{
     Env, Task,
     bindgen_prelude::{AsyncTask, Buffer, Either, Either3, Function, Null, Undefined},
@@ -37,6 +37,8 @@ fn read_file(read: &ReadState<'_>, backup: bool) -> InitialFile {
 #[napi(object, object_from_js = false)]
 pub struct OfficeMainStateImport {
     pub sessions: OfficeStateSessions,
+    pub layouts: OfficeTabLayouts,
+    pub usage: OfficeUsageHistory,
     pub metadata: String,
     pub history: Option<String>,
     pub origin: String,
@@ -46,6 +48,8 @@ impl From<MainStateImport> for OfficeMainStateImport {
     fn from(import: MainStateImport) -> Self {
         Self {
             sessions: OfficeStateSessions(import.sessions),
+            layouts: OfficeTabLayouts(RefCell::new(import.layouts)),
+            usage: OfficeUsageHistory(import.usage),
             metadata: import.metadata,
             history: import.history,
             origin: match import.origin {
@@ -84,6 +88,13 @@ impl OfficeMainStatePublication {
         self.0
             .borrow_mut()
             .initialize(startup)
+            .map(Into::into)
+            .map_err(import_error)
+    }
+
+    #[napi]
+    pub fn fresh(&self, defaults: String) -> napi::Result<OfficeMainStateImport> {
+        MainStateImport::fresh(&defaults)
             .map(Into::into)
             .map_err(import_error)
     }

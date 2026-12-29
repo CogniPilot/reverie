@@ -44,7 +44,7 @@ fn warning(error: UsageError) -> String {
 }
 
 #[napi]
-pub struct OfficeUsageHistory(UsageHistory);
+pub struct OfficeUsageHistory(pub(super) UsageHistory);
 
 fn usage_update(result: Result<bool, UsageError>) -> OfficeUsageUpdate {
     OfficeUsageUpdate {

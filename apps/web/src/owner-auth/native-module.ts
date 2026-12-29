@@ -2093,8 +2093,12 @@ export interface NativeSaveWake {
   readonly retry: boolean;
 }
 
+export type NativeProviderLaunchHistory = InstanceType<OfficeModule['OfficeProviderLaunchHistory']>;
+
 export interface NativeMainStateImport {
   readonly sessions: NativeSavedSessions;
+  readonly layouts: NativeTabLayouts;
+  readonly usage: NativeUsageHistory;
   readonly metadata: string;
   readonly history?: string | null;
   readonly origin: 'new' | 'main' | 'backup' | 'held-backup' | 'held';
@@ -2102,6 +2106,7 @@ export interface NativeMainStateImport {
 
 export interface NativeMainStatePublication {
   open(defaults: string, read: (backup: boolean) => Buffer | null | undefined): NativeMainStateImport;
+  fresh(defaults: string): NativeMainStateImport;
   importBackup(defaults: string, bytes: Buffer, retained: string): NativeMainStateImport;
   matchesObserved(bytes?: Buffer): boolean;
   recordAcknowledged(json: string): boolean;
@@ -2405,7 +2410,10 @@ interface OfficeModule {
   officeSessionSettingReply(setting: string, outcome: string, payload: string): string;
   officeSessionNameLimit(): number;
   officeTabLayoutReply(outcome: string, payload: string): { status: number; body: string };
-  OfficeMainStatePublication: new (path: string) => NativeMainStatePublication;
+  OfficeMainStatePublication: {
+    new (path: string): NativeMainStatePublication;
+    readonly prototype: NativeMainStatePublication;
+  };
   officePublishMainState(
     path: string, json: string, publication: NativeMainStatePublication,
     guard?: () => boolean, recovery?: { before?: string }
@@ -2423,7 +2431,6 @@ interface OfficeModule {
     setRow(id: string, wire: string): void;
     removeRow(id: string): void;
     observeSaved(wire: string | undefined, backup: boolean): Array<{ id: string; wire: string }>;
-    snapshot(): string;
   };
   officeProjectProviderState(base: string, edit: {
     sessionId: string;
@@ -3406,6 +3413,7 @@ export function nativeOffice(): OfficeModule {
   ] as const) {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');
   }
+  requireNativeMethods(candidate.OfficeMainStatePublication, ['open', 'fresh', 'importBackup']);
   requireNativeMethods(candidate.OfficeSessionStop, ['settleRegistration']);
   requireNativeMethods(candidate.OfficeLiveSessions, [
     'inspectSessionFiles', 'retireSessionFiles',

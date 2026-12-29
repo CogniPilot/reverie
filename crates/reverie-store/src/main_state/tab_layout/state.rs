@@ -15,10 +15,14 @@ pub struct Layouts {
 
 impl Layouts {
     pub fn read(order: Option<&str>, tabs: Option<&str>) -> LayoutResult<Self> {
-        Ok(Self {
-            order: order.map(parse).transpose()?,
-            tabs: tabs.map(parse).transpose()?,
-        })
+        Ok(Self::from_values(
+            order.map(parse).transpose()?,
+            tabs.map(parse).transpose()?,
+        ))
+    }
+
+    pub(in crate::main_state) fn from_values(order: Option<Value>, tabs: Option<Value>) -> Self {
+        Self { order, tabs }
     }
 
     pub fn order(&self) -> Option<String> {

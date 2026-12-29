@@ -10,7 +10,7 @@ pub use publication::{
 };
 pub use records::{
     DetachedRetirement, SavedBootOffer, SavedCodexThreadRepair, SavedDeletion, SavedPaneRestore,
-    SessionFragments, SessionRetirement, StaleSession, StaleSessionSweep,
+    SavedPin, SessionFragments, SessionRetirement, StaleSession, StaleSessionSweep,
 };
 
 use crate::error::{Result, StoreError, StoreFault, need};

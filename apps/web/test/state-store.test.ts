@@ -369,6 +369,47 @@ describe('StateStore', () => {
   });
 
   describe('detached session retirement and pinned cleanup (COD-142)', () => {
+    it('refuses a stopped pin edit after byte-identical replacement during authorization', () => {
+      const store = new StateStore(testFilePath);
+      const original = { ...createMockSessionState('stopped'), owner: 'reader', pinned: true, pinnedAt: 42 };
+      store.setSession('stopped', original);
+      const edit = store.setSavedSessionPin('stopped', false, (owner) => {
+        expect(owner).toBe('reader');
+        store.removeSession('stopped');
+        store.setSession('stopped', { ...original });
+        return true;
+      });
+      expect(edit).toBeNull();
+      expect(store.getSession('stopped')).toMatchObject({ pinned: true, pinnedAt: 42 });
+      expect(store.setSavedSessionPin('stopped', false, (owner) => owner === 'reader')).toEqual({ pinned: false });
+      store.saveNow();
+      expect(new StateStore(testFilePath).getSession('stopped')).not.toHaveProperty('pinned');
+    });
+
+    it('refuses a mismatched saved id before authorizing a pin change', () => {
+      const store = new StateStore(testFilePath);
+      const original = createMockSessionState('different');
+      store.setSession('stopped', original);
+      const allow = vi.fn(() => true);
+      expect(store.setSavedSessionPin('stopped', true, allow)).toBeNull();
+      expect(allow).not.toHaveBeenCalled();
+      expect(store.getSession('stopped')?.id).toBe('different');
+    });
+
+    it('uses the saved owner for a stopped pin and keeps a denied record untouched', () => {
+      const store = new StateStore(testFilePath);
+      store.setSession('stopped', { ...createMockSessionState('stopped'), owner: 'first' });
+      expect(store.setSavedSessionPin('stopped', true, (owner) => owner === 'second')).toBeNull();
+      expect(store.getSession('stopped')?.pinned).toBeFalsy();
+      expect(store.setSavedSessionPin('stopped', true, (owner) => owner === 'first')).toEqual({
+        pinned: true, pinnedAt: Date.now(),
+      });
+      store.saveNow();
+      expect(new StateStore(testFilePath).getSession('stopped')).toMatchObject({
+        owner: 'first', pinned: true, pinnedAt: Date.now(),
+      });
+    });
+
     function select(store: StateStore, live: LiveSessionMap, id: string, username?: string) {
       const decision = store.reviewSessionDeletion(live, { kind: 'single', id }, {
         username: username ?? 'fixture', admin: username === undefined, multiUser: true, query: '{}',
@@ -959,6 +1000,35 @@ describe('StateStore', () => {
   });
 
   describe('assembleStateJson', () => {
+    it('keeps the native tab order when a detached console view is replaced', () => {
+      const store = new StateStore(testFilePath);
+      store.setSessionOrder(['one', 'two']);
+      const view = store.getState();
+      Object.defineProperty(view, 'sessionOrder', { value: ['stale'] });
+      Object.defineProperty(view, 'tabLayouts', { value: { stale: {} } });
+      store.saveNow();
+      const saved = JSON.parse(readFileSync(testFilePath, 'utf8'));
+      expect(saved.sessionOrder).toEqual(['one', 'two']);
+      expect(saved).not.toHaveProperty('tabLayouts');
+      expect(store.getSessionOrder()).toEqual(['one', 'two']);
+      expect(store.getTabLayouts()).toEqual({});
+    });
+
+    it('refuses a second sessions key from application metadata without rotating the good file', () => {
+      const store = new StateStore(testFilePath);
+      store.setSession('one', createMockSessionState('one'));
+      store.saveNow();
+      const original = readFileSync(testFilePath, 'utf8');
+      Object.assign(store.getState(), { toJSON: () => ({ sessions: {} }) });
+      store.setSession('two', createMockSessionState('two'));
+      store.saveNow();
+      expect(readFileSync(testFilePath, 'utf8')).toBe(original);
+      expect(existsSync(testFilePath + '.bak')).toBe(false);
+      Reflect.deleteProperty(store.getState(), 'toJSON');
+      store.saveNow();
+      expect(Object.keys(JSON.parse(readFileSync(testFilePath, 'utf8')).sessions)).toEqual(['one', 'two']);
+    });
+
     it('should produce output identical to JSON.stringify(state)', () => {
       const store = new StateStore(testFilePath);
 

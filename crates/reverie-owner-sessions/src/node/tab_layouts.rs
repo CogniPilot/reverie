@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use super::main_state::OfficeStaleLayoutPublication;
 
 #[napi]
-pub struct OfficeTabLayouts(RefCell<Layouts>);
+pub struct OfficeTabLayouts(pub(super) RefCell<Layouts>);
 
 impl OfficeTabLayouts {
     pub(super) fn commit_stale(

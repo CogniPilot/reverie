@@ -1,7 +1,7 @@
 /** Private continuation of one actual Session's acknowledged launch intent.
  * The persisted row is a denial after restart, never an execution permit.
  */
-import { verifyProviderLaunchAcknowledgement } from './state-store.js';
+import { verifyProviderLaunchAcknowledgement, type NativeSavedSessions, type NativeTabLayouts, type NativeUsageHistory } from './state-store.js';
 import { nativeOffice, type NativeDirectPtyDispatch, type NativeHookAuthority, type NativeHookDispatch, type NativeWorkspaceCompletionTurn, type NativeWorkspaceStart, type ProviderWriterCheck } from './owner-auth/native-module.js';
 
 export const PROVIDER_LAUNCH_DISK_KEY = '__providerLaunchIntentsV1';
@@ -304,7 +304,7 @@ export class ProviderLaunchHistory {
     }
   }
 
-  snapshot(): unknown {
-    return JSON.parse(this.#native.snapshot()) as unknown;
+  assembleMainState(metadata: string, sessions: NativeSavedSessions, usage: NativeUsageHistory, layouts: NativeTabLayouts): string {
+    return sessions.snapshot(metadata, this.#native, usage, layouts);
   }
 }

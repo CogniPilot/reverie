@@ -3,13 +3,15 @@ use napi::bindgen_prelude::{ClassInstance, Utf16String};
 use napi_derive::napi;
 use reverie_core::live_sessions::{LiveSessions, deletion::DetachedDeletion};
 use reverie_store::main_state::{
-    DetachedRetirement, SavedCodexThreadRepair, SavedDeletion, SavedPaneRestore, SessionFragments,
-    SessionRetirement, StaleSession, StaleSessionSweep, tab_layout,
+    DetachedRetirement, SavedCodexThreadRepair, SavedDeletion, SavedPaneRestore, SavedPin,
+    SessionFragments, SessionRetirement, StaleSession, StaleSessionSweep, tab_layout,
 };
-use serde_json::value::RawValue;
 use std::sync::Arc;
 
-use super::{reboot_restore::OfficeSavedBootOffer, tab_layouts::OfficeTabLayouts};
+use super::{
+    provider_launch::OfficeProviderLaunchHistory, reboot_restore::OfficeSavedBootOffer,
+    tab_layouts::OfficeTabLayouts, usage_history::OfficeUsageHistory,
+};
 
 pub mod publication;
 pub use publication::OfficeMainStateProblem;
@@ -169,6 +171,17 @@ pub fn office_place_created_tab(
 #[napi]
 #[derive(Default)]
 pub struct OfficeStateSessions(SessionFragments);
+
+#[napi]
+pub struct OfficeSavedPin(SavedPin);
+
+#[napi]
+impl OfficeSavedPin {
+    #[napi(getter)]
+    pub fn owner(&self) -> Option<Utf16String> {
+        self.0.owner().map(|owner| owner.to_vec().into())
+    }
+}
 
 #[napi]
 pub struct OfficeSavedPaneRestore(pub(super) Arc<SavedPaneRestore>);
@@ -340,15 +353,20 @@ impl OfficeStateSessions {
     }
 
     #[napi]
-    pub fn set_pin(
-        &mut self,
+    pub fn prepare_pin(
+        &self,
         id: Utf16String,
-        observed: String,
         pinned_at: Option<f64>,
-    ) -> napi::Result<bool> {
+    ) -> napi::Result<Option<OfficeSavedPin>> {
         self.0
-            .set_pin(&id, &observed, pinned_at)
+            .prepare_pin(&id, pinned_at)
+            .map(|pin| pin.map(OfficeSavedPin))
             .map_err(napi::Error::from_reason)
+    }
+
+    #[napi]
+    pub fn commit_pin(&mut self, pin: &OfficeSavedPin) -> bool {
+        self.0.commit_pin(&pin.0)
     }
 
     #[napi]
@@ -411,11 +429,15 @@ impl OfficeStateSessions {
     }
 
     #[napi]
-    pub fn snapshot(&self, metadata: String) -> napi::Result<String> {
-        let metadata = RawValue::from_string(metadata)
-            .map_err(|error| napi::Error::from_reason(error.to_string()))?;
+    pub fn snapshot(
+        &self,
+        metadata: String,
+        launches: &OfficeProviderLaunchHistory,
+        usage: &OfficeUsageHistory,
+        layouts: &OfficeTabLayouts,
+    ) -> napi::Result<String> {
         self.0
-            .snapshot(&metadata)
+            .snapshot(&metadata, &launches.0, &usage.0, &layouts.0.borrow())
             .ok_or_else(|| napi::Error::from_reason("Main state assembly is incomplete"))
     }
 }

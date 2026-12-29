@@ -7,7 +7,7 @@ mod watchers;
 use super::{DecodeFailure, MainStatePublication, ObservedRevision, decode};
 use crate::{
     error::{Result, StoreError, StoreFault, need},
-    main_state::{SessionFragments, wire},
+    main_state::{SessionFragments, tab_layout::state::Layouts, usage::UsageHistory, wire},
 };
 use reverie_contracts::{
     js_json::{Object, Value},
@@ -32,6 +32,8 @@ pub enum StateOrigin {
 
 pub struct MainStateImport {
     pub sessions: SessionFragments,
+    pub layouts: Layouts,
+    pub usage: UsageHistory,
     pub metadata: String,
     pub history: Option<String>,
     pub origin: StateOrigin,
@@ -116,6 +118,11 @@ fn recovery(revision: ObservedRevision, backup: Arc<[u8]>) -> (ObservedRevision,
 }
 
 impl MainStateImport {
+    /// A reset replaces the records without changing the writer's disk observation.
+    pub fn fresh(defaults: &str) -> Result<Self> {
+        assemble(&object(defaults)?, Object::default(), StateOrigin::New)
+    }
+
     /// Explicit restoration keeps current watch and delivery evidence. It does
     /// not replace the running writer's original disk revision.
     pub fn from_backup(defaults: &str, backup: &[u8], retained: &str) -> Result<Self> {
@@ -188,8 +195,21 @@ fn assemble(initial: &Object, mut saved: Object, origin: StateOrigin) -> Result<
     for (key, value) in saved.into_entries() {
         metadata.insert(key, value);
     }
+    let global = metadata
+        .remove_named("globalStats")
+        .filter(|value| !matches!(value, Value::Null))
+        .or_else(|| initial.get("globalStats").cloned())
+        .unwrap_or(Value::Null);
+    let history_stats = metadata
+        .remove_named("tokenStats")
+        .filter(|value| !matches!(value, Value::Null));
     Ok(MainStateImport {
         sessions,
+        layouts: Layouts::from_values(
+            metadata.remove_named("sessionOrder"),
+            metadata.remove_named("tabLayouts"),
+        ),
+        usage: UsageHistory::from_values(global, history_stats),
         metadata: wire(&Value::Object(metadata)),
         history,
         origin,

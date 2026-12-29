@@ -71,12 +71,19 @@ fn combine(a: Totals, b: Totals) -> Result<Totals> {
 impl UsageHistory {
     pub fn read(global: &str, history: Option<&str>) -> Result<Self> {
         let parse = |text: &str| js_json::parse(text, 128).map_err(|_| UsageError::InvalidHistory);
-        Ok(Self {
-            global: parse(global)?,
-            history: history.map(parse).transpose()?,
+        Ok(Self::from_values(
+            parse(global)?,
+            history.map(parse).transpose()?,
+        ))
+    }
+
+    pub(super) fn from_values(global: Value, history: Option<Value>) -> Self {
+        Self {
+            global,
+            history,
             day: String::new(),
             contributors: HashSet::new(),
-        })
+        }
     }
 
     pub fn global(&self) -> String {

@@ -28,7 +28,7 @@ pub fn office_provider_launch_history_match(
 
 #[napi]
 #[derive(Default)]
-pub struct OfficeProviderLaunchHistory(LaunchHistory);
+pub struct OfficeProviderLaunchHistory(pub(super) LaunchHistory);
 
 #[napi(object, object_from_js = false)]
 pub struct OfficeObservedLaunchRow {
@@ -84,11 +84,6 @@ impl OfficeProviderLaunchHistory {
                 wire,
             })
             .collect()
-    }
-
-    #[napi]
-    pub fn snapshot(&self) -> String {
-        self.0.clone().into_json()
     }
 }
 
