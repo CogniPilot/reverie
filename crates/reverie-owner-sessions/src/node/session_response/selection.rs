@@ -1,5 +1,4 @@
-//! Node transport for Claude transcript choices and the bounded pin cache.
-use indexmap::IndexMap;
+//! Node transport for Claude transcript choices.
 use napi::{
     Env, Result, Task,
     bindgen_prelude::{AsyncTask, Utf16String},
@@ -9,39 +8,6 @@ use reverie_application::office_sessions::transcripts::claude_selection::{
     self, LegacyRelaunch, Selection, SubmitObservation,
 };
 use std::path::PathBuf;
-
-const PIN_CACHE_LIMIT: usize = 1024;
-
-#[napi]
-#[derive(Default)]
-pub struct OfficeClaudePins(IndexMap<Vec<u16>, (f64, String)>);
-
-#[napi]
-impl OfficeClaudePins {
-    #[napi(constructor)]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[napi]
-    pub fn known(&mut self, session: Utf16String, submitted: f64) -> Option<String> {
-        let key = session.to_vec();
-        let entry = self.0.shift_remove(&key)?;
-        let result = (entry.0 == submitted).then(|| entry.1.clone());
-        self.0.insert(key, entry);
-        result
-    }
-
-    #[napi]
-    pub fn remember(&mut self, session: Utf16String, submitted: f64, conversation: String) {
-        let key = session.to_vec();
-        self.0.shift_remove(&key);
-        self.0.insert(key, (submitted, conversation));
-        if self.0.len() > PIN_CACHE_LIMIT {
-            self.0.shift_remove_index(0);
-        }
-    }
-}
 
 #[napi(object, object_from_js = false)]
 pub struct OfficeClaudeTranscript {

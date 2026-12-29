@@ -2,6 +2,8 @@
 import { nativeOffice, type NativeSessionSource, type NativeSessionTerminal, type NativeSessionStop, type NativeUsageUpdate } from '../owner-auth/native-module.js';
 import type { Session } from '../session.js';
 import { sessionFileLocations, type SessionFileLocations } from '../session-files.js';
+import { sessionCaller, type CodexPane, type SessionReadObservation, type SessionResponseRead } from './session-reads.js';
+import type { AuthUser } from '../types/user.js';
 import type { NativeSavedPaneRestore, NativeSavedSessions, NativeUsageHistory } from '../state-store.js';
 import { runSessionEffects, type NativeEffectDriver, type NativeEffectTurn, type SessionEffects } from './session-effects.js';
 import {
@@ -28,7 +30,8 @@ export interface NativeSavedDeletion {
   readonly id: string;
 }
 export type DeletionEndpoint = { kind: 'single'; id: string } | { kind: 'bulk' };
-export type DeletionInput = { username: string; admin: boolean; multiUser: boolean; query: string; body?: string };
+type SessionCaller = ReturnType<typeof sessionCaller>;
+export type DeletionInput = SessionCaller & { query: string; body?: string };
 type SingleReview =
   | { kind: 'invalid' | 'absent' | 'busy' }
   | { kind: 'detached'; ticket: NativeSavedDeletion }
@@ -67,6 +70,12 @@ declare const fileInspection: unique symbol;
 type NativeFileInspection = { readonly [fileInspection]: true };
 declare const sessionRegistration: unique symbol;
 type NativeSessionRegistration = { readonly [sessionRegistration]: true };
+declare const sessionRead: unique symbol;
+type NativeSessionRead = { readonly [sessionRead]: true; readonly slot: number };
+declare const listObservation: unique symbol;
+type NativeListObservation = { readonly [listObservation]: true };
+type ListRequest = { kind: 'cached'; json: string }
+  | { kind: 'observe'; slots: number[]; observation: NativeListObservation };
 declare const sessionListeners: unique symbol;
 type NativeSessionListeners = {
   readonly [sessionListeners]: true;
@@ -130,6 +139,14 @@ interface SessionRetirement {
 export interface NativeLiveSessions {
   readonly size: number;
   get(id: string): number | null | undefined;
+  selectSessionRead(id: string, caller: SessionCaller): NativeSessionRead | null | undefined;
+  sessionReadCurrent(read: NativeSessionRead): boolean;
+  knownClaudeResponse(read: NativeSessionRead, projects: string, submitted: number): string | null | undefined;
+  rememberClaudeResponse(read: NativeSessionRead, projects: string, submitted: number, conversation: string): boolean;
+  readCodexResponse(read: NativeSessionRead, home: string, pane: CodexPane, full: boolean): Promise<string | null | undefined>;
+  selectSessionList(caller: SessionCaller): ListRequest;
+  publishSessionList(observation: NativeListObservation, rows: string): string | null | undefined;
+  clearSessionList(): void;
   captureRegistration(id: string): NativeSessionRegistration | null | undefined;
   registrationCurrent(registration: NativeSessionRegistration): boolean;
   publishRegisteredSnapshot(
@@ -269,6 +286,58 @@ export class LiveSessionMap implements Map<string, Session> {
 
   has(id: string): boolean {
     return this.records.get(id) != null;
+  }
+
+  private projection(slot: number): Session {
+    const session = this.projections.get(slot);
+    if (!session) throw new Error('Live session registration has no console projection');
+    return session;
+  }
+
+  readSession<T>(id: string, user: AuthUser, observe: (session: Session) => T): T | undefined {
+    const read = this.records.selectSessionRead(id, sessionCaller(user));
+    if (!read) return;
+    const row = observe(this.projection(read.slot));
+    return this.records.sessionReadCurrent(read) ? row : undefined;
+  }
+
+  readResponse(id: string, user: AuthUser): SessionResponseRead | undefined {
+    const read = this.records.selectSessionRead(id, sessionCaller(user));
+    if (!read) return;
+    const session = this.projection(read.slot);
+    const { mode, lastSubmitAt, workingDir } = session;
+    const resumeId = session.codexConfig?.resumeSessionId;
+    const current = () => this.records.sessionReadCurrent(read) && session.mode === mode &&
+      session.lastSubmitAt === lastSubmitAt && session.workingDir === workingDir &&
+      session.codexConfig?.resumeSessionId === resumeId;
+    return {
+      session,
+      current,
+      known: (projects, submitted) => this.records.knownClaudeResponse(read, projects, submitted),
+      remember: (projects, submitted, conversation) =>
+        current() && this.records.rememberClaudeResponse(read, projects, submitted, conversation),
+      codex: (home, pane, full) => this.records.readCodexResponse(read, home, pane, full),
+    };
+  }
+
+  readList(user: AuthUser | undefined, observe: (session: Session) => SessionReadObservation): string {
+    // Internal snapshots have no HTTP identity and include the whole Office.
+    const caller = user ? sessionCaller(user) : { username: '', admin: false, multiUser: false };
+    // An observer can synchronously invalidate a selection. Re-read once
+    // with the current registration set and never return a partial list.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const selected = this.records.selectSessionList(caller);
+      if (selected.kind === 'cached') return selected.json;
+      const sessions = selected.slots.map(slot => this.projection(slot));
+      const rows = sessions.map(session => observe(session));
+      const json = this.records.publishSessionList(selected.observation, JSON.stringify(rows));
+      if (json != null) return json;
+    }
+    throw new Error('The session list changed during projection');
+  }
+
+  clearSessionList(): void {
+    this.records.clearSessionList();
   }
 
   watchTranscript(id: string, path: string, publish: (event: TranscriptObservation, current: () => boolean) => void): void {
@@ -530,9 +599,7 @@ export class LiveSessionMap implements Map<string, Session> {
       const row = this.records.next(cursor);
       if (!row) return;
       cursor = row.slot;
-      const session = this.projections.get(row.slot);
-      if (!session) throw new Error('Live session registration has no console projection');
-      yield [row.id, session];
+      yield [row.id, this.projection(row.slot)];
     }
   }
 

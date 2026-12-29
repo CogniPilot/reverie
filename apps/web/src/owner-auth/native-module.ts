@@ -2459,11 +2459,6 @@ interface OfficeModule {
     Promise<{ restarted: boolean; failed?: OwnerRestartEffect | null }>;
   OfficeLiveSessions: new () => NativeLiveSessions;
   OfficeRunSummaries: new () => NativeRunSummaries;
-  OfficeSessionListCache: new () => {
-    replace(observations: string): void;
-    read(scope?: { owner: string; liveIds: string[] }): string | null | undefined;
-    clear(): void;
-  };
   officeLightSessionRead<State extends object, Observation extends SessionReadObservation>(
     state: State, observation: Observation, buffers: SessionReadBuffers
   ): State & Observation & {
@@ -2496,11 +2491,6 @@ interface OfficeModule {
   officeDiscoverSubagentDirectories(root: string): Promise<SubagentDirectory[]>;
   officeReadSubagentTranscript(claim: NativeSubagentReadClaim): Promise<NativeSubagentBatch>;
   officeReadClaudeResponse(path: string, context: 'latest' | 'turn' | 'full'): Promise<string>;
-  OfficeCodexRollouts: new () => {
-    response(home: string, pane: {
-      id: string; workingDir: string; lastSubmitAt: number; resumeId?: string; siblingSubmits: number[];
-    }, full: boolean): Promise<string | null | undefined>;
-  };
   OfficeCodexHistory: new () => NativeCodexHistory;
   officeCodexThreadAliases(rows: ReadonlyArray<{ sessionId: string; originator?: string }>):
     Array<{ session: string; thread: string }>;
@@ -2528,10 +2518,6 @@ interface OfficeModule {
     current: string; workingDir: string; timestamp: number;
     siblingConversations: string[]; siblingTimestamps: number[];
   }): Promise<string | null | undefined>;
-  OfficeClaudePins: new () => {
-    known(session: string, submitted: number): string | null | undefined;
-    remember(session: string, submitted: number, conversation: string): void;
-  };
   officeReadSubagentHistory(path: string, limit?: number): Promise<string>;
   officeSubagentPromptTitle(text: string): string;
   officeInspectSubagentFile(path: string, view: NativeSubagentFileView): Promise<NativeSubagentFileObservation>;
@@ -3306,18 +3292,18 @@ export function nativeOffice(): OfficeModule {
     'officeBoxedProviderEnvironment', 'officeBoxedProviderArguments', 'officeBoxedContainerIncarnation', 'officeBoxedRecoveryPending',
     'officeBoxedRecoveryAdoption', 'officeProjectBoxedRecoveryAdoption',
     'officeBoxedProviderExitLines', 'officeRedactBoxedProviderOutput',
-    'OfficeLiveSessions', 'OfficeRunSummaries', 'officeLightSessionRead', 'OfficeSessionListCache',
+    'OfficeLiveSessions', 'OfficeRunSummaries', 'officeLightSessionRead',
     'OfficeRuntimeFlights', 'OfficeCreationAdmission', 'OfficeLaunchFlights', 'OfficeEmployeeRuntimeFlights', 'OfficeWakeDispatch', 'officeEmployeeWakePlan', 'officeEmployeeWakeAttempt',
     'officeRestartEligibility', 'OfficeViewerRepairs', 'OfficeStartupViewerRestore',
     'OfficeSubagentSources', 'officeSubagentFile', 'officeDiscoverSubagentDirectories', 'officeReadSubagentTranscript',
-    'officeReadClaudeResponse', 'OfficeCodexRollouts',
+    'officeReadClaudeResponse',
     'officeLocateClaudeDelivery', 'officeMarkClaudeDelivery',
     'officeSelectLegacyClaudeResume',
     'officeInspectClaudeResume',
     'OfficeCodexHistory', 'officeCodexThreadAliases',
     'officeMangleOmpDirectory', 'officeLatestOmpSession', 'officeClaimOmpSession', 'officeOmpHistory',
     'officeClaudeHistory',
-    'officeFindClaudeTranscript', 'officeCorrelateClaudeTranscript', 'OfficeClaudePins',
+    'officeFindClaudeTranscript', 'officeCorrelateClaudeTranscript',
     'officeReadSubagentHistory', 'officeSubagentPromptTitle',
     'officeInspectSubagentFile', 'officeListSubagentFiles',
     'officeScanSubagentProcesses',
@@ -3404,6 +3390,8 @@ export function nativeOffice(): OfficeModule {
   requireNativeMethods(candidate.OfficeSessionStop, ['settleRegistration']);
   requireNativeMethods(candidate.OfficeLiveSessions, [
     'inspectSessionFiles', 'retireSessionFiles',
+    'selectSessionRead', 'sessionReadCurrent', 'selectSessionList', 'publishSessionList', 'clearSessionList',
+    'knownClaudeResponse', 'rememberClaudeResponse', 'readCodexResponse',
     'settleRebuild', 'finishRebuildDiscard', 'reviewSessionDeletion', 'retireSavedDeletion', 'reviewBulkDeletion', 'bindDeletion',
   ]);
   requireNativeMethods(candidate.OfficeRebootPlan, [

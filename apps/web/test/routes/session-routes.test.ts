@@ -772,29 +772,24 @@ describe('session-routes', () => {
     it('scopes the native session list and paired detail to the caller', async () => {
       const visible = new Session({ workingDir: process.cwd(), owner: 'alice', mode: 'shell' });
       const hidden = new Session({ workingDir: process.cwd(), owner: 'bob', mode: 'shell' });
-      const one = vi.fn((session: Session) => ({
+      const registry = new LiveSessionMap();
+      const observe = (session: Session) => ({
         ...session.lightReadSnapshot(), viewerHealth: 'unknown' as const,
-      }));
+      });
+      const one = vi.fn(observe);
       const scoped = await createEnvelopeHarness((app, ctx) => {
         app.addHook('onRequest', async (req) => {
           req.authUser = { username: 'alice', role: 'user' };
         });
-        const sessions = ctx.sessions as unknown as Map<string, Session>;
-        sessions.clear();
-        for (const session of [visible, hidden]) sessions.set(session.id, session);
-        const list = new (nativeOffice().OfficeSessionListCache)();
-        list.replace(JSON.stringify([visible, hidden].map(session => ({
-          ...session.lightReadSnapshot(), viewerHealth: 'unknown' as const,
-        }))));
-        registerSessionRoutes(app, ctx, {
-          pairedReads: { one },
-          nativeSessionList: (user) => {
-            const rows = list.read({ owner: user.username, liveIds: [visible.id, hidden.id] });
-            if (rows == null) throw new Error('Native session list fixture expired');
-            return rows;
-          },
-        });
-      });
+        registry.clear();
+        for (const session of [visible, hidden]) registry.set(session.id, session);
+        ctx.sessionReads = {
+          list: user => registry.readList(user, observe),
+          response: (id, user) => registry.readResponse(id, user),
+          detail: (id, user) => registry.readSession(id, user, one),
+        };
+        registerSessionRoutes(app, ctx, { pairedFront: true });
+      }, registry);
       try {
         vi.stubEnv('REVERIE_MULTIUSER', '1');
         const headers = { [PAIRED_SESSION_READ]: '1' };
@@ -805,6 +800,18 @@ describe('session-routes', () => {
         expect(detail.statusCode).toBe(404);
         expect(detail.headers[PAIRED_SESSION_READ]).toBeUndefined();
         expect(one).not.toHaveBeenCalled();
+        one.mockImplementationOnce(session => {
+          const row = observe(session);
+          session.owner = 'bob';
+          session.owner = 'alice';
+          return row;
+        });
+        const changed = await scoped.app.inject({ url: `/api/sessions/${visible.id}`, headers });
+        expect(changed.statusCode).toBe(404);
+        expect(changed.headers[PAIRED_SESSION_READ]).toBeUndefined();
+        const current = await scoped.app.inject({ url: `/api/sessions/${visible.id}`, headers });
+        expect(current.statusCode).toBe(200);
+        expect(current.headers[PAIRED_SESSION_READ]).toBe('1');
       } finally {
         await scoped.app.close();
         await Promise.all([visible.stop(), hidden.stop()]);
@@ -1085,7 +1092,7 @@ describe('session-routes', () => {
 
     it('gives the paired front the admitted name and leaves lookup refusals public', async () => {
       const { selection, project } = nativeOffice().officeSessionSettingsHttp();
-      const paired = await createEnvelopeHarness((app, ctx) => registerSessionRoutes(app, ctx, { pairedSettings: true }));
+      const paired = await createEnvelopeHarness((app, ctx) => registerSessionRoutes(app, ctx, { pairedFront: true }));
       try {
         const rename = (id: string) => paired.app.inject({
           method: 'PUT',
@@ -2835,7 +2842,7 @@ describe('session-routes', () => {
       }
     });
 
-    it.each(['nix-shell.fixture', 'cache.v1_build-2'].flatMap(ancestor =>
+    it.each(['nix-shell.fixture', 'cache.v1_build-2', 'many-dashes-in-this-project-name', 'cache.v1_build-2.with.dots'].flatMap(ancestor =>
       ['.dotcase', 'cache.repo'].map(leaf => ({ ancestor, leaf }))
     ))('decodes mixed internal periods and a $leaf directory beneath $ancestor', async ({ ancestor, leaf }) => {
       const root = await mkdtemp(join(process.env.HOME!, 'history-dots-'));

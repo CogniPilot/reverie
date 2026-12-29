@@ -628,7 +628,6 @@ export class WebServer extends EventEmitter {
   // Cached light state for SSE init (avoids rebuilding on every reconnect)
   private cachedLightState: { data: Record<string, unknown>; timestamp: number } | null = null;
   private static readonly LIGHT_STATE_CACHE_TTL_MS = 1000;
-  private readonly sessionListCache = new (nativeOffice().OfficeSessionListCache)();
   private codexUsageRefreshInFlight = false;
   private subscriptionUsageReader = new SubscriptionUsageReader(APP_VERSION);
   private subscriptionRefreshInFlight = false;
@@ -1071,6 +1070,12 @@ export class WebServer extends EventEmitter {
       // SessionPort
       terminalInput: this.terminalInput,
       sessions: this.sessions as ReadonlyMap<string, Session>,
+      sessionReads: {
+        list: user => this.readSessionList(user),
+        response: (id, user) => this.sessions.readResponse(id, user),
+        detail: (id, user, paired) => this.sessions.readSession(id, user,
+          session => paired ? this.observeSessionRead(session) : this.getSessionStateWithRespawn(session)),
+      } satisfies OwnerPolicySessions['sessionReads'],
       captureSessionRegistration: (session: Session) => this.sessions.captureRegistration(session),
       claimSessionVacancy: (id: string) => this.sessions.claimVacancy(id),
       addSession: this.registerSessionWithLayout.bind(this),
@@ -1119,7 +1124,6 @@ export class WebServer extends EventEmitter {
       getWorkspaceHooksEnabled: this.getWorkspaceHooksEnabled.bind(this),
       getDefaultClaudeMdPath: this.getDefaultClaudeMdPath.bind(this),
       getLightState: this.getLightState.bind(this),
-      getLightSessionsState: this.getLightSessionsState.bind(this),
       startTranscriptWatcher: this.startTranscriptWatcher.bind(this),
       stopTranscriptWatcher: this.stopTranscriptWatcher.bind(this),
       getTranscriptPath: (sessionId: string) => this.sessions.transcriptPath(sessionId),
@@ -1745,7 +1749,7 @@ export class WebServer extends EventEmitter {
       alert: (text) => sendOwnerAlert(this.pushStore, text, { multiUser: isMultiUserMode(), timeoutMs: 5000 }),
       // A session retired by a plan switch leaves every tab list (its row carries `retired`); a restore brings it back.
       retiredChanged: (ids) => {
-        this.sessionListCache.clear();
+        this.sessions.clearSessionList();
         this.cachedLightState = null;
         for (const id of ids) {
           const session = this.sessions.get(id);
@@ -1873,7 +1877,7 @@ export class WebServer extends EventEmitter {
     dockerRuntime?.attach(this.companyService, ctx);
     dockerRuntime?.registerRoutes(this.app, { verifiedOwner, owner: ownerFor });
     const providerHealthChanged = () => {
-        this.sessionListCache.clear();
+        this.sessions.clearSessionList();
         for (const session of this.sessions.values())
           this.broadcast(SseEvent.SessionUpdated, { session: this.getSessionStateWithRespawn(session) });
         for (const owner of new Set(this.companyService.registeredEmployees().map(e => e.owner)))
@@ -2010,9 +2014,7 @@ export class WebServer extends EventEmitter {
     registerSessionRoutes(this.app, ctx, {
       verifiedOwner,
       company: this.companyService,
-      pairedSettings: !!this.front,
-      pairedReads: this.front ? { one: (session) => this.observeSessionRead(session) } : undefined,
-      nativeSessionList: (user) => this.readSessionList(user),
+      pairedFront: !!this.front,
       resumeTakeover: {
         rooms: () => this.chatroomService.rooms(),
         audit: (entry) => this.chatroomService.auditEntry(entry),
@@ -4287,24 +4289,7 @@ export class WebServer extends EventEmitter {
   }
 
   private readSessionList(user?: AuthUser): string {
-    const scope = user && user.role !== 'admin' && isMultiUserMode()
-      ? {
-          owner: user.username,
-          liveIds: Array.from(this.sessions.values()).filter(session => session.owner === user.username)
-            .map(session => session.id),
-        }
-      : undefined;
-    const cached = this.sessionListCache.read(scope);
-    if (cached != null) return cached;
-    const rows = Array.from(this.sessions.values(), session => this.observeSessionRead(session));
-    this.sessionListCache.replace(JSON.stringify(rows));
-    const fresh = this.sessionListCache.read(scope);
-    if (fresh == null) throw new Error('The session list expired during projection');
-    return fresh;
-  }
-
-  private getLightSessionsState(): unknown[] {
-    return JSON.parse(this.readSessionList()) as unknown[];
+    return this.sessions.readList(user, session => this.observeSessionRead(session));
   }
 
   // Clean up old completed scheduled runs
@@ -4452,7 +4437,7 @@ export class WebServer extends EventEmitter {
     // Invalidate caches on structural changes (creation/deletion)
     if (event === SseEvent.SessionCreated || event === SseEvent.SessionDeleted) {
       this.cachedLightState = null;
-      this.sessionListCache.clear();
+      this.sessions.clearSessionList();
     }
     // Multi-user: derive an ownership routing hint so an event only reaches the
     // clients entitled to it (no-op in single-user — hint stays undefined).
@@ -5985,7 +5970,7 @@ export class WebServer extends EventEmitter {
 
     // Clear cached state
     this.cachedLightState = null;
-    this.sessionListCache.clear();
+    this.sessions.clearSessionList();
 
     // Stop all scheduled runs first (they have their own session cleanup)
     await Promise.allSettled(Array.from(this.scheduledRuns.keys()).map((id) => this.stopScheduledRun(id)));

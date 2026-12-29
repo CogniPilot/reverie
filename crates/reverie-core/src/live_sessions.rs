@@ -6,7 +6,9 @@ mod files;
 mod identity;
 mod listeners;
 mod pane_adoption;
+mod reads;
 mod removal;
+mod response_pins;
 mod selection;
 pub mod stop;
 
@@ -15,7 +17,9 @@ use identity::Assignment;
 pub use identity::{RestoreClaim, SessionAccess, SessionIdentity, SessionOrigin};
 pub use listeners::{ListenerSetup, SessionListeners};
 pub use pane_adoption::{AdoptionEffect, PaneAdoption};
+pub use reads::{SessionListRead, SessionRead};
 pub use removal::RemovalEffect;
+pub use response_pins::{ConversationPin, ResponsePins};
 pub use selection::SessionSubject;
 pub(crate) use selection::{Revision, SessionSelection};
 
@@ -51,6 +55,18 @@ struct Registered {
     slot: u32,
     session: Rc<SessionIdentity>,
     proof: Arc<()>,
+    responses: Option<ResponsePins>,
+}
+
+impl Registered {
+    fn new(slot: u32, session: Rc<SessionIdentity>) -> Self {
+        Self {
+            slot,
+            session,
+            proof: Arc::new(()),
+            responses: None,
+        }
+    }
 }
 
 /// Nonexclusive authority to complete effects for the captured registration.
@@ -134,6 +150,10 @@ impl LiveSessions {
         if self.cleanup_pending(&id) {
             return None;
         }
+        self.registration(id)
+    }
+
+    fn registration(&self, id: Id) -> Option<SessionRegistration> {
         let row = self.indices.get(&id)?;
         Some(SessionRegistration {
             id,
@@ -178,8 +198,7 @@ impl LiveSessions {
             let slot = row.slot;
             if replacing {
                 row.session.revoke_restore();
-                row.session = session;
-                row.proof = Arc::new(());
+                *row = Registered::new(slot, session);
                 self.revoke_vacancy(&id);
                 self.supersede_cleanup(&id);
                 self.listeners.revoke(&id);
@@ -195,14 +214,8 @@ impl LiveSessions {
 
     fn insert_slot(&mut self, id: Id, slot: u32, session: Rc<SessionIdentity>) {
         self.sequence = slot;
-        self.indices.insert(
-            id.clone(),
-            Registered {
-                slot,
-                session,
-                proof: Arc::new(()),
-            },
-        );
+        self.indices
+            .insert(id.clone(), Registered::new(slot, session));
         self.entries.insert(slot, id);
     }
 

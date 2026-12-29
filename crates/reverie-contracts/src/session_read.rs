@@ -117,9 +117,14 @@ mod tests {
     fn detail_and_list_project_the_same_public_observation() {
         let detail =
             project_detail_response(&format!(r#"{{"success":true,"data":{ROW}}}"#)).unwrap();
-        let list = SessionList::from_observations(&format!("[{ROW}]"))
-            .unwrap()
-            .array(None);
+        let mut live = reverie_core::live_sessions::LiveSessions::default();
+        list::tests::register(&mut live, "one", None);
+        let access = reverie_core::live_sessions::SessionAccess::for_user(false, false, vec![]);
+        let list =
+            SessionList::from_observations(&format!("[{ROW}]"), live.read_list().unwrap(), &live)
+                .unwrap()
+                .array(&live, &access)
+                .unwrap();
         let prefix = r#"{"success":true,"data":"#;
         assert_eq!(
             list,

@@ -229,7 +229,7 @@ export async function createIsolatedOffice(
         }
         await getStore().saveNowAsync();
         server['cachedLightState'] = null;
-        server['sessionListCache'].clear();
+        server['sessions'].clearSessionList();
         await assertNoRunningIntent();
         return rows;
       },

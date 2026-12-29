@@ -123,15 +123,8 @@ describe('Stable HTTP contract (live server)', () => {
     restore.afterSpawn();
     session.setAutoClear(true, 12_000);
     session.setNice({ enabled: true, niceValue: -7 });
-    const internals = server as unknown as {
-      sessions: Map<string, Session>; cachedLightState: unknown; sessionListCache: { clear(): void };
-    };
-    const resetCaches = () => {
-      internals.cachedLightState = null;
-      internals.sessionListCache.clear();
-    };
-    internals.sessions.set(session.id, session);
-    resetCaches();
+    const sessions = server['sessions'];
+    sessions.set(session.id, session);
     try {
       const detail = await fetch(`${base}/api/v1/sessions/${session.id}`, {
         headers: { 'x-reverie-session-read': 'unrecognized' },
@@ -160,8 +153,7 @@ describe('Stable HTTP contract (live server)', () => {
       expect(absent.status).toBe(404);
       expect(absent.headers.has('x-reverie-session-read')).toBe(false);
     } finally {
-      internals.sessions.delete(session.id);
-      resetCaches();
+      sessions.delete(session.id);
       await session.stop();
     }
   });
@@ -187,12 +179,44 @@ describe('Stable HTTP contract (live server)', () => {
     }
   });
 
+  it('refreshes cached list and status rows on owner round trips and same-ID replacements', async () => {
+    const sessions = server['sessions'];
+    const first = new Session({ owner: 'alice', name: 'Original', mode: 'shell', workingDir: process.cwd() });
+    const replacement = new Session({
+      id: first.id, owner: 'alice', name: 'Replacement', mode: 'shell', workingDir: process.cwd(),
+    });
+    const name = async () => {
+      const response = await fetch(`${base}/api/sessions`);
+      expect(response.status).toBe(200);
+      const list: Array<{ id: string; name: string }> = (await response.json()).data;
+      return list.find(row => row.id === first.id)?.name;
+    };
+    try {
+      sessions.set(first.id, first);
+      expect(await name()).toBe('Original');
+      first.owner = 'bob';
+      first.name = 'Reassigned';
+      first.owner = 'alice';
+      expect(await name()).toBe('Reassigned');
+      sessions.set(first.id, replacement);
+      const status = await fetch(`${base}/api/status`);
+      expect((await status.json()).data.sessions).toContainEqual(
+        expect.objectContaining({ id: first.id, name: 'Replacement' }),
+      );
+      expect(await name()).toBe('Replacement');
+      sessions.delete(first.id);
+      expect(await name()).toBeUndefined();
+    } finally {
+      sessions.delete(first.id);
+      await Promise.all([first.stop(), replacement.stop()]);
+    }
+  });
+
   it('filters status order for regular users while admins and single-user mode retain the global projection', () => {
     type StatusInternals = {
       sessions: Map<string, Session>;
       store: { getSessionOrder(): string[]; setSessionOrder(order: string[]): void };
       cachedLightState: unknown;
-      sessionListCache: { clear(): void };
       getLightState(identity?: { username: string; role: 'admin' | 'user' }): Record<string, unknown>;
     };
     const internals = server as unknown as StatusInternals;
@@ -208,7 +232,6 @@ describe('Stable HTTP contract (live server)', () => {
       internals.sessions.set('a2', fakeSession('a2', 'alice'));
       internals.store.setSessionOrder(['b1', 'a1', 'a2']);
       internals.cachedLightState = null;
-      internals.sessionListCache.clear();
 
       vi.stubEnv('REVERIE_MULTIUSER', '1');
       const alice = { username: 'alice', role: 'user' as const };
@@ -230,7 +253,6 @@ describe('Stable HTTP contract (live server)', () => {
       for (const [id, session] of previousSessions) internals.sessions.set(id, session);
       internals.store.setSessionOrder(previousOrder);
       internals.cachedLightState = null;
-      internals.sessionListCache.clear();
     }
   });
 

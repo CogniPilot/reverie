@@ -14,6 +14,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { installRouteErrorHandler } from '../../src/web/route-error-handler.js';
 import { registerSessionRoutes } from '../../src/web/routes/session-routes.js';
+import { LiveSessionMap } from '../../src/rust-front/live-session-map.js';
+import { Session } from '../../src/session.js';
+import { nativeOffice } from '../../src/owner-auth/native-module.js';
 import { ApiErrorCode, httpStatusForErrorCode } from '../../src/types.js';
 import { createMockRouteContext, type MockRouteContext } from '../mocks/index.js';
 
@@ -22,10 +25,10 @@ interface LocalHarness {
   ctx: MockRouteContext;
 }
 
-async function createEnvelopeHarness(): Promise<LocalHarness> {
+async function createEnvelopeHarness(sessions?: LiveSessionMap): Promise<LocalHarness> {
   const app = Fastify({ logger: false });
   await app.register(fastifyCookie);
-  const ctx = createMockRouteContext();
+  const ctx = createMockRouteContext(undefined, sessions);
   registerSessionRoutes(app, ctx, { ...({}), verifiedOwner: trustedFixtureOwner });
 
   app.addHook('preSerialization', (req, reply, payload: unknown, done) => {
@@ -447,12 +450,14 @@ describe('GET /api/sessions/:id/last-response (claude conversation pinning)', ()
   let previousHome: string | undefined;
   const WORKDIR = '/workspace';
   const NOW = 1_770_000_000_000;
+  let sessions: LiveSessionMap;
 
   beforeEach(async () => {
     testHome = mkdtempSync(join(tmpdir(), 'reverie-claude-pin-'));
     previousHome = process.env.HOME;
     process.env.HOME = testHome;
-    harness = await createEnvelopeHarness();
+    sessions = new LiveSessionMap();
+    harness = await createEnvelopeHarness(sessions);
   });
 
   afterEach(async () => {
@@ -534,6 +539,43 @@ describe('GET /api/sessions/:id/last-response (claude conversation pinning)', ()
 
     expect(await getLastResponse('pane-1')).toEqual({ text: 'answer after clear', timestamp: expect.any(String) });
     expect(pane.adoptClaudeSessionId).toHaveBeenCalledWith('after-clear');
+  });
+
+  it('keeps a history choice only for the registration that made it', async () => {
+    addPane('pane-1', 'before-clear', NOW);
+    writeTranscript('after-clear', 'original answer', NOW + 500);
+    writeTranscript('replacement', 'new answer', NOW - 60_000);
+    writeHistory([{ sessionId: 'after-clear', timestamp: NOW + 120 }]);
+    expect((await getLastResponse('pane-1')).text).toBe('original answer');
+    writeHistory([]);
+    const replacement = addPane('pane-1', 'replacement', NOW);
+    expect((await getLastResponse('pane-1')).text).toBe('new answer');
+    expect(replacement.adoptClaudeSessionId).not.toHaveBeenCalled();
+  });
+
+  it('discards a correlation across an owner round trip before adopting it or saving a choice', async () => {
+    const pane = new Session({
+      workingDir: WORKDIR, mode: 'claude', owner: 'alice', lastSubmitAt: NOW, resumeSessionId: 'before-clear',
+    });
+    sessions.set(pane.id, pane);
+    writeTranscript('before-clear', 'original answer', NOW - 60_000);
+    writeTranscript('after-clear', 'stale answer', NOW + 500);
+    const correlate = vi.spyOn(nativeOffice(), 'officeCorrelateClaudeTranscript').mockImplementationOnce(async () => {
+      pane.owner = 'bob';
+      pane.owner = 'alice';
+      return 'after-clear';
+    });
+    try {
+      expect((await getLastResponse(pane.id)).text).toBe('');
+      expect(correlate).toHaveBeenCalledOnce();
+      expect(pane.claudeSessionId).toBe('before-clear');
+      expect(harness.ctx.persistSessionState).not.toHaveBeenCalled();
+      expect((await getLastResponse(pane.id)).text).toBe('original answer');
+    } finally {
+      correlate.mockRestore();
+      sessions.delete(pane.id);
+      await pane.stop();
+    }
   });
 
   it('stays put when the pane has never submitted through Reverie', async () => {

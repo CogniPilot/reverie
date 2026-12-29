@@ -26,6 +26,7 @@ import { createMockRouteContext, createMockSession, type MockRouteContext } from
 import { installRouteErrorHandler } from '../../src/web/route-error-handler.js';
 import { ApiErrorCode, httpStatusForErrorCode } from '../../src/types.js';
 import { registerSessionRoutes } from '../../src/web/routes/session-routes.js';
+import { LiveSessionMap } from '../../src/rust-front/live-session-map.js';
 
 interface LocalHarness {
   app: FastifyInstance;
@@ -42,7 +43,7 @@ async function createEnvelopeHarness(
   const app = Fastify({ logger: false });
   await app.register(fastifyCookie);
 
-  const ctx = createMockRouteContext();
+  const ctx = createMockRouteContext(undefined, new LiveSessionMap());
   registerFn(app, ctx);
 
   app.addHook('preSerialization', (req, reply, payload: unknown, done) => {
@@ -273,6 +274,14 @@ describe('GET /api/sessions/:id/last-response (codex)', () => {
 
     const { body } = await getLastResponse(session.id);
     expect(body.data.text).toBe('history answer');
+    writeHistory([]);
+    expect((await getLastResponse(session.id)).body.data.text).toBe('history answer');
+    const replacement = createMockSession(session.id);
+    replacement.mode = 'codex';
+    replacement.workingDir = workdir;
+    replacement.lastSubmitAt = session.lastSubmitAt;
+    harness.ctx.sessions.set(session.id, replacement);
+    expect((await getLastResponse(session.id)).body.data.text).toBe('originator answer');
   });
 
   // ── Reader: dedup + filtering ────────────────────────────────────────────

@@ -26,6 +26,65 @@ it('keeps live session object identity and Map iteration across registration cha
   expect(entries.next().done).toBe(true);
 });
 
+it('only publishes the latest complete list to its original registry once', async () => {
+  const { nativeOffice } = await import('../src/owner-auth/native-module.js');
+  const { OfficeLiveSessions } = nativeOffice();
+  const live = new OfficeLiveSessions();
+  const other = new OfficeLiveSessions();
+  const caller = { username: 'alice', admin: false, multiUser: true };
+  const select = () => {
+    const selected = live.selectSessionList(caller);
+    if (selected.kind !== 'observe') throw new Error('Expected a fresh observation');
+    return selected.observation;
+  };
+  const superseded = select();
+  const active = select();
+  expect(live.publishSessionList(superseded, '[]') == null).toBe(true);
+  expect(other.publishSessionList(active, '[]') == null).toBe(true);
+  expect(live.publishSessionList(active, '[]')).toBe('[]');
+  expect(live.publishSessionList(active, '[]') == null).toBe(true);
+  expect(live.selectSessionList(caller)).toEqual({ kind: 'cached', json: '[]' });
+  live.clearSessionList();
+  const invalidated = select();
+  live.clearSessionList();
+  expect(live.publishSessionList(invalidated, '[]') == null).toBe(true);
+  const invalid = select();
+  expect(live.publishSessionList(invalid, '[{}]') == null).toBe(true);
+  expect(live.publishSessionList(invalid, '[]') == null).toBe(true);
+  expect(live.publishSessionList(select(), '[]')).toBe('[]');
+});
+
+it('reobserves an invalidated list once, caches the new row and bounds repeated changes', async () => {
+  const { Session } = await import('../src/session.js');
+  const live = new LiveSessionMap();
+  const session = new Session({ mode: 'shell', owner: 'alice', workingDir: process.cwd() });
+  const observe = (row: Session) => ({ ...row.lightReadSnapshot(), viewerHealth: 'unknown' as const });
+  const change = vi.fn((row: Session) => {
+    const stale = observe(row);
+    row.owner = 'bob';
+    row.name = 'Updated';
+    row.owner = 'alice';
+    return stale;
+  });
+  try {
+    live.set(session.id, session);
+    const once = vi.fn(observe).mockImplementationOnce(change);
+    const updated = live.readList(undefined, once);
+    expect(JSON.parse(updated)).toEqual([expect.objectContaining({ name: 'Updated' })]);
+    expect(once).toHaveBeenCalledTimes(2);
+    expect(live.readList(undefined, once)).toBe(updated);
+    expect(once).toHaveBeenCalledTimes(2);
+    live.clearSessionList();
+    change.mockClear();
+    expect(() => live.readList(undefined, change)).toThrow('session list changed');
+    expect(change).toHaveBeenCalledTimes(2);
+    expect(live.readList(undefined, observe)).toBe(updated);
+  } finally {
+    live.clear();
+    await session.stop();
+  }
+});
+
 it('spends a native detach decision once, only on its original registration', async () => {
   const { Session } = await import('../src/session.js');
   const { nativeOffice } = await import('../src/owner-auth/native-module.js');

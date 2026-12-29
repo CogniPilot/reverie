@@ -9,6 +9,7 @@ use super::{
 };
 use cache::Recent;
 use reverie_contracts::js_json::{self, Value};
+use reverie_core::live_sessions::ConversationPin;
 use reverie_host::transcript_file::{Identity, TranscriptFile};
 use std::{
     ffi::OsStr,
@@ -24,22 +25,16 @@ const ORIGINATOR_PREFIX: &str = "reverie_";
 
 #[derive(Default)]
 pub struct CodexRollouts {
-    pins: Recent<(PathBuf, String), Pin, 1024>,
     headers: Recent<PathBuf, CachedHeader, 4096>,
 }
 
 pub struct PaneObservation {
+    pub pin: ConversationPin,
     pub session: String,
     pub working_dir: String,
     pub last_submit_at: f64,
     pub resume_id: Option<String>,
     pub sibling_submits: Vec<f64>,
-}
-
-#[derive(Clone)]
-struct Pin {
-    submitted: f64,
-    thread: String,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -82,7 +77,7 @@ impl CodexRollouts {
     fn select(&self, home: &Path, pane: &PaneObservation) -> Option<Rollout> {
         let mut files = rollouts(&home.join("sessions"), None);
         files.sort_by_key(|file| std::cmp::Reverse(file.stamp.modified));
-        if let Some(thread) = self.history_thread(home, pane)
+        if let Some(thread) = Self::history_thread(home, pane)
             && let Some(index) = thread_index(&files, &thread)
         {
             return Some(files.swap_remove(index));
@@ -119,17 +114,12 @@ impl CodexRollouts {
         resume.or(fallback)
     }
 
-    fn history_thread(&self, home: &Path, pane: &PaneObservation) -> Option<String> {
+    fn history_thread(home: &Path, pane: &PaneObservation) -> Option<String> {
         if pane.last_submit_at == 0.0 || !pane.last_submit_at.is_finite() {
             return None;
         }
-        let key = (home.to_path_buf(), pane.session.clone());
-        if let Some(pin) = self
-            .pins
-            .get(&key)
-            .filter(|pin| pin.submitted == pane.last_submit_at)
-        {
-            return Some(pin.thread);
+        if let Some(thread) = pane.pin.known(home, pane.last_submit_at) {
+            return Some(thread);
         }
         let mut history = TranscriptFile::open(&home.join("history.jsonl")).ok()?;
         let tail = history
@@ -139,13 +129,7 @@ impl CodexRollouts {
             )
             .ok()?;
         let thread = closest(&String::from_utf8_lossy(&tail), pane)?;
-        self.pins.put(
-            key,
-            Pin {
-                submitted: pane.last_submit_at,
-                thread: thread.clone(),
-            },
-        );
+        pane.pin.remember(home, pane.last_submit_at, thread.clone());
         Some(thread)
     }
 

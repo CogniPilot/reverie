@@ -33,6 +33,7 @@ export interface PublishedSession {
 export type LiveSessionDeletion = (admitted?: () => boolean) => Promise<boolean>;
 
 export interface SessionPort {
+  readonly sessionReads: import('../../rust-front/session-reads.js').SessionReads;
   readonly terminalInput: TerminalInputService;
   readonly sessions: ReadonlyMap<string, Session>;
   captureSessionRegistration(session: Session): () => boolean;

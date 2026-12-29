@@ -5,40 +5,32 @@ use reverie_application::office_sessions::transcripts::codex_selection::{
     CodexRollouts, PaneObservation,
 };
 use reverie_contracts::js_json;
+use reverie_core::live_sessions::ConversationPin;
 use std::{path::PathBuf, sync::Arc};
-
-#[napi]
-#[derive(Default)]
-pub struct OfficeCodexRollouts(Arc<CodexRollouts>);
 
 #[napi(object, object_to_js = false)]
 pub struct OfficeCodexPane {
-    pub id: String,
     pub working_dir: String,
     pub last_submit_at: f64,
     pub resume_id: Option<String>,
     pub sibling_submits: Vec<f64>,
 }
 
-#[napi]
-impl OfficeCodexRollouts {
-    #[napi(constructor)]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[napi]
-    pub fn response(
-        &self,
+impl ReadCodexRollout {
+    pub(in crate::node) fn select(
+        selector: Arc<CodexRollouts>,
+        pin: ConversationPin,
+        session: String,
         home: String,
         pane: OfficeCodexPane,
         full: bool,
     ) -> AsyncTask<ReadCodexRollout> {
         AsyncTask::new(ReadCodexRollout {
-            selector: self.0.clone(),
+            selector,
             home: PathBuf::from(home),
             pane: PaneObservation {
-                session: pane.id,
+                pin,
+                session,
                 working_dir: pane.working_dir,
                 last_submit_at: pane.last_submit_at,
                 resume_id: pane.resume_id,

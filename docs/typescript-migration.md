@@ -1300,6 +1300,23 @@ A refusal stays unconfirmed even if the row disappears. The console supplies
 the original registration and checks its authority again after reading the
 slot, including when the stop was acknowledged.
 
+For session reads, Rust selects live registrations using the authenticated
+caller's access and rechecks them after the console observes the processes.
+A replaced or reassigned detail reads as absent. The list shared by HTTP,
+status and the initial event stream belongs to the same native registry.
+Rust accepts only a complete set of observations in registration order with
+matching IDs and owners. Reusing the tab or restoring the same username
+invalidates previously captured rows even within the one-second cache.
+Each caller gets a fresh visibility check on a cache hit. Read selections
+cannot authorize changes to the session.
+
+The response viewer selects the same live registration. Each assignment can
+remember one Claude conversation and one Codex thread for a submission in
+the provider's transcript directory. Replacement and reassignment discard
+those choices. A late rollout lookup can update only its original choice.
+The console supplies live observations and checks the selection after file
+reads. Adopting a conversation also requires a separate write claim.
+
 The console passes the authenticated caller, route, query and body to Rust.
 For `DELETE /api/sessions/:id`, the default and `killMux=true` request deletion.
 Only `killMux=false` requests detachment. A repeated detach of a saved-only

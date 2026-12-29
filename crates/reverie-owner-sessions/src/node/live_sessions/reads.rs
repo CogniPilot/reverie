@@ -1,0 +1,200 @@
+//! Cache projections only beside the registry that owns their identities.
+use super::OfficeLiveSessions;
+use crate::node::session_response::codex::{OfficeCodexPane, ReadCodexRollout};
+use napi::{
+    Error, Result,
+    bindgen_prelude::{AsyncTask, Utf16String},
+};
+use napi_derive::napi;
+use reverie_application::office_sessions::transcripts::codex_selection::CodexRollouts;
+use reverie_contracts::session_read::SessionList;
+use reverie_core::live_sessions::{SessionAccess, SessionListRead, SessionRead};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const LIST_TTL: Duration = Duration::from_secs(1);
+
+#[napi(object, object_to_js = false)]
+pub struct OfficeReadCaller {
+    pub username: Utf16String,
+    pub multi_user: bool,
+    pub admin: bool,
+}
+
+impl OfficeReadCaller {
+    fn access(self) -> SessionAccess {
+        SessionAccess::for_user(self.multi_user, self.admin, self.username.to_vec())
+    }
+}
+
+#[napi]
+pub struct OfficeSessionRead(SessionRead);
+
+#[napi]
+impl OfficeSessionRead {
+    #[napi(getter)]
+    pub fn slot(&self) -> u32 {
+        self.0.slot()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ReadState {
+    list: ListState,
+    rollouts: Arc<CodexRollouts>,
+}
+
+#[derive(Default)]
+enum ListState {
+    #[default]
+    Empty,
+    Observing(Arc<()>),
+    Ready(Instant, SessionList),
+}
+
+struct Observation {
+    ticket: Arc<()>,
+    original: SessionListRead,
+    access: SessionAccess,
+}
+
+#[napi]
+pub struct OfficeListObservation(Option<Observation>);
+
+#[napi(
+    discriminant = "kind",
+    discriminant_case = "lowercase",
+    object_from_js = false
+)]
+pub enum OfficeListRequest {
+    Cached {
+        json: String,
+    },
+    Observe {
+        slots: Vec<u32>,
+        observation: OfficeListObservation,
+    },
+}
+
+#[napi]
+impl OfficeLiveSessions {
+    #[napi]
+    pub fn select_session_read(
+        &self,
+        id: Utf16String,
+        caller: OfficeReadCaller,
+    ) -> Option<OfficeSessionRead> {
+        self.0
+            .read_session(id.to_vec(), &caller.access())
+            .map(OfficeSessionRead)
+    }
+
+    #[napi]
+    pub fn session_read_current(&self, read: &OfficeSessionRead) -> bool {
+        read.0.current(&self.0)
+    }
+
+    #[napi]
+    pub fn known_claude_response(
+        &mut self,
+        read: &OfficeSessionRead,
+        projects: String,
+        submitted: f64,
+    ) -> Option<String> {
+        self.0
+            .response_pins(&read.0)?
+            .claude
+            .known(Path::new(&projects), submitted)
+    }
+
+    #[napi]
+    pub fn remember_claude_response(
+        &mut self,
+        read: &OfficeSessionRead,
+        projects: String,
+        submitted: f64,
+        conversation: String,
+    ) -> bool {
+        let Some(pins) = self.0.response_pins(&read.0) else {
+            return false;
+        };
+        pins.claude
+            .remember(Path::new(&projects), submitted, conversation);
+        true
+    }
+
+    #[napi]
+    pub fn read_codex_response(
+        &mut self,
+        read: &OfficeSessionRead,
+        home: String,
+        pane: OfficeCodexPane,
+        full: bool,
+    ) -> Result<AsyncTask<ReadCodexRollout>> {
+        let pins = self
+            .0
+            .response_pins(&read.0)
+            .ok_or_else(|| Error::from_reason("Session changed during transcript selection"))?;
+        let id = String::from_utf16(read.0.id())
+            .map_err(|_| Error::from_reason("Invalid transcript session ID"))?;
+        Ok(ReadCodexRollout::select(
+            self.3.rollouts.clone(),
+            pins.codex.clone(),
+            id,
+            home,
+            pane,
+            full,
+        ))
+    }
+
+    #[napi]
+    pub fn clear_session_list(&mut self) {
+        self.3.list = ListState::Empty;
+    }
+
+    #[napi]
+    pub fn select_session_list(&mut self, caller: OfficeReadCaller) -> Result<OfficeListRequest> {
+        let access = caller.access();
+        if let ListState::Ready(captured, list) = &self.3.list
+            && captured.elapsed() < LIST_TTL
+            && let Some(json) = list.array(&self.0, &access)
+        {
+            return Ok(OfficeListRequest::Cached { json });
+        }
+        let original = self
+            .0
+            .read_list()
+            .ok_or_else(|| Error::from_reason("Live session list is incomplete"))?;
+        let slots = original.slots().collect();
+        let ticket = Arc::new(());
+        self.3.list = ListState::Observing(Arc::clone(&ticket));
+        let observation = OfficeListObservation(Some(Observation {
+            ticket,
+            original,
+            access,
+        }));
+        Ok(OfficeListRequest::Observe { slots, observation })
+    }
+
+    #[napi]
+    pub fn publish_session_list(
+        &mut self,
+        selection: &mut OfficeListObservation,
+        rows: String,
+    ) -> Option<String> {
+        let selected = selection.0.as_ref()?;
+        if !matches!(&self.3.list, ListState::Observing(ticket) if Arc::ptr_eq(&selected.ticket, ticket))
+        {
+            return None;
+        }
+        let selected = selection.0.take()?;
+        self.clear_session_list();
+        let list = SessionList::from_observations(&rows, selected.original, &self.0)?;
+        let json = list.array(&self.0, &selected.access)?;
+        self.3.list = ListState::Ready(Instant::now(), list);
+        Some(json)
+    }
+}

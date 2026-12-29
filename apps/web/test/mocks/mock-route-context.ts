@@ -38,6 +38,21 @@ export function createMockRouteContext(options?: MockRouteOptions, nativeSession
     ? nativeSessions.captureRegistration(session as unknown as Session)
     : () => sessions.get(session.id) === session;
   const cleanupSession = vi.fn<SessionPort['cleanupSession']>(async () => {});
+  const registrations = () => {
+    if (nativeSessions) return nativeSessions;
+    const registry = new LiveSessionMap();
+    for (const [id, session] of sessions) registry.set(id, session as unknown as Session);
+    return registry;
+  };
+  const sessionReads: SessionPort['sessionReads'] = {
+    list(user) {
+      const registry = registrations();
+      const rows = Array.from(sessions.keys(), id => registry.readSession(id, user, row => row.toState()));
+      return JSON.stringify(rows.filter(row => row !== undefined));
+    },
+    detail: (id, user) => registrations().readSession(id, user, row => row.toState()),
+    response: (id, user) => registrations().readResponse(id, user),
+  };
 
   // Stateful backing for the global tab order (COD-131) so route tests can
   // assert that setSessionOrder() actually persists what the handler computed.
@@ -47,6 +62,7 @@ export function createMockRouteContext(options?: MockRouteOptions, nativeSession
     // -- SessionPort --
     terminalInput: new TerminalInputService(),
     sessions,
+    sessionReads,
     captureSessionRegistration,
     claimSessionVacancy: (id: string) => nativeSessions?.claimVacancy(id),
     addSession: vi.fn(async (s: MockSession, _placement?: unknown, admitted?: () => boolean, vacancy?: LiveSessionVacancy): Promise<PublishedSession> => {
@@ -84,10 +100,7 @@ export function createMockRouteContext(options?: MockRouteOptions, nativeSession
     cleanupSession,
     reviewSessionDeletion: (...args: Parameters<SessionPort['reviewSessionDeletion']>) => {
       const saved = new (nativeOffice().OfficeStateSessions)();
-      if (nativeSessions) return nativeSessions.reviewDeletion(...args, saved);
-      const registry = new LiveSessionMap();
-      for (const [id, session] of sessions) registry.set(id, session as unknown as Session);
-      return registry.reviewDeletion(...args, saved);
+      return registrations().reviewDeletion(...args, saved);
     },
     captureSessionDeletion: vi.fn<SessionPort['captureSessionDeletion']>((selected, intent) => {
       const current = captureSessionRegistration(selected as unknown as MockSession);
@@ -171,13 +184,6 @@ export function createMockRouteContext(options?: MockRouteOptions, nativeSession
     getWorkspaceHooksEnabled: vi.fn(async () => options?.workspaceHooksEnabled ?? true),
     getDefaultClaudeMdPath: vi.fn(async () => undefined),
     getLightState: vi.fn(() => ({ sessions: [], status: 'ok' })),
-    getLightSessionsState: vi.fn(() => {
-      const result: Record<string, unknown>[] = [];
-      for (const s of sessions.values()) {
-        result.push(s.toState());
-      }
-      return result;
-    }),
     startTranscriptWatcher: vi.fn(),
     stopTranscriptWatcher: vi.fn(),
     getTranscriptPath: vi.fn(() => null),

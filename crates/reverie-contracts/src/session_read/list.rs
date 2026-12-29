@@ -1,6 +1,6 @@
 //! A single owned view of session rows for HTTP and the initial SSE snapshot.
 use super::{Value, js_json, project};
-use std::collections::HashSet;
+use reverie_core::live_sessions::{LiveSessions, SessionAccess, SessionListRead};
 
 struct Row {
     id: Vec<u16>,
@@ -8,29 +8,41 @@ struct Row {
     public: String,
 }
 
-pub struct SessionList(Vec<Row>);
+pub struct SessionList {
+    original: SessionListRead,
+    rows: Vec<Row>,
+}
 
 impl SessionList {
-    pub fn from_observations(wire: &str) -> Option<Self> {
+    pub fn from_observations(
+        wire: &str,
+        original: SessionListRead,
+        live: &LiveSessions,
+    ) -> Option<Self> {
         let Value::Array(rows) = js_json::parse_unique(wire, 128).ok()? else {
             return None;
         };
-        rows.into_iter()
+        let rows = rows
+            .into_iter()
             .map(Row::from_observation)
-            .collect::<Option<Vec<_>>>()
-            .map(Self)
+            .collect::<Option<Vec<_>>>()?;
+        let identities = rows
+            .iter()
+            .map(|row| (row.id.as_slice(), row.owner.as_deref()));
+        original
+            .matches(live, identities)
+            .then_some(Self { original, rows })
     }
 
-    /// A restricted read requires the owner captured in the row to match the
-    /// authenticated username and the ID to be in that owner's live selection.
-    pub fn array(&self, scope: Option<(&[u16], &HashSet<Vec<u16>>)>) -> String {
+    /// A changed registration or owner invalidates the entire observation,
+    /// including the responses used by admins and the initial SSE snapshot.
+    pub fn array(&self, live: &LiveSessions, access: &SessionAccess) -> Option<String> {
+        if !self.original.current(live) {
+            return None;
+        }
         let mut body = String::from("[");
-        for row in &self.0 {
-            if let Some((owner, live)) = scope
-                && (owner.is_empty()
-                    || row.owner.as_deref() != Some(owner)
-                    || !live.contains(&row.id))
-            {
+        for row in &self.rows {
+            if !access.allows(row.owner.as_deref()) {
                 continue;
             }
             if body.len() != 1 {
@@ -39,7 +51,7 @@ impl SessionList {
             body.push_str(&row.public);
         }
         body.push(']');
-        body
+        Some(body)
     }
 }
 
@@ -68,8 +80,25 @@ impl Row {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use reverie_core::live_sessions::{SessionIdentity, SessionOrigin};
+    use std::rc::Rc;
+
+    pub(crate) fn register(
+        live: &mut LiveSessions,
+        id: &str,
+        owner: Option<&str>,
+    ) -> Rc<SessionIdentity> {
+        let session = SessionIdentity::new(
+            id.encode_utf16().collect(),
+            SessionOrigin::default(),
+            owner.map(|name| name.encode_utf16().collect()),
+            Default::default(),
+        );
+        live.register(Rc::clone(&session), false).unwrap();
+        session
+    }
 
     #[test]
     fn only_current_owned_rows_are_visible_to_a_restricted_read() {
@@ -84,15 +113,25 @@ mod tests {
             observation("sold", "alice"),
             observation("foreign", "bob")
         );
-        let list = SessionList::from_observations(&wire).unwrap();
-        let ids = ["still-mine", "foreign"]
-            .map(|id| id.encode_utf16().collect::<Vec<_>>())
-            .into_iter()
-            .collect();
-        let filtered = list.array(Some((&"alice".encode_utf16().collect::<Vec<_>>(), &ids)));
+        let mut live = LiveSessions::default();
+        register(&mut live, "still-mine", Some("alice"));
+        let sold = register(&mut live, "sold", Some("alice"));
+        register(&mut live, "foreign", Some("bob"));
+        let parse = |wire| SessionList::from_observations(wire, live.read_list().unwrap(), &live);
+        let list = parse(&wire).unwrap();
+        let user = SessionAccess::for_user(true, false, "alice".encode_utf16().collect());
+        let admin = SessionAccess::for_user(true, true, vec![]);
+        assert!(list.array(&live, &admin).unwrap().contains("foreign"));
+        sold.set_owner(Some("bob".encode_utf16().collect()));
+        assert!(list.array(&live, &user).is_none());
+        assert!(list.array(&live, &admin).is_none());
+        assert!(parse(&wire).is_none());
+        let list =
+            parse(&wire.replace(r#""sold","owner":"alice""#, r#""sold","owner":"bob""#)).unwrap();
+        let filtered = list.array(&live, &user).unwrap();
         assert!(filtered.contains(r#""id":"still-mine""#));
         assert!(!filtered.contains("sold") && !filtered.contains("foreign"));
-        let all = list.array(None);
+        let all = list.array(&live, &admin).unwrap();
         assert!(all.contains("sold") && all.contains("foreign"));
     }
 }

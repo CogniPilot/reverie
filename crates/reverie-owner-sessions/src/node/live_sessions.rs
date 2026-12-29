@@ -2,6 +2,7 @@
 mod deletion;
 mod files;
 mod pane_adoption;
+mod reads;
 mod rebuild;
 mod removal;
 mod transcripts;
@@ -21,6 +22,7 @@ pub use files::{
 pub use pane_adoption::{
     OfficeAdoptionEffect, OfficePaneAdoption, OfficePaneAdoptionDriver, OfficePaneAdoptionTurn,
 };
+pub use reads::{OfficeListObservation, OfficeListRequest, OfficeReadCaller, OfficeSessionRead};
 pub use rebuild::{OfficeRebuildDriver, OfficeRebuildSettlement, OfficeRebuildTurn};
 pub use removal::{OfficeRemovalDriver, OfficeRemovalTurn};
 pub use transcripts::OfficeTranscriptUpdate;
@@ -44,7 +46,12 @@ use reverie_store::main_state::SessionRetirement;
 
 #[napi]
 #[derive(Default)]
-pub struct OfficeLiveSessions(LiveSessions, transcripts::Watches, Option<usage::Sampler>);
+pub struct OfficeLiveSessions(
+    LiveSessions,
+    transcripts::Watches,
+    Option<usage::Sampler>,
+    reads::ReadState,
+);
 
 #[napi(object, object_from_js = false)]
 pub struct OfficeLiveSlot {

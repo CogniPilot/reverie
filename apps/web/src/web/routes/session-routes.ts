@@ -133,7 +133,7 @@ import { resolveCliLaunchError } from '../../utils/cli-launcher.js';
 import { applyLaunchDefaults } from '../launch-defaults.js';
 import { legacyConfigForMode } from '../../session-cli-registry-bridge.js';
 import { isMultiUserMode } from '../../config/multiuser.js';
-import { PAIRED_SESSION_READ, type PairedSessionReads } from '../../rust-front/session-reads.js';
+import { PAIRED_SESSION_READ, sessionCaller, type SessionResponseRead } from '../../rust-front/session-reads.js';
 import { AUTH_COOKIE_NAME } from '../middleware/auth.js';
 import {
   updateCaseModel,
@@ -824,14 +824,13 @@ export function registerSessionRoutes(
     resumeTakeover?: { rooms: () => readonly TakeoverRoom[]; audit: (entry: Record<string, unknown>) => Promise<void> };
     /** Called when a replacement launch fails after the old session was stopped (log, audit and alert the owner). */
     onReplacementFailed?: (info: { employeeId?: string; replacedSessionIds: string[]; error: string }) => void;
-    pairedReads?: PairedSessionReads;
-    nativeSessionList?: (user: ReturnType<typeof getAuthUser>) => string;
-    pairedSettings?: boolean;
+    pairedFront?: boolean;
   } = {}
 ): void {
   const launchFlights = new (nativeOffice().OfficeLaunchFlights)();
   registerInputReceiptRoutes(app, ctx);
-  registerSessionSettingRoutes(app, ctx, syncClaudeTitle, options.pairedSettings === true);
+  const pairedFront = options.pairedFront === true;
+  registerSessionSettingRoutes(app, ctx, syncClaudeTitle, pairedFront);
   /** Bug 11: an explicit restart by the VERIFIED OWNER records running intent through the same guarded transaction as the
    * runtime route (CompanyService.prepareRuntimeRestart): intent is claimed BEFORE the launch, an owner Stop or vacation
    * that lands mid-start cancels it and wins, a failed start rolls it back. Non-owner callers and every automatic path
@@ -1075,17 +1074,11 @@ export function registerSessionRoutes(
   // ========== Session Listing ==========
 
   app.get('/api/sessions', async (req, reply) => {
-    const user = getAuthUser(req);
-    if (options.nativeSessionList) {
-      const rows = options.nativeSessionList(user);
-      return reply.type('application/json; charset=utf-8').send(Buffer.from('{"success":true,"data":' + rows + '}'));
-    }
-    const list = ctx.getLightSessionsState();
-    if (!isMultiUserMode() || user.role === 'admin') return list;
-    return (list as Array<{ owner?: string }>).filter((s) => canAccessOwned(user, s.owner));
+    const rows = ctx.sessionReads.list(getAuthUser(req));
+    return reply.type('application/json; charset=utf-8').send(Buffer.from('{"success":true,"data":' + rows + '}'));
   });
 
-  registerLegacySessionOrderRoute(app, ctx, Boolean(options.pairedReads));
+  registerLegacySessionOrderRoute(app, ctx, pairedFront);
 
   // ========== Session Creation ==========
 
@@ -1721,7 +1714,7 @@ export function registerSessionRoutes(
   const remove = async (req: FastifyRequest, endpoint: DeletionEndpoint) => {
     const user = getAuthUser(req);
     const decision = ctx.reviewSessionDeletion(endpoint, {
-      username: user.username, admin: user.role === 'admin', multiUser: isMultiUserMode(),
+      ...sessionCaller(user),
       query: JSON.stringify(req.query), body: JSON.stringify(req.body),
     });
     switch (decision.kind) {
@@ -1757,15 +1750,11 @@ export function registerSessionRoutes(
 
   app.get('/api/sessions/:id', async (req, reply) => {
     const { id } = req.params as { id: string };
-    const session = findSessionOrFail(ctx, id, req);
-    if (req.headers[PAIRED_SESSION_READ] === '1' && options.pairedReads) {
-      reply.header(PAIRED_SESSION_READ, '1');
-      return options.pairedReads.one(session);
-    }
-
-    // Use light state (no full buffers) — terminal buffer available via /terminal endpoint.
-    // Full buffers were 2-3MB and caused slowness when polled frequently.
-    return ctx.getSessionStateWithRespawn(session);
+    const paired = pairedFront && req.headers[PAIRED_SESSION_READ] === '1';
+    const row = ctx.sessionReads.detail(id, getAuthUser(req), paired);
+    if (row === undefined) throw sessionNotFoundError(id);
+    if (paired) reply.header(PAIRED_SESSION_READ, '1');
+    return row;
   });
 
   // ═══════════════════════════════════════════════════════════════
@@ -2537,20 +2526,18 @@ export function registerSessionRoutes(
 
   // ========== Get Last Response (from transcript JSONL) ==========
 
-  const claudeHistoryPins = new (nativeOffice().OfficeClaudePins)();
-
   async function resolveActiveClaudeSessionIdFromHistory(
-    session: Session,
+    read: SessionResponseRead,
     projectsDir: string,
   ): Promise<string | null> {
+    const { session } = read;
     // A pane's own hook is stronger than a history match.
     const submitAt = session.lastSubmitAt;
     if (session.claudeSessionIdIsFirstHand || !submitAt) return null;
-    const known = claudeHistoryPins.known(session.id, submitAt);
+    const known = read.known(projectsDir, submitAt);
     if (known) return known;
 
     const original = session.claudeSessionId;
-    const owner = session.owner;
     const workingDir = session.workingDir;
     const siblingConversations: string[] = [];
     const siblingTimestamps: number[] = [];
@@ -2564,11 +2551,10 @@ export function registerSessionRoutes(
       projectsDir,
       { current: original || session.id, workingDir, timestamp: submitAt, siblingConversations, siblingTimestamps },
     );
-    if (!candidate || ctx.sessions.get(session.id) !== session || session.owner !== owner ||
-        session.claudeSessionId !== original || session.lastSubmitAt !== submitAt || session.claudeSessionIdIsFirstHand)
+    if (!candidate || session.claudeSessionId !== original ||
+        session.claudeSessionIdPending || session.claudeSessionIdIsFirstHand)
       return null;
-    claudeHistoryPins.remember(session.id, submitAt, candidate);
-    return candidate;
+    return read.remember(projectsDir, submitAt, candidate) ? candidate : null;
   }
 
   /**
@@ -2593,14 +2579,19 @@ export function registerSessionRoutes(
 
   app.get('/api/sessions/:id/last-response', async (req) => {
     const { id } = req.params as { id: string };
-    const session = findSessionOrFail(ctx, id, req);
+    const read = ctx.sessionReads.response(id, getAuthUser(req));
+    if (!read) throw sessionNotFoundError(id);
+    const { session, current } = read;
+    const query = req.query as { context?: string };
+    const full = query.context === 'full';
+    const context = query.context === 'turn' ? 'turn' : full ? 'full' : 'latest';
+    const empty = context === 'latest' ? { text: '', timestamp: '' } : { text: '', timestamp: '', messages: [] };
 
     // Codex sessions don't write to ~/.claude/projects — their transcripts
     // live in ~/.codex/sessions/**. Branch to a Codex-specific reader so the
     // response-viewer works for Codex panes too.
     if (getCli(session.mode)?.capabilities.transcript === 'codex-rollout') {
-      const codexQuery = req.query as { context?: string };
-      return await readCodexLastResponse(session, codexQuery.context === 'full');
+      return await readCodexLastResponse(read, full);
     }
 
     // DeepSeek Harness writes a real structured transcript under
@@ -2619,9 +2610,8 @@ export function registerSessionRoutes(
     // would starve on an answer that exists. Those configurations keep the
     // pane segmenter below: coarse, but the real conversation.
     if (getCli(session.mode)?.capabilities.transcript === 'deepseek-zstd' && !session.docker && !session.remote) {
-      const deepSeekQuery = req.query as { context?: string };
-      const full = deepSeekQuery.context === 'full';
       const transcript = await readDeepSeekLastResponse(session, { blocks: full });
+      if (!current()) return empty;
       if (transcript) {
         return {
           text: transcript.text,
@@ -2638,39 +2628,34 @@ export function registerSessionRoutes(
     // the pane IS the transcript for these CLIs. Codex is already handled above,
     // where a real rollout file is the better source.
     if (isExternalCliTranscriptMode(session.mode)) {
-      const externalQuery = req.query as { context?: string };
       const blocks = parseExternalCliTranscript(session.terminalBuffer, session.mode);
+      if (!current()) return empty;
       return {
         text: getLastTranscriptResponse(blocks),
         timestamp: '',
         hasContext: blocks.length > 0,
-        messages: externalQuery.context === 'full' ? blocks : undefined,
+        messages: full ? blocks : undefined,
       };
     }
 
     // No website-side guess can identify the runtime selector's choice. Even
     // an existing SID transcript may be a different candidate from its seed.
     if (session.claudeSessionIdPending) {
-      const query = req.query as { context?: string };
-      return { text: '', timestamp: '', hasContext: false, claudeSessionIdPending: true,
-        ...(query.context === 'full' || query.context === 'turn' ? { messages: [] } : {}) };
+      return { ...empty, hasContext: false, claudeSessionIdPending: true };
     }
 
     // Scan ~/.claude/projects/*/ for the transcript file
     const projectsDir = join(process.env.HOME || '/tmp', '.claude', 'projects');
-    const query = req.query as { context?: string };
-    // Keep the last assistant row in text in every mode. Agent pollers hash it.
-    const context = query.context === 'turn' ? 'turn' : query.context === 'full' ? 'full' : 'latest';
-    const empty = context === 'latest' ? { text: '', timestamp: '' } : { text: '', timestamp: '', messages: [] };
-    const owner = session.owner;
-    const sameSession = () => ctx.sessions.get(id) === session && session.owner === owner;
+    const beforeHistory = session.claudeSessionId;
+    const mayAdopt = ctx.captureSessionRegistration(session);
 
     // Adopt the current conversation id if the user ran `/clear` — Claude CLI's
     // interactive PTY emits no JSON on stdout, so without this lookup the
     // stored id stays pinned to the pre-/clear transcript.
-    const activeId = await resolveActiveClaudeSessionIdFromHistory(session, projectsDir);
-    if (!sameSession()) return empty;
+    const activeId = await resolveActiveClaudeSessionIdFromHistory(read, projectsDir);
+    if (!current() || session.claudeSessionIdPending || session.claudeSessionId !== beforeHistory) return empty;
     if (activeId && activeId !== session.claudeSessionId) {
+      if (session.claudeSessionIdIsFirstHand || !mayAdopt()) return empty;
       session.adoptClaudeSessionId(activeId);
       // Flush the Enter that vouched for this adoption to state.json. A `/clear`
       // emits no completion event, so without this the anchor could still be
@@ -2687,9 +2672,10 @@ export function registerSessionRoutes(
 
     const beforeSelection = session.claudeSessionId;
     const transcript = await nativeOffice().officeFindClaudeTranscript(projectsDir, beforeSelection || session.id, session.id);
-    if (!transcript || !sameSession() || session.claudeSessionId !== beforeSelection) return empty;
+    if (!transcript || !current() || session.claudeSessionIdPending || session.claudeSessionId !== beforeSelection) return empty;
 
     if (transcript.sessionId !== session.claudeSessionId && transcript.sessionId !== session.id) {
+      if (session.claudeSessionIdIsFirstHand || !mayAdopt()) return empty;
       session.adoptClaudeSessionId(transcript.sessionId);
       if (session.docker) {
         void persistDockerCaseClaudeSessionId(
@@ -2703,22 +2689,17 @@ export function registerSessionRoutes(
     const beforeRead = session.claudeSessionId;
     try {
       const response = await nativeOffice().officeReadClaudeResponse(transcript.path, context);
-      return sameSession() && session.claudeSessionId === beforeRead ? JSON.parse(response) : empty;
+      return current() && !session.claudeSessionIdPending && session.claudeSessionId === beforeRead ? JSON.parse(response) : empty;
     } catch {
       return empty;
     }
   });
 
-  const codexRollouts = new (nativeOffice().OfficeCodexRollouts)();
-
-  async function readCodexLastResponse(session: Session, full: boolean) {
+  async function readCodexLastResponse(read: SessionResponseRead, full: boolean) {
     const empty = full ? { text: '', timestamp: '', messages: [] } : { text: '', timestamp: '' };
-    const owner = session.owner;
-    const mode = session.mode;
+    const { session } = read;
     const lastSubmitAt = session.lastSubmitAt;
     const resumeSessionId = session.codexConfig?.resumeSessionId;
-    const current = () => ctx.sessions.get(session.id) === session && session.owner === owner &&
-      session.mode === mode && session.lastSubmitAt === lastSubmitAt && session.codexConfig?.resumeSessionId === resumeSessionId;
     const siblingSubmits: number[] = [];
     for (const sibling of ctx.sessions.values()) {
       if (sibling.id !== session.id && sibling.lastSubmitAt &&
@@ -2728,14 +2709,13 @@ export function registerSessionRoutes(
     }
     const codexHome = process.env.CODEX_HOME || join(process.env.HOME || '/tmp', '.codex');
     try {
-      const response = await codexRollouts.response(codexHome, {
-        id: session.id,
+      const response = await read.codex(codexHome, {
         workingDir: session.workingDir,
         lastSubmitAt: lastSubmitAt ?? 0,
         resumeId: resumeSessionId,
         siblingSubmits,
       }, full);
-      return response != null && current() ? JSON.parse(response) : empty;
+      return response != null && read.current() ? JSON.parse(response) : empty;
     } catch {
       return empty;
     }

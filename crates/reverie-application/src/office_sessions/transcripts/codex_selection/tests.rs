@@ -2,6 +2,7 @@ use super::*;
 
 fn pane() -> PaneObservation {
     PaneObservation {
+        pin: ConversationPin::default(),
         session: "codex-a".into(),
         working_dir: "/Somewhere".into(),
         last_submit_at: 100_000.0,

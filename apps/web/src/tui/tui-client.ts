@@ -633,11 +633,8 @@ export class TuiClient {
   /**
    * The turn-start stamp and token counters for every LIVE session.
    *
-   * `GET /api/sessions` is the light state (`getLightSessionsState()`, itself
-   * cached server-side): no terminal buffers, so this is a ~10ms read next to
-   * the unified list's transcript scan. Rows are narrowed to the three fields
-   * the dashboard actually merges, and a row with no usable id is dropped
-   * rather than folded in under an empty key.
+   * `GET /api/sessions` uses the registry's cached list without terminal
+   * buffers. The dashboard needs three fields and skips rows without an ID.
    */
   async fetchLiveSessionMetrics(): Promise<TuiLiveSessionMetrics[]> {
     const data = await this.requestData<
