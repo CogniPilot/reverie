@@ -345,14 +345,21 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
-it('admits a restored Hands session with the original local model before spawning a pane', async () => {
-  const f = await dockerEncodedDestination();
+function modelStores() {
   const directory = mkdtempSync(join(tmpdir(), 'boxed-local-model-'));
   const companyFile = new CompanyStore(join(directory, 'company.json'));
   const states = new StateStore(join(directory, 'state.json'));
+  cleanup.push(async () => {
+    await states.saveNowAsync();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  return { companyFile, states };
+}
+it('admits a restored Hands session with the original local model before spawning a pane', async () => {
+  const f = await dockerEncodedDestination();
+  const { companyFile, states } = modelStores();
   const mux = new TmuxManager();
   const sessions = new Map<string, Session>();
-  cleanup.push(async () => rmSync(directory, { recursive: true, force: true }));
   await companyFile.init();
   const employee = EmployeeSchema.parse({
     id: eid,
@@ -422,11 +429,8 @@ it('admits a restored Hands session with the original local model before spawnin
 });
 it('launches a rebuilt Hands laptop on its recipe model, and refuses beforehand when that cannot work', async () => {
   const f = await dockerEncodedDestination();
-  const directory = mkdtempSync(join(tmpdir(), 'boxed-rebuilt-model-'));
-  const companyFile = new CompanyStore(join(directory, 'company.json'));
-  const states = new StateStore(join(directory, 'state.json'));
+  const { companyFile, states } = modelStores();
   const sessions = new Map<string, Session>();
-  cleanup.push(async () => rmSync(directory, { recursive: true, force: true }));
   await companyFile.init();
   const employee = EmployeeSchema.parse({
     id: eid,
@@ -662,7 +666,7 @@ async function savedFixture(
   cleanup.push(async () => {
     await session.stop(false);
     mux.destroy();
-    loaded.flush();
+    await loaded.saveNowAsync();
     rmSync(directory, { recursive: true, force: true });
   });
   return {
