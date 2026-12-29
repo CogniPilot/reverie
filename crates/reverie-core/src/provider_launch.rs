@@ -2,11 +2,11 @@
 //! original acknowledgement and the adapter supplies current observations.
 
 pub mod preparation;
+mod writer;
+pub use writer::{Retirement, WriterAdmission};
+use writer::{Retirements, Writer};
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Phase {
@@ -19,8 +19,6 @@ enum Phase {
     Claimed,
     Returned,
     Held,
-    RetiredUnused,
-    RetiredStopped,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,6 +70,7 @@ impl Denial {
 pub struct Publication {
     phase: Phase,
     writer: Writer,
+    retirements: Retirements,
     recipe: Option<[u8; 32]>,
     execution_issued: bool,
     direct_pty_reservation: Option<Arc<()>>,
@@ -83,11 +82,10 @@ pub struct DirectPtyReservation(Arc<()>);
 
 impl Publication {
     pub fn check_open(&self) -> Result<(), Denial> {
+        self.retirements.check_open()?;
         match self.phase {
             Phase::Refused => Err(Denial::Refused),
             Phase::Held => Err(Denial::Changed),
-            Phase::RetiredStopped => Err(Denial::Stopped),
-            Phase::RetiredUnused => Err(Denial::RetiredUnused),
             _ => Ok(()),
         }
     }
@@ -137,22 +135,17 @@ impl Publication {
             return Err(Denial::Changed);
         }
         let recipe = self.recipe.ok_or(Denial::WriterAdmission)?;
-        let committed = Arc::new(AtomicBool::new(false));
-        self.writer = Writer::Pending(committed.clone());
         self.phase = Phase::Writing;
-        Ok(WriterAdmission { committed, recipe })
+        Ok(self.writer.admit(recipe))
     }
 
     /// The adapter observes the current owner. Only this launch's writer can
     /// report the durable commit, including when two recipes are identical.
     pub fn acknowledge(&mut self, current: bool) -> Result<(), Denial> {
-        let committed =
-            matches!(&self.writer, Writer::Pending(done) if done.load(Ordering::Acquire));
-        if self.phase != Phase::Writing || !current || !committed {
+        if self.phase != Phase::Writing || !current || !self.writer.acknowledge() {
             self.fail_preparation();
             return Err(Denial::WriterProof);
         }
-        self.writer = Writer::Unused;
         self.phase = Phase::Armed;
         Ok(())
     }
@@ -175,7 +168,7 @@ impl Publication {
             self.phase = Phase::Held;
             return Err(Denial::ClaimProof);
         }
-        self.writer = Writer::None;
+        self.writer.claim();
         self.phase = Phase::Claimed;
         Ok(())
     }
@@ -286,7 +279,6 @@ impl Publication {
     fn finish(&mut self, returned: bool) {
         self.phase = match self.phase {
             Phase::Staged | Phase::Refused => Phase::Refused,
-            Phase::RetiredUnused | Phase::RetiredStopped => self.phase,
             Phase::Claimed if returned => Phase::Returned,
             _ => Phase::Held,
         };
@@ -294,56 +286,7 @@ impl Publication {
 
     /// A changed execution may still have a durable unclaimed intent.
     pub fn acknowledged_unused(&self) -> bool {
-        matches!(self.writer, Writer::Unused)
-    }
-
-    pub fn retire_unused(&mut self, original: bool) -> Result<(), Denial> {
-        if !original || !self.acknowledged_unused() {
-            return Err(Denial::UnusedRetirement);
-        }
-        self.writer = Writer::None;
-        self.phase = Phase::RetiredUnused;
-        Ok(())
-    }
-
-    pub fn retire_stopped(&mut self, acknowledged: bool) -> Result<(), Denial> {
-        if !acknowledged {
-            return Err(Denial::StoppedRetirement);
-        }
-        self.writer = Writer::None;
-        self.phase = Phase::RetiredStopped;
-        Ok(())
-    }
-
-    pub fn retired_stopped(&self) -> bool {
-        self.phase == Phase::RetiredStopped
-    }
-}
-
-#[derive(Default)]
-enum Writer {
-    #[default]
-    None,
-    Pending(Arc<AtomicBool>),
-    Unused,
-}
-
-/// One admission for the native writer, consumed only on successful settlement.
-/// Discarding the admission leaves the launch unable to arm.
-#[derive(Debug)]
-#[must_use]
-pub struct WriterAdmission {
-    committed: Arc<AtomicBool>,
-    recipe: [u8; 32],
-}
-
-impl WriterAdmission {
-    pub fn recipe(&self) -> &[u8; 32] {
-        &self.recipe
-    }
-
-    pub fn committed(self) {
-        self.committed.store(true, Ordering::Release);
+        self.writer.unused() && self.retirements.check_open().is_ok()
     }
 }
 
@@ -377,8 +320,8 @@ mod tests {
         assert_eq!(publication.claim(true), Err(Denial::MissingAcknowledgement));
         assert!(!publication.acknowledged_unused());
         assert_eq!(
-            publication.retire_unused(true),
-            Err(Denial::UnusedRetirement)
+            publication.reserve_unused().unwrap_err(),
+            Denial::UnusedRetirement
         );
         publication.settle(true);
         assert!(publication.returned());
@@ -398,7 +341,11 @@ mod tests {
         let first = one.admit_writer(true, true).unwrap();
         let second = two.admit_writer(true, true).unwrap();
         first.committed();
-        assert_eq!(two.retire_unused(true), Err(Denial::UnusedRetirement));
+        assert_eq!(two.reserve_unused().unwrap_err(), Denial::UnusedRetirement);
+        assert_eq!(
+            two.reserve_stopped().unwrap_err(),
+            Denial::StoppedRetirement
+        );
         assert_eq!(two.acknowledge(true), Err(Denial::WriterProof));
         second.committed();
         assert_eq!(two.acknowledge(true), Err(Denial::WriterProof));
@@ -490,17 +437,37 @@ mod tests {
             Err(Denial::MissingAcknowledgement)
         );
         assert!(publication.acknowledged_unused());
-        assert_eq!(
-            publication.retire_unused(false),
-            Err(Denial::UnusedRetirement)
-        );
-        publication.retire_unused(true).unwrap();
+        let refused = publication.reserve_unused().unwrap();
+        assert!(publication.reserve_unused().is_err());
+        assert!(publication.acknowledged_unused());
+        drop(refused);
+        publication.reserve_unused().unwrap().committed();
         assert!(!publication.acknowledged_unused());
         assert_eq!(
-            publication.retire_unused(true),
-            Err(Denial::UnusedRetirement)
+            publication.reserve_unused().unwrap_err(),
+            Denial::UnusedRetirement
         );
         assert_eq!(publication.check_current(true), Err(Denial::RetiredUnused));
+    }
+
+    #[test]
+    fn stopped_retirement_fences_execution_and_settles_only_the_original_claim() {
+        let mut launch = Publication::default();
+        launch.prepare([7; 32]).unwrap();
+        launch.admit_writer(true, true).unwrap().committed();
+        launch.acknowledge(true).unwrap();
+        assert!(launch.reserve_stopped().is_err());
+        launch.claim(true).unwrap();
+        let retirement = launch.reserve_stopped().unwrap();
+        assert!(launch.require_claimed([7; 32]).is_err());
+        assert!(launch.reserve_stopped().is_err());
+        assert!(!launch.retired_stopped());
+        retirement.committed();
+        launch.fail_preparation();
+        launch.settle(true);
+        assert!(launch.retired_stopped());
+        assert_eq!(launch.check_open(), Err(Denial::Stopped));
+        assert!(launch.reserve_stopped().is_err());
     }
 
     #[test]

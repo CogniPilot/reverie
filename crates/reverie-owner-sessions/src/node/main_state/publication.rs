@@ -1,6 +1,7 @@
 //! Sync and off-thread transports of the same checked native state writer.
 
 use super::{OfficeStateSessions, OfficeTabLayouts, OfficeUsageHistory};
+use crate::node::provider_launch::OfficeProviderLaunch;
 use napi::{
     Env, Task,
     bindgen_prelude::{AsyncTask, Either, Function, Utf16String},
@@ -32,12 +33,29 @@ pub struct OfficeStoppedRevision(StoppedRevision);
 pub struct OfficeStateSubmission(Submission);
 
 #[napi]
+impl OfficeStateSubmission {
+    #[napi(getter)]
+    pub fn acknowledged(&self) -> bool {
+        self.0.acknowledged()
+    }
+}
+
+#[napi]
 pub struct OfficeProviderWrite(Option<LaunchWrite>);
 
 #[napi(object, object_from_js = false)]
 pub struct OfficeLaunchSubmission {
     pub ticket: OfficeStateSubmission,
     pub attempted: String,
+}
+
+impl From<(Submission, String)> for OfficeLaunchSubmission {
+    fn from((ticket, attempted): (Submission, String)) -> Self {
+        Self {
+            ticket: OfficeStateSubmission(ticket),
+            attempted,
+        }
+    }
 }
 
 impl OfficeMainStatePublication {
@@ -157,12 +175,13 @@ impl OfficeMainStatePublication {
     #[napi]
     pub fn select_stopped_revision(
         &self,
-        require_present: bool,
+        id: Utf16String,
+        original: Option<String>,
         previous: Option<&OfficeStoppedRevision>,
     ) -> napi::Result<OfficeStoppedRevision> {
         self.0
             .borrow_mut()
-            .select_stopped(previous.map(|proof| &proof.0), require_present)
+            .select_stopped_launch(&id, original.as_deref(), previous.map(|proof| &proof.0))
             .map(OfficeStoppedRevision)
             .map_err(|_| napi::Error::from_reason("Original main writer revision changed"))
     }
@@ -191,17 +210,11 @@ impl OfficeMainStatePublication {
     }
 
     #[napi]
-    pub fn submit(
-        &self,
-        json: String,
-        purpose: String,
-        recovery: Option<&OfficeStoppedRevision>,
-    ) -> napi::Result<OfficeStateSubmission> {
-        let kind = match (purpose.as_str(), recovery) {
-            ("ordinary", None) => PublicationKind::Ordinary,
-            ("config" | "watcher" | "provider" | "plan-target", None) => PublicationKind::Checked,
-            ("boxed-adoption", None) => PublicationKind::BoxedAdoption,
-            ("recovery-stopped", Some(proof)) => PublicationKind::Stopped(proof.0.clone()),
+    pub fn submit(&self, json: String, purpose: String) -> napi::Result<OfficeStateSubmission> {
+        let kind = match purpose.as_str() {
+            "ordinary" => PublicationKind::Ordinary,
+            "config" | "watcher" | "plan-target" => PublicationKind::Checked,
+            "boxed-adoption" => PublicationKind::BoxedAdoption,
             _ => return Err(napi::Error::from_reason("Invalid state publication")),
         };
         self.0
@@ -223,15 +236,51 @@ impl OfficeMainStatePublication {
         let write = admission.0.take().ok_or_else(|| {
             napi::Error::from_reason("Original provider writer admission required")
         })?;
-        let (ticket, attempted) = self
-            .0
+        self.0
             .borrow_mut()
             .submit_launch(write, &base, id.as_ref(), previous.as_deref(), &snapshot)
-            .map_err(import_error)?;
-        Ok(OfficeLaunchSubmission {
-            ticket: OfficeStateSubmission(ticket),
-            attempted,
-        })
+            .map(Into::into)
+            .map_err(import_error)
+    }
+
+    #[napi]
+    pub fn submit_unused(
+        &self,
+        launch: &mut OfficeProviderLaunch,
+        base: String,
+        id: Utf16String,
+        expected_prior: Option<String>,
+    ) -> napi::Result<OfficeLaunchSubmission> {
+        self.0
+            .borrow_mut()
+            .submit_unused(
+                &mut launch.publication,
+                &base,
+                &id,
+                expected_prior.as_deref(),
+            )
+            .map(Into::into)
+            .map_err(import_error)
+    }
+
+    #[napi]
+    pub fn submit_stopped(
+        &self,
+        recovery: &OfficeStoppedRevision,
+        base: String,
+        snapshot: String,
+        launch: Option<&mut OfficeProviderLaunch>,
+    ) -> napi::Result<OfficeLaunchSubmission> {
+        self.0
+            .borrow_mut()
+            .submit_stopped(
+                &recovery.0,
+                &base,
+                &snapshot,
+                launch.map(|op| &mut op.publication),
+            )
+            .map(Into::into)
+            .map_err(import_error)
     }
 
     #[napi]

@@ -21,7 +21,7 @@ fn updates_one_session_and_retains_unrelated_values_byte_for_byte() {
     let base = format!(
         r#"{{"sessions":{{"12":{{"spelling":"\ud802"}}, "6": null}},"settings":{nested},"other":1.650e+03}}"#
     );
-    let expected = row(ATTEMPT);
+    let expected = row(ATTEMPT).replace("local-mux", "native-ordinary");
     let updated = project(
         &base,
         &id(),
@@ -87,6 +87,15 @@ fn refuses_removal_of_a_replacement_and_rejects_an_unrelated_snapshot() {
         },
     )
     .unwrap();
+    assert!(
+        project(
+            &started,
+            &id(),
+            Some(&current),
+            Change::RetireStopped { snapshot: SESSION }
+        )
+        .is_err()
+    );
     assert!(
         project(
             &started,

@@ -1,6 +1,6 @@
 //! Ordinary edits and checked publications share a single write queue.
 //! The adapter supplies elapsed milliseconds and drives just one timer.
-use super::MainStatePublication;
+use super::{MainStatePublication, StoppedRevision};
 use crate::error::{Result, StoreFault, need};
 
 #[cfg(test)]
@@ -51,8 +51,14 @@ type Pending = Option<Deadline>;
 /// made after its snapshot belong to the following batch.
 pub(super) enum Schedule {
     Ordinary(Pending),
-    Staging { prior: Pending },
-    Publishing { prior: Pending, later: Pending },
+    Staging {
+        prior: Pending,
+        recovery: Option<StoppedRevision>,
+    },
+    Publishing {
+        prior: Pending,
+        later: Pending,
+    },
 }
 
 impl Default for Schedule {
@@ -66,7 +72,7 @@ impl Schedule {
         let pending = match self {
             Self::Ordinary(next) => *next,
             Self::Publishing { later, .. } => *later,
-            Self::Staging { prior } => *prior,
+            Self::Staging { prior, .. } => *prior,
         };
         *self = Self::Ordinary(pending);
     }
@@ -144,21 +150,32 @@ impl MainStatePublication {
         SaveDecision::Write
     }
 
-    pub(super) fn stage_checked(&mut self) -> Result<()> {
+    pub(super) fn stage_checked(&mut self, recovery: Option<&StoppedRevision>) -> Result<()> {
         need(
             matches!(self.schedule, Schedule::Ordinary(_)),
             StoreFault::Changed,
         )?;
         self.schedule = Schedule::Staging {
             prior: self.schedule.pending(),
+            recovery: recovery.cloned(),
         };
         Ok(())
     }
 
-    pub(super) fn seal_checked(&mut self) -> Result<()> {
-        let Schedule::Staging { prior } = self.schedule else {
+    pub(super) fn seal_checked(&mut self, submitted: Option<&StoppedRevision>) -> Result<()> {
+        let Schedule::Staging {
+            prior,
+            ref recovery,
+        } = self.schedule
+        else {
             return Err(crate::StoreError::Refused(StoreFault::Changed));
         };
+        let original = match (recovery.as_ref(), submitted) {
+            (None, None) => true,
+            (Some(selected), Some(actual)) => selected.same_recovery(actual),
+            _ => false,
+        };
+        need(original, StoreFault::Changed)?;
         self.schedule = Schedule::Publishing { prior, later: None };
         Ok(())
     }
@@ -166,7 +183,7 @@ impl MainStatePublication {
     /// Only a definite refusal with successful rollback can reach this edge.
     pub fn decline_checked(&mut self, now: f64) -> Option<SaveWake> {
         let restored = match self.schedule {
-            Schedule::Staging { prior } => prior,
+            Schedule::Staging { prior, .. } => prior,
             Schedule::Publishing { prior, later } => earlier(prior, later),
             Schedule::Ordinary(pending) => pending,
         };

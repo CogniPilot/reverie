@@ -2,7 +2,7 @@
  * The persisted row is a denial after restart, never an execution permit.
  */
 import { verifyProviderLaunchAcknowledgement, type NativeSavedSessions, type NativeTabLayouts, type NativeUsageHistory, type ProviderWriterCheck } from './state-store.js';
-import { nativeOffice, type NativeDirectPtyDispatch, type NativeHookAuthority, type NativeHookDispatch, type NativeWorkspaceCompletionTurn, type NativeWorkspaceStart, type NativeMainStatePublication, type NativeProviderWrite } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeDirectPtyDispatch, type NativeHookAuthority, type NativeHookDispatch, type NativeWorkspaceCompletionTurn, type NativeWorkspaceStart, type NativeMainStatePublication, type NativeProviderWrite, type NativeStoppedRevision } from './owner-auth/native-module.js';
 
 export const PROVIDER_LAUNCH_DISK_KEY = '__providerLaunchIntentsV1';
 export type ProviderLaunchTransport =
@@ -23,23 +23,6 @@ export interface ProviderLaunchIntent {
   readonly configurationDigest: string;
 }
 
-type ProviderStateEdit = {
-  sessionId: string;
-  previous?: ProviderLaunchIntent;
-} & (
-  | { kind: 'retire-unused'; next?: ProviderLaunchIntent; snapshot?: undefined }
-  | { kind: 'retire-stopped'; next?: undefined; snapshot: import('./types.js').SessionState }
-);
-
-export function projectProviderState(base: string, edit: ProviderStateEdit): string {
-  return nativeOffice().officeProjectProviderState(base, {
-    sessionId: edit.sessionId,
-    kind: edit.kind,
-    previous: JSON.stringify(edit.previous),
-    next: JSON.stringify(edit.next),
-    snapshot: JSON.stringify(edit.snapshot),
-  });
-}
 export interface ProviderLaunchSource {
   readonly subject: object;
   readonly sessionId: string;
@@ -235,16 +218,16 @@ export class ProviderLaunchPublication {
       throw new Error('Original acknowledged launch denial is unavailable');
     return this.#row;
   }
-  consumeUnusedRetirement(subject: object): void {
-    this.#native.retireUnused(this.acknowledged(subject, 'retained'));
+  submitUnused(writer: NativeMainStatePublication, base: string, prior?: ProviderLaunchIntent) {
+    return nativeOffice().OfficeMainStatePublication.prototype.submitUnused.call(
+      writer, this.#native, base, this.#source.sessionId, JSON.stringify(prior)
+    );
   }
-  /** Invalidates only this original launch after the actual writer acknowledges
-   * its exact retirement. No new launch/readiness authority is returned. */
-  consumeStoppedRetirement(
-    subject: import('./session.js').Session,
-    attempt: import('./employee-recovery-attempt.js').EmployeeRecoveryAttempt
-  ): void {
-    this.#native.retireStopped(this.owns(subject) && subject.stoppedEmployeeRetirementKnown(attempt));
+  static submitStopped(writer: NativeMainStatePublication, recovery: NativeStoppedRevision,
+    base: string, snapshot: import('./types.js').SessionState, launch?: ProviderLaunchPublication) {
+    return nativeOffice().OfficeMainStatePublication.prototype.submitStopped.call(
+      writer, recovery, base, JSON.stringify(snapshot), launch && launch.#native
+    );
   }
   retiredStoppedFor(subject: object): boolean {
     return this.owns(subject) && this.#native.retiredStopped;

@@ -55,7 +55,7 @@ import { publishStateFile, saveStateFile, StateFileWriteError } from './state-fi
  * only together with a saved boxed view of a container proven absent: that
  * office incarnation, and any process it launched, no longer exists. */
 const DOCKER_ABSENT_LAUNCH_TRANSPORTS: readonly string[] = ['docker', 'local-mux', 'local-pty'];
-import { projectProviderState, stageProviderLaunch, type ProviderLaunchSource, type ProviderLaunchIntent, ProviderLaunchHistory, ProviderLaunchPublication } from './provider-launch-publication.js';
+import { stageProviderLaunch, type ProviderLaunchSource, type ProviderLaunchIntent, ProviderLaunchHistory, ProviderLaunchPublication } from './provider-launch-publication.js';
 
 /**
  * Persistent JSON state storage with debounced writes.
@@ -129,9 +129,14 @@ interface StoppedProviderWrite {
   session: Session;
   row: ProviderLaunchIntent | undefined;
   publication: ProviderLaunchPublication | undefined;
-  acknowledged: boolean;
+  retirement?: NativeStateSubmission;
   recovery?: NativeStoppedRevision;
 }
+
+type CheckedWrite =
+  | [purpose: Exclude<CheckedStatePurpose, 'provider' | 'recovery-stopped'>, project?: (before: string) => string]
+  | [purpose: 'provider', project: (before: string) => NativeLaunchSubmission | null]
+  | [purpose: 'recovery-stopped', project: (before: string) => NativeLaunchSubmission, recovery: NativeStoppedRevision];
 
 type ActiveUsage = Partial<Pick<Session, 'inputTokens' | 'outputTokens' | 'totalCost'>>;
 
@@ -283,12 +288,12 @@ export class StateStore {
       if (
         previous.session !== session ||
         previous.publication !== publication ||
-        (previous.acknowledged
+        (previous.retirement?.acknowledged
           ? row !== undefined || this.#stoppedProviderRetirements.get(session)?.owner !== root
           : row !== previous.row)
       )
         throw Error('Original stopped main intent changed');
-      if (previous.acknowledged) this.#mainPublication.checkRetiredLaunch(session.id);
+      if (previous.retirement?.acknowledged) this.#mainPublication.checkRetiredLaunch(session.id);
       else this.#mainPublication.checkStoppedRevision(this.#mainPublication.publicationHeld() ? previous.recovery : undefined);
       return;
     }
@@ -317,7 +322,6 @@ export class StateStore {
       session,
       row,
       publication,
-      acknowledged: false,
     });
   }
   stoppedProviderRetirementKnown(session: Session, attempt: EmployeeRecoveryAttempt): boolean {
@@ -326,7 +330,7 @@ export class StateStore {
     return (
       !!plan &&
       plan.session === session &&
-      plan.acknowledged &&
+      plan.retirement?.acknowledged === true &&
       this.#providerLaunchHistory.get(session.id) === undefined &&
       this.#providerLaunchOwners.get(session.id)?.deref() === undefined &&
       this.#stoppedProviderRetirements.get(session)?.owner === root
@@ -337,12 +341,12 @@ export class StateStore {
       this.captureStoppedProviderRetirement(session, attempt);
       const root = EmployeeRecoveryAttempt.prototype.stoppedMetadataOwner.call(attempt),
         plan = this.#stoppedProviderWrites.get(root)!;
-      if (plan.acknowledged) return;
+      if (plan.retirement?.acknowledged) return;
       // Only a lost acknowledgement can authorize the previous attempt's
       // alternative disk outcome. Always project the current session data.
       const snapshot = Session.prototype.stoppedEmployeeSnapshot.call(session, attempt);
       const prior = this.#mainPublication.publicationHeld() ? plan.recovery : undefined;
-      const recovery = this.#mainPublication.selectStoppedRevision(plan.row !== undefined, prior);
+      const recovery = this.#mainPublication.selectStoppedRevision(session.id, JSON.stringify(plan.row), prior);
       plan.recovery = recovery;
       const validate = () => {
         EmployeeRecoveryAttempt.prototype.assertCurrent.call(attempt);
@@ -362,22 +366,21 @@ export class StateStore {
         () => {},
         'recovery-stopped',
         (before) => {
-          attempted = projectProviderState(before, {
-            kind: 'retire-stopped', sessionId: session.id, previous: plan.row, snapshot,
-          });
-          return attempted;
+          const submission = ProviderLaunchPublication.submitStopped(
+            this.#mainPublication, recovery, before, snapshot, plan.publication
+          );
+          plan.retirement = submission.ticket;
+          attempted = submission.attempted;
+          return submission;
         },
         recovery
       );
-      plan.acknowledged = true;
       this.#providerLaunchHistory.remove(session.id);
       this.#providerLaunchOwners.delete(session.id);
       this.#stoppedProviderRetirements.set(session, { owner: root, row: plan.row, publication: plan.publication });
       delete plan.recovery;
       this.writeSavedSession(session.id, snapshot);
       if (this.serializeState() !== attempted) this.save();
-      if (plan.publication)
-        ProviderLaunchPublication.prototype.consumeStoppedRetirement.call(plan.publication, session, attempt);
     });
   }
 
@@ -509,11 +512,8 @@ export class StateStore {
       // Keep all live identity checks on the original state until the actual
       // writer acknowledges the projected replacement, including consuming close.
       this.acknowledgeMainState(() => {}, validate, () => {}, 'provider', before =>
-        projectProviderState(before, {
-          kind: 'retire-unused', sessionId: session.id, previous: original, next: replacement,
-        })
+        ProviderLaunchPublication.prototype.submitUnused.call(pending, this.#mainPublication, before, replacement)
       );
-      ProviderLaunchPublication.prototype.consumeUnusedRetirement.call(pending,session);
       if (replacement && last) {
         this.#providerLaunchHistory.set(session.id, replacement);
         this.#providerLaunchOwners.set(session.id,new WeakRef(last));
@@ -955,10 +955,9 @@ export class StateStore {
     mutate: () => void,
     validate: () => void,
     restore: (before: string) => void,
-    purpose: CheckedStatePurpose,
-    projection?: (before: string) => string | NativeLaunchSubmission | null,
-    recovery?: NativeStoppedRevision
+    ...write: CheckedWrite
   ): void {
+    const [purpose, projection, recovery] = write;
     if (!this.#mainPublication.allowsRecovery(recovery)) throw this.#heldError;
     // An acknowledged write is never refused by the save breaker: it is rare, it reports its own failure to its
     // caller, and its success is the first proof that space has returned, which closes the breaker.
@@ -973,13 +972,14 @@ export class StateStore {
     try {
       mutate();
       this.ensureDir();
-      const projected = projection ? projection(before) : this.serializeState();
-      if (projected === null) throw new Error('Acknowledged state publication unavailable');
-      if (typeof projected === 'string') {
-        attempted = projected;
-        ticket = this.#mainPublication.submit(projected, purpose, recovery);
-      } else {
+      if (purpose === 'provider' || purpose === 'recovery-stopped') {
+        const projected = projection(before);
+        if (!projected) throw new Error('Acknowledged state publication unavailable');
         ({ attempted, ticket } = projected);
+      } else {
+        attempted = projection ? projection(before) : this.serializeState();
+        if (attempted === null) throw new Error('Acknowledged state publication unavailable');
+        ticket = this.#mainPublication.submit(attempted, purpose);
       }
       try {
         publishStateFile(this.filePath, ticket, this.#mainPublication, validate);

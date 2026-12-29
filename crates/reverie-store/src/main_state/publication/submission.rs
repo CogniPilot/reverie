@@ -3,6 +3,7 @@
 //! can certify a commit. No completion accepts new bytes from the caller.
 use super::{
     CheckedBase, MainStatePublication, MainStateWrite, ObservedRevision, Schedule, StoppedRevision,
+    launch::ProviderEffect,
 };
 use crate::{
     error::{Result, StoreError, StoreFault, need},
@@ -18,7 +19,13 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-pub struct Submission(Arc<()>);
+pub struct Submission(Arc<OnceLock<()>>);
+
+impl Submission {
+    pub fn acknowledged(&self) -> bool {
+        self.0.get().is_some()
+    }
+}
 
 /// The intent comes from the admitted operation. The writer epoch prevents
 /// moving its projection to another writer or past a later acknowledged save.
@@ -33,10 +40,15 @@ pub enum PublicationKind {
     Ordinary,
     Checked,
     BoxedAdoption,
+}
+
+#[derive(Clone)]
+pub(super) enum TransferKind {
+    Save(PublicationKind),
     Stopped(StoppedRevision),
 }
 
-impl PublicationKind {
+impl TransferKind {
     fn recovery(&self) -> Option<&StoppedRevision> {
         match self {
             Self::Stopped(proof) => Some(proof),
@@ -67,12 +79,12 @@ enum Outcome {
 }
 
 struct Pending {
-    ticket: Arc<()>,
-    kind: PublicationKind,
+    ticket: Arc<OnceLock<()>>,
+    kind: TransferKind,
     bytes: Arc<[u8]>,
     receipt: Option<Arc<OnceLock<Outcome>>>,
     confirmed: bool,
-    launch: Option<WriterAdmission>,
+    effect: Option<ProviderEffect>,
 }
 
 impl Pending {
@@ -89,7 +101,7 @@ impl Pending {
 /// consumes the only dispatch. A late result belongs to this operation alone.
 pub struct MainStateTransfer {
     snapshot: MainStateWrite,
-    kind: PublicationKind,
+    kind: TransferKind,
     bytes: Arc<[u8]>,
     receipt: Arc<OnceLock<Outcome>>,
 }
@@ -97,7 +109,7 @@ pub struct MainStateTransfer {
 impl MainStateTransfer {
     pub fn execute(self, current: impl FnOnce() -> bool) -> Result<()> {
         let result = match self.kind {
-            PublicationKind::Ordinary => self.snapshot.save(&self.bytes),
+            TransferKind::Save(PublicationKind::Ordinary) => self.snapshot.save(&self.bytes),
             ref checked => {
                 let base = checked
                     .recovery()
@@ -165,11 +177,11 @@ impl MainStatePublication {
         if let Some(proof) = recovery {
             self.check_stopped(Some(proof))?;
         }
-        self.stage_checked()
+        self.stage_checked(recovery)
     }
 
     pub fn submit(&mut self, json: String, kind: PublicationKind) -> Result<Submission> {
-        self.submit_snapshot(json, kind, None)
+        self.submit_snapshot(json, TransferKind::Save(kind), None)
     }
 
     pub fn bind_launch(
@@ -196,6 +208,9 @@ impl MainStatePublication {
         snapshot: &str,
     ) -> Result<(Submission, String)> {
         need(Arc::ptr_eq(&self.epoch, &write.epoch), StoreFault::Changed)?;
+        if previous.is_some() {
+            self.require_observed_launch(id, previous)?;
+        }
         let change = Change::Launch {
             intent: &write.intent,
             snapshot,
@@ -204,17 +219,22 @@ impl MainStatePublication {
             .map_err(|_| StoreError::Refused(StoreFault::Changed))?;
         let ticket = self.submit_snapshot(
             json.clone(),
-            PublicationKind::Checked,
-            Some(write.admission),
+            TransferKind::Save(PublicationKind::Checked),
+            Some(ProviderEffect::Publish {
+                admission: write.admission,
+                id: id.to_vec(),
+                intent: write.intent,
+                prior: previous.map(str::to_owned),
+            }),
         )?;
         Ok((ticket, json))
     }
 
-    fn submit_snapshot(
+    pub(super) fn submit_snapshot(
         &mut self,
         json: String,
-        kind: PublicationKind,
-        launch: Option<WriterAdmission>,
+        kind: TransferKind,
+        effect: Option<ProviderEffect>,
     ) -> Result<Submission> {
         need(
             self.publications.pending.is_none() && self.allows_recovery(kind.recovery()),
@@ -222,17 +242,17 @@ impl MainStatePublication {
         )?;
         self.observed()?;
         match &kind {
-            PublicationKind::Ordinary => self.require_idle()?,
-            _ => self.seal_checked()?,
+            TransferKind::Save(PublicationKind::Ordinary) => self.require_idle()?,
+            _ => self.seal_checked(kind.recovery())?,
         }
-        let ticket = Arc::new(());
+        let ticket = Arc::new(OnceLock::new());
         self.publications.pending = Some(Pending {
             ticket: ticket.clone(),
             kind,
             bytes: Arc::from(json.into_bytes()),
             receipt: None,
             confirmed: false,
-            launch,
+            effect,
         });
         Ok(Submission(ticket))
     }
@@ -255,7 +275,7 @@ impl MainStatePublication {
         let pending = self.pending(ticket)?;
         need(
             pending.receipt.is_none()
-                && checked != matches!(pending.kind, PublicationKind::Ordinary),
+                && checked != matches!(pending.kind, TransferKind::Save(PublicationKind::Ordinary)),
             StoreFault::Changed,
         )?;
         let receipt = Arc::new(OnceLock::new());
@@ -277,12 +297,13 @@ impl MainStatePublication {
         }
         let root = root.to_owned();
         let pending = self.pending(ticket)?;
-        if !matches!(pending.kind, PublicationKind::BoxedAdoption)
-            || !matches!(
-                pending.outcome(),
-                Some(Outcome::Published | Outcome::Uncertain)
-            )
-        {
+        if !matches!(
+            pending.kind,
+            TransferKind::Save(PublicationKind::BoxedAdoption)
+        ) || !matches!(
+            pending.outcome(),
+            Some(Outcome::Published | Outcome::Uncertain)
+        ) {
             return Ok(false);
         }
         pending.confirmed = confirm_revision(&root, &pending.bytes)?;
@@ -297,12 +318,13 @@ impl MainStatePublication {
             StoreFault::Changed,
         )?;
         let bytes = active.bytes.clone();
-        let launch = active.launch.take();
+        let effect = active.effect.take();
         self.publications = Publications::default();
         let closed = self.advance(bytes);
-        if let Some(writer) = launch {
-            writer.committed();
+        if let Some(effect) = effect {
+            effect.committed(self);
         }
+        ticket.0.get_or_init(|| ());
         Ok(closed)
     }
 
@@ -318,7 +340,7 @@ impl MainStatePublication {
         if uncertain || pending.as_ref().is_some_and(Pending::requires_hold) {
             let held = match pending {
                 Some(Pending {
-                    kind: PublicationKind::Stopped(proof),
+                    kind: TransferKind::Stopped(proof),
                     receipt,
                     ..
                 }) => Hold::Stopped { proof, receipt },

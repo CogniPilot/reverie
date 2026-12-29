@@ -13,7 +13,7 @@ use crate::{
 };
 use reverie_contracts::{
     js_json::{Object, Value},
-    provider_launch::STATE_KEY,
+    provider_launch::{LaunchHistory, STATE_KEY},
 };
 use std::sync::Arc;
 
@@ -58,6 +58,11 @@ impl MainStatePublication {
             StoreFault::Changed,
         )?;
         self.revision = startup.revision;
+        if startup.state.origin == StateOrigin::Main {
+            self.loaded_launches = LaunchHistory::from_json(startup.state.history.as_deref())
+                .ok()
+                .filter(LaunchHistory::observed);
+        }
         Ok(startup.state)
     }
 }

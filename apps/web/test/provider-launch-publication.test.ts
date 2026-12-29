@@ -419,7 +419,7 @@ it.each(['noop', 'counterfeit'] as const)(
     expect(spawn).not.toHaveBeenCalled();
   }
 );
-it.each(['acknowledge', 'retireUnused'] as const)(
+it.each(['acknowledge', 'retireUnused', 'retireStopped'] as const)(
   'a writer admission and a bare boolean cannot %s a provider launch',
   (method) => {
     const original = session();
@@ -434,13 +434,164 @@ it.each(['acknowledge', 'retireUnused'] as const)(
     writer.open('{}');
     launch.admitWriter(true, true, writer);
     // The original session is current, but no file has been published.
-    expect(() => launch[method](true)).toThrow();
+    if (method === 'acknowledge') expect(() => launch.acknowledge(true)).toThrow();
+    else expect(Reflect.has(launch, method)).toBe(false);
     expect(() => launch.checkArmed()).toThrow();
     expect(launch.claimed).toBe(false);
     expect(fs.existsSync(file)).toBe(false);
     expect(spawn).not.toHaveBeenCalled();
   }
 );
+function publishedLaunch(transport: 'local-pty' | 'native-ordinary' = 'local-pty') {
+  const original = session();
+  const { sessionId, owner, mode, workingDir } = plan(original);
+  const native = nativeOffice();
+  const publication = new native.OfficeMainStatePublication(file);
+  const base = '{"sessions":{}}';
+  publication.open(base);
+  const launch = new native.OfficeProviderLaunch(JSON.stringify({ sessionId, owner, mode, workingDir, transport }));
+  const intent = launch.prepare(true, JSON.stringify(execution(original)));
+  const admission = launch.admitWriter(true, true, publication);
+  const snapshot = JSON.stringify(original.toPersistedState());
+  publication.stageChecked();
+  const { ticket, attempted } = publication.submitLaunch(admission, base, sessionId, snapshot);
+  writer.publishStateFile(file, ticket, publication, () => {});
+  publication.acknowledge(ticket);
+  launch.acknowledge(true);
+  expect(launch.acknowledgedUnused).toBe(true);
+  return { publication, launch, sessionId, snapshot, attempted, intent };
+}
+it.each(['retireUnused', 'retireStopped'] as const)(
+  'a committed launch cannot %s on a boolean without publishing its removal',
+  (method) => {
+    const { launch, sessionId } = publishedLaunch();
+    expect(Reflect.has(launch, method)).toBe(false);
+    expect(launch.acknowledgedUnused).toBe(true);
+    expect(launch.retiredStopped).toBe(false);
+    expect(disk()[PROVIDER_LAUNCH_DISK_KEY].rows[sessionId].phase).toBe('dispatch-intent');
+    expect(spawn).not.toHaveBeenCalled();
+  }
+);
+it('only the original writer can retire its unused launch and only on final settlement', () => {
+  const { publication, launch, sessionId, attempted, intent } = publishedLaunch();
+  const other = new (nativeOffice().OfficeMainStatePublication)(file);
+  other.open('{}');
+  other.stageChecked();
+  expect(() => other.submitUnused(launch, attempted, sessionId)).toThrow();
+  publication.stageChecked();
+  expect(() => publication.submitUnused(launch, attempted, sessionId, intent)).toThrow();
+  expect(() => publication.submitUnused(launch, attempted, 'different')).toThrow();
+  expect(() => publication.submitUnused(launch, '{"sessions":{}}', sessionId)).toThrow();
+  const { ticket } = publication.submitUnused(launch, attempted, sessionId);
+  expect(() => launch.claim(true)).toThrow();
+  expect(() => publication.acknowledge(ticket)).toThrow();
+  expect(ticket.acknowledged).toBe(false);
+  writer.publishStateFile(file, ticket, publication, () => {});
+  expect(launch.acknowledgedUnused).toBe(true);
+  expect(() => other.acknowledge(ticket)).toThrow();
+  expect(ticket.acknowledged).toBe(false);
+  publication.acknowledge(ticket);
+  expect(ticket.acknowledged).toBe(true);
+  expect(launch.acknowledgedUnused).toBe(false);
+  expect(() => launch.checkOpen()).toThrow('retired');
+  expect(() => publication.acknowledge(ticket)).toThrow();
+  expect(disk()[PROVIDER_LAUNCH_DISK_KEY].rows[sessionId]).toBeUndefined();
+});
+
+it('a refused unused retirement can retry without rearming the original launch', () => {
+  const { publication, launch, sessionId, attempted } = publishedLaunch();
+  publication.stageChecked();
+  const first = publication.submitUnused(launch, attempted, sessionId);
+  expect(() => writer.publishStateFile(file, first.ticket, publication, () => {
+    throw new Error('stale guard');
+  })).toThrow();
+  expect(publication.rejectSubmission(false, first.ticket)).toBe(false);
+  publication.declineChecked(performance.now());
+  expect(launch.acknowledgedUnused).toBe(true);
+  expect(() => launch.claim(true)).toThrow();
+  expect(disk()[PROVIDER_LAUNCH_DISK_KEY].rows[sessionId].phase).toBe('dispatch-intent');
+  publication.stageChecked();
+  const retry = publication.submitUnused(launch, attempted, sessionId);
+  writer.publishStateFile(file, retry.ticket, publication, () => {});
+  publication.acknowledge(retry.ticket);
+  expect(first.ticket.acknowledged).toBe(false);
+  expect(retry.ticket.acknowledged).toBe(true);
+  expect(launch.acknowledgedUnused).toBe(false);
+});
+
+it('a stopped write cannot swap the selected recovery for another with identical inputs', () => {
+  const { publication, launch, sessionId, attempted, snapshot, intent } = publishedLaunch('native-ordinary');
+  launch.claim(true);
+  launch.settle(true);
+  const selected = publication.selectStoppedRevision(sessionId, intent);
+  const other = publication.selectStoppedRevision(sessionId, intent);
+  publication.stageChecked(selected);
+  expect(() => publication.submit(attempted, 'config')).toThrow();
+  expect(() => publication.submitStopped(other, attempted, snapshot, launch)).toThrow();
+  expect(launch.retiredStopped).toBe(false);
+  const { ticket } = publication.submitStopped(selected, attempted, snapshot, launch);
+  writer.publishStateFile(file, ticket, publication, () => {});
+  publication.acknowledge(ticket);
+  expect(launch.retiredStopped).toBe(true);
+});
+
+it('a live launch cannot be omitted to use recovery for a record loaded at startup', () => {
+  const { publication, launch, sessionId, attempted, snapshot, intent } = publishedLaunch('native-ordinary');
+  launch.claim(true);
+  launch.settle(true);
+  const recovery = publication.selectStoppedRevision(sessionId, intent);
+  publication.stageChecked(recovery);
+  expect(() => publication.submitStopped(recovery, attempted, snapshot)).toThrow();
+  expect(launch.retiredStopped).toBe(false);
+  const submitted = publication.submitStopped(recovery, attempted, snapshot, launch);
+  writer.publishStateFile(file, submitted.ticket, publication, () => {});
+  publication.acknowledge(submitted.ticket);
+  expect(launch.retiredStopped).toBe(true);
+});
+
+it('a restarted writer can retire its loaded denial without claiming a live launch', () => {
+  const { sessionId, attempted, snapshot, intent, launch } = publishedLaunch('native-ordinary');
+  const restarted = new (nativeOffice().OfficeMainStatePublication)(file);
+  restarted.open('{}');
+  const recovery = restarted.selectStoppedRevision(sessionId, intent);
+  restarted.stageChecked(recovery);
+  expect(() => restarted.submitStopped(recovery, attempted, snapshot, launch)).toThrow();
+  const { ticket } = restarted.submitStopped(recovery, attempted, snapshot);
+  writer.publishStateFile(file, ticket, restarted, () => {});
+  expect(ticket.acknowledged).toBe(false);
+  restarted.acknowledge(ticket);
+  expect(ticket.acknowledged).toBe(true);
+  expect(disk()[PROVIDER_LAUNCH_DISK_KEY].rows[sessionId]).toBeUndefined();
+  expect(launch.retiredStopped).toBe(false);
+});
+
+it('a lost stopped reply stays bound to the original session and retirement ticket', () => {
+  const { publication, launch, sessionId, attempted, snapshot, intent } = publishedLaunch('native-ordinary');
+  launch.claim(true);
+  launch.settle(true);
+  const recovery = publication.selectStoppedRevision(sessionId, intent);
+  publication.stageChecked(recovery);
+  const first = publication.submitStopped(recovery, attempted, snapshot, launch);
+  writer.publishStateFile(file, first.ticket, publication, () => {});
+  expect(launch.retiredStopped).toBe(false);
+  expect(publication.rejectSubmission(true, first.ticket)).toBe(true);
+  expect(() => publication.selectStoppedRevision('different', undefined, recovery)).toThrow();
+  expect(() => publication.selectStoppedRevision(sessionId, undefined, recovery)).toThrow();
+  const latest = publication.selectStoppedRevision(sessionId, intent, recovery);
+  publication.stageChecked(latest);
+  expect(() => publication.submitStopped(recovery, attempted, snapshot, launch)).toThrow();
+  const retry = publication.submitStopped(latest, attempted, snapshot, launch);
+  writer.publishStateFile(file, retry.ticket, publication, () => {});
+  expect(() => publication.acknowledge(first.ticket)).toThrow();
+  expect(launch.retiredStopped).toBe(false);
+  publication.acknowledge(retry.ticket);
+  expect(launch.retiredStopped).toBe(true);
+  expect(publication.publicationHeld()).toBe(false);
+  expect(disk()[PROVIDER_LAUNCH_DISK_KEY].rows[sessionId]).toBeUndefined();
+  expect(first.ticket.acknowledged).toBe(false);
+  expect(retry.ticket.acknowledged).toBe(true);
+});
+
 it('a provider write cannot be replayed through a second writer for the same file', () => {
   const original = session();
   const { sessionId, owner, mode, workingDir, transport } = plan(original);

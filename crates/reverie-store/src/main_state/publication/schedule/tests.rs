@@ -22,18 +22,18 @@ fn checked_refusal_preserves_the_first_edit_and_never_saves_the_proposed_edit() 
     let mut owner = writer();
     edit(&mut owner, 100.);
     assert!(owner.request_save(250.).is_none());
-    owner.stage_checked().unwrap();
-    assert!(owner.stage_checked().is_err());
+    owner.stage_checked(None).unwrap();
+    assert!(owner.stage_checked(None).is_err());
     assert!(owner.request_save(300.).is_none());
     assert!(matches!(owner.take_save(320., false), SaveDecision::Idle));
-    owner.seal_checked().unwrap();
-    assert!(owner.seal_checked().is_err());
+    owner.seal_checked(None).unwrap();
+    assert!(owner.seal_checked(None).is_err());
     assert!(owner.decline_checked(500.).is_some());
     delayed(&mut owner, 599.9, 1.);
     assert!(matches!(owner.take_save(600., true), SaveDecision::Write));
     assert!(matches!(owner.take_save(600., true), SaveDecision::Idle));
 
-    owner.stage_checked().unwrap();
+    owner.stage_checked(None).unwrap();
     assert!(owner.request_save(900.).is_none());
     assert!(owner.decline_checked(901.).is_none());
     assert!(matches!(owner.take_save(1_500., false), SaveDecision::Idle));
@@ -42,11 +42,11 @@ fn checked_refusal_preserves_the_first_edit_and_never_saves_the_proposed_edit() 
 #[test]
 fn accepted_checked_snapshot_keeps_only_edits_that_arrived_after_sealing() {
     let mut owner = writer();
-    assert!(owner.seal_checked().is_err());
+    assert!(owner.seal_checked(None).is_err());
     edit(&mut owner, 100.);
-    owner.stage_checked().unwrap();
+    owner.stage_checked(None).unwrap();
     assert!(owner.request_save(400.).is_none());
-    owner.seal_checked().unwrap();
+    owner.seal_checked(None).unwrap();
     assert!(owner.request_save(450.).is_none());
     assert!(!owner.record_acknowledged("{}".into()));
     delayed(&mut owner, 600., 350.);
@@ -83,8 +83,8 @@ fn reset_reschedules_a_pending_failure_and_cancellation_revokes_the_entire_batch
     ));
     assert!(!owner.reset_retry(400.).unwrap().retry);
     delayed(&mut owner, 401., 499.);
-    owner.stage_checked().unwrap();
-    owner.seal_checked().unwrap();
+    owner.stage_checked(None).unwrap();
+    owner.seal_checked(None).unwrap();
     owner.cancel_saves();
     assert!(owner.reset_retry(402.).is_none());
     assert!(matches!(owner.take_save(4_000., true), SaveDecision::Idle));

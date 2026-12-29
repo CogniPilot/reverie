@@ -5,7 +5,6 @@ use napi_derive::napi;
 use reverie_contracts::provider_launch::direct_pty::{
     DirectPtyRecipe, DirectPtyRecipeError, EnvironmentOverride,
 };
-use reverie_contracts::provider_launch::state_edit::{self, Change};
 use reverie_contracts::provider_launch::{LaunchHistory, LaunchScope, Transport, fingerprint};
 use reverie_contracts::worker_launch::office_command::RecordedLaunch;
 use reverie_core::provider_launch::{Denial, DirectPtyReservation, Publication};
@@ -71,38 +70,6 @@ impl OfficeProviderLaunchHistory {
             })
             .collect()
     }
-}
-
-#[napi(object)]
-pub struct OfficeProviderStateChange {
-    pub session_id: Utf16String,
-    pub kind: String,
-    pub previous: Option<String>,
-    pub next: Option<String>,
-    pub snapshot: Option<String>,
-}
-
-#[napi]
-pub fn office_project_provider_state(
-    base: String,
-    edit: OfficeProviderStateChange,
-) -> Result<String> {
-    let change = match (
-        edit.kind.as_str(),
-        edit.next.as_deref(),
-        edit.snapshot.as_deref(),
-    ) {
-        ("retire-unused", restore, None) => Change::RetireUnused { restore },
-        ("retire-stopped", None, Some(snapshot)) => Change::RetireStopped { snapshot },
-        _ => return Err(Error::from_reason("Invalid provider state edit")),
-    };
-    state_edit::project(
-        &base,
-        edit.session_id.as_ref(),
-        edit.previous.as_deref(),
-        change,
-    )
-    .map_err(|_| Error::from_reason("Original provider state could not be projected"))
 }
 
 #[napi]
@@ -371,19 +338,9 @@ impl OfficeProviderLaunch {
         self.publication.settle(returned);
     }
 
-    #[napi]
-    pub fn retire_unused(&mut self, original: bool) -> Result<()> {
-        self.publication.retire_unused(original).map_err(deny)
-    }
-
     #[napi(getter)]
     pub fn acknowledged_unused(&self) -> bool {
         self.publication.acknowledged_unused()
-    }
-
-    #[napi]
-    pub fn retire_stopped(&mut self, acknowledged: bool) -> Result<()> {
-        self.publication.retire_stopped(acknowledged).map_err(deny)
     }
 
     #[napi(getter)]

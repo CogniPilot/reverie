@@ -144,7 +144,12 @@ current revision of the original state writer. It projects the intent from
 that launch's scope, attempt and recipe alongside the saved session. Only
 settlement of this write can arm the launch. A claim consumes the unused
 intent once. If execution authority expires first, recovery can still retire
-that unclaimed intent. The console checks the live session and row identities.
+that unclaimed intent. The same Rust writer restores its original predecessor
+or clears the denial when there was none. Only a confirmed removal retires
+a live launch. Stopped recovery pins the session, intent and submission
+through a lost reply. Recovery without a live launch can clear an existing
+denial only if the writer read it from the primary file at startup. The
+console checks the live session and row identities.
 
 Rust selects the caller's live registration for each tab setting. A closing
 session remains readable while edits are held. Only a stopped pin can reach

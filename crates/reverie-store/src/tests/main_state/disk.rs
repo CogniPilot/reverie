@@ -59,7 +59,11 @@ fn a_missing_directory_is_vacant_until_opening_the_writer_succeeds() {
     let mut owner = MainStatePublication::new(path.clone());
     assert_eq!(owner.open("{}").unwrap().origin, StateOrigin::New);
     assert!(!path.exists());
-    assert!(owner.select_stopped(None, true).is_err());
+    assert!(
+        owner
+            .select_stopped_launch(&[u16::from(b'a')], Some("{}"), None)
+            .is_err()
+    );
     assert!(owner.check_launch(&[], DiskLaunch::Original(None)).is_ok());
     assert!(
         owner
@@ -69,7 +73,11 @@ fn a_missing_directory_is_vacant_until_opening_the_writer_succeeds() {
     assert!(owner.open("{}").is_err());
     fs::create_dir(tree.root.join("new")).unwrap();
     fs::write(&path, NEXT).unwrap();
-    assert!(owner.select_stopped(None, false).is_err());
+    assert!(
+        owner
+            .select_stopped_launch(&[u16::from(b'a')], None, None)
+            .is_err()
+    );
     assert!(owner.prepare_write(&path).unwrap().save(ORIGINAL).is_err());
     assert_eq!(fs::read(path).unwrap(), NEXT);
 }
@@ -83,7 +91,9 @@ fn explicit_selection_preserves_a_custom_backup_and_invalidates_old_retirement()
     fs::write(&backup, NEXT).unwrap();
     let mut owner = MainStatePublication::new(path.clone());
     let active = owner.open("{}").unwrap();
-    let old = owner.select_stopped(None, true).unwrap();
+    let old = owner
+        .select_stopped_launch(&[u16::from(b'a')], None, None)
+        .unwrap();
     owner.restore_backup("{}", &active.metadata).unwrap();
     assert!(owner.check_stopped(Some(&old)).is_err());
     let write = owner.prepare_write(&path).unwrap();
@@ -118,7 +128,11 @@ fn a_replacement_after_read_cannot_supply_a_new_revision_for_the_loaded_state() 
     assert!(loaded.metadata.json().contains("unknownField"));
     assert!(!loaded.metadata.json().contains("foreign"));
     assert!(owner.check_launch(&[], DiskLaunch::Original(None)).is_err());
-    assert!(owner.select_stopped(None, true).is_err());
+    assert!(
+        owner
+            .select_stopped_launch(&[u16::from(b'a')], None, None)
+            .is_err()
+    );
     assert!(owner.prepare_write(&path).unwrap().save(NEXT).is_err());
     assert_eq!(
         fs::read(path).unwrap(),
@@ -135,8 +149,14 @@ fn stopped_reconciliation_is_one_use_and_bound_to_the_writer_and_its_acknowledge
     owner.open("{}").unwrap();
     let mut other = MainStatePublication::new(path.clone());
     other.open("{}").unwrap();
-    let proof = owner.select_stopped(None, true).unwrap();
-    assert!(other.select_stopped(Some(&proof), true).is_err());
+    let proof = owner
+        .select_stopped_launch(&[u16::from(b'a')], None, None)
+        .unwrap();
+    assert!(
+        other
+            .select_stopped_launch(&[u16::from(b'a')], None, Some(&proof))
+            .is_err()
+    );
     let foreign = other.prepare_write(&path).unwrap();
     assert!(
         foreign
@@ -161,7 +181,9 @@ fn stopped_reconciliation_is_one_use_and_bound_to_the_writer_and_its_acknowledge
             .is_err()
     );
     assert_eq!(fs::read(&path).unwrap(), ORIGINAL);
-    let again = owner.select_stopped(Some(&proof), true).unwrap();
+    let again = owner
+        .select_stopped_launch(&[u16::from(b'a')], None, Some(&proof))
+        .unwrap();
     owner.record_acknowledged(String::from_utf8(ORIGINAL.to_vec()).unwrap());
     assert!(owner.check_stopped(Some(&again)).is_err());
     assert!(owner.check_stopped(Some(&proof)).is_err());

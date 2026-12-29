@@ -1,6 +1,7 @@
 //! The running writer's acknowledged revision and pending ordinary saves.
 
 mod disk;
+mod launch;
 mod schedule;
 mod submission;
 pub use disk::{DiskLaunch, StoppedRevision};
@@ -138,6 +139,9 @@ impl MainStateWrite {
 /// Holds the original disk revision independently of the memory being saved.
 pub struct MainStatePublication {
     path: PathBuf,
+    // Retained across ordinary saves, replaced on a backup import.
+    launch_owner: Arc<()>,
+    loaded_launches: Option<reverie_contracts::provider_launch::LaunchHistory>,
     epoch: Arc<()>,
     revision: ObservedRevision,
     retry: RetryWindow,
@@ -150,6 +154,8 @@ impl MainStatePublication {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            launch_owner: Arc::new(()),
+            loaded_launches: None,
             epoch: Arc::new(()),
             revision: ObservedRevision::Unobserved,
             retry: RetryWindow::default(),

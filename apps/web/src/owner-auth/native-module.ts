@@ -2115,7 +2115,7 @@ export interface NativeMainStateImport {
 }
 
 export interface NativeStoppedRevision { readonly stoppedRevision: unique symbol }
-export interface NativeStateSubmission { readonly submission: unique symbol }
+export interface NativeStateSubmission { readonly submission: unique symbol; readonly acknowledged: boolean }
 export interface NativeProviderWrite { readonly providerWrite: unique symbol }
 export interface NativeLaunchSubmission { readonly ticket: NativeStateSubmission; readonly attempted: string }
 export type CheckedStatePurpose = 'watcher' | 'provider' | 'config' | 'recovery-stopped' | 'plan-target' | 'boxed-adoption';
@@ -2127,12 +2127,14 @@ export interface NativeMainStatePublication {
   importBackup(defaults: string, retained: NativeSavedSessions): NativeMainStateImport;
   checkLaunch(id: string, expected?: string): void;
   checkRetiredLaunch(id: string): void;
-  selectStoppedRevision(requirePresent: boolean, previous?: NativeStoppedRevision): NativeStoppedRevision;
+  selectStoppedRevision(id: string, original?: string, previous?: NativeStoppedRevision): NativeStoppedRevision;
   checkStoppedRevision(revision?: NativeStoppedRevision): void;
   publicationHeld(): boolean;
   allowsRecovery(previous?: NativeStoppedRevision): boolean;
-  submit(json: string, purpose: CheckedStatePurpose | 'ordinary', recovery?: NativeStoppedRevision): NativeStateSubmission;
+  submit(json: string, purpose: Exclude<CheckedStatePurpose, 'provider' | 'recovery-stopped'> | 'ordinary'): NativeStateSubmission;
   submitLaunch(write: NativeProviderWrite, base: string, id: string, snapshot: string, previous?: string): NativeLaunchSubmission;
+  submitUnused(launch: NativeProviderLaunch, base: string, id: string, expectedPrior?: string): NativeLaunchSubmission;
+  submitStopped(recovery: NativeStoppedRevision, base: string, snapshot: string, launch?: NativeProviderLaunch): NativeLaunchSubmission;
   confirmBoxed(ticket: NativeStateSubmission): boolean;
   acknowledge(ticket: NativeStateSubmission): boolean;
   rejectSubmission(uncertain: boolean, ticket?: NativeStateSubmission): boolean;
@@ -2210,8 +2212,6 @@ interface NativeProviderLaunch {
   takeMuxDispatch(original: boolean, wire: string): void;
   settle(returned: boolean): void;
   readonly acknowledgedUnused: boolean;
-  retireUnused(original: boolean): void;
-  retireStopped(acknowledged: boolean): void;
 }
 
 export interface NativeDockerRunResult {
@@ -2455,13 +2455,6 @@ interface OfficeModule {
     removeRow(id: string): void;
     observeSaved(wire: string | undefined, backup: boolean): Array<{ id: string; wire: string }>;
   };
-  officeProjectProviderState(base: string, edit: {
-    sessionId: string;
-    kind: 'retire-unused' | 'retire-stopped';
-    previous?: string;
-    next?: string;
-    snapshot?: string;
-  }): string;
   officeProviderScreenEvidence(text: string, mark: string | undefined, working: boolean): ProviderScreenEvidence;
   OfficeTerminalReplay: new (
     query: { full?: string; lines?: string; tail?: string; alt?: string },
@@ -3372,7 +3365,6 @@ export function nativeOffice(): OfficeModule {
     'OfficeInputSubject', 'OfficeInputObject', 'OfficeInputReceipts', 'officeInputReceiptQuery', 'OfficeInputAttempt', 'OfficeOwnerStops', 'officeOwnerStopReply',
     'officeCaptureWorkerViewer', 'officeWorkerMuxCommand', 'officeWorkerPtyCommand',
     'OfficeProviderLaunch', 'OfficeProviderLaunchHistory',
-    'officeProjectProviderState',
     'officeProviderScreenEvidence',
     'officePlainTerminalPrompt', 'officeTerminalInputFingerprint',
     'officeReadPaneLiveness', 'officeCaptureConsolePty', 'officeSpawnDirectPty', 'OfficePtyFocus',
@@ -3438,7 +3430,8 @@ export function nativeOffice(): OfficeModule {
   }
   requireNativeMethods(candidate.OfficeMainStatePublication, [
     'open', 'fresh', 'importBackup', 'prepareDirectory', 'checkLaunch', 'checkRetiredLaunch', 'selectStoppedRevision', 'checkStoppedRevision',
-    'stageChecked', 'publicationHeld', 'allowsRecovery', 'submit', 'submitLaunch', 'acknowledge', 'rejectSubmission', 'confirmBoxed',
+    'stageChecked', 'publicationHeld', 'allowsRecovery', 'submit', 'submitLaunch', 'submitUnused', 'submitStopped',
+    'acknowledge', 'rejectSubmission', 'confirmBoxed',
   ]);
   requireNativeMethods(candidate.OfficeStateSessions, [
     'readField', 'selectField', 'patchField', 'checkpointFields', 'sealFields', 'rollbackFields', 'snapshot',

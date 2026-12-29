@@ -94,6 +94,8 @@ impl MainStatePublication {
         let main = self.current_bytes(None)?;
         self.revision = ObservedRevision::Recovered { main, backup };
         self.epoch = Arc::new(());
+        self.launch_owner = Arc::new(());
+        self.loaded_launches = None;
         Ok(state)
     }
 
@@ -112,16 +114,26 @@ impl MainStatePublication {
         self.current_bytes(prior).map(|_| ())
     }
 
-    pub fn select_stopped(
+    pub fn select_stopped_launch(
         &mut self,
+        id: &[u16],
+        original: Option<&str>,
         prior: Option<&StoppedRevision>,
-        require_present: bool,
     ) -> Result<StoppedRevision> {
+        let target = StoppedTarget {
+            id: id.to_vec(),
+            original: original.map(str::to_owned),
+        };
+        if let Some(prior) = prior {
+            need(*prior.target == target, StoreFault::Changed)?;
+        }
         need(self.allows_recovery(prior), StoreFault::Changed)?;
+        self.require_observed_launch(id, original)?;
         let before = self.current_bytes(prior)?;
-        need(!require_present || before.is_some(), StoreFault::Changed)?;
+        need(original.is_none() || before.is_some(), StoreFault::Changed)?;
         let next = StoppedRevision {
             epoch: self.epoch.clone(),
+            target: Arc::new(target),
             before,
             attempted: Arc::default(),
         };
@@ -136,11 +148,19 @@ impl MainStatePublication {
             DiskLaunch::Original(row) => (self.current_bytes(None)?, row),
             DiskLaunch::Retired => (read(&self.path, Slot::Main)?, None),
         };
+        Self::require_launch(bytes.as_deref(), id, expected)
+    }
+
+    pub(super) fn require_observed_launch(&self, id: &[u16], expected: Option<&str>) -> Result<()> {
+        Self::require_launch(self.observed()?.map(AsRef::as_ref), id, expected)
+    }
+
+    fn require_launch(bytes: Option<&[u8]>, id: &[u16], expected: Option<&str>) -> Result<()> {
         let Some(bytes) = bytes else {
             return need(expected.is_none(), StoreFault::Changed);
         };
         let mut state =
-            super::decode(&bytes).map_err(|_| StoreError::Refused(StoreFault::Changed))?;
+            super::decode(bytes).map_err(|_| StoreError::Refused(StoreFault::Changed))?;
         let history = launch_history(&mut state).ok_or(StoreError::Refused(StoreFault::Changed))?;
         need(
             history.observed() && history.row_json(id).as_deref() == expected,
@@ -157,8 +177,15 @@ pub enum DiskLaunch<'a> {
 #[derive(Clone)]
 pub struct StoppedRevision {
     epoch: Arc<()>,
+    target: Arc<StoppedTarget>,
     before: Option<Arc<[u8]>>,
     attempted: Arc<Reconciliation>,
+}
+
+#[derive(PartialEq)]
+struct StoppedTarget {
+    id: Vec<u16>,
+    original: Option<String>,
 }
 
 #[derive(Default)]
@@ -168,6 +195,11 @@ struct Reconciliation {
 }
 
 impl StoppedRevision {
+    pub(super) fn launch(&self, epoch: &Arc<()>) -> Result<(&[u16], Option<&str>)> {
+        need(Arc::ptr_eq(epoch, &self.epoch), StoreFault::Changed)?;
+        Ok((&self.target.id, self.target.original.as_deref()))
+    }
+
     pub(super) fn same_recovery(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.attempted, &other.attempted)
     }

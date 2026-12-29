@@ -20,16 +20,104 @@ fn checked(owner: &mut MainStatePublication) -> Submission {
 const ATTEMPT: &str = "919f0a33-c600-4e98-94d6-1757aedbd535";
 const BASE: &str = r#"{"sessions":{},"extra":"kept"}"#;
 const SNAPSHOT: &str = r#"{"id":"a","mode":"shell","owner":"owner"}"#;
+const SESSION: &[u16] = &[0x61]; // "a"
+
+fn scope() -> LaunchScope {
+    LaunchScope::from_json(
+        r#"{"sessionId":"a","mode":"shell","owner":"owner","workingDir":"/work","transport":"local-pty"}"#,
+    ).unwrap()
+}
 
 fn launch(owner: &MainStatePublication) -> (Publication, LaunchWrite) {
-    let scope = LaunchScope::from_json(
-        r#"{"sessionId":"a","mode":"shell","owner":"owner","workingDir":"/work","transport":"local-pty"}"#,
-    ).unwrap();
+    let scope = scope();
     let mut operation = Publication::default();
     operation.prepare([42; 32]).unwrap();
     let admitted = operation.admit_writer(true, true).unwrap();
     let write = owner.bind_launch(admitted, &scope, ATTEMPT).unwrap();
     (operation, write)
+}
+
+#[test]
+fn an_unused_launch_restores_only_the_durable_predecessor_after_an_intervening_save() {
+    let tree = Tree::new();
+    let path = tree.root.join("state.json");
+    let prior = scope().intent("919f0a33-c600-4e98-94d6-1757aedbd536", &[11; 32]);
+    let original = reverie_contracts::provider_launch::state_edit::project(
+        BASE,
+        SESSION,
+        None,
+        reverie_contracts::provider_launch::state_edit::Change::Launch {
+            intent: &prior,
+            snapshot: SNAPSHOT,
+        },
+    )
+    .unwrap();
+    let mut owner = writer(&path);
+    let (_, forged) = launch(&owner);
+    owner.stage_publication(None).unwrap();
+    assert!(
+        owner
+            .submit_launch(forged, &original, SESSION, Some(&prior), SNAPSHOT)
+            .is_err()
+    );
+    assert!(owner.decline_checked(0.).is_none());
+    assert!(!path.exists());
+    let initial = owner
+        .submit(original.clone(), PublicationKind::Ordinary)
+        .unwrap();
+    owner
+        .dispatch(&path, &initial, false)
+        .unwrap()
+        .execute(|| true)
+        .unwrap();
+    owner.acknowledge(&initial).unwrap();
+    let (mut operation, write) = launch(&owner);
+    owner.stage_publication(None).unwrap();
+    let (ticket, json) = owner
+        .submit_launch(write, &original, SESSION, Some(&prior), SNAPSHOT)
+        .unwrap();
+    owner
+        .dispatch(&path, &ticket, true)
+        .unwrap()
+        .execute(|| true)
+        .unwrap();
+    owner.acknowledge(&ticket).unwrap();
+    operation.acknowledge(true).unwrap();
+
+    let newer = json.replace("kept", "updated");
+    let unrelated = owner
+        .submit(newer.clone(), PublicationKind::Ordinary)
+        .unwrap();
+    owner
+        .dispatch(&path, &unrelated, false)
+        .unwrap()
+        .execute(|| true)
+        .unwrap();
+    owner.acknowledge(&unrelated).unwrap();
+    owner.stage_publication(None).unwrap();
+    assert!(
+        owner
+            .submit_unused(&mut operation, &newer, SESSION, None)
+            .is_err()
+    );
+    let (remove, _) = owner
+        .submit_unused(&mut operation, &newer, SESSION, Some(&prior))
+        .unwrap();
+    assert!(operation.claim(true).is_err());
+    assert!(!remove.acknowledged());
+    owner
+        .dispatch(&path, &remove, true)
+        .unwrap()
+        .execute(|| true)
+        .unwrap();
+    assert!(operation.acknowledged_unused());
+    owner.acknowledge(&remove).unwrap();
+    assert!(remove.acknowledged());
+    assert!(!operation.acknowledged_unused());
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        original.replace("kept", "updated")
+    );
 }
 
 #[test]
@@ -73,7 +161,10 @@ fn launch_completion_belongs_to_its_writer_and_survives_no_replay() {
     );
     for refused in [&mut foreign, &mut duplicate] {
         assert_eq!(refused.acknowledge(true), Err(Denial::WriterProof));
-        assert_eq!(refused.retire_unused(true), Err(Denial::UnusedRetirement));
+        assert_eq!(
+            refused.reserve_unused().unwrap_err(),
+            Denial::UnusedRetirement
+        );
     }
     operation.acknowledge(true).unwrap();
     operation.claim(true).unwrap();
@@ -89,7 +180,7 @@ fn a_lost_reply_or_a_refused_transfer_cannot_grant_a_provider_launch() {
         let (mut operation, write) = launch(&owner);
         owner.stage_publication(None).unwrap();
         let (ticket, _) = owner
-            .submit_launch(write, BASE, &[u16::from(b'a')], None, SNAPSHOT)
+            .submit_launch(write, BASE, SESSION, None, SNAPSHOT)
             .unwrap();
         let transfer = owner.dispatch(&path, &ticket, true).unwrap();
         assert_eq!(transfer.execute(|| committed).is_ok(), committed);
@@ -212,7 +303,7 @@ fn a_rejected_guard_cannot_be_acknowledged_even_if_disk_bytes_match() {
         .execute(|| true)
         .unwrap();
     assert!(owner.reject(Some(&retry), false).unwrap());
-    assert!(owner.select_stopped(None, true).is_err());
+    assert!(owner.select_stopped_launch(SESSION, None, None).is_err());
 }
 
 #[test]
@@ -221,17 +312,23 @@ fn a_transport_cannot_be_reconciled_while_it_can_still_change_the_file() {
     let path = tree.root.join("state.json");
     fs::write(&path, ORIGINAL).unwrap();
     let mut owner = writer(&path);
-    let proof = owner.select_stopped(None, true).unwrap();
+    let proof = owner.select_stopped_launch(SESSION, None, None).unwrap();
     owner.stage_publication(Some(&proof)).unwrap();
-    let ticket = owner
-        .submit("{}".into(), PublicationKind::Stopped(proof.clone()))
-        .unwrap();
+    let (ticket, _) = owner.submit_stopped(&proof, BASE, SNAPSHOT, None).unwrap();
     let transfer = owner.dispatch(&path, &ticket, true).unwrap();
     assert!(owner.reject(Some(&ticket), true).unwrap());
-    assert!(owner.select_stopped(Some(&proof), true).is_err());
+    assert!(
+        owner
+            .select_stopped_launch(SESSION, None, Some(&proof))
+            .is_err()
+    );
     assert!(owner.stage_publication(Some(&proof)).is_err());
     transfer.execute(|| true).unwrap();
-    assert!(owner.select_stopped(Some(&proof), true).is_ok());
+    assert!(
+        owner
+            .select_stopped_launch(SESSION, None, Some(&proof))
+            .is_ok()
+    );
 }
 
 #[test]
@@ -240,19 +337,25 @@ fn a_refusal_cannot_make_a_foreign_replacement_an_alternate_recovery_revision() 
     let path = tree.root.join("state.json");
     fs::write(&path, ORIGINAL).unwrap();
     let mut owner = writer(&path);
-    let proof = owner.select_stopped(None, true).unwrap();
+    let proof = owner.select_stopped_launch(SESSION, None, None).unwrap();
     owner.stage_publication(Some(&proof)).unwrap();
-    let ticket = owner
-        .submit("{}".into(), PublicationKind::Stopped(proof.clone()))
-        .unwrap();
+    let (ticket, attempted) = owner.submit_stopped(&proof, BASE, SNAPSHOT, None).unwrap();
     let transfer = owner.dispatch(&path, &ticket, true).unwrap();
     assert!(transfer.execute(|| false).is_err());
     assert!(owner.reject(Some(&ticket), true).unwrap());
     assert_eq!(fs::read(&path).unwrap(), ORIGINAL);
-    fs::write(&path, b"{}").unwrap();
-    assert!(owner.select_stopped(Some(&proof), true).is_err());
+    fs::write(&path, attempted).unwrap();
+    assert!(
+        owner
+            .select_stopped_launch(SESSION, None, Some(&proof))
+            .is_err()
+    );
     fs::write(&path, ORIGINAL).unwrap();
-    assert!(owner.select_stopped(Some(&proof), true).is_ok());
+    assert!(
+        owner
+            .select_stopped_launch(SESSION, None, Some(&proof))
+            .is_ok()
+    );
 }
 
 #[test]
@@ -261,12 +364,10 @@ fn only_the_latest_stopped_reconciliation_can_reopen_a_held_writer() {
     let path = tree.root.join("state.json");
     fs::write(&path, ORIGINAL).unwrap();
     let mut owner = writer(&path);
-    let other = owner.select_stopped(None, true).unwrap();
-    let proof = owner.select_stopped(None, true).unwrap();
+    let other = owner.select_stopped_launch(SESSION, None, None).unwrap();
+    let proof = owner.select_stopped_launch(SESSION, None, None).unwrap();
     owner.stage_publication(Some(&proof)).unwrap();
-    let ticket = owner
-        .submit("{}".into(), PublicationKind::Stopped(proof.clone()))
-        .unwrap();
+    let (ticket, attempted) = owner.submit_stopped(&proof, BASE, SNAPSHOT, None).unwrap();
     owner
         .dispatch(&path, &ticket, true)
         .unwrap()
@@ -274,16 +375,24 @@ fn only_the_latest_stopped_reconciliation_can_reopen_a_held_writer() {
         .unwrap();
     assert!(owner.reject(Some(&ticket), true).unwrap());
     assert!(owner.stage_publication(Some(&other)).is_err());
-    assert!(owner.select_stopped(None, true).is_err());
-    assert!(owner.select_stopped(Some(&other), true).is_err());
-    let next = owner.select_stopped(Some(&proof), true).unwrap();
-    assert!(owner.select_stopped(Some(&proof), true).is_err());
+    assert!(owner.select_stopped_launch(SESSION, None, None).is_err());
+    assert!(
+        owner
+            .select_stopped_launch(SESSION, None, Some(&other))
+            .is_err()
+    );
+    let next = owner
+        .select_stopped_launch(SESSION, None, Some(&proof))
+        .unwrap();
+    assert!(
+        owner
+            .select_stopped_launch(SESSION, None, Some(&proof))
+            .is_err()
+    );
     assert!(owner.stage_publication(Some(&proof)).is_err());
     owner.stage_publication(Some(&next)).unwrap();
     assert!(owner.submit("{}".into(), PublicationKind::Checked).is_err());
-    let retry = owner
-        .submit("{}".into(), PublicationKind::Stopped(next.clone()))
-        .unwrap();
+    let (retry, _) = owner.submit_stopped(&next, BASE, SNAPSHOT, None).unwrap();
     owner
         .dispatch(&path, &retry, true)
         .unwrap()
@@ -292,5 +401,5 @@ fn only_the_latest_stopped_reconciliation_can_reopen_a_held_writer() {
     assert!(!owner.acknowledge(&retry).unwrap());
     assert!(!owner.held());
     assert!(owner.check_stopped(Some(&next)).is_err());
-    assert_eq!(fs::read(path).unwrap(), b"{}");
+    assert_eq!(fs::read_to_string(path).unwrap(), attempted);
 }

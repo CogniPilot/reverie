@@ -130,7 +130,12 @@ fn replacements<'a>(
             require(original.is_some() && original != restored.as_ref())?;
             Ok((restored, None))
         }
-        Change::RetireStopped { snapshot } => Ok((None, Some(snapshot))),
+        Change::RetireStopped { snapshot } => {
+            if let Some(Value::Object(row)) = original {
+                require(text(row, "transport").as_deref() == Some("native-ordinary"))?;
+            }
+            Ok((None, Some(snapshot)))
+        }
         Change::RetireStarted { snapshot } => {
             require(original.is_some())?;
             Ok((None, Some(snapshot)))
