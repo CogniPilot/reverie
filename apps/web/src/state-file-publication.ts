@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { nativeOffice, type MainStateProblem, type NativeMainStatePublication, type NativeStoppedRevision } from './owner-auth/native-module.js';
+import { nativeOffice, type MainStateProblem, type NativeMainStatePublication, type NativeStateSubmission } from './owner-auth/native-module.js';
 
 export class StateFileWriteError extends Error {
   constructor(
@@ -16,8 +16,8 @@ function report(problem: MainStateProblem | null | undefined, cause?: unknown): 
 }
 
 export function publishStateFile(
-  file: string, json: string, publication: NativeMainStatePublication,
-  validate?: () => void, recovery?: NativeStoppedRevision
+  file: string, ticket: NativeStateSubmission, publication: NativeMainStatePublication,
+  validate?: () => void
 ): void {
   const office = nativeOffice();
   let cause: unknown;
@@ -32,18 +32,18 @@ export function publishStateFile(
   });
   let problem;
   try {
-    problem = office.officePublishMainState(resolve(file), json, publication, guard, recovery);
+    problem = office.officePublishMainState(resolve(file), ticket, publication, guard);
   } catch (error) {
     throw new StateFileWriteError(true, error);
   }
   report(problem, cause);
 }
 
-export async function saveStateFile(file: string, json: string, publication: NativeMainStatePublication): Promise<void> {
+export async function saveStateFile(file: string, ticket: NativeStateSubmission, publication: NativeMainStatePublication): Promise<void> {
   const office = nativeOffice();
   let problem;
   try {
-    problem = await office.officeSaveMainState(resolve(file), json, publication);
+    problem = await office.officeSaveMainState(resolve(file), ticket, publication);
   } catch (error) {
     throw new StateFileWriteError(true, error);
   }

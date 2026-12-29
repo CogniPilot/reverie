@@ -2,7 +2,9 @@
 
 mod disk;
 mod schedule;
+mod submission;
 pub use disk::{DiskLaunch, StoppedRevision};
+pub use submission::{MainStateTransfer, PublicationKind, Submission};
 mod startup;
 use schedule::Schedule;
 pub use schedule::{SaveDecision, SaveWake};
@@ -80,14 +82,14 @@ impl RetryWindow {
 
 /// A checked reconciliation can prove a different primary revision after an
 /// uncertain write. It must still protect the backup used at startup.
-pub enum CheckedBase<'a> {
+pub(crate) enum CheckedBase<'a> {
     Observed,
     Reconcile(&'a StoppedRevision),
 }
 
 /// Snapshot both inputs when queuing the write. Neither transport can mix the
 /// primary from one observation with a later backup rotation policy.
-pub struct MainStateWrite {
+pub(crate) struct MainStateWrite {
     path: PathBuf,
     epoch: Arc<()>,
     main: Option<Arc<[u8]>>,
@@ -101,7 +103,7 @@ impl MainStateWrite {
             .map_or(ordinary, |bytes| SaveKind::Recovered(bytes.clone()))
     }
 
-    pub fn save(&self, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn save(&self, bytes: &[u8]) -> Result<()> {
         super::publish(
             &self.path,
             self.main.as_deref(),
@@ -111,23 +113,25 @@ impl MainStateWrite {
         )
     }
 
-    pub fn publish_checked(
+    pub(crate) fn publish_checked(
         &self,
         bytes: &[u8],
         base: CheckedBase<'_>,
         current: impl FnOnce() -> bool,
     ) -> Result<()> {
-        let expected = match base {
-            CheckedBase::Observed => self.main.as_deref(),
-            CheckedBase::Reconcile(proof) => proof.begin(&self.epoch, bytes)?,
+        let publish = |expected: Option<&[u8]>| {
+            super::publish(
+                &self.path,
+                expected,
+                bytes,
+                self.kind(SaveKind::Acknowledged),
+                current,
+            )
         };
-        super::publish(
-            &self.path,
-            expected,
-            bytes,
-            self.kind(SaveKind::Acknowledged),
-            current,
-        )
+        match base {
+            CheckedBase::Observed => publish(self.main.as_deref()),
+            CheckedBase::Reconcile(proof) => proof.reconcile(&self.epoch, bytes, publish),
+        }
     }
 }
 
@@ -138,6 +142,7 @@ pub struct MainStatePublication {
     revision: ObservedRevision,
     retry: RetryWindow,
     schedule: Schedule,
+    publications: submission::Publications,
 }
 
 impl MainStatePublication {
@@ -149,10 +154,11 @@ impl MainStatePublication {
             revision: ObservedRevision::Unobserved,
             retry: RetryWindow::default(),
             schedule: Schedule::default(),
+            publications: submission::Publications::default(),
         }
     }
 
-    pub fn prepare_write(&self, path: &Path) -> Result<MainStateWrite> {
+    pub(crate) fn prepare_write(&self, path: &Path) -> Result<MainStateWrite> {
         need(path == self.path, StoreFault::InvalidPath)?;
         let main = self.observed()?.cloned();
         let backup = match &self.revision {
@@ -186,11 +192,16 @@ impl MainStatePublication {
     }
 
     /// Advance only after the transaction and its caller's post-write check succeed.
-    pub fn record_acknowledged(&mut self, bytes: String) -> bool {
+    fn advance(&mut self, bytes: Arc<[u8]>) -> bool {
         self.epoch = Arc::new(());
-        self.revision = ObservedRevision::Present(Arc::from(bytes.into_bytes()));
+        self.revision = ObservedRevision::Present(bytes);
         self.schedule.accept();
         std::mem::take(&mut self.retry).delay_ms != 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_acknowledged(&mut self, bytes: String) -> bool {
+        self.advance(bytes.into_bytes().into())
     }
 
     pub fn record_failure(&mut self, now_ms: f64) -> SaveRetry {

@@ -90,7 +90,9 @@ const flock = fs.realpathSync(
     .find((file) => fs.existsSync(file))!
 );
 beforeEach(async () => {
-  directory = fs.mkdtempSync(join(tmpdir(), 'employee-recovery-authority-'));
+  // The restarted process connects by full Unix socket path under Vitest's
+  // per-file temporary directory. Leave room for the task workspace prefix.
+  directory = fs.mkdtempSync(join(tmpdir(), 'rv-auth-'));
   fs.chmodSync(directory, 0o700);
   ownerStore = new OwnerAuthStore(join(directory, 'owner-auth.json'));
   owner = new OfficeAuthService({ store: ownerStore, auditFile: join(directory, 'audit'), setupEnabled: true });

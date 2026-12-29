@@ -130,8 +130,14 @@ without following links. An explicit restore checks the original primary
 before replacing the live records. Its first save protects the exact
 backup selected for restoration. After a stopped session loses a write
 acknowledgement, the writer can accept only the prior bytes or the bytes
-it submitted for that attempt. The console still runs the timer, queues
-callbacks and coordinates publication and reconciliation.
+it submitted for that attempt. Rust binds each submitted snapshot to
+one writer and permits one dispatch. The writer advances its revision
+only after the native transaction confirms publication and the caller
+accepts the result. A lost reply or failed rollback blocks other writes.
+Only the current stopped recovery can reconcile its own hold. Boxed
+adoption can confirm the exact submitted revision under the file lock.
+The console still runs the timer, queues callbacks, applies the remaining
+session changes and reports failures to subscribers.
 
 Rust selects the caller's live registration for each tab setting. A closing
 session remains readable while edits are held. Only a stopped pin can reach

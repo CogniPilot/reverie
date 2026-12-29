@@ -2116,6 +2116,8 @@ export interface NativeMainStateImport {
 }
 
 export interface NativeStoppedRevision { readonly stoppedRevision: unique symbol }
+export interface NativeStateSubmission { readonly submission: unique symbol }
+export type CheckedStatePurpose = 'watcher' | 'provider' | 'config' | 'recovery-stopped' | 'plan-target' | 'boxed-adoption';
 
 export interface NativeMainStatePublication {
   open(defaults: string): NativeMainStateImport;
@@ -2126,12 +2128,16 @@ export interface NativeMainStatePublication {
   checkRetiredLaunch(id: string): void;
   selectStoppedRevision(requirePresent: boolean, previous?: NativeStoppedRevision): NativeStoppedRevision;
   checkStoppedRevision(revision?: NativeStoppedRevision): void;
-  recordAcknowledged(json: string): boolean;
+  publicationHeld(): boolean;
+  allowsRecovery(previous?: NativeStoppedRevision): boolean;
+  submit(json: string, purpose: CheckedStatePurpose | 'ordinary', recovery?: NativeStoppedRevision): NativeStateSubmission;
+  confirmBoxed(ticket: NativeStateSubmission): boolean;
+  acknowledge(ticket: NativeStateSubmission): boolean;
+  rejectSubmission(uncertain: boolean, ticket?: NativeStateSubmission): boolean;
   recordFailure(nowMs: number): { wake: NativeSaveWake; opened: boolean };
   requestSave(nowMs: number): NativeSaveWake | null | undefined;
   takeSave(nowMs: number, timer: boolean): 'idle' | 'write' | NativeSaveWake;
-  stageChecked(): void;
-  sealChecked(): void;
+  stageChecked(recovery?: NativeStoppedRevision): void;
   declineChecked(nowMs: number): NativeSaveWake | null | undefined;
   cancelSaves(): void;
   nextSave(nowMs: number): NativeSaveWake | null | undefined;
@@ -2432,12 +2438,11 @@ interface OfficeModule {
     readonly prototype: NativeMainStatePublication;
   };
   officePublishMainState(
-    path: string, json: string, publication: NativeMainStatePublication,
-    guard?: () => boolean, recovery?: NativeStoppedRevision
+    path: string, ticket: NativeStateSubmission, publication: NativeMainStatePublication,
+    guard?: () => boolean
   ): MainStateProblem | null | undefined;
-  officeConfirmMainStateRevision(root: string, expected: string): boolean;
   officeSaveMainState(
-    path: string, json: string, publication: NativeMainStatePublication
+    path: string, ticket: NativeStateSubmission, publication: NativeMainStatePublication
   ): Promise<MainStateProblem | null | undefined>;
   OfficeProviderLaunchAcknowledgement: new () => { verify(stage: ProviderWriterCheck, current: boolean): boolean };
   OfficeProviderLaunchHistory: new () => {
@@ -3276,7 +3281,7 @@ export function nativeOffice(): OfficeModule {
   const candidate = requireAddon(officeModulePath()) as Partial<OfficeModule>;
   for (const name of [
     'OwnerSessions', 'OfficeBackgroundTasks', 'OfficeBashObserver', 'OfficeStateSessions', 'OfficeMainStatePublication',
-    'officePublishMainState', 'officeConfirmMainStateRevision', 'officeSaveMainState', 'admitOfficeRequest', 'admitLimitedRequest', 'classifyOfficeRoute',
+    'officePublishMainState', 'officeSaveMainState', 'admitOfficeRequest', 'admitLimitedRequest', 'classifyOfficeRoute',
     'OfficeTabLayouts', 'officeTabLayoutLimits', 'officeValidateTabLayout',
     'officeReconcileTabLayout', 'officeMaterializeTabOrphans', 'officeRankSessionTabs', 'officePrepareOwnerTabLayout',
     'officePreviewTabLayoutOrder', 'officeReviewTabLayoutEdit', 'officeStageTabLayoutVersion',
@@ -3431,6 +3436,7 @@ export function nativeOffice(): OfficeModule {
   }
   requireNativeMethods(candidate.OfficeMainStatePublication, [
     'open', 'fresh', 'importBackup', 'prepareDirectory', 'checkLaunch', 'checkRetiredLaunch', 'selectStoppedRevision', 'checkStoppedRevision',
+    'stageChecked', 'publicationHeld', 'allowsRecovery', 'submit', 'acknowledge', 'rejectSubmission', 'confirmBoxed',
   ]);
   requireNativeMethods(candidate.OfficeStateSessions, [
     'readField', 'selectField', 'patchField', 'checkpointFields', 'sealFields', 'rollbackFields', 'snapshot',

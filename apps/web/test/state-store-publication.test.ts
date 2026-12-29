@@ -63,6 +63,72 @@ async function pending(file = join(fs.mkdtempSync(join(tmpdir(), 'publication-')
   return { file, store, acknowledge };
 }
 
+it('refuses a returned checked write without an actual native publication', async () => {
+  const { store, file, acknowledge } = await pending();
+  const before = fs.readFileSync(file);
+  vi.mocked(stateFile.publishStateFile).mockImplementationOnce(() => {});
+  await expect(store.commitCronWatch(acknowledge)).rejects.toBeInstanceOf(StatePublicationUnconfirmedError);
+  expect(store.statePublicationHeld).toBe(true);
+  expect(store.getCronJob('watch')?.watchState?.pending?.receipt).toBe('one');
+  expect(fs.readFileSync(file)).toEqual(before);
+});
+
+it.each(['async', 'sync'] as const)('refuses a returned %s save without a native publication', async mode => {
+  const { store, file } = await pending();
+  const before = fs.readFileSync(file);
+  store.setConfig({ maxConcurrentSessions: 19 });
+  if (mode === 'async') {
+    vi.mocked(stateFile.saveStateFile).mockResolvedValueOnce(undefined);
+    await expect(store.saveNowAsync()).rejects.toBeInstanceOf(StatePublicationUnconfirmedError);
+  } else {
+    vi.mocked(stateFile.publishStateFile).mockImplementationOnce(() => {});
+    expect(() => store.saveNow()).toThrow(StatePublicationUnconfirmedError);
+  }
+  expect(store.statePublicationHeld).toBe(true);
+  expect(fs.readFileSync(file)).toEqual(before);
+});
+
+it('retains a checked hold when the transport reports a definite refusal after native commit', async () => {
+  const { store, file, acknowledge } = await pending();
+  vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+    writer.publishStateFile(...args);
+    throw new StateFileWriteError(false, Error('misclassified reply'));
+  });
+  await expect(store.commitCronWatch(acknowledge)).rejects.toBeInstanceOf(StatePublicationUnconfirmedError);
+  expect(store.statePublicationHeld).toBe(true);
+  expect(new StateStore(file).getCronJob('watch')?.postLastText).toBe('acknowledged cursor');
+  await expect(store.saveNowAsync()).rejects.toBeInstanceOf(StatePublicationUnconfirmedError);
+});
+
+it('keeps an ordinary commit held after its transport throws an unclassified error', async () => {
+  const { store, file } = await pending();
+  store.setConfig({ maxConcurrentSessions: 24 });
+  vi.mocked(stateFile.saveStateFile).mockImplementationOnce(async (...args) => {
+    await writer.saveStateFile(...args);
+    throw new Error('after commit');
+  });
+  await expect(store.saveNowAsync()).rejects.toBeInstanceOf(StatePublicationUnconfirmedError);
+  expect(store.statePublicationHeld).toBe(true);
+  expect(new StateStore(file).getConfig().maxConcurrentSessions).toBe(24);
+});
+
+it('refuses an earlier checked transport replay even when the state bytes are identical', async () => {
+  const { store, file } = await pending();
+  const saved = vi.mocked(stateFile.publishStateFile);
+  let replay: (() => void) | undefined;
+  saved.mockImplementationOnce((...args) => {
+    writer.publishStateFile(...args);
+    replay = () => writer.publishStateFile(...args);
+  });
+  await store.commitConfig({ maxConcurrentSessions: 17 });
+  const before = fs.statSync(file, { bigint: true }).ino;
+  expect(replay).toBeDefined();
+  expect(() => replay!()).toThrow();
+  expect(fs.statSync(file, { bigint: true }).ino).toBe(before);
+  await store.commitConfig({ maxConcurrentSessions: 18 });
+  expect(new StateStore(file).getConfig().maxConcurrentSessions).toBe(18);
+});
+
 it('persists only explicitly submitted job changes, including nested receipt state', async () => {
   const { store, file } = await pending();
   const job = store.getCronJob('watch')!;

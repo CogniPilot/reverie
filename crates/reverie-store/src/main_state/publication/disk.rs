@@ -87,6 +87,7 @@ impl MainStatePublication {
         defaults: &str,
         retained: &ApplicationFields,
     ) -> Result<MainStateImport> {
+        self.require_idle()?;
         let backup =
             read(&self.path, Slot::Backup)?.ok_or(StoreError::Refused(StoreFault::Changed))?;
         let state = MainStateImport::from_backup(defaults, &backup, retained)?;
@@ -107,21 +108,25 @@ impl MainStatePublication {
     }
 
     pub fn check_stopped(&self, prior: Option<&StoppedRevision>) -> Result<()> {
+        need(self.allows_recovery(prior), StoreFault::Changed)?;
         self.current_bytes(prior).map(|_| ())
     }
 
     pub fn select_stopped(
-        &self,
+        &mut self,
         prior: Option<&StoppedRevision>,
         require_present: bool,
     ) -> Result<StoppedRevision> {
+        need(self.allows_recovery(prior), StoreFault::Changed)?;
         let before = self.current_bytes(prior)?;
         need(!require_present || before.is_some(), StoreFault::Changed)?;
-        Ok(StoppedRevision {
+        let next = StoppedRevision {
             epoch: self.epoch.clone(),
             before,
-            attempted: OnceLock::new(),
-        })
+            attempted: Arc::default(),
+        };
+        self.renew_recovery(&next)?;
+        Ok(next)
     }
 
     /// An already acknowledged retirement only needs proof that the row
@@ -149,29 +154,48 @@ pub enum DiskLaunch<'a> {
     Retired,
 }
 
+#[derive(Clone)]
 pub struct StoppedRevision {
     epoch: Arc<()>,
     before: Option<Arc<[u8]>>,
-    attempted: OnceLock<Arc<[u8]>>,
+    attempted: Arc<Reconciliation>,
+}
+
+#[derive(Default)]
+struct Reconciliation {
+    claimed: OnceLock<()>,
+    possible: OnceLock<Arc<[u8]>>,
 }
 
 impl StoppedRevision {
+    pub(super) fn same_recovery(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.attempted, &other.attempted)
+    }
+
     fn accepts(&self, epoch: &Arc<()>, disk: Option<&[u8]>) -> bool {
         Arc::ptr_eq(&self.epoch, epoch)
             && (self.before.as_deref() == disk
                 || self
                     .attempted
+                    .possible
                     .get()
                     .is_some_and(|bytes| Some(bytes.as_ref()) == disk))
     }
 
-    /// Only a real checked publication can record the second possible outcome.
-    pub(super) fn begin(&self, epoch: &Arc<()>, bytes: &[u8]) -> Result<Option<&[u8]>> {
+    /// A refused publication consumes the claim without authorizing its
+    /// proposed bytes as a possible result of an earlier write.
+    pub(super) fn reconcile(
+        &self,
+        epoch: &Arc<()>,
+        bytes: &[u8],
+        publish: impl FnOnce(Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
         need(Arc::ptr_eq(&self.epoch, epoch), StoreFault::Changed)?;
-        need(
-            self.attempted.set(Arc::from(bytes)).is_ok(),
-            StoreFault::Changed,
-        )?;
-        Ok(self.before.as_deref())
+        need(self.attempted.claimed.set(()).is_ok(), StoreFault::Changed)?;
+        let result = publish(self.before.as_deref());
+        if result.is_ok() || result.as_ref().is_err_and(|e| e.is_uncertain()) {
+            self.attempted.possible.get_or_init(|| Arc::from(bytes));
+        }
+        result
     }
 }

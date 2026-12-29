@@ -25,7 +25,7 @@
  */
 
 import { getSystemErrorName } from 'node:util';
-import { basename, dirname, resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import {
   AppState,
   createInitialState,
@@ -49,7 +49,7 @@ import {
   requireDockerAbsentSessionRetirement,
 } from './docker-absent-reprovision-proof.js';
 import { DockerEmployeeContinuationError } from './docker-employee-continuation.js';
-import { nativeOffice, type NativeMainStateImport, type NativeProviderLaunchHistory, type NativeMainStatePublication, type NativeStoppedRevision, type NativeSaveWake, type NativeUsageUpdate, type ProviderWriterCheck } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeMainStateImport, type NativeProviderLaunchHistory, type NativeMainStatePublication, type CheckedStatePurpose, type NativeStateSubmission, type NativeStoppedRevision, type NativeSaveWake, type NativeUsageUpdate, type ProviderWriterCheck } from './owner-auth/native-module.js';
 import { publishStateFile, saveStateFile, StateFileWriteError } from './state-file-publication.js';
 /** A local denial was written inside an office container. It may be cleared
  * only together with a saved boxed view of a container proven absent: that
@@ -130,12 +130,7 @@ interface StoppedProviderWrite {
   row: ProviderLaunchIntent | undefined;
   publication: ProviderLaunchPublication | undefined;
   acknowledged: boolean;
-  recovery?: StoppedRecovery;
-}
-
-interface StoppedRecovery {
-  readonly revision: NativeStoppedRevision;
-  uncertainty: StatePublicationUnconfirmedError | undefined;
+  recovery?: NativeStoppedRevision;
 }
 
 type ActiveUsage = Partial<Pick<Session, 'inputTokens' | 'outputTokens' | 'totalCost'>>;
@@ -283,8 +278,7 @@ export class StateStore {
     const approval = EmployeeRecoveryAttempt.prototype.stoppedApproval.call(attempt);
     const previous = this.#stoppedProviderWrites.get(root),
       row = this.#providerLaunchHistory.get(session.id);
-    if (this.#publicationUncertainty && previous?.recovery?.uncertainty !== this.#publicationUncertainty)
-      throw this.#publicationUncertainty;
+    if (!this.#mainPublication.allowsRecovery(previous?.recovery)) throw this.#heldError;
     if (previous) {
       if (
         previous.session !== session ||
@@ -295,7 +289,7 @@ export class StateStore {
       )
         throw Error('Original stopped main intent changed');
       if (previous.acknowledged) this.#mainPublication.checkRetiredLaunch(session.id);
-      else this.#mainPublication.checkStoppedRevision(previous.recovery?.uncertainty ? previous.recovery.revision : undefined);
+      else this.#mainPublication.checkStoppedRevision(this.#mainPublication.publicationHeld() ? previous.recovery : undefined);
       return;
     }
     this.#mainPublication.checkLaunch(session.id, JSON.stringify(row));
@@ -346,12 +340,9 @@ export class StateStore {
       if (plan.acknowledged) return;
       // Only a lost acknowledgement can authorize the previous attempt's
       // alternative disk outcome. Always project the current session data.
-      const prior = plan.recovery?.uncertainty ? plan.recovery : undefined;
-      const recovery: StoppedRecovery = {
-        revision: this.#mainPublication.selectStoppedRevision(plan.row !== undefined, prior?.revision),
-        uncertainty: prior?.uncertainty,
-      };
       const snapshot = Session.prototype.stoppedEmployeeSnapshot.call(session, attempt);
+      const prior = this.#mainPublication.publicationHeld() ? plan.recovery : undefined;
+      const recovery = this.#mainPublication.selectStoppedRevision(plan.row !== undefined, prior);
       plan.recovery = recovery;
       const validate = () => {
         EmployeeRecoveryAttempt.prototype.assertCurrent.call(attempt);
@@ -362,7 +353,7 @@ export class StateStore {
           this.#providerLaunchOwners.get(session.id)?.deref() !== plan.publication
         )
           throw Error('Original native intent changed');
-        this.#mainPublication.checkStoppedRevision(recovery.revision);
+        this.#mainPublication.checkStoppedRevision(recovery);
       };
       let attempted: string | undefined;
       this.acknowledgeMainState(
@@ -382,8 +373,6 @@ export class StateStore {
       this.#providerLaunchHistory.remove(session.id);
       this.#providerLaunchOwners.delete(session.id);
       this.#stoppedProviderRetirements.set(session, { owner: root, row: plan.row, publication: plan.publication });
-      if (recovery.uncertainty && this.#publicationUncertainty === recovery.uncertainty)
-        this.#publicationUncertainty = undefined;
       delete plan.recovery;
       this.writeSavedSession(session.id, snapshot);
       if (this.serializeState() !== attempted) this.save();
@@ -400,8 +389,8 @@ export class StateStore {
 
   // Guard against concurrent saveNowAsync() calls (debounce can race with in-flight write)
   private _saveInFlight: Promise<unknown> | null = null;
-  // Separate from the retryable circuit breaker. No reset, backup or successful write clears it.
-  #publicationUncertainty?: StatePublicationUnconfirmedError;
+  // Private diagnostic evidence for the current native hold.
+  #heldError?: StatePublicationUnconfirmedError;
   // Serialized in the SAME main file, kept out of public AppState and DTOs.
   readonly #providerLaunchHistory = new ProviderLaunchHistory();
   #providerLaunchOwners = new Map<string, WeakRef<ProviderLaunchPublication>>();
@@ -584,7 +573,7 @@ export class StateStore {
 
   #publicationSubscribers = new Set<(status: StatePublicationStatus) => void>();
 
-  get statePublicationHeld(): boolean { return this.#publicationUncertainty !== undefined; }
+  get statePublicationHeld(): boolean { return this.#mainPublication.publicationHeld(); }
 
   getStatePublicationStatus(): StatePublicationStatus {
     return Object.freeze({ version: 1, kind: this.statePublicationHeld ? 'unconfirmed' : 'no-hold-observed' });
@@ -598,13 +587,12 @@ export class StateStore {
   }
 
   private assertMainPublication(): void {
-    if (this.#publicationUncertainty) throw this.#publicationUncertainty;
+    if (this.#mainPublication.publicationHeld()) throw this.#heldError;
   }
   private holdMainPublication(cause: unknown): StatePublicationUnconfirmedError {
-    this.#mainPublication.cancelSaves();
     this.armSave();
-    if (!this.#publicationUncertainty) {
-      this.#publicationUncertainty = new StatePublicationUnconfirmedError(cause);
+    if (!this.#heldError) {
+      this.#heldError = new StatePublicationUnconfirmedError(cause);
       const diagnostic = (message: string) => {
         // A failed diagnostic cannot replace the original private evidence or skip notices.
         try {
@@ -624,7 +612,7 @@ export class StateStore {
         }
       }
     }
-    return this.#publicationUncertainty;
+    return this.#heldError;
   }
   constructor(filePath?: string) {
     // Reverie never relocates or adopts another product's state automatically.
@@ -706,7 +694,7 @@ export class StateStore {
   private armSave(wake?: NativeSaveWake | null): void {
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = undefined;
-    if (!wake || this.#publicationUncertainty) return;
+    if (!wake || this.#mainPublication.publicationHeld()) return;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = undefined;
       this.serializeWrite(() => this._doSaveAsync(true)).catch((err) => {
@@ -726,7 +714,6 @@ export class StateStore {
 
   /** Notify the native writer of an edit. Already scheduled edits share a wake. */
   save(): void {
-    if (this.#publicationUncertainty) return;
     const wake = this.#mainPublication.requestSave(performance.now());
     if (wake) this.armSave(wake);
   }
@@ -876,7 +863,7 @@ export class StateStore {
     discardedViewer?: object
   ): string | undefined {
     const row = this.#providerLaunchHistory.get(sessionId);
-    if (this.#publicationUncertainty) return 'DOCKER_REPROVISION_STATE_PUBLICATION_UNCONFIRMED';
+    if (this.#mainPublication.publicationHeld()) return 'DOCKER_REPROVISION_STATE_PUBLICATION_UNCONFIRMED';
     if (!this.#providerLaunchHistory.observed) return 'DOCKER_REPROVISION_LAUNCH_HISTORY_UNCONFIRMED';
     const live = this.#providerLaunchOwners.get(sessionId)?.deref();
     if (
@@ -969,21 +956,19 @@ export class StateStore {
     mutate: () => void,
     validate: () => void,
     restore: (before: string) => void,
-    purpose: 'watcher' | 'provider' | 'config' | 'recovery-stopped' | 'plan-target' | 'boxed-adoption',
+    purpose: CheckedStatePurpose,
     projection?: (before: string) => string | null,
-    recovery?: StoppedRecovery
+    recovery?: NativeStoppedRevision
   ): void {
-    if (this.#publicationUncertainty) {
-      if (!recovery || recovery.uncertainty !== this.#publicationUncertainty) throw this.#publicationUncertainty;
-      this.#mainPublication.checkStoppedRevision(recovery.revision);
-    } else this.assertMainPublication();
+    if (!this.#mainPublication.allowsRecovery(recovery)) throw this.#heldError;
     // An acknowledged write is never refused by the save breaker: it is rare, it reports its own failure to its
     // caller, and its success is the first proof that space has returned, which closes the breaker.
     validate();
     const before = this.serializeState();
     if (before === null) throw new Error('Acknowledged state publication unavailable');
-    this.#mainPublication.stageChecked();
+    this.#mainPublication.stageChecked(recovery);
     this.armSave();
+    let ticket: NativeStateSubmission | undefined;
     let published = false;
     let attempted: string | null = null;
     try {
@@ -991,16 +976,16 @@ export class StateStore {
       this.ensureDir();
       const json = projection ? projection(before) : this.serializeState();
       if (json === null) throw new Error('Acknowledged state publication unavailable');
-      this.#mainPublication.sealChecked();
       attempted = json;
+      ticket = this.#mainPublication.submit(json, purpose, recovery);
       try {
-        publishStateFile(this.filePath, json, this.#mainPublication, validate, recovery?.revision);
+        publishStateFile(this.filePath, ticket, this.#mainPublication, validate);
       } catch (error) {
-        if (purpose !== 'boxed-adoption' || !this.confirmUncertainBoxedAdoption(error, json)) throw error;
+        if (!this.confirmUncertainBoxedAdoption(error, ticket)) throw error;
       }
       published = true;
       validate();
-      this.confirmMainState(json);
+      this.confirmMainState(ticket);
     } catch (error) {
       const rollbackErrors: unknown[] = [];
       try { restore(before); } catch (restoreError) { rollbackErrors.push(restoreError); }
@@ -1010,11 +995,8 @@ export class StateStore {
         cleanupErrors: Object.freeze([...(failure?.cleanupErrors ?? []), ...rollbackErrors]),
         [purpose + 'Publication']: Object.freeze({ before, attempted }),
       });
-      if (published || failure?.uncertain || rollbackErrors.length) {
-        const held = this.holdMainPublication(cause);
-        if (recovery) recovery.uncertainty ??= held;
-        throw held;
-      }
+      if (this.#mainPublication.rejectSubmission(published || !!failure?.uncertain || rollbackErrors.length > 0, ticket))
+        throw this.holdMainPublication(cause);
       this.armSave(this.#mainPublication.declineChecked(performance.now()));
       const message = {
         watcher: 'Watcher state commit unconfirmed; delivery held',
@@ -1030,12 +1012,10 @@ export class StateStore {
 
   /** The native worker can read the new row after a lost reply. Confirm the
    * same complete revision before restoring the console's cached old row. */
-  private confirmUncertainBoxedAdoption(error: unknown, attempted: string): boolean {
+  private confirmUncertainBoxedAdoption(error: unknown, ticket: NativeStateSubmission): boolean {
     if (!(error instanceof StateFileWriteError) || !error.uncertain) return false;
-    const file = resolve(this.filePath);
-    if (basename(file) !== 'state.json') return false;
     try {
-      return nativeOffice().officeConfirmMainStateRevision(dirname(file), attempted);
+      return this.#mainPublication.confirmBoxed(ticket);
     } catch (confirmationError) {
       throw new StateFileWriteError(true, error.detail, [...error.cleanupErrors, confirmationError]);
     }
@@ -1058,7 +1038,7 @@ export class StateStore {
       return null;
     }
   }
-  private prepareOrdinarySave(timer: boolean): string | null {
+  private prepareOrdinarySave(timer: boolean): NativeStateSubmission | null {
     this.assertMainPublication();
     const decision = this.#mainPublication.takeSave(performance.now(), timer);
     this.armSave(typeof decision === 'object' ? decision : undefined);
@@ -1070,24 +1050,33 @@ export class StateStore {
       throw error;
     }
     const json = this.serializeState();
-    if (json === null) this.recordSaveFailure('serialization');
-    return json;
+    if (json === null) {
+      this.recordSaveFailure('serialization');
+      return null;
+    }
+    return this.#mainPublication.submit(json, 'ordinary');
   }
 
-  private confirmMainState(json: string): void {
-    const closed = this.#mainPublication.recordAcknowledged(json);
+  private confirmMainState(ticket: NativeStateSubmission): void {
+    let closed: boolean;
+    try {
+      closed = this.#mainPublication.acknowledge(ticket);
+    } catch (error) {
+      throw new StateFileWriteError(true, error);
+    }
+    this.#heldError = undefined;
     this.armSave(this.#mainPublication.nextSave(performance.now()));
     if (closed) {
       try { console.log('[StateStore] Circuit breaker CLOSED - save succeeded'); } catch { /* Already committed. */ }
     }
   }
 
-  private failedMainSave(error: unknown): void {
+  private failedMainSave(error: unknown, ticket: NativeStateSubmission): void {
     const failure = error instanceof StateFileWriteError ? error : undefined;
-    if (failure?.uncertain) {
+    if (this.#mainPublication.rejectSubmission(!!failure?.uncertain, ticket)) {
       throw this.holdMainPublication(Object.freeze({
-        error: failure.detail,
-        cleanupErrors: Object.freeze(failure.cleanupErrors),
+        error: failure ? failure.detail : error,
+        cleanupErrors: Object.freeze(failure?.cleanupErrors ?? []),
       }));
     }
     try {
@@ -1099,13 +1088,13 @@ export class StateStore {
   }
 
   private async _doSaveAsync(timer: boolean): Promise<void> {
-    const json = this.prepareOrdinarySave(timer);
-    if (json === null) return;
+    const ticket = this.prepareOrdinarySave(timer);
+    if (ticket === null) return;
     try {
-      await saveStateFile(this.filePath, json, this.#mainPublication);
-      this.confirmMainState(json);
+      await saveStateFile(this.filePath, ticket, this.#mainPublication);
+      this.confirmMainState(ticket);
     } catch (error) {
-      this.failedMainSave(error);
+      this.failedMainSave(error, ticket);
     }
   }
 
@@ -1117,13 +1106,13 @@ export class StateStore {
       this.save();
       return;
     }
-    const json = this.prepareOrdinarySave(false);
-    if (json === null) return;
+    const ticket = this.prepareOrdinarySave(false);
+    if (ticket === null) return;
     try {
-      publishStateFile(this.filePath, json, this.#mainPublication);
-      this.confirmMainState(json);
+      publishStateFile(this.filePath, ticket, this.#mainPublication);
+      this.confirmMainState(ticket);
     } catch (error) {
-      this.failedMainSave(error);
+      this.failedMainSave(error, ticket);
     }
   }
 
@@ -1134,7 +1123,7 @@ export class StateStore {
   recoverFromBackup(): boolean {
     // This synchronous API cannot await the shared writer. Refuse rather than let an old snapshot
     // or a queued intent race the restore. A later explicit retry uses the same fence below.
-    if (this._saveInFlight || this.#publicationUncertainty) return false;
+    if (this._saveInFlight || this.#mainPublication.publicationHeld()) return false;
     try {
       const loaded = this.#mainPublication.importBackup(JSON.stringify(createInitialState()), this.savedSessions);
       this.state = this.adoptState(loaded);

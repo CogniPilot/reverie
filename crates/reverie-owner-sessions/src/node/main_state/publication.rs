@@ -7,10 +7,10 @@ use napi::{
 };
 use napi_derive::napi;
 use reverie_store::{
-    StoreError, StoreFault,
+    StoreError,
     main_state::{
-        self, CheckedBase, DiskLaunch, MainStateImport, MainStatePublication, MainStateWrite,
-        SaveDecision, SaveWake, StateOrigin, StoppedRevision,
+        DiskLaunch, MainStateImport, MainStatePublication, MainStateTransfer, PublicationKind,
+        SaveDecision, SaveWake, StateOrigin, StoppedRevision, Submission,
     },
 };
 use std::{
@@ -25,6 +25,9 @@ pub struct OfficeMainStatePublication(RefCell<MainStatePublication>);
 
 #[napi]
 pub struct OfficeStoppedRevision(StoppedRevision);
+
+#[napi]
+pub struct OfficeStateSubmission(Submission);
 
 #[napi(object, object_from_js = false)]
 pub struct OfficeMainStateImport {
@@ -132,7 +135,7 @@ impl OfficeMainStatePublication {
         previous: Option<&OfficeStoppedRevision>,
     ) -> napi::Result<OfficeStoppedRevision> {
         self.0
-            .borrow()
+            .borrow_mut()
             .select_stopped(previous.map(|proof| &proof.0), require_present)
             .map(OfficeStoppedRevision)
             .map_err(|_| napi::Error::from_reason("Original main writer revision changed"))
@@ -150,8 +153,64 @@ impl OfficeMainStatePublication {
     }
 
     #[napi]
-    pub fn record_acknowledged(&self, json: String) -> bool {
-        self.0.borrow_mut().record_acknowledged(json)
+    pub fn publication_held(&self) -> bool {
+        self.0.borrow().held()
+    }
+
+    #[napi]
+    pub fn allows_recovery(&self, previous: Option<&OfficeStoppedRevision>) -> bool {
+        self.0
+            .borrow()
+            .allows_recovery(previous.map(|proof| &proof.0))
+    }
+
+    #[napi]
+    pub fn submit(
+        &self,
+        json: String,
+        purpose: String,
+        recovery: Option<&OfficeStoppedRevision>,
+    ) -> napi::Result<OfficeStateSubmission> {
+        let kind = match (purpose.as_str(), recovery) {
+            ("ordinary", None) => PublicationKind::Ordinary,
+            ("config" | "watcher" | "provider" | "plan-target", None) => PublicationKind::Checked,
+            ("boxed-adoption", None) => PublicationKind::BoxedAdoption,
+            ("recovery-stopped", Some(proof)) => PublicationKind::Stopped(proof.0.clone()),
+            _ => return Err(napi::Error::from_reason("Invalid state publication")),
+        };
+        self.0
+            .borrow_mut()
+            .submit(json, kind)
+            .map(OfficeStateSubmission)
+            .map_err(import_error)
+    }
+
+    #[napi]
+    pub fn confirm_boxed(&self, ticket: &OfficeStateSubmission) -> napi::Result<bool> {
+        self.0
+            .borrow_mut()
+            .confirm_boxed(&ticket.0)
+            .map_err(import_error)
+    }
+
+    #[napi]
+    pub fn acknowledge(&self, ticket: &OfficeStateSubmission) -> napi::Result<bool> {
+        self.0
+            .borrow_mut()
+            .acknowledge(&ticket.0)
+            .map_err(import_error)
+    }
+
+    #[napi]
+    pub fn reject_submission(
+        &self,
+        uncertain: bool,
+        ticket: Option<&OfficeStateSubmission>,
+    ) -> napi::Result<bool> {
+        self.0
+            .borrow_mut()
+            .reject(ticket.map(|submitted| &submitted.0), uncertain)
+            .map_err(import_error)
     }
 
     #[napi]
@@ -178,19 +237,11 @@ impl OfficeMainStatePublication {
     }
 
     #[napi]
-    pub fn stage_checked(&self) -> napi::Result<()> {
+    pub fn stage_checked(&self, recovery: Option<&OfficeStoppedRevision>) -> napi::Result<()> {
         self.0
             .borrow_mut()
-            .stage_checked()
-            .map_err(|e| napi::Error::from_reason(e.to_string()))
-    }
-
-    #[napi]
-    pub fn seal_checked(&self) -> napi::Result<()> {
-        self.0
-            .borrow_mut()
-            .seal_checked()
-            .map_err(|e| napi::Error::from_reason(e.to_string()))
+            .stage_publication(recovery.map(|proof| &proof.0))
+            .map_err(import_error)
     }
 
     #[napi]
@@ -270,52 +321,38 @@ fn primary_code(error: &StoreError, cleanup: &mut Vec<String>) -> &'static str {
 #[napi]
 pub fn office_publish_main_state(
     path: String,
-    json: String,
+    ticket: &OfficeStateSubmission,
     publication: &OfficeMainStatePublication,
     guard: Option<Function<'_, (), bool>>,
-    recovery: Option<&OfficeStoppedRevision>,
 ) -> Option<OfficeMainStateProblem> {
-    let write = match publication.0.borrow().prepare_write(Path::new(&path)) {
-        Ok(write) => write,
-        Err(error) => return Some(error.into()),
-    };
-    let result = match guard {
-        Some(guard) => {
-            let base = match &recovery {
-                Some(old) => CheckedBase::Reconcile(&old.0),
-                None => CheckedBase::Observed,
-            };
-            write.publish_checked(json.as_bytes(), base, || guard.call(()).unwrap_or(false))
-        }
-        None if recovery.is_none() => write.save(json.as_bytes()),
-        None => Err(StoreError::Refused(StoreFault::Changed)),
-    };
-    result.err().map(Into::into)
-}
-
-#[napi]
-pub fn office_confirm_main_state_revision(root: String, expected: String) -> napi::Result<bool> {
-    main_state::confirm_revision(Path::new(&root), expected.as_bytes())
-        .map_err(|error| napi::Error::from_reason(error.to_string()))
+    let transfer =
+        publication
+            .0
+            .borrow_mut()
+            .dispatch(Path::new(&path), &ticket.0, guard.is_some());
+    // The JS guard may itself observe or edit the store. Never hold the native
+    // publication borrow across the call.
+    transfer
+        .and_then(|write| write.execute(|| guard.is_some_and(|f| f.call(()).unwrap_or(false))))
+        .err()
+        .map(Into::into)
 }
 
 #[napi]
 pub fn office_save_main_state(
     path: String,
-    json: String,
+    ticket: &OfficeStateSubmission,
     publication: &OfficeMainStatePublication,
 ) -> AsyncTask<SaveState> {
     let write = publication
         .0
-        .borrow()
-        .prepare_write(Path::new(&path))
-        .map_err(Into::into);
-    AsyncTask::new(SaveState { write, json })
+        .borrow_mut()
+        .dispatch(Path::new(&path), &ticket.0, false);
+    AsyncTask::new(SaveState { write: Some(write) })
 }
 
 pub struct SaveState {
-    write: Result<MainStateWrite, OfficeMainStateProblem>,
-    json: String,
+    write: Option<Result<MainStateTransfer, StoreError>>,
 }
 
 impl Task for SaveState {
@@ -323,10 +360,14 @@ impl Task for SaveState {
     type JsValue = Option<OfficeMainStateProblem>;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        Ok(match &self.write {
-            Ok(write) => write.save(self.json.as_bytes()).err().map(Into::into),
-            Err(problem) => Some(problem.clone()),
-        })
+        let write = self
+            .write
+            .take()
+            .ok_or_else(|| napi::Error::from_reason("State transfer consumed"))?;
+        Ok(write
+            .and_then(|transfer| transfer.execute(|| false))
+            .err()
+            .map(Into::into))
     }
 
     fn resolve(&mut self, _env: Env, problem: Self::Output) -> napi::Result<Self::JsValue> {

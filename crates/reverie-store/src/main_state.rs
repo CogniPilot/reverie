@@ -8,9 +8,11 @@ pub mod usage;
 pub use fields::{
     ApplicationFields, ApplicationKey, FieldCheckpoint, FieldEdit, FieldGroup, FieldRollback,
 };
+#[cfg(test)]
+pub(crate) use publication::CheckedBase;
 pub use publication::{
-    CheckedBase, DiskLaunch, MainStateImport, MainStatePublication, MainStateWrite, SaveDecision,
-    SaveRetry, SaveWake, StateOrigin, StoppedRevision,
+    DiskLaunch, MainStateImport, MainStatePublication, MainStateTransfer, PublicationKind,
+    SaveDecision, SaveRetry, SaveWake, StateOrigin, StoppedRevision, Submission,
 };
 #[cfg(test)]
 use publication::{InitialFile, StateStartup};

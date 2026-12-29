@@ -108,6 +108,9 @@ fn earlier(prior: Pending, later: Pending) -> Pending {
 impl MainStatePublication {
     /// Return a timer effect only if the edit needs a new wake.
     pub fn request_save(&mut self, now: f64) -> Option<SaveWake> {
+        if self.held() {
+            return None;
+        }
         let pending = match &mut self.schedule {
             Schedule::Ordinary(pending) => pending,
             Schedule::Staging { .. } => return None,
@@ -127,6 +130,9 @@ impl MainStatePublication {
     /// A flush bypasses the edit delay. Neither a flush nor an obsolete
     /// timer can bypass backoff or consume an in-progress checked snapshot.
     pub fn take_save(&mut self, now: f64, timer: bool) -> SaveDecision {
+        if self.require_idle().is_err() {
+            return SaveDecision::Idle;
+        }
         let Some(pending) = self.schedule.pending() else {
             return SaveDecision::Idle;
         };
@@ -138,7 +144,7 @@ impl MainStatePublication {
         SaveDecision::Write
     }
 
-    pub fn stage_checked(&mut self) -> Result<()> {
+    pub(super) fn stage_checked(&mut self) -> Result<()> {
         need(
             matches!(self.schedule, Schedule::Ordinary(_)),
             StoreFault::Changed,
@@ -149,7 +155,7 @@ impl MainStatePublication {
         Ok(())
     }
 
-    pub fn seal_checked(&mut self) -> Result<()> {
+    pub(super) fn seal_checked(&mut self) -> Result<()> {
         let Schedule::Staging { prior } = self.schedule else {
             return Err(crate::StoreError::Refused(StoreFault::Changed));
         };
