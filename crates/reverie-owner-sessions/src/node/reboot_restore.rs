@@ -11,6 +11,7 @@ use reverie_contracts::{
         SavedOfferCandidate, Selection,
     },
 };
+use reverie_host::session_artifacts::RestoreWorkspace;
 use reverie_store::main_state::SavedBootOffer;
 
 #[napi(object)]
@@ -67,11 +68,11 @@ impl OfficeRebootRestorePlan {
         &mut self,
         id: Utf16String,
         selection: Selection,
-        workspace_exists: &Function<'_, Utf16String, bool>,
+        workspace_exists: impl FnOnce(Vec<u16>) -> napi::Result<bool>,
     ) -> napi::Result<()> {
         match selection {
             Selection::Offer { working_dir, wire } => {
-                if workspace_exists.call(working_dir.into())? {
+                if workspace_exists(working_dir)? {
                     self.restore.push(wire);
                 } else {
                     self.skip(id, Rejection::WorkspaceMissing);
@@ -97,7 +98,7 @@ pub fn office_plan_reboot_restore(
             continue;
         };
         let selection = select(&id, &record, allow_missing_pid)?;
-        plan.accept(id, selection, &workspace_exists)?;
+        plan.accept(id, selection, |path| workspace_exists.call(path.into()))?;
     }
     Ok(plan)
 }
@@ -131,7 +132,6 @@ impl OfficeSavedBootOffer {
     pub fn plan(
         &self,
         resolve_protocol: Function<'_, Utf16String, String>,
-        workspace_exists: Function<'_, Utf16String, bool>,
     ) -> napi::Result<OfficeRebootRestorePlan> {
         let mut plan = OfficeRebootRestorePlan::default();
         for (id, row) in self.0.rows() {
@@ -148,7 +148,9 @@ impl OfficeSavedBootOffer {
             plan.accept(
                 id.to_vec().into(),
                 saved.select(id, &protocol, false),
-                &workspace_exists,
+                // The offer is only a snapshot. Reopen and hold the selected
+                // directory when the user or the pinned restore spends it.
+                |path| Ok(RestoreWorkspace::open(&path).is_some()),
             )?;
         }
         Ok(plan)

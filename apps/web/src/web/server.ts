@@ -5414,7 +5414,7 @@ export class WebServer extends EventEmitter {
       return 0;
     }
 
-    const { restore, skipped } = planSavedRebootOffer(snapshot, existsSync);
+    const { restore, skipped } = planSavedRebootOffer(snapshot);
     if (skipped.length > 0) {
       console.log(`[Server] Reboot restore is passing over ${skipped.length} dead session(s):`);
       for (const rejection of skipped) {

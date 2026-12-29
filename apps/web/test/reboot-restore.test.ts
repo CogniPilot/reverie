@@ -16,19 +16,21 @@
  * therefore driven directly, and the construction claim is driven through a real
  * `Session` against the in-memory tmux layer vitest substitutes.
  */
-import { mkdirSync, rmSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { Session } from '../src/session.js';
+import { StateStore } from '../src/state-store.js';
 import { TmuxManager } from '../src/tmux-manager.js';
 import type { SessionState } from '../src/types.js';
 import {
   looksLikeHostReboot,
   newestPersistedActivity,
   planRebootRestore,
+  planSavedRebootOffer,
   rejectAlreadyLive,
   resolveResumeConversationId,
   type RebootRestoreEntry,
@@ -201,6 +203,27 @@ describe('a workspace that is no longer on disk', () => {
     const plan = planRebootRestore(['kept', 'gone'], persisted, (dir) => dir === '/tmp/still-here');
     expect(plan.restore.map((entry) => entry.sessionId)).toEqual(['kept']);
     expect(plan.skipped.map((s) => s.reason)).toEqual(['workspace-missing']);
+  });
+
+  it('offers saved sessions at boot only for usable directories', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'boot-offer-'));
+    const store = new StateStore(join(root, 'state.json'));
+    try {
+      mkdirSync(join(root, 'project'));
+      symlinkSync('project', join(root, 'linked'));
+      writeFileSync(join(root, 'replaced'), 'file');
+      const ids = ['project', 'replaced', 'missing', 'linked'];
+      for (const id of ids) store.setSession(id, persistedSession({ id, workingDir: join(root, id) }));
+      const plan = planSavedRebootOffer(store.captureBootOffer(ids));
+      expect(plan.restore.map(entry => entry.sessionId)).toEqual(['project', 'linked']);
+      expect(plan.skipped).toEqual([
+        { sessionId: 'replaced', reason: 'workspace-missing' },
+        { sessionId: 'missing', reason: 'workspace-missing' },
+      ]);
+    } finally {
+      await store.saveNowAsync();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('keeps the original saved offer while looking up its workspace', () => {

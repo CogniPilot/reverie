@@ -132,7 +132,7 @@ type NativeRestorePlan = { restore: string[]; skipped: RebootRestoreRejection[] 
 
 export interface NativeSavedBootOffer {
   readonly latestActivity?: number | null;
-  plan(protocol: (mode: string) => string, workspaceExists: (directory: string) => boolean): NativeRestorePlan;
+  plan(protocol: (mode: string) => string): NativeRestorePlan;
 }
 
 function decodePlan(plan: NativeRestorePlan): RebootRestorePlan {
@@ -143,11 +143,8 @@ function stockProtocolWire(mode: string): string {
   return JSON.stringify(observedStockThreadProtocol(mode));
 }
 
-export function planSavedRebootOffer(
-  snapshot: NativeSavedBootOffer,
-  workspaceExists: (workingDir: string) => boolean,
-): RebootRestorePlan {
-  return decodePlan(snapshot.plan(stockProtocolWire, workspaceExists));
+export function planSavedRebootOffer(snapshot: NativeSavedBootOffer): RebootRestorePlan {
+  return decodePlan(snapshot.plan(stockProtocolWire));
 }
 
 /**
