@@ -50,7 +50,7 @@ import {
   requireDockerAbsentSessionRetirement,
 } from './docker-absent-reprovision-proof.js';
 import { DockerEmployeeContinuationError } from './docker-employee-continuation.js';
-import { nativeOffice, type NativeMainStatePublication, type NativeSaveWake, type NativeUsageUpdate, type ProviderWriterCheck } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeMainStateImport, type NativeMainStatePublication, type NativeSaveWake, type NativeUsageUpdate, type ProviderWriterCheck } from './owner-auth/native-module.js';
 import { publishStateFile, saveStateFile, StateFileWriteError } from './state-file-publication.js';
 /** A local denial was written inside an office container. It may be cleared
  * only together with a saved boxed view of a container proven absent: that
@@ -124,15 +124,6 @@ export type StatePublicationStatus = Readonly<{
 }>;
 
 export type ConfigPatch = Partial<AppState['config']>;
-
-/** A saved object completed with the defaults it lacks. Saved keys keep their order. */
-function withMissingDefaults<T extends object>(defaults: T, saved: Partial<T> | undefined): T {
-  const complete = { ...saved } as T;
-  for (const key of Object.keys(defaults) as Array<keyof T>) {
-    if (!Object.hasOwn(complete, key)) complete[key] = defaults[key];
-  }
-  return complete;
-}
 
 interface StoppedProviderWrite {
   owner: EmployeeRecoveryAttempt;
@@ -235,9 +226,9 @@ export class StateStore {
       publication: ProviderLaunchPublication | undefined;
     }
   >();
-  private stoppedDiskBytes(): Buffer | undefined {
+  private readStateBytes(backup = false): Buffer | undefined {
     try {
-      return readFileSync(this.filePath);
+      return readFileSync(backup ? this.filePath + '.bak' : this.filePath);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
       throw error;
@@ -252,7 +243,7 @@ export class StateStore {
       throw Error('Original main writer revision changed');
   }
   private assertStoppedDiskIntent(session: Session, row: ProviderLaunchIntent | undefined): void {
-    const raw = this.stoppedDiskBytes()?.toString('utf8');
+    const raw = this.readStateBytes()?.toString('utf8');
     const value =
       raw === undefined ? undefined : (JSON.parse(raw) as Record<string, unknown>)[PROVIDER_LAUNCH_DISK_KEY];
     const matched = nativeOffice().officeProviderLaunchHistoryMatch(JSON.stringify(value), session.id, JSON.stringify(row));
@@ -280,11 +271,11 @@ export class StateStore {
         throw Error('Original stopped main intent changed');
       if (previous.acknowledged) this.assertStoppedDiskIntent(session, undefined);
       else if (previous.uncertainty === this.#publicationUncertainty && previous.uncertainty)
-        this.assertStoppedDisk(previous, this.stoppedDiskBytes()?.toString('utf8'));
-      else this.assertObservedRevision(this.stoppedDiskBytes());
+        this.assertStoppedDisk(previous, this.readStateBytes()?.toString('utf8'));
+      else this.assertObservedRevision(this.readStateBytes());
       return;
     }
-    this.assertObservedRevision(this.stoppedDiskBytes());
+    this.assertObservedRevision(this.readStateBytes());
     this.assertStoppedDiskIntent(session, row);
     if (!this.#providerLaunchHistory.observed) throw Error('Unconfirmed native launch history cannot be retired');
     if (row) {
@@ -345,14 +336,14 @@ export class StateStore {
           this.#providerLaunchOwners.get(session.id)?.deref() !== plan.publication
         )
           throw Error('Original native intent changed');
-        this.assertStoppedDisk(plan, this.stoppedDiskBytes()?.toString('utf8'));
+        this.assertStoppedDisk(plan, this.readStateBytes()?.toString('utf8'));
       };
       // The strict writer performs the queued-entry authority check after
       // this private projection, and again before publication/after close.
       // Retained bytes establish the exact prior writer revision only.
       // Reconciliation projects CURRENT owned observations, never replays an
       // old whole-file snapshot over newer in-memory observations.
-      const disk = this.stoppedDiskBytes();
+      const disk = this.readStateBytes();
       const before = disk?.toString('utf8');
       if (plan.uncertainty && plan.uncertainty === this.#publicationUncertainty)
         this.assertStoppedDisk(plan, before);
@@ -578,15 +569,6 @@ export class StateStore {
     });
   }
 
-  private loadProviderState(parsed: unknown, backup: boolean): void {
-    try {
-      this.#providerLaunchHistory.observeSaved((parsed as Record<string, unknown>)[PROVIDER_LAUNCH_DISK_KEY], backup);
-    } catch {
-      this.#providerLaunchHistory.hold();
-    }
-  }
-
-
   #publicationSubscribers = new Set<(status: StatePublicationStatus) => void>();
 
   get statePublicationHeld(): boolean { return this.#publicationUncertainty !== undefined; }
@@ -635,16 +617,34 @@ export class StateStore {
     // Reverie never relocates or adopts another product's state automatically.
     this.filePath = filePath || dataPath('state.json');
     this.#mainPublication = new (nativeOffice().OfficeMainStatePublication)(resolve(this.filePath));
-    this.state = this.withSessionRecords(this.load());
-    this.state.config.stateFilePath = this.filePath;
+    const loaded = this.#mainPublication.open(JSON.stringify(createInitialState()), backup => {
+      try { return this.readStateBytes(backup); } catch { return null; }
+    });
+    this.state = this.adoptState(loaded);
+  }
+
+  private adoptState(loaded: NativeMainStateImport): AppState {
+    const state = JSON.parse(loaded.metadata) as AppState;
+    state.config.stateFilePath = this.filePath;
+    const result = this.withSessionRecords(state, loaded.sessions);
+    const fallback = loaded.origin === 'backup' || loaded.origin === 'held-backup';
+    try {
+      this.#providerLaunchHistory.observeSaved(loaded.history ?? undefined, fallback);
+    } catch {
+      this.#providerLaunchHistory.hold();
+    }
+    if (loaded.origin === 'held' || loaded.origin === 'held-backup') {
+      this.#providerLaunchHistory.hold();
+      this.holdMainPublication(Object.freeze({ operation: 'open', reason: 'unconfirmed state file' }));
+    }
+    if (fallback) {
+      try { console.warn('[StateStore] Recovered state from backup'); } catch { /* Already recovered. */ }
+    }
+    return result;
   }
 
   /** Project native session records through the existing AppState view. */
-  private withSessionRecords(state: AppState): AppState {
-    const sessions = new (nativeOffice().OfficeStateSessions)();
-    for (const [id, session] of Object.entries(state.sessions)) {
-      sessions.set(id, JSON.stringify(session));
-    }
+  private withSessionRecords(state: AppState, sessions: NativeSavedSessions): AppState {
     const records = new (nativeOffice().OfficeTabLayouts)(
       JSON.stringify(state.sessionOrder), JSON.stringify(state.tabLayouts),
     );
@@ -686,20 +686,6 @@ export class StateStore {
     return state;
   }
 
-  private _mergeWithInitialState(parsed: Partial<AppState>): AppState {
-    const initial = createInitialState();
-    const publicState = { ...parsed };
-    Reflect.deleteProperty(publicState, PROVIDER_LAUNCH_DISK_KEY);
-    return {
-      ...initial,
-      ...publicState,
-      sessions: { ...parsed.sessions },
-      tasks: { ...parsed.tasks },
-      // A file is written back as it was read; a default it lacks is added last.
-      config: withMissingDefaults(initial.config, parsed.config),
-    };
-  }
-
   /** A definite refusal needs a retry even if nobody edits the state again. */
   private recordSaveFailure(what: 'writes' | 'serialization'): void {
     const retry = this.#mainPublication.recordFailure(performance.now());
@@ -733,56 +719,6 @@ export class StateStore {
       // Use restrictive permissions (0o700) - owner only can read/write/traverse
       // State files may contain sensitive session data
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-    }
-  }
-
-  private load(): AppState {
-    // Try main file first, then .bak fallback
-    for (const path of [this.filePath, this.filePath + '.bak']) {
-      try {
-        let data: Buffer;
-        try {
-          data = readFileSync(path);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-          if (path === this.filePath) this.#mainPublication.observeInitial();
-          continue;
-        }
-        // Record the bytes even if parsing fails and the backup supplies the view.
-        // A later read could accidentally authorize old memory over a newer writer.
-        if (path === this.filePath) this.#mainPublication.observeInitial(data);
-        const parsed = JSON.parse(data.toString('utf8')) as Partial<AppState>;
-        this.loadProviderState(parsed, path !== this.filePath);
-        const result = this._mergeWithInitialState(parsed);
-        if (path !== this.filePath) {
-          console.warn(`[StateStore] Recovered state from backup: ${path}`);
-          this.fenceBackupCronJobs(result);
-        }
-        return result;
-      } catch (err) {
-        this.#providerLaunchHistory.hold();
-        console.error(`Failed to load state from ${path}:`, err);
-      }
-    }
-    return createInitialState();
-  }
-
-  /** Every backup restoration is uncertain. Keep current jobs/run evidence even if the backup omits them. */
-  private fenceBackupCronJobs(recovered: AppState, retained?: AppState): void {
-    for (const job of Object.values(retained?.cronJobs ?? {})) {
-      recovered.cronJobs ??= {};
-      recovered.cronJobs[job.id] = { ...job };
-      for (const run of Object.values(retained?.cronJobRuns ?? {})) {
-        if (run.cronJobId !== job.id) continue;
-        recovered.cronJobRuns ??= {};
-        recovered.cronJobRuns[run.id] = run;
-      }
-    }
-    for (const job of Object.values(recovered.cronJobs ?? {})) {
-      job.enabled = false;
-      job.nextRunAt = null;
-      job.recoveryUncertain = true;
-      delete job.watchGeneration;
     }
   }
 
@@ -1023,7 +959,7 @@ export class StateStore {
   ): void {
     if (this.#publicationUncertainty) {
       if (!recovery || recovery.uncertainty !== this.#publicationUncertainty) throw this.#publicationUncertainty;
-      this.assertStoppedDisk(recovery, this.stoppedDiskBytes()?.toString('utf8'));
+      this.assertStoppedDisk(recovery, this.readStateBytes()?.toString('utf8'));
     } else this.assertMainPublication();
     // An acknowledged write is never refused by the save breaker: it is rare, it reports its own failure to its
     // caller, and its success is the first proof that space has returned, which closes the breaker.
@@ -1198,27 +1134,23 @@ export class StateStore {
     // This synchronous API cannot await the shared writer. Refuse rather than let an old snapshot
     // or a queued intent race the restore. A later explicit retry uses the same fence below.
     if (this._saveInFlight || this.#publicationUncertainty) return false;
-    const backupPath = this.filePath + '.bak';
     try {
-      if (existsSync(backupPath)) {
-        const backupContent = readFileSync(backupPath, 'utf-8');
-        const parsed = JSON.parse(backupContent) as Partial<AppState>;
-        this.loadProviderState(parsed, true);
-        const recovered = this._mergeWithInitialState(parsed);
-        this.fenceBackupCronJobs(recovered, this.state);
-        recovered.config.stateFilePath = this.filePath;
-        this.state = this.withSessionRecords(recovered);
-        this.#mainPublication.cancelSaves();
-        this.armSave();
-        this.#mainPublication.resetRetry(performance.now());
-        this.save();
-        try { console.log('[StateStore] Successfully recovered state from backup'); } catch { /* Save is scheduled. */ }
-        return true;
-      }
-    } catch (err) {
-      console.error('[StateStore] Failed to recover from backup:', err);
+      const bytes = this.readStateBytes(true);
+      if (!bytes) return false;
+      const retained = { cronJobs: this.state.cronJobs, cronJobRuns: this.state.cronJobRuns };
+      const loaded = this.#mainPublication.importBackup(
+        JSON.stringify(createInitialState()), bytes, JSON.stringify(retained),
+      );
+      this.state = this.adoptState(loaded);
+      this.#mainPublication.cancelSaves();
+      this.armSave();
+      this.#mainPublication.resetRetry(performance.now());
+      this.save();
+      return true;
+    } catch {
+      try { console.error('[StateStore] Failed to recover from backup'); } catch { /* Preserve refusal. */ }
+      return false;
     }
-    return false;
   }
 
   /**
@@ -1529,7 +1461,7 @@ export class StateStore {
   reset(): void {
     this.assertMainPublication();
     if (this._saveInFlight) throw new Error('State write is in progress; reset refused');
-    this.state = this.withSessionRecords(createInitialState());
+    this.state = this.withSessionRecords(createInitialState(), new (nativeOffice().OfficeStateSessions)());
     this.state.config.stateFilePath = this.filePath;
     this.save();
     this.saveNow(); // Immediate save for reset operations

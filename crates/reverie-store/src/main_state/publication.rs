@@ -1,10 +1,14 @@
 //! The running writer's acknowledged revision and pending ordinary saves.
 
 mod schedule;
+mod startup;
 use schedule::Schedule;
 pub use schedule::{SaveDecision, SaveWake};
+pub use startup::{InitialFile, MainStateImport, StateOrigin, StateStartup};
 
+use super::SaveKind;
 use crate::error::{Result, StoreError, StoreFault, need};
+use reverie_contracts::js_json::{self, Object, ParseError, UniqueParseError, Value};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -18,8 +22,30 @@ const FAILURES_BEFORE_BACKOFF: u8 = 3;
 enum ObservedRevision {
     #[default]
     Unobserved,
+    Unavailable,
     Missing,
     Present(Arc<[u8]>),
+    Recovered {
+        main: Option<Arc<[u8]>>,
+        backup: Arc<[u8]>,
+    },
+}
+
+pub(super) enum DecodeFailure {
+    Malformed,
+    Unsupported,
+}
+
+/// Both the running writer and the detached readers require one unambiguous
+/// authority document. Only a syntactically broken primary may be repaired
+/// from the backup. An unfamiliar shape or encoding is preserved as found.
+pub(super) fn decode(bytes: &[u8]) -> std::result::Result<Object, DecodeFailure> {
+    let wire = std::str::from_utf8(bytes).map_err(|_| DecodeFailure::Unsupported)?;
+    match js_json::parse_unique(wire, 128) {
+        Ok(Value::Object(state)) => Ok(state),
+        Err(UniqueParseError::Json(ParseError::Syntax)) => Err(DecodeFailure::Malformed),
+        _ => Err(DecodeFailure::Unsupported),
+    }
 }
 
 /// Every definite failure schedules a wake. Only repeated failures defer new saves.
@@ -49,6 +75,58 @@ impl RetryWindow {
     }
 }
 
+/// A checked reconciliation can prove a different primary revision after an
+/// uncertain write. It must still protect the backup used at startup.
+pub enum CheckedBase<'a> {
+    Observed,
+    Reconcile(Option<&'a [u8]>),
+}
+
+/// Snapshot both inputs when queuing the write. Neither transport can mix the
+/// primary from one observation with a later backup rotation policy.
+pub struct MainStateWrite {
+    path: PathBuf,
+    main: Option<Arc<[u8]>>,
+    backup: Option<Arc<[u8]>>,
+}
+
+impl MainStateWrite {
+    fn kind(&self, ordinary: SaveKind) -> SaveKind {
+        self.backup
+            .as_ref()
+            .map_or(ordinary, |bytes| SaveKind::Recovered(bytes.clone()))
+    }
+
+    pub fn save(&self, bytes: &[u8]) -> Result<()> {
+        super::publish(
+            &self.path,
+            self.main.as_deref(),
+            bytes,
+            self.kind(SaveKind::Regular),
+            || true,
+        )
+    }
+
+    pub fn publish_checked(
+        &self,
+        bytes: &[u8],
+        base: CheckedBase<'_>,
+        current: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        let expected = match base {
+            CheckedBase::Observed => self.main.as_deref(),
+            CheckedBase::Reconcile(before) => before,
+        };
+        super::publish(
+            &self.path,
+            expected,
+            bytes,
+            self.kind(SaveKind::Acknowledged),
+            current,
+        )
+    }
+}
+
 /// Holds the original disk revision independently of the memory being saved.
 pub struct MainStatePublication {
     path: PathBuf,
@@ -68,32 +146,29 @@ impl MainStatePublication {
         }
     }
 
-    /// Record the initial main-file read before parsing or falling back to a backup.
-    pub fn observe_initial(&mut self, bytes: Option<&[u8]>) {
-        if !matches!(self.revision, ObservedRevision::Unobserved) {
-            return;
-        }
-        self.revision = match bytes {
-            None => ObservedRevision::Missing,
-            Some(bytes) if std::str::from_utf8(bytes).is_ok() => {
-                ObservedRevision::Present(Arc::from(bytes))
-            }
-            Some(_) => ObservedRevision::Unobserved,
+    pub fn prepare_write(&self, path: &Path) -> Result<MainStateWrite> {
+        need(path == self.path, StoreFault::InvalidPath)?;
+        let main = self.observed()?.cloned();
+        let backup = match &self.revision {
+            ObservedRevision::Recovered { backup, .. } => Some(backup.clone()),
+            _ => None,
         };
+        Ok(MainStateWrite {
+            path: self.path.clone(),
+            main,
+            backup,
+        })
     }
 
     fn observed(&self) -> Result<Option<&Arc<[u8]>>> {
         match &self.revision {
-            ObservedRevision::Unobserved => Err(StoreError::Refused(StoreFault::Changed)),
+            ObservedRevision::Unobserved | ObservedRevision::Unavailable => {
+                Err(StoreError::Refused(StoreFault::Changed))
+            }
             ObservedRevision::Missing => Ok(None),
             ObservedRevision::Present(bytes) => Ok(Some(bytes)),
+            ObservedRevision::Recovered { main, .. } => Ok(main.as_ref()),
         }
-    }
-
-    /// Bind ordinary and acknowledged publications to this writer's file and read.
-    pub fn expected(&self, path: &Path) -> Result<Option<Arc<[u8]>>> {
-        need(path == self.path, StoreFault::InvalidPath)?;
-        self.observed().map(|revision| revision.cloned())
     }
 
     /// An unavailable initial read cannot prove vacancy or authorize recovery.
@@ -141,21 +216,36 @@ mod tests {
     fn revision_remembers_absence_and_preserves_the_original_bytes() {
         let mut writer = MainStatePublication::new("state.json".into());
         let path = Path::new("state.json");
-        assert!(writer.expected(path).is_err());
+        assert!(writer.prepare_write(path).is_err());
         assert!(!writer.matches_observed(None));
-        writer.observe_initial(Some(b"\xff"));
-        assert!(writer.expected(path).is_err());
-        writer.observe_initial(None);
+        let empty =
+            || StateStartup::read("{}", InitialFile::Missing, || InitialFile::Missing).unwrap();
+        let mut invalid = MainStatePublication::new(path.into());
+        let broken =
+            StateStartup::read("{}", InitialFile::Present(Arc::from(&b"\xff"[..])), || {
+                InitialFile::Missing
+            })
+            .unwrap();
+        invalid.initialize(broken).unwrap();
+        assert!(invalid.prepare_write(path).is_err());
+        assert!(invalid.initialize(empty()).is_err());
+        writer.initialize(empty()).unwrap();
         assert!(writer.matches_observed(None));
-        assert!(writer.expected(path).unwrap().is_none());
-        writer.observe_initial(Some(b"newer on disk"));
+        assert!(writer.prepare_write(path).unwrap().main.is_none());
+        let newer = StateStartup::read(
+            "{}",
+            InitialFile::Present(Arc::from(&b"{}"[..])),
+            || unreachable!(),
+        )
+        .unwrap();
+        assert!(writer.initialize(newer).is_err());
         assert!(writer.matches_observed(None));
 
         assert!(!writer.record_acknowledged(" { }\n".into()));
-        let original = writer.expected(path).unwrap().unwrap();
+        let original = writer.prepare_write(path).unwrap().main.unwrap();
         assert!(writer.matches_observed(Some(b" { }\n")));
         assert!(!writer.matches_observed(Some(b"{}")));
-        assert!(writer.expected(Path::new("other.json")).is_err());
+        assert!(writer.prepare_write(Path::new("other.json")).is_err());
         writer.record_acknowledged("{}".into());
         assert_eq!(&*original, b" { }\n");
     }

@@ -8,6 +8,57 @@ const ORIGINAL: &[u8] = br#"{"unknownField":{"text":"\ud800"},"sessions":{}}"#;
 const NEXT: &[u8] = br#"{"sessions":{},"unknownField":{"text":"\ud800"}}"#;
 
 #[test]
+fn a_repair_cannot_publish_if_its_final_guard_observes_a_new_backup() {
+    let tree = Tree::new();
+    let path = tree.root.join("state.json");
+    let backup = tree.root.join("state.json.bak");
+    fs::write(&backup, ORIGINAL).unwrap();
+    let result = publish(
+        &path,
+        None,
+        NEXT,
+        SaveKind::Recovered(ORIGINAL.into()),
+        || {
+            fs::write(&backup, b"{}").unwrap();
+            true
+        },
+    );
+    assert_eq!(result.unwrap_err().code(), "STORE_CHANGED");
+    assert!(!path.exists());
+    assert_eq!(fs::read(backup).unwrap(), b"{}");
+}
+
+#[test]
+fn first_repair_refuses_either_replaced_input_and_preserves_the_only_valid_backup() {
+    let tree = Tree::new();
+    let path = tree.root.join("state.json");
+    let backup = tree.root.join("state.json.bak");
+    let repair = || {
+        publish(
+            &path,
+            Some(b"{"),
+            NEXT,
+            SaveKind::Recovered(ORIGINAL.into()),
+            || true,
+        )
+    };
+    fs::write(&path, "{").unwrap();
+    assert!(repair().is_err());
+    fs::write(&backup, NEXT).unwrap();
+    assert!(repair().is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"{");
+    assert_eq!(fs::read(&backup).unwrap(), NEXT);
+    fs::write(&backup, ORIGINAL).unwrap();
+    fs::write(&path, "{}").unwrap();
+    assert!(repair().is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"{}");
+    fs::write(&path, "{").unwrap();
+    repair().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), NEXT);
+    assert_eq!(fs::read(&backup).unwrap(), ORIGINAL);
+}
+
+#[test]
 fn ordinary_and_acknowledged_saves_share_the_exact_revision_and_backup() {
     let tree = Tree::new();
     let path = tree.root.join("state.json");

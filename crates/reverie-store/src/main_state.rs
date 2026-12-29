@@ -4,7 +4,10 @@ mod records;
 pub mod tab_layout;
 pub mod usage;
 
-pub use publication::{MainStatePublication, SaveDecision, SaveRetry, SaveWake};
+pub use publication::{
+    CheckedBase, InitialFile, MainStateImport, MainStatePublication, MainStateWrite, SaveDecision,
+    SaveRetry, SaveWake, StateOrigin, StateStartup,
+};
 pub use records::{
     DetachedRetirement, SavedBootOffer, SavedCodexThreadRepair, SavedDeletion, SavedPaneRestore,
     SessionFragments, SessionRetirement, StaleSession, StaleSessionSweep,
@@ -81,10 +84,7 @@ fn confirm(root: &Path, matches: impl FnOnce(&[u8]) -> Result<bool>) -> Result<b
 
 fn decode_saved_state(bytes: &[u8]) -> Result<SavedState> {
     let invalid = || StoreError::Refused(StoreFault::Changed);
-    let wire = std::str::from_utf8(bytes).map_err(|_| invalid())?;
-    let Value::Object(mut state) = js_json::parse_unique(wire, 128).map_err(|_| invalid())? else {
-        return Err(invalid());
-    };
+    let mut state = publication::decode(bytes).map_err(|_| invalid())?;
     let launches = match state.remove_named(STATE_KEY) {
         None => Some(LaunchHistory::default()),
         Some(history) => {
@@ -104,6 +104,9 @@ fn decode_saved_state(bytes: &[u8]) -> Result<SavedState> {
 pub enum SaveKind {
     Regular,
     Acknowledged,
+    /// The fallback is the source of these records. Its exact revision must
+    /// survive the first publication and cannot be rotated out by the damaged file.
+    Recovered(std::sync::Arc<[u8]>),
 }
 
 /// The bytes are the originally observed disk revision, independent of the
@@ -125,7 +128,11 @@ pub fn publish(
     // additional read by the bytes the caller has already brought to the write.
     let bound = MAX_BYTES
         .max(bytes.len())
-        .max(expected.map_or(0, <[u8]>::len));
+        .max(expected.map_or(0, <[u8]>::len))
+        .max(match &kind {
+            SaveKind::Recovered(backup) => backup.len(),
+            _ => 0,
+        });
     let lock = format!("{name}.lock");
     let main = document(name, &lock, ".state-", bound);
     main.transact(
@@ -134,28 +141,51 @@ pub fn publish(
         |directory, guard, attempted| {
             let before = main.load(directory)?;
             need(before.existing() == expected, StoreFault::Changed)?;
-            if let SaveKind::Regular = kind
-                && let Some(previous) = before.existing()
-            {
-                save_backup(directory, guard, &main, previous);
-            }
+            let recovery = prepare_backup(directory, guard, &main, before.existing(), &kind)?;
             main.publish_checked(directory, guard, &before, bytes, attempted, || {
-                need(current(), StoreFault::Changed)
+                need(current(), StoreFault::Changed)?;
+                // The caller can run arbitrary code before the final rename.
+                // Recheck the verified backup alongside the primary file.
+                if let Some((name, stamp)) = recovery {
+                    need(directory.stamp(&name)? == Some(stamp), StoreFault::Changed)?;
+                }
+                Ok(())
             })
             .map(|_| ())
         },
     )
 }
 
-fn save_backup(directory: &Directory, guard: &File, main: &Document<'_>, previous: &[u8]) {
+fn prepare_backup(
+    directory: &Directory,
+    guard: &File,
+    main: &Document<'_>,
+    previous: Option<&[u8]>,
+    kind: &SaveKind,
+) -> Result<Option<(String, Stamp)>> {
     let name = format!("{}.bak", main.name);
     let document = document(&name, main.lock, ".state-backup-", main.bound);
-    // Backup is best effort. Its independent outcome never grants or fences
-    // the main write, whose revision and lock are checked again below.
+    if let SaveKind::Recovered(backup) = kind {
+        let snapshot = document.load(directory)?;
+        need(
+            snapshot.existing() == Some(backup.as_ref()),
+            StoreFault::Changed,
+        )?;
+        let stamp = snapshot
+            .stamp()
+            .cloned()
+            .ok_or(StoreError::Refused(StoreFault::Changed))?;
+        return Ok(Some((name, stamp)));
+    }
+    let (SaveKind::Regular, Some(previous)) = (kind, previous) else {
+        return Ok(None);
+    };
+    // Rotation of an independently valid prior main document is best effort.
     let mut attempted = false;
     let _ = document
         .load(directory)
         .and_then(|before| document.replace(directory, guard, &before, previous, &mut attempted));
+    Ok(None)
 }
 
 fn document<'a>(

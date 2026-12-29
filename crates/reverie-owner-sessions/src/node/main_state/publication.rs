@@ -1,13 +1,17 @@
 //! Sync and off-thread transports of the same checked native state writer.
 
+use super::OfficeStateSessions;
 use napi::{
     Env, Task,
-    bindgen_prelude::{AsyncTask, Buffer, Either, Function},
+    bindgen_prelude::{AsyncTask, Buffer, Either, Either3, Function, Null, Undefined},
 };
 use napi_derive::napi;
 use reverie_store::{
     StoreError, StoreFault,
-    main_state::{self, MainStatePublication, SaveDecision, SaveKind, SaveWake},
+    main_state::{
+        self, CheckedBase, InitialFile, MainStateImport, MainStatePublication, MainStateWrite,
+        SaveDecision, SaveWake, StateOrigin, StateStartup,
+    },
 };
 use std::{
     cell::RefCell,
@@ -20,6 +24,46 @@ use std::{
 #[napi]
 pub struct OfficeMainStatePublication(RefCell<MainStatePublication>);
 
+type ReadState<'a> = Function<'a, bool, Either3<Buffer, Null, Undefined>>;
+
+fn read_file(read: &ReadState<'_>, backup: bool) -> InitialFile {
+    match read.call(backup) {
+        Ok(Either3::A(bytes)) => InitialFile::Present(Arc::from(bytes.as_ref())),
+        Ok(Either3::C(())) => InitialFile::Missing,
+        Ok(Either3::B(_)) | Err(_) => InitialFile::Unavailable,
+    }
+}
+
+#[napi(object, object_from_js = false)]
+pub struct OfficeMainStateImport {
+    pub sessions: OfficeStateSessions,
+    pub metadata: String,
+    pub history: Option<String>,
+    pub origin: String,
+}
+
+impl From<MainStateImport> for OfficeMainStateImport {
+    fn from(import: MainStateImport) -> Self {
+        Self {
+            sessions: OfficeStateSessions(import.sessions),
+            metadata: import.metadata,
+            history: import.history,
+            origin: match import.origin {
+                StateOrigin::New => "new",
+                StateOrigin::Main => "main",
+                StateOrigin::Backup => "backup",
+                StateOrigin::HeldBackup => "held-backup",
+                StateOrigin::Held => "held",
+            }
+            .into(),
+        }
+    }
+}
+
+fn import_error(error: StoreError) -> napi::Error {
+    napi::Error::from_reason(error.to_string())
+}
+
 #[napi]
 impl OfficeMainStatePublication {
     #[napi(constructor)]
@@ -28,8 +72,32 @@ impl OfficeMainStatePublication {
     }
 
     #[napi]
-    pub fn observe_initial(&self, bytes: Option<Buffer>) {
-        self.0.borrow_mut().observe_initial(bytes.as_deref());
+    pub fn open(
+        &self,
+        defaults: String,
+        read: ReadState<'_>,
+    ) -> napi::Result<OfficeMainStateImport> {
+        let startup = StateStartup::read(&defaults, read_file(&read, false), || {
+            read_file(&read, true)
+        })
+        .map_err(import_error)?;
+        self.0
+            .borrow_mut()
+            .initialize(startup)
+            .map(Into::into)
+            .map_err(import_error)
+    }
+
+    #[napi]
+    pub fn import_backup(
+        &self,
+        defaults: String,
+        bytes: Buffer,
+        retained: String,
+    ) -> napi::Result<OfficeMainStateImport> {
+        MainStateImport::from_backup(&defaults, &bytes, &retained)
+            .map(Into::into)
+            .map_err(import_error)
     }
 
     #[napi]
@@ -168,25 +236,22 @@ pub fn office_publish_main_state(
     guard: Option<Function<'_, (), bool>>,
     recovery: Option<OfficeMainStateRecoveryRevision>,
 ) -> Option<OfficeMainStateProblem> {
-    let path = Path::new(&path);
-    let expected = match publication.0.borrow().expected(path) {
-        Ok(expected) => expected,
+    let write = match publication.0.borrow().prepare_write(Path::new(&path)) {
+        Ok(write) => write,
         Err(error) => return Some(error.into()),
     };
-    let (kind, expected) = match (&guard, &recovery) {
-        (None, None) => (SaveKind::Regular, expected.as_deref()),
-        (Some(_), None) => (SaveKind::Acknowledged, expected.as_deref()),
-        (Some(_), Some(recovery)) => (
-            SaveKind::Acknowledged,
-            recovery.before.as_deref().map(str::as_bytes),
-        ),
-        (None, Some(_)) => return Some(StoreError::Refused(StoreFault::Changed).into()),
+    let result = match guard {
+        Some(guard) => {
+            let base = match &recovery {
+                Some(old) => CheckedBase::Reconcile(old.before.as_deref().map(str::as_bytes)),
+                None => CheckedBase::Observed,
+            };
+            write.publish_checked(json.as_bytes(), base, || guard.call(()).unwrap_or(false))
+        }
+        None if recovery.is_none() => write.save(json.as_bytes()),
+        None => Err(StoreError::Refused(StoreFault::Changed)),
     };
-    main_state::publish(path, expected, json.as_bytes(), kind, || {
-        guard.is_none_or(|guard| guard.call(()).unwrap_or(false))
-    })
-    .err()
-    .map(Into::into)
+    result.err().map(Into::into)
 }
 
 #[napi]
@@ -201,19 +266,17 @@ pub fn office_save_main_state(
     json: String,
     publication: &OfficeMainStatePublication,
 ) -> AsyncTask<SaveState> {
-    let path = PathBuf::from(path);
-    let expected = publication.0.borrow().expected(&path).map_err(Into::into);
-    AsyncTask::new(SaveState {
-        path,
-        json,
-        expected,
-    })
+    let write = publication
+        .0
+        .borrow()
+        .prepare_write(Path::new(&path))
+        .map_err(Into::into);
+    AsyncTask::new(SaveState { write, json })
 }
 
 pub struct SaveState {
-    path: PathBuf,
+    write: Result<MainStateWrite, OfficeMainStateProblem>,
     json: String,
-    expected: Result<Option<Arc<[u8]>>, OfficeMainStateProblem>,
 }
 
 impl Task for SaveState {
@@ -221,19 +284,10 @@ impl Task for SaveState {
     type JsValue = Option<OfficeMainStateProblem>;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        let expected = match &self.expected {
-            Ok(expected) => expected.as_deref(),
-            Err(problem) => return Ok(Some(problem.clone())),
-        };
-        Ok(main_state::publish(
-            &self.path,
-            expected,
-            self.json.as_bytes(),
-            SaveKind::Regular,
-            || true,
-        )
-        .err()
-        .map(Into::into))
+        Ok(match &self.write {
+            Ok(write) => write.save(self.json.as_bytes()).err().map(Into::into),
+            Err(problem) => Some(problem.clone()),
+        })
     }
 
     fn resolve(&mut self, _env: Env, problem: Self::Output) -> napi::Result<Self::JsValue> {

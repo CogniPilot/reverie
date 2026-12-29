@@ -2093,8 +2093,16 @@ export interface NativeSaveWake {
   readonly retry: boolean;
 }
 
+export interface NativeMainStateImport {
+  readonly sessions: NativeSavedSessions;
+  readonly metadata: string;
+  readonly history?: string | null;
+  readonly origin: 'new' | 'main' | 'backup' | 'held-backup' | 'held';
+}
+
 export interface NativeMainStatePublication {
-  observeInitial(bytes?: Buffer): void;
+  open(defaults: string, read: (backup: boolean) => Buffer | null | undefined): NativeMainStateImport;
+  importBackup(defaults: string, bytes: Buffer, retained: string): NativeMainStateImport;
   matchesObserved(bytes?: Buffer): boolean;
   recordAcknowledged(json: string): boolean;
   recordFailure(nowMs: number): { wake: NativeSaveWake; opened: boolean };

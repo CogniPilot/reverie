@@ -298,8 +298,8 @@ export class ProviderLaunchHistory {
     this.#projections.delete(id);
   }
 
-  observeSaved(value: unknown, backup: boolean): void {
-    for (const { id, wire } of this.#native.observeSaved(JSON.stringify(value), backup)) {
+  observeSaved(history: string | undefined, backup: boolean): void {
+    for (const { id, wire } of this.#native.observeSaved(history, backup)) {
       this.#projections.set(id, Object.freeze(JSON.parse(wire) as ProviderLaunchIntent));
     }
   }

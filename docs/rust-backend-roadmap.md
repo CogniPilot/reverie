@@ -110,8 +110,13 @@ deadline and schedules retries. A rejected configuration change keeps the
 original deadline for pending session edits if rollback succeeds. A successful
 write leaves edits made after its snapshot queued for the next save. An
 uncertain outcome or failed rollback holds further writes for reconciliation.
-The console still runs the timer, serializes callbacks and supplies the
-remaining application state.
+Rust also chooses the startup document and imports saved session records.
+If the primary file is missing or has broken JSON syntax, the first repair
+checks both the original file and the backup it used. That save preserves
+the backup. An unreadable or ambiguous primary holds writes even when the
+backup can supply a view. A new writable Office requires both files to be
+absent. The console still reads file bytes, runs the timer, serializes
+callbacks and supplies the remaining application state.
 
 The paired front reserves attached send-and-wait before dispatch and owns its
 deadline and cancellation. An admitted hook can settle a wait through the

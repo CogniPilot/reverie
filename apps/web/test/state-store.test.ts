@@ -74,6 +74,92 @@ describe('StateStore', () => {
     expect(JSON.parse(readFileSync(testFilePath + '.bak', 'utf8')).config.maxConcurrentSessions).toBe(3);
   });
 
+  describe('native state recovery', () => {
+    const backup = testFilePath + '.bak';
+    const previous = JSON.stringify({
+      sessions: { kept: { id: 'kept', name: 'saved', respawnEnabled: false } },
+      config: { maxConcurrentSessions: 3 },
+      legacy: { retained: true },
+    });
+
+    it.each(['sync', 'async'])('keeps the last usable backup through the first %s save after fallback', async (mode) => {
+      writeFileSync(backup, previous);
+      writeFileSync(testFilePath, '{"sessions":');
+      const store = new StateStore(testFilePath);
+      expect(store.getSession('kept')?.name).toBe('saved');
+      store.setConfig({ maxConcurrentSessions: 7 });
+      if (mode === 'sync') store.saveNow();
+      else await store.saveNowAsync();
+      const repaired = readFileSync(testFilePath, 'utf8');
+      expect(JSON.parse(repaired)).toMatchObject({
+        sessions: { kept: { respawnEnabled: false } },
+        config: { maxConcurrentSessions: 7 },
+        legacy: { retained: true },
+      });
+      expect(readFileSync(backup, 'utf8')).toBe(previous);
+      store.setConfig({ maxConcurrentSessions: 8 });
+      await store.saveNowAsync();
+      expect(readFileSync(backup, 'utf8')).toBe(repaired);
+    });
+
+    it('checks the backup before acknowledging the first configuration save with a missing main file', async () => {
+      writeFileSync(backup, previous);
+      const store = new StateStore(testFilePath);
+      expect(store.getSession('kept')?.name).toBe('saved');
+      writeFileSync(backup, '{}');
+      await expect(store.commitConfig({ maxConcurrentSessions: 7 })).rejects.toThrow('save not acknowledged');
+      expect(store.getConfig().maxConcurrentSessions).toBe(3);
+      expect(existsSync(testFilePath)).toBe(false);
+      expect(readFileSync(backup, 'utf8')).toBe('{}');
+      writeFileSync(backup, previous);
+      await expect(store.commitConfig({ maxConcurrentSessions: 8 })).resolves.toMatchObject({
+        maxConcurrentSessions: 8,
+      });
+      expect(JSON.parse(readFileSync(testFilePath, 'utf8')).sessions.kept.name).toBe('saved');
+      expect(readFileSync(backup, 'utf8')).toBe(previous);
+    });
+
+    it('shows the backup but keeps ambiguous original records read-only', async () => {
+      const ambiguous = '{"sessions":{},"sessions":{"other":{"id":"other"}}}';
+      writeFileSync(testFilePath, ambiguous);
+      writeFileSync(backup, previous);
+      const store = new StateStore(testFilePath);
+      expect(store.getSession('kept')?.name).toBe('saved');
+      expect(store.statePublicationHeld).toBe(true);
+      await expect(store.commitConfig({ maxConcurrentSessions: 8 })).rejects.toMatchObject({
+        code: 'STATE_PUBLICATION_UNCONFIRMED',
+      });
+      expect(readFileSync(testFilePath, 'utf8')).toBe(ambiguous);
+      expect(readFileSync(backup, 'utf8')).toBe(previous);
+    });
+
+    it('holds writes when neither the original nor its backup can supply a state document', async () => {
+      writeFileSync(testFilePath, '{"sessions":');
+      writeFileSync(backup, '{"kept":');
+      const store = new StateStore(testFilePath);
+      store.setConfig({ maxConcurrentSessions: 7 });
+      await vi.advanceTimersByTimeAsync(600);
+      await store['_saveInFlight'];
+      expect(readFileSync(testFilePath, 'utf8')).toBe('{"sessions":');
+      expect(readFileSync(backup, 'utf8')).toBe('{"kept":');
+      expect(store.statePublicationHeld).toBe(true);
+      await expect(store.commitConfig({ maxConcurrentSessions: 8 })).rejects.toMatchObject({
+        code: 'STATE_PUBLICATION_UNCONFIRMED',
+      });
+    });
+
+    it('refuses a malformed backup before replacing the registered sessions or pending edits', async () => {
+      writeFileSync(testFilePath, previous);
+      const store = new StateStore(testFilePath);
+      store.setConfig({ maxConcurrentSessions: 8 });
+      writeFileSync(backup, '{"sessions":"not a table"}');
+      expect(store.recoverFromBackup()).toBe(false);
+      expect(store.getSession('kept')?.name).toBe('saved');
+      await store.saveNowAsync();
+      expect(JSON.parse(readFileSync(testFilePath, 'utf8')).config.maxConcurrentSessions).toBe(8);
+    });
+  });
+
   describe('constructor', () => {
     it('refuses DTO source retirement before touching saved state or local runtime', async () => {
       const store = new StateStore(testFilePath);
