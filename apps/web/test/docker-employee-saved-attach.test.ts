@@ -57,6 +57,7 @@ import { DEFAULT_AGENT_HTTP_TIMEOUT_MS } from '../src/cli-agent.js';
 import Fastify from 'fastify';
 import { createRouteTestHarness } from './routes/_route-test-utils.js';
 import { registerSessionRoutes } from '../src/web/routes/session-routes.js';
+import { LiveSessionMap } from '../src/rust-front/live-session-map.js';
 import type { DockerEngineCommand } from '../src/docker-engine-command.js';
 import type { DockerContinuationTaskJournal } from '../src/docker-continuation-task.js';
 const cid = 'a'.repeat(64),
@@ -1129,7 +1130,8 @@ describe('in-place Docker existing-view renewal', () => {
       state.employees = [employee];
       state.dockerEmployeeContinuations = [f.row];
     });
-    const sessions = new Map([[sid, f.session]]);
+    const sessions = new LiveSessionMap();
+    sessions.set(sid, f.session);
     const company = new CompanyService(companyFile, {
       getSession: (id: string) => sessions.get(id),
       chatrooms: { rooms: () => [] },
@@ -1189,12 +1191,12 @@ describe('in-place Docker existing-view renewal', () => {
     return { ...f, employee, company, companyFile, sessions, runtime, captured, attach };
   }
   async function sessionWire(f: Awaited<ReturnType<typeof runtimeFixture>>) {
+    // Bind the route's read port to the same registrations as the running viewer.
     const { app } = await createRouteTestHarness((app, ctx) => {
-      ctx.sessions = f.sessions;
+      f.sessions.delete(ctx._session.id);
       ctx.store = f.loaded;
-      ctx.getSessionStateWithRespawn = (session: Session) => session.toLightDetailedState();
       registerSessionRoutes(app, ctx);
-    });
+    }, { nativeSessions: f.sessions });
     cleanup.push(() => app.close());
     return async () => {
       const response = await app.inject({ method: 'GET', url: '/api/sessions/' + sid });
