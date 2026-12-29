@@ -58,10 +58,7 @@ impl SessionListRead {
 
 impl LiveSessions {
     pub fn read_session(&self, id: Id, access: &SessionAccess) -> Option<SessionRead> {
-        let row = self.indices.get(&id)?;
-        if !access.allows(row.session.owner().as_deref()) {
-            return None;
-        }
+        let row = self.accessible(&id, access)?;
         Some(SessionRead {
             slot: row.slot,
             original: self.registration(id)?,

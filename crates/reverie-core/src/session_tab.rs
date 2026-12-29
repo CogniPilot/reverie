@@ -1,8 +1,10 @@
 //! Live tab settings carried through a session's saved record.
 use crate::chat_message::trim;
+use crate::live_sessions::Revision;
 
 pub struct SessionTab {
     name: Vec<u16>,
+    title: Revision,
     name_source: String,
     color: &'static str,
     pinned: Option<f64>,
@@ -15,6 +17,7 @@ impl SessionTab {
         let name_source = source.unwrap_or_else(|| inferred_name_source(&name).into());
         Self {
             name,
+            title: Revision::default(),
             name_source,
             color: "default",
             pinned: None,
@@ -31,7 +34,12 @@ impl SessionTab {
         &self.name_source
     }
 
+    pub(crate) fn title_revision(&self) -> Revision {
+        self.title.clone()
+    }
+
     pub fn rename(&mut self, name: Vec<u16>) {
+        self.title.replace();
         self.name = name;
         self.name_source = "manual".into();
     }
@@ -58,6 +66,7 @@ impl SessionTab {
         if self.name == name {
             return false;
         }
+        self.title.replace();
         self.name = name.to_vec();
         true
     }

@@ -63,6 +63,7 @@ export function createMockRouteContext(options?: MockRouteOptions, nativeSession
     terminalInput: new TerminalInputService(),
     sessions,
     sessionReads,
+    selectSessionSetting: (...args: Parameters<LiveSessionMap['selectSetting']>) => registrations().selectSetting(...args),
     captureSessionRegistration,
     claimSessionVacancy: (id: string) => nativeSessions?.claimVacancy(id),
     addSession: vi.fn(async (s: MockSession, _placement?: unknown, admitted?: () => boolean, vacancy?: LiveSessionVacancy): Promise<PublishedSession> => {

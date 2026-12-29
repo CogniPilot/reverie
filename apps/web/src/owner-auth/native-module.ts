@@ -621,6 +621,17 @@ interface UsageLimitDetection {
   matched: string;
 }
 
+export interface NativeSessionEdit {
+  current(): boolean;
+  takeTitle(source: NativeSessionSource, tab: NativeSessionTab, conversation: NativeSessionConversation,
+    runtime: NativeSessionRuntime): NativeSessionTitle | null | undefined;
+}
+
+export interface NativeSessionTitle {
+  current(): boolean;
+  append(path: string, conversation: string): Promise<boolean>;
+}
+
 export interface NativeSessionTab {
   readonly name: string;
   readonly nameSource: SessionNameSource;
@@ -3418,6 +3429,7 @@ export function nativeOffice(): OfficeModule {
   requireNativeMethods(candidate.OfficeLiveSessions, [
     'inspectSessionFiles', 'retireSessionFiles',
     'selectSessionRead', 'sessionReadCurrent', 'selectSessionList', 'publishSessionList', 'clearSessionList',
+    'selectSessionSetting', 'allowsStoppedPin',
     'knownClaudeResponse', 'rememberClaudeResponse', 'readCodexResponse',
     'settleRebuild', 'finishRebuildDiscard', 'reviewSessionDeletion', 'retireSavedDeletion', 'reviewBulkDeletion', 'bindDeletion',
   ]);

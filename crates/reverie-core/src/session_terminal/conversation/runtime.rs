@@ -66,6 +66,7 @@ impl Conversation {
             Some(SavedThread::Id(thread)) if !thread.is_empty() => Some(thread.clone()),
             _ => None,
         };
+        self.transcript.replace();
         self.selection = Selection::Identified {
             id: target.clone().unwrap_or(change.session_id),
             first_hand: false,

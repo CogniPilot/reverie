@@ -4,6 +4,7 @@ pub mod claude_history;
 pub mod claude_response;
 pub mod claude_resume;
 pub mod claude_selection;
+pub mod claude_title;
 pub mod codex_response;
 pub mod codex_selection;
 mod observations;

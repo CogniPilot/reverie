@@ -502,6 +502,7 @@ export class MockSession extends EventEmitter {
     return true;
   });
 
+  takeClaudeTitle = vi.fn(() => undefined);
   renameIfChanged = vi.fn((name: string) => {
     if (this.name === name) return false;
     this.name = name;

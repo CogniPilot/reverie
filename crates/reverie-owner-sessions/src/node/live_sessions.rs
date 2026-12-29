@@ -5,6 +5,7 @@ mod pane_adoption;
 mod reads;
 mod rebuild;
 mod removal;
+mod settings;
 mod transcripts;
 mod usage;
 
@@ -22,9 +23,12 @@ pub use files::{
 pub use pane_adoption::{
     OfficeAdoptionEffect, OfficePaneAdoption, OfficePaneAdoptionDriver, OfficePaneAdoptionTurn,
 };
-pub use reads::{OfficeListObservation, OfficeListRequest, OfficeReadCaller, OfficeSessionRead};
+pub use reads::{OfficeListObservation, OfficeListRequest, OfficeSessionCaller, OfficeSessionRead};
 pub use rebuild::{OfficeRebuildDriver, OfficeRebuildSettlement, OfficeRebuildTurn};
 pub use removal::{OfficeRemovalDriver, OfficeRemovalTurn};
+pub use settings::{
+    AppendTitle, OfficeSessionEdit, OfficeSessionTitle, OfficeSettingTarget, OfficeStoppedPin,
+};
 pub use transcripts::OfficeTranscriptUpdate;
 pub use usage::{OfficeUsageSubscription, OfficeUsageTick};
 

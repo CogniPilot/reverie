@@ -1076,6 +1076,7 @@ export class WebServer extends EventEmitter {
         detail: (id, user, paired) => this.sessions.readSession(id, user,
           session => paired ? this.observeSessionRead(session) : this.getSessionStateWithRespawn(session)),
       } satisfies OwnerPolicySessions['sessionReads'],
+      selectSessionSetting: this.sessions.selectSetting.bind(this.sessions),
       captureSessionRegistration: (session: Session) => this.sessions.captureRegistration(session),
       claimSessionVacancy: (id: string) => this.sessions.claimVacancy(id),
       addSession: this.registerSessionWithLayout.bind(this),

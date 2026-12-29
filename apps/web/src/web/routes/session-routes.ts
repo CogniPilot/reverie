@@ -25,7 +25,7 @@ import { browserInputNeedsReload, INPUT_PROTOCOL_HEADER, INPUT_RELOAD_MESSAGE } 
 import { prepareWorkspaceHooks, workspaceHookPolicy, type WorkspaceHookPreparation } from '../../workspace-hook-policy.js';
 import { FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { join, dirname, extname, basename } from 'node:path';
+import { join, dirname, extname } from 'node:path';
 import { homedir } from 'node:os';
 import { existsSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -193,7 +193,6 @@ import {
   parseExternalCliTranscript,
 } from '../response-viewer-transcript.js';
 import { readDeepSeekLastResponse } from '../../deepseek-transcript.js';
-import { appendClaudeCustomTitle } from '../../claude-session-title.js';
 import { uploadDirectoryNames } from '../paste-image-gc.js';
 import { CompanyError, type CompanyService, type RuntimeRestartIntent } from '../../company-service.js';
 import type { CompanyState } from '../../company-types.js';
@@ -830,7 +829,7 @@ export function registerSessionRoutes(
   const launchFlights = new (nativeOffice().OfficeLaunchFlights)();
   registerInputReceiptRoutes(app, ctx);
   const pairedFront = options.pairedFront === true;
-  registerSessionSettingRoutes(app, ctx, syncClaudeTitle, pairedFront);
+  registerSessionSettingRoutes(app, ctx, pairedFront);
   /** Bug 11: an explicit restart by the VERIFIED OWNER records running intent through the same guarded transaction as the
    * runtime route (CompanyService.prepareRuntimeRestart): intent is claimed BEFORE the launch, an owner Stop or vacation
    * that lands mid-start cancels it and wins, a failed start rolls it back. Non-owner callers and every automatic path
@@ -2555,26 +2554,6 @@ export function registerSessionRoutes(
         session.claudeSessionIdPending || session.claudeSessionIdIsFirstHand)
       return null;
     return read.remember(projectsDir, submitAt, candidate) ? candidate : null;
-  }
-
-  /**
-   * Mirror a rename into the conversation's `/resume` title (claude-session-title.ts).
-   * Local Claude-format transcripts only: a remote pane's transcript lives on the remote host and a
-   * docker pane's inside the container (HOME=/home/agent), never under the host's projects dir. Best
-   * effort: the tab rename has already happened and must not fail on this.
-   */
-  async function syncClaudeTitle(session: Session): Promise<void> {
-    if (getCli(session.mode)?.capabilities.transcript !== 'claude-jsonl' || session.remote || session.docker || session.claudeSessionIdPending) return;
-    try {
-      const projectsDir = join(process.env.HOME || '/tmp', '.claude', 'projects');
-      const hookPath = ctx.getTranscriptPath(session.id);
-      const transcript = hookPath
-        ? { sessionId: basename(hookPath, '.jsonl'), path: hookPath }
-        : await nativeOffice().officeFindClaudeTranscript(projectsDir, session.claudeSessionId || session.id, session.id);
-      if (transcript) await appendClaudeCustomTitle(transcript.path, transcript.sessionId, session.name);
-    } catch (err) {
-      console.warn(`[Session] Could not carry rename into the Claude transcript for ${session.id}:`, err);
-    }
   }
 
   app.get('/api/sessions/:id/last-response', async (req) => {

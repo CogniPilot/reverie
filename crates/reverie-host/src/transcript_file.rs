@@ -1,4 +1,4 @@
-//! Bounded reads of the original regular file selected for transcript observation.
+//! Bounded reads and single-record appends on existing regular transcript files.
 mod discovery;
 mod records;
 mod views;
@@ -9,7 +9,7 @@ pub use views::ParentDescription;
 
 use std::{
     fs::{File, Metadata, OpenOptions},
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::Path,
 };
 
@@ -47,17 +47,39 @@ pub struct TranscriptFile {
 
 impl TranscriptFile {
     pub fn open(path: &Path) -> io::Result<Self> {
-        Self::open_with_links(path, true)
+        Self::open_existing(path, OpenOptions::new().read(true), true)
     }
 
     /// Receipt evidence must come from a regular file at the marked name.
     pub fn open_no_follow(path: &Path) -> io::Result<Self> {
-        Self::open_with_links(path, false)
+        Self::open_existing(path, OpenOptions::new().read(true), false)
     }
 
-    fn open_with_links(path: &Path, follow: bool) -> io::Result<Self> {
-        let mut options = OpenOptions::new();
-        options.read(true);
+    /// Never create a conversation. Check the original regular file and
+    /// admission immediately before one append. A short write is not replayed.
+    pub fn append_existing(
+        path: &Path,
+        record: &[u8],
+        current: impl FnOnce() -> bool,
+    ) -> io::Result<bool> {
+        let original = std::fs::symlink_metadata(path)?;
+        if !original.is_file() {
+            return Ok(false);
+        }
+        let mut target = Self::open_existing(path, OpenOptions::new().append(true), false)?;
+        if target.identity != Identity::of(&original) || !current() {
+            return Ok(false);
+        }
+        if target.file.write(record)? != record.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "Incomplete transcript append",
+            ));
+        }
+        Ok(true)
+    }
+
+    fn open_existing(path: &Path, options: &mut OpenOptions, follow: bool) -> io::Result<Self> {
         #[cfg(unix)]
         options.custom_flags(libc::O_NONBLOCK | if follow { 0 } else { libc::O_NOFOLLOW });
         #[cfg(not(unix))]

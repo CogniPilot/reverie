@@ -18,14 +18,14 @@ use std::{
 const LIST_TTL: Duration = Duration::from_secs(1);
 
 #[napi(object, object_to_js = false)]
-pub struct OfficeReadCaller {
+pub struct OfficeSessionCaller {
     pub username: Utf16String,
     pub multi_user: bool,
     pub admin: bool,
 }
 
-impl OfficeReadCaller {
-    fn access(self) -> SessionAccess {
+impl OfficeSessionCaller {
+    pub(super) fn access(self) -> SessionAccess {
         SessionAccess::for_user(self.multi_user, self.admin, self.username.to_vec())
     }
 }
@@ -85,7 +85,7 @@ impl OfficeLiveSessions {
     pub fn select_session_read(
         &self,
         id: Utf16String,
-        caller: OfficeReadCaller,
+        caller: OfficeSessionCaller,
     ) -> Option<OfficeSessionRead> {
         self.0
             .read_session(id.to_vec(), &caller.access())
@@ -156,7 +156,10 @@ impl OfficeLiveSessions {
     }
 
     #[napi]
-    pub fn select_session_list(&mut self, caller: OfficeReadCaller) -> Result<OfficeListRequest> {
+    pub fn select_session_list(
+        &mut self,
+        caller: OfficeSessionCaller,
+    ) -> Result<OfficeListRequest> {
         let access = caller.access();
         if let ListState::Ready(captured, list) = &self.3.list
             && captured.elapsed() < LIST_TTL

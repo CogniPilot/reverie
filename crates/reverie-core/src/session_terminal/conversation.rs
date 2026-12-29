@@ -1,6 +1,7 @@
 //! Provider transcript identity within a stable Office session.
 
 use super::{SessionTerminal, context::ResetCause};
+use crate::live_sessions::Revision;
 use std::sync::Arc;
 
 mod launch;
@@ -17,12 +18,25 @@ enum Selection {
     Identified { id: Vec<u16>, first_hand: bool },
 }
 
-#[derive(Clone)]
 pub struct Conversation {
     origin: Arc<()>,
+    transcript: Revision,
     selection: Selection,
     chain: Vec<Vec<u16>>,
     runtime_threads: runtime::RuntimeThreads,
+}
+
+// A rollback snapshot must not keep the previous transcript's edit authority.
+impl Clone for Conversation {
+    fn clone(&self) -> Self {
+        Self {
+            origin: Arc::clone(&self.origin),
+            transcript: Revision::default(),
+            selection: self.selection.clone(),
+            chain: self.chain.clone(),
+            runtime_threads: self.runtime_threads.clone(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -49,6 +63,7 @@ impl Conversation {
         };
         Self {
             origin: Arc::new(()),
+            transcript: Revision::default(),
             selection,
             chain,
             runtime_threads: runtime::RuntimeThreads::new(),
@@ -66,6 +81,10 @@ impl Conversation {
         matches!(self.selection, Selection::Pending)
     }
 
+    pub(crate) fn transcript_revision(&self) -> Revision {
+        self.transcript.clone()
+    }
+
     pub fn is_first_hand(&self) -> bool {
         matches!(
             self.selection,
@@ -81,6 +100,7 @@ impl Conversation {
     }
 
     pub fn begin_selection(&mut self) {
+        self.transcript.replace();
         self.selection = Selection::Pending;
     }
 
@@ -92,6 +112,7 @@ impl Conversation {
 
     pub fn use_launch_alias(&mut self, id: Vec<u16>) {
         if !self.is_pending() && self.id() != Some(id.as_slice()) {
+            self.transcript.replace();
             self.selection = Selection::Identified {
                 id,
                 first_hand: false,
@@ -128,6 +149,9 @@ impl Conversation {
             return Change::default();
         }
         let id_changed = self.id() != Some(id.as_slice());
+        if id_changed {
+            self.transcript.replace();
+        }
         let tail_changed = first_hand && self.chain.last() != Some(&id);
         if tail_changed {
             self.append(id.clone());

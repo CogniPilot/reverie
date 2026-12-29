@@ -10,6 +10,7 @@ mod reads;
 mod removal;
 mod response_pins;
 mod selection;
+mod settings;
 pub mod stop;
 
 pub use files::{FileRetirement, SessionFileSelection};
@@ -22,6 +23,7 @@ pub use removal::RemovalEffect;
 pub use response_pins::{ConversationPin, ResponsePins};
 pub use selection::SessionSubject;
 pub(crate) use selection::{Revision, SessionSelection};
+pub use settings::{SessionEdit, SessionSettingTarget, SessionTitle, StoppedPin};
 
 use crate::{runtime_flights::RuntimeFlights, session_usage::SessionUsage};
 use capacity::{OwnerCapacity, SessionCapacity};
@@ -31,7 +33,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     ops::Bound::{Excluded, Unbounded},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 type Id = Vec<u16>;
@@ -73,7 +75,9 @@ impl Registered {
 pub struct SessionRegistration {
     id: Id,
     assignment: Assignment,
-    proof: Arc<()>,
+    // Only the live row may keep its proof alive. Background effects can
+    // observe retirement without accessing the Office thread's map.
+    proof: Weak<()>,
 }
 
 struct Cleanup {
@@ -146,6 +150,12 @@ impl LiveSessions {
         self.indices.get(id).map(|registration| registration.slot)
     }
 
+    fn accessible(&self, id: &[u16], access: &SessionAccess) -> Option<&Registered> {
+        self.indices
+            .get(id)
+            .filter(|row| access.allows(row.session.owner().as_deref()))
+    }
+
     pub fn capture_registration(&self, id: Id) -> Option<SessionRegistration> {
         if self.cleanup_pending(&id) {
             return None;
@@ -158,7 +168,7 @@ impl LiveSessions {
         Some(SessionRegistration {
             id,
             assignment: row.session.assignment(),
-            proof: Arc::clone(&row.proof),
+            proof: Arc::downgrade(&row.proof),
         })
     }
 
@@ -171,7 +181,8 @@ impl LiveSessions {
         self.indices
             .get(&registration.id)
             .filter(|row| {
-                Arc::ptr_eq(&row.proof, &registration.proof) && registration.assignment.current()
+                registration.proof.ptr_eq(&Arc::downgrade(&row.proof))
+                    && registration.assignment.current()
             })
             .map(|_| registration.id.as_slice())
     }

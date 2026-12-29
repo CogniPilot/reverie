@@ -1,5 +1,5 @@
 /** Map-compatible access to native live session registrations. */
-import { nativeOffice, type NativeSessionSource, type NativeSessionTerminal, type NativeSessionStop, type NativeUsageUpdate } from '../owner-auth/native-module.js';
+import { nativeOffice, type NativeSessionEdit, type NativeSessionSource, type NativeSessionTerminal, type NativeSessionStop, type NativeUsageUpdate } from '../owner-auth/native-module.js';
 import type { Session } from '../session.js';
 import { sessionFileLocations, type SessionFileLocations } from '../session-files.js';
 import { sessionCaller, type CodexPane, type SessionReadObservation, type SessionResponseRead } from './session-reads.js';
@@ -72,6 +72,17 @@ declare const sessionRegistration: unique symbol;
 type NativeSessionRegistration = { readonly [sessionRegistration]: true };
 declare const sessionRead: unique symbol;
 type NativeSessionRead = { readonly [sessionRead]: true; readonly slot: number };
+interface NativeStoppedPin {
+  readonly _stoppedPin: unique symbol;
+}
+type SettingSelection =
+  | { kind: 'missing' }
+  | { kind: 'stopped'; pin: NativeStoppedPin }
+  | { kind: 'live'; slot: number; edit: NativeSessionEdit };
+type SettingTarget =
+  | { kind: 'missing' }
+  | { kind: 'stopped'; allowed(owner: string | undefined): boolean }
+  | { kind: 'live'; session: Session; edit: NativeSessionEdit };
 declare const listObservation: unique symbol;
 type NativeListObservation = { readonly [listObservation]: true };
 type ListRequest = { kind: 'cached'; json: string }
@@ -140,6 +151,8 @@ export interface NativeLiveSessions {
   readonly size: number;
   get(id: string): number | null | undefined;
   selectSessionRead(id: string, caller: SessionCaller): NativeSessionRead | null | undefined;
+  selectSessionSetting(id: string, caller: SessionCaller, setting: string): SettingSelection;
+  allowsStoppedPin(pin: NativeStoppedPin, owner?: string): boolean;
   sessionReadCurrent(read: NativeSessionRead): boolean;
   knownClaudeResponse(read: NativeSessionRead, projects: string, submitted: number): string | null | undefined;
   rememberClaudeResponse(read: NativeSessionRead, projects: string, submitted: number, conversation: string): boolean;
@@ -299,6 +312,15 @@ export class LiveSessionMap implements Map<string, Session> {
     if (!read) return;
     const row = observe(this.projection(read.slot));
     return this.records.sessionReadCurrent(read) ? row : undefined;
+  }
+
+  selectSetting(id: string, user: AuthUser, setting: string): SettingTarget {
+    const target = this.records.selectSessionSetting(id, sessionCaller(user), setting);
+    switch (target.kind) {
+      case 'missing': return target;
+      case 'stopped': return { kind: 'stopped', allowed: owner => this.records.allowsStoppedPin(target.pin, owner) };
+      case 'live': return { kind: 'live', session: this.projection(target.slot), edit: target.edit };
+    }
   }
 
   readResponse(id: string, user: AuthUser): SessionResponseRead | undefined {

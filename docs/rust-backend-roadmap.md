@@ -121,6 +121,13 @@ It rejects a second copy of any of those fields in application metadata.
 The console still reads file bytes, runs the timer, serializes callbacks
 and supplies the remaining application state.
 
+Rust selects the caller's live registration for each tab setting. A closing
+session remains readable while edits are held. Only a stopped pin can reach
+the saved record, and a pending start protects that record. For a local
+Claude rename, the console supplies the transcript location. Rust checks
+the original registration, owner, runtime, conversation and title again
+before appending one row to the existing regular file.
+
 The paired front reserves attached send-and-wait before dispatch and owns its
 deadline and cancellation. An admitted hook can settle a wait through the
 original Rust terminal attachment. Rust also tracks the active transcript,

@@ -173,6 +173,10 @@ impl OfficeSessionConversation {
 }
 
 impl OfficeSessionConversation {
+    pub(super) fn selected(&self) -> &Conversation {
+        &self.conversation
+    }
+
     pub(super) fn capture(&self) -> Self {
         Self {
             conversation: self.conversation.clone(),

@@ -2535,6 +2535,16 @@ export class Session extends EventEmitter {
     return this.tab.renameIfChanged(value);
   }
 
+  takeClaudeTitle(edit: import('./owner-auth/native-module.js').NativeSessionEdit) {
+    try {
+      if (getCli(this.mode)?.capabilities.transcript !== 'claude-jsonl' || this.remote || this.docker) return;
+      return edit.takeTitle(this.registrationSource, this.tab, this.#conversation, this.#runtime);
+    } catch (err) {
+      console.warn(`[Session] Could not select the Claude title for ${this.id}:`, err);
+      return;
+    }
+  }
+
   /**
    * Names the tab after its first prompt. Only a placeholder is eligible, and
    * the session stops being one whether or not the string changed: "first
