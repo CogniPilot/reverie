@@ -713,10 +713,9 @@ export class StateStore {
     if (closed) console.log('[StateStore] Circuit breaker CLOSED - save succeeded');
   }
 
-  /** Count one failed save; at the threshold open the breaker and schedule its next try. */
+  /** A definite refusal needs a retry even if nobody edits the state again. */
   private recordSaveFailure(what: 'writes' | 'serialization'): void {
-    const retry = this.#mainPublication.recordFailure(Date.now());
-    if (!retry) return;
+    const retry = this.#mainPublication.recordFailure(performance.now());
     if (retry.opened) {
       try {
         console.error(`[StateStore] Circuit breaker OPEN - ${what} failing repeatedly; trying again with backoff`);
@@ -1152,11 +1151,19 @@ export class StateStore {
     this.assertMainPublication();
     this.saveDeb.cancel();
     if (!this.dirty) return null;
-    if (this.#mainPublication.retryHolds(Date.now())) {
+    const remaining = this.#mainPublication.retryDelayMs(performance.now());
+    if (remaining > 0) {
+      // A timer can fire just before the deadline. Keep a wake scheduled.
+      this.scheduleBreakerRetry(remaining);
       console.warn('[StateStore] Circuit breaker open - skipping save (too many consecutive failures)');
       return null;
     }
-    this.ensureDir();
+    try {
+      this.ensureDir();
+    } catch (error) {
+      this.recordSaveFailure('writes');
+      throw error;
+    }
     return this.serializeState();
   }
 

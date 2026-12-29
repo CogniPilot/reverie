@@ -40,16 +40,17 @@ impl OfficeMainStatePublication {
     }
 
     #[napi]
-    pub fn record_failure(&mut self, now_ms: f64) -> Option<OfficeSaveRetry> {
-        self.0.record_failure(now_ms).map(|retry| OfficeSaveRetry {
+    pub fn record_failure(&mut self, now_ms: f64) -> OfficeSaveRetry {
+        let retry = self.0.record_failure(now_ms);
+        OfficeSaveRetry {
             delay_ms: retry.delay_ms,
             opened: retry.opened,
-        })
+        }
     }
 
     #[napi]
-    pub fn retry_holds(&self, now_ms: f64) -> bool {
-        self.0.retry_holds(now_ms)
+    pub fn retry_delay_ms(&self, now_ms: f64) -> f64 {
+        self.0.retry_delay_ms(now_ms)
     }
 
     #[napi]

@@ -628,27 +628,49 @@ describe('StateStore', () => {
       }
     };
 
-    it('writes the unsaved state once space returns, with no further save requested', async () => {
+    it.each([
+      { failures: 1, clockShift: 0 },
+      { failures: 2, clockShift: 0 },
+      { failures: 5, clockShift: 0 },
+      { failures: 3, clockShift: -10_000 },
+    ])('writes the unsaved state once space returns, with no further save requested ($failures failures, clock shift $clockShift)', async ({ failures, clockShift }) => {
       silence();
       const store = new StateStore(testFilePath);
       store.setSession('before', createMockSessionState('before'));
       await store.saveNowAsync();
       chmodSync(testDir, 0o500);
       try {
-        await failSaves(store, 5);
+        await failSaves(store, failures);
       } finally {
         chmodSync(testDir, 0o700);
       }
       expect(Object.keys(JSON.parse(readFileSync(testFilePath, 'utf8')).sessions)).toEqual(['before']);
+      if (clockShift) vi.setSystemTime(Date.now() + clockShift);
       await vi.advanceTimersByTimeAsync(61_000);
       // Only the breaker's own timer writes here: wait for its write, do not request one.
       await (store as unknown as { _saveInFlight: Promise<unknown> | null })._saveInFlight;
       const sessions = Object.keys(JSON.parse(readFileSync(testFilePath, 'utf8')).sessions);
-      expect(sessions).toEqual(expect.arrayContaining(['before', 'full-0', 'full-4']));
+      expect(sessions).toEqual(expect.arrayContaining(['before', 'full-0', `full-${failures - 1}`]));
       store.setSession('after', createMockSessionState('after'));
       await store.saveNowAsync();
       expect(JSON.parse(readFileSync(testFilePath, 'utf8')).sessions.after).toBeDefined();
       vi.restoreAllMocks();
+    });
+
+    it('preserves a directory creation error and retries after access returns', async () => {
+      const nested = join(testDir, 'missing', 'state.json');
+      const store = new StateStore(nested);
+      store.setSession('pending', createMockSessionState('pending'));
+      chmodSync(testDir, 0o500);
+      try {
+        await expect(store.saveNowAsync()).rejects.toMatchObject({ code: 'EACCES' });
+      } finally {
+        chmodSync(testDir, 0o700);
+      }
+      expect(existsSync(nested)).toBe(false);
+      await vi.advanceTimersByTimeAsync(2_001);
+      await (store as unknown as { _saveInFlight: Promise<unknown> | null })._saveInFlight;
+      expect(JSON.parse(readFileSync(nested, 'utf8')).sessions.pending).toBeDefined();
     });
 
     it('lets an acknowledged write through an open breaker and closes it on success', async () => {

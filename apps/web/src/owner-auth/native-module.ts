@@ -2092,8 +2092,8 @@ export interface NativeMainStatePublication {
   observeInitial(bytes?: Buffer): void;
   matchesObserved(bytes?: Buffer): boolean;
   recordAcknowledged(json: string): boolean;
-  recordFailure(nowMs: number): { delayMs: number; opened: boolean } | null | undefined;
-  retryHolds(nowMs: number): boolean;
+  recordFailure(nowMs: number): { delayMs: number; opened: boolean };
+  retryDelayMs(nowMs: number): number;
   resetRetry(): boolean;
 }
 
