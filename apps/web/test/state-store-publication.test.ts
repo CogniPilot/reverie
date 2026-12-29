@@ -321,6 +321,46 @@ it('retains both exact states when a first intent may have committed before its 
     .toBe('original-attempt');
 });
 
+it('a checked write preserves an edit made by the native publication guard after the snapshot', async () => {
+  const { store, file } = await pending();
+  const target = new Session({ workingDir: '/synthetic', name: 'registered', mode: 'claude' }).toState();
+  const project = (before: string) => {
+    const state = JSON.parse(before);
+    state.sessions[target.id] = target;
+    return JSON.stringify(state);
+  };
+  let checks = 0;
+  await store.commitDockerPlanTarget(target, project, () => {
+    if (++checks === 2) store.setConfig({ maxConcurrentSessions: 73 });
+  });
+  expect(checks).toBeGreaterThanOrEqual(3);
+  expect(new StateStore(file).getConfig().maxConcurrentSessions).not.toBe(73);
+  await vi.advanceTimersByTimeAsync(500);
+  await store['_saveInFlight'];
+  const reopened = new StateStore(file);
+  expect(reopened.getConfig().maxConcurrentSessions).toBe(73);
+  expect(reopened.getSession(target.id)?.name).toBe('registered');
+});
+
+it('holds ordinary saves when the checked mutation cannot be rolled back', async () => {
+  const { store, file } = await pending();
+  const before = fs.readFileSync(file, 'utf8');
+  store.setConfig({ maxConcurrentSessions: 73 });
+  const failure = await store.commitCronWatch(() => {
+    Object.freeze(store.getState());
+    throw new Error('synthetic mutation failure');
+  }).catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(StatePublicationUnconfirmedError);
+  const evidence = (failure as StatePublicationUnconfirmedError).getPrivateEvidenceForReconciliation() as {
+    error: Error; cleanupErrors: unknown[];
+  };
+  expect(evidence.error.message).toBe('synthetic mutation failure');
+  expect(evidence.cleanupErrors).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(61_000);
+  await expect(store.saveNowAsync()).rejects.toBe(failure);
+  expect(fs.readFileSync(file, 'utf8')).toBe(before);
+});
+
 it('refuses reset before changing memory while an actual asynchronous writer owns a snapshot', async () => {
   const x = await pending();
   x.store.setConfig({ maxConcurrentSessions: 7 });

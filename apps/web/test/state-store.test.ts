@@ -616,10 +616,10 @@ describe('StateStore', () => {
   });
 
   describe('save breaker reopens by itself', () => {
-    const silence = () => {
-      vi.spyOn(console, 'error').mockImplementation(() => {});
-      vi.spyOn(console, 'warn').mockImplementation(() => {});
-      vi.spyOn(console, 'log').mockImplementation(() => {});
+    // Wait for the timer's write without requesting another save.
+    const settle = async (store: StateStore, ms: number) => {
+      await vi.advanceTimersByTimeAsync(ms);
+      await store['_saveInFlight'];
     };
     const failSaves = async (store: StateStore, count: number) => {
       for (let i = 0; i < count; i++) {
@@ -628,6 +628,46 @@ describe('StateStore', () => {
       }
     };
 
+    it('keeps the original session save deadline across a refused configuration write', async () => {
+      const store = new StateStore(testFilePath);
+      store.setConfig({ maxConcurrentSessions: 3 });
+      store.saveNow();
+      store.setSession('pending', createMockSessionState('pending'));
+      await settle(store, 400);
+      chmodSync(testDir, 0o500);
+      try {
+        await expect(store.commitConfig({ maxConcurrentSessions: 7 })).rejects.toThrow('save not acknowledged');
+      } finally {
+        chmodSync(testDir, 0o700);
+      }
+      await settle(store, 99);
+      expect(new StateStore(testFilePath).getSession('pending')).toBeFalsy();
+      await settle(store, 1);
+      const saved = new StateStore(testFilePath);
+      expect(saved.getSession('pending')?.id).toBe('pending');
+      expect(saved.getConfig().maxConcurrentSessions).toBe(3);
+    });
+
+    it('releases an unsaved edit after the breaker is reset without a new mutation', async () => {
+      const store = new StateStore(testFilePath);
+      store.setConfig({ maxConcurrentSessions: 3 });
+      store.saveNow();
+      chmodSync(testDir, 0o500);
+      try {
+        await failSaves(store, 3);
+      } finally {
+        chmodSync(testDir, 0o700);
+      }
+      store.resetCircuitBreaker();
+      await settle(store, 500);
+      expect(new StateStore(testFilePath).getSession('full-2')?.id).toBe('full-2');
+    });
+
+    const silence = () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+    };
     it.each([
       { failures: 1, clockShift: 0 },
       { failures: 2, clockShift: 0 },
@@ -646,9 +686,7 @@ describe('StateStore', () => {
       }
       expect(Object.keys(JSON.parse(readFileSync(testFilePath, 'utf8')).sessions)).toEqual(['before']);
       if (clockShift) vi.setSystemTime(Date.now() + clockShift);
-      await vi.advanceTimersByTimeAsync(61_000);
-      // Only the breaker's own timer writes here: wait for its write, do not request one.
-      await (store as unknown as { _saveInFlight: Promise<unknown> | null })._saveInFlight;
+      await settle(store, 61_000);
       const sessions = Object.keys(JSON.parse(readFileSync(testFilePath, 'utf8')).sessions);
       expect(sessions).toEqual(expect.arrayContaining(['before', 'full-0', `full-${failures - 1}`]));
       store.setSession('after', createMockSessionState('after'));
@@ -668,8 +706,7 @@ describe('StateStore', () => {
         chmodSync(testDir, 0o700);
       }
       expect(existsSync(nested)).toBe(false);
-      await vi.advanceTimersByTimeAsync(2_001);
-      await (store as unknown as { _saveInFlight: Promise<unknown> | null })._saveInFlight;
+      await settle(store, 2_001);
       expect(JSON.parse(readFileSync(nested, 'utf8')).sessions.pending).toBeDefined();
     });
 

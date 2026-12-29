@@ -2088,13 +2088,24 @@ export interface NativeBoxedProviderObservation {
 
 export type ProviderWriterCheck = 'prepare' | 'claim' | 'unused' | 'retire-unused';
 
+export interface NativeSaveWake {
+  readonly delayMs: number;
+  readonly retry: boolean;
+}
+
 export interface NativeMainStatePublication {
   observeInitial(bytes?: Buffer): void;
   matchesObserved(bytes?: Buffer): boolean;
   recordAcknowledged(json: string): boolean;
-  recordFailure(nowMs: number): { delayMs: number; opened: boolean };
-  retryDelayMs(nowMs: number): number;
-  resetRetry(): boolean;
+  recordFailure(nowMs: number): { wake: NativeSaveWake; opened: boolean };
+  requestSave(nowMs: number): NativeSaveWake | null | undefined;
+  takeSave(nowMs: number, timer: boolean): 'idle' | 'write' | NativeSaveWake;
+  stageChecked(): void;
+  sealChecked(): void;
+  declineChecked(nowMs: number): NativeSaveWake | null | undefined;
+  cancelSaves(): void;
+  nextSave(nowMs: number): NativeSaveWake | null | undefined;
+  resetRetry(nowMs: number): NativeSaveWake | null | undefined;
 }
 
 export interface MainStateProblem {

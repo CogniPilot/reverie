@@ -4,7 +4,7 @@ mod records;
 pub mod tab_layout;
 pub mod usage;
 
-pub use publication::{MainStatePublication, SaveRetry};
+pub use publication::{MainStatePublication, SaveDecision, SaveRetry, SaveWake};
 pub use records::{
     DetachedRetirement, SavedBootOffer, SavedCodexThreadRepair, SavedDeletion, SavedPaneRestore,
     SessionFragments, SessionRetirement, StaleSession, StaleSessionSweep,

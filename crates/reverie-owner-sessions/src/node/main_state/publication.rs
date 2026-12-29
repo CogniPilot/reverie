@@ -2,67 +2,125 @@
 
 use napi::{
     Env, Task,
-    bindgen_prelude::{AsyncTask, Buffer, Function},
+    bindgen_prelude::{AsyncTask, Buffer, Either, Function},
 };
 use napi_derive::napi;
 use reverie_store::{
     StoreError, StoreFault,
-    main_state::{self, MainStatePublication, SaveKind},
+    main_state::{self, MainStatePublication, SaveDecision, SaveKind, SaveWake},
 };
 use std::{
+    cell::RefCell,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
+// The publication guard can synchronously report a new edit. Borrow the
+// writer only for individual transitions and release it before calling JS.
 #[napi]
-pub struct OfficeMainStatePublication(MainStatePublication);
+pub struct OfficeMainStatePublication(RefCell<MainStatePublication>);
 
 #[napi]
 impl OfficeMainStatePublication {
     #[napi(constructor)]
     pub fn new(path: String) -> Self {
-        Self(MainStatePublication::new(PathBuf::from(path)))
+        Self(RefCell::new(MainStatePublication::new(PathBuf::from(path))))
     }
 
     #[napi]
-    pub fn observe_initial(&mut self, bytes: Option<Buffer>) {
-        self.0.observe_initial(bytes.as_deref());
+    pub fn observe_initial(&self, bytes: Option<Buffer>) {
+        self.0.borrow_mut().observe_initial(bytes.as_deref());
     }
 
     #[napi]
     pub fn matches_observed(&self, bytes: Option<Buffer>) -> bool {
-        self.0.matches_observed(bytes.as_deref())
+        self.0.borrow().matches_observed(bytes.as_deref())
     }
 
     #[napi]
-    pub fn record_acknowledged(&mut self, json: String) -> bool {
-        self.0.record_acknowledged(json)
+    pub fn record_acknowledged(&self, json: String) -> bool {
+        self.0.borrow_mut().record_acknowledged(json)
     }
 
     #[napi]
-    pub fn record_failure(&mut self, now_ms: f64) -> OfficeSaveRetry {
-        let retry = self.0.record_failure(now_ms);
+    pub fn record_failure(&self, now_ms: f64) -> OfficeSaveRetry {
+        let retry = self.0.borrow_mut().record_failure(now_ms);
         OfficeSaveRetry {
-            delay_ms: retry.delay_ms,
+            wake: retry.wake.into(),
             opened: retry.opened,
         }
     }
 
     #[napi]
-    pub fn retry_delay_ms(&self, now_ms: f64) -> f64 {
-        self.0.retry_delay_ms(now_ms)
+    pub fn request_save(&self, now_ms: f64) -> Option<OfficeSaveWake> {
+        self.0.borrow_mut().request_save(now_ms).map(Into::into)
     }
 
     #[napi]
-    pub fn reset_retry(&mut self) -> bool {
-        self.0.reset_retry()
+    pub fn take_save(&self, now_ms: f64, timer: bool) -> Either<String, OfficeSaveWake> {
+        match self.0.borrow_mut().take_save(now_ms, timer) {
+            SaveDecision::Idle => Either::A("idle".into()),
+            SaveDecision::Write => Either::A("write".into()),
+            SaveDecision::Wait(wake) => Either::B(wake.into()),
+        }
+    }
+
+    #[napi]
+    pub fn stage_checked(&self) -> napi::Result<()> {
+        self.0
+            .borrow_mut()
+            .stage_checked()
+            .map_err(|e| napi::Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
+    pub fn seal_checked(&self) -> napi::Result<()> {
+        self.0
+            .borrow_mut()
+            .seal_checked()
+            .map_err(|e| napi::Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
+    pub fn decline_checked(&self, now_ms: f64) -> Option<OfficeSaveWake> {
+        self.0.borrow_mut().decline_checked(now_ms).map(Into::into)
+    }
+
+    #[napi]
+    pub fn cancel_saves(&self) {
+        self.0.borrow_mut().cancel_saves();
+    }
+
+    #[napi]
+    pub fn next_save(&self, now_ms: f64) -> Option<OfficeSaveWake> {
+        self.0.borrow().next_save(now_ms).map(Into::into)
+    }
+
+    #[napi]
+    pub fn reset_retry(&self, now_ms: f64) -> Option<OfficeSaveWake> {
+        self.0.borrow_mut().reset_retry(now_ms).map(Into::into)
     }
 }
 
 #[napi(object, object_from_js = false)]
 pub struct OfficeSaveRetry {
-    pub delay_ms: u32,
+    pub wake: OfficeSaveWake,
     pub opened: bool,
+}
+
+#[napi(object, object_from_js = false)]
+pub struct OfficeSaveWake {
+    pub delay_ms: f64,
+    pub retry: bool,
+}
+
+impl From<SaveWake> for OfficeSaveWake {
+    fn from(wake: SaveWake) -> Self {
+        Self {
+            delay_ms: wake.delay_ms,
+            retry: wake.retry,
+        }
+    }
 }
 
 #[napi(object)]
@@ -111,7 +169,7 @@ pub fn office_publish_main_state(
     recovery: Option<OfficeMainStateRecoveryRevision>,
 ) -> Option<OfficeMainStateProblem> {
     let path = Path::new(&path);
-    let expected = match publication.0.expected(path) {
+    let expected = match publication.0.borrow().expected(path) {
         Ok(expected) => expected,
         Err(error) => return Some(error.into()),
     };
@@ -144,7 +202,7 @@ pub fn office_save_main_state(
     publication: &OfficeMainStatePublication,
 ) -> AsyncTask<SaveState> {
     let path = PathBuf::from(path);
-    let expected = publication.0.expected(&path).map_err(Into::into);
+    let expected = publication.0.borrow().expected(&path).map_err(Into::into);
     AsyncTask::new(SaveState {
         path,
         json,

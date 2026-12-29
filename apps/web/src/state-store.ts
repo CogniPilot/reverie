@@ -19,8 +19,7 @@
  *
  * Reverie uses its own state directory and leaves historical installations untouched.
  *
- * @dependencies types (AppState, GlobalStats, TokenStats),
- *   utils (Debouncer)
+ * @dependencies types (AppState, GlobalStats, TokenStats), native main state writer
  * @consumedby web/server, hooks-config, and most subsystems
  *
  * @module state-store
@@ -36,7 +35,6 @@ import {
   TokenStats,
   TokenUsageEntry,
 } from './types.js';
-import { Debouncer } from './utils/index.js';
 import type { DeletionEndpoint, DeletionInput, DetachedSessionRetirement, LiveSessionMap, NativeSavedDeletion } from './rust-front/live-session-map.js';
 import { dataPath } from './config/instance.js';
 import type { TabLayout } from './tab-layout.js';
@@ -52,16 +50,13 @@ import {
   requireDockerAbsentSessionRetirement,
 } from './docker-absent-reprovision-proof.js';
 import { DockerEmployeeContinuationError } from './docker-employee-continuation.js';
-import { nativeOffice, type NativeMainStatePublication, type NativeUsageUpdate, type ProviderWriterCheck } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeMainStatePublication, type NativeSaveWake, type NativeUsageUpdate, type ProviderWriterCheck } from './owner-auth/native-module.js';
 import { publishStateFile, saveStateFile, StateFileWriteError } from './state-file-publication.js';
 /** A local denial was written inside an office container. It may be cleared
  * only together with a saved boxed view of a container proven absent: that
  * office incarnation, and any process it launched, no longer exists. */
 const DOCKER_ABSENT_LAUNCH_TRANSPORTS: readonly string[] = ['docker', 'local-mux', 'local-pty'];
 import { PROVIDER_LAUNCH_DISK_KEY, projectProviderState, stageProviderLaunch, type ProviderLaunchSource, type ProviderLaunchIntent, ProviderLaunchHistory, ProviderLaunchPublication } from './provider-launch-publication.js';
-
-/** Debounce delay for batching state writes (ms) */
-const SAVE_DEBOUNCE_MS = 500;
 
 /**
  * Persistent JSON state storage with debounced writes.
@@ -387,7 +382,7 @@ export class StateStore {
       if (plan.uncertainty && this.#publicationUncertainty === plan.uncertainty)
         this.#publicationUncertainty = undefined;
       this.writeSavedSession(session.id, plan.snapshot);
-      this.dirty = this.serializeState() !== plan.attempted;
+      if (this.serializeState() !== plan.attempted) this.save();
       if (plan.publication)
         ProviderLaunchPublication.prototype.consumeStoppedRetirement.call(plan.publication, session, attempt);
     });
@@ -396,11 +391,8 @@ export class StateStore {
   private state: AppState;
   readonly #mainPublication: NativeMainStatePublication;
   private filePath: string;
-  private saveDeb = new Debouncer(SAVE_DEBOUNCE_MS);
-  private dirty: boolean = false;
+  private saveTimer?: ReturnType<typeof setTimeout>;
   private savedSessions!: NativeSavedSessions;
-
-  private breakerRetryTimer: ReturnType<typeof setTimeout> | undefined;
 
   // Guard against concurrent saveNowAsync() calls (debounce can race with in-flight write)
   private _saveInFlight: Promise<unknown> | null = null;
@@ -614,9 +606,10 @@ export class StateStore {
     if (this.#publicationUncertainty) throw this.#publicationUncertainty;
   }
   private holdMainPublication(cause: unknown): StatePublicationUnconfirmedError {
+    this.#mainPublication.cancelSaves();
+    this.armSave();
     if (!this.#publicationUncertainty) {
       this.#publicationUncertainty = new StatePublicationUnconfirmedError(cause);
-      this.saveDeb.cancel();
       const diagnostic = (message: string) => {
         // A failed diagnostic cannot replace the original private evidence or skip notices.
         try {
@@ -707,12 +700,6 @@ export class StateStore {
     };
   }
 
-  private cancelBreakerRetry(closed: boolean): void {
-    if (this.breakerRetryTimer) clearTimeout(this.breakerRetryTimer);
-    this.breakerRetryTimer = undefined;
-    if (closed) console.log('[StateStore] Circuit breaker CLOSED - save succeeded');
-  }
-
   /** A definite refusal needs a retry even if nobody edits the state again. */
   private recordSaveFailure(what: 'writes' | 'serialization'): void {
     const retry = this.#mainPublication.recordFailure(performance.now());
@@ -723,20 +710,21 @@ export class StateStore {
         /* Denial remains installed. */
       }
     }
-    this.scheduleBreakerRetry(retry.delayMs);
+    this.armSave(retry.wake);
   }
 
-  /** Unsaved state is written by itself once space returns, even when nothing else asks for a save. */
-  private scheduleBreakerRetry(delayMs: number): void {
-    if (this.breakerRetryTimer) clearTimeout(this.breakerRetryTimer);
-    this.breakerRetryTimer = setTimeout(() => {
-      this.breakerRetryTimer = undefined;
-      if (!this.dirty || this.#publicationUncertainty) return;
-      this.saveNowAsync().catch((err) => {
-        console.error('[StateStore] Breaker retry save failed:', err);
+  /** The native writer rechecks the current deadline inside the serialized turn. */
+  private armSave(wake?: NativeSaveWake | null): void {
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = undefined;
+    if (!wake || this.#publicationUncertainty) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = undefined;
+      this.serializeWrite(() => this._doSaveAsync(true)).catch((err) => {
+        console.error('[StateStore] Async save failed:', err);
       });
-    }, delayMs);
-    this.breakerRetryTimer.unref?.();
+    }, wake.delayMs);
+    if (wake.retry) this.saveTimer.unref?.();
   }
 
   private ensureDir(): void {
@@ -798,32 +786,19 @@ export class StateStore {
     }
   }
 
-  /**
-   * Schedules a debounced save.
-   * Multiple calls within 500ms are batched into a single disk write.
-   * Uses async I/O to avoid blocking the event loop.
-   */
+  /** Notify the native writer of an edit. Already scheduled edits share a wake. */
   save(): void {
-    this.dirty = true;
     if (this.#publicationUncertainty) return;
-    if (this.saveDeb.isPending) return; // Already scheduled
-    this.saveDeb.schedule(() => {
-      this.saveNowAsync().catch((err) => {
-        console.error('[StateStore] Async save failed:', err);
-      });
-    });
+    const wake = this.#mainPublication.requestSave(performance.now());
+    if (wake) this.armSave(wake);
   }
 
   /**
-   * Async version of saveNow — used by the debounced save() path.
-   * Uses non-blocking fs.promises to avoid blocking the event loop during
-   * the debounced write cycle. For synchronous shutdown flush, use saveNow().
-   *
-   * Guards against concurrent execution: if a save is already in flight,
-   * waits for it to complete then re-checks dirty flag before starting another.
+   * Queue an immediate flush behind any earlier writer. The native owner
+   * decides whether an ordinary save is still due when this turn starts.
    */
   async saveNowAsync(): Promise<void> {
-    return this.serializeWrite(() => this._doSaveAsync());
+    return this.serializeWrite(() => this._doSaveAsync(false));
   }
 
   /** All main-state writers share this queue, including acknowledged watcher intents. */
@@ -1053,18 +1028,18 @@ export class StateStore {
     // An acknowledged write is never refused by the save breaker: it is rare, it reports its own failure to its
     // caller, and its success is the first proof that space has returned, which closes the breaker.
     validate();
-    this.saveDeb.cancel();
     const before = this.serializeState();
     if (before === null) throw new Error('Acknowledged state publication unavailable');
+    this.#mainPublication.stageChecked();
+    this.armSave();
     let published = false;
     let attempted: string | null = null;
     try {
       mutate();
-      this.saveDeb.cancel();
-      this.dirty = true;
       this.ensureDir();
       const json = projection ? projection(before) : this.serializeState();
       if (json === null) throw new Error('Acknowledged state publication unavailable');
+      this.#mainPublication.sealChecked();
       attempted = json;
       try {
         const revision = recovery?.uncertainty ? { before: recovery.before } : undefined;
@@ -1074,22 +1049,22 @@ export class StateStore {
       }
       published = true;
       validate();
-      this.dirty = false;
       this.confirmMainState(json);
     } catch (error) {
-      restore(before);
-      this.dirty = true;
+      const rollbackErrors: unknown[] = [];
+      try { restore(before); } catch (restoreError) { rollbackErrors.push(restoreError); }
       const failure = error instanceof StateFileWriteError ? error : undefined;
       const cause = Object.freeze({
         error: failure ? failure.detail : error,
-        cleanupErrors: Object.freeze(failure?.cleanupErrors ?? []),
+        cleanupErrors: Object.freeze([...(failure?.cleanupErrors ?? []), ...rollbackErrors]),
         [purpose + 'Publication']: Object.freeze({ before, attempted }),
       });
-      if (published || failure?.uncertain) {
+      if (published || failure?.uncertain || rollbackErrors.length) {
         const held = this.holdMainPublication(cause);
         if (recovery) recovery.uncertainty ??= held;
         throw held;
       }
+      this.armSave(this.#mainPublication.declineChecked(performance.now()));
       const message = {
         watcher: 'Watcher state commit unconfirmed; delivery held',
         provider: 'Provider launch publication unconfirmed; dispatch refused',
@@ -1142,37 +1117,35 @@ export class StateStore {
     try {
       return this.assembleStateJson();
     } catch (error) {
-      console.error('[StateStore] Failed to assemble main state:', error);
-      this.recordSaveFailure('serialization');
+      try { console.error('[StateStore] Failed to assemble main state:', error); } catch { /* Keep the original outcome. */ }
       return null;
     }
   }
-  private prepareOrdinarySave(): string | null {
+  private prepareOrdinarySave(timer: boolean): string | null {
     this.assertMainPublication();
-    this.saveDeb.cancel();
-    if (!this.dirty) return null;
-    const remaining = this.#mainPublication.retryDelayMs(performance.now());
-    if (remaining > 0) {
-      // A timer can fire just before the deadline. Keep a wake scheduled.
-      this.scheduleBreakerRetry(remaining);
-      console.warn('[StateStore] Circuit breaker open - skipping save (too many consecutive failures)');
-      return null;
-    }
+    const decision = this.#mainPublication.takeSave(performance.now(), timer);
+    this.armSave(typeof decision === 'object' ? decision : undefined);
+    if (decision !== 'write') return null;
     try {
       this.ensureDir();
     } catch (error) {
       this.recordSaveFailure('writes');
       throw error;
     }
-    return this.serializeState();
+    const json = this.serializeState();
+    if (json === null) this.recordSaveFailure('serialization');
+    return json;
   }
 
   private confirmMainState(json: string): void {
-    this.cancelBreakerRetry(this.#mainPublication.recordAcknowledged(json));
+    const closed = this.#mainPublication.recordAcknowledged(json);
+    this.armSave(this.#mainPublication.nextSave(performance.now()));
+    if (closed) {
+      try { console.log('[StateStore] Circuit breaker CLOSED - save succeeded'); } catch { /* Already committed. */ }
+    }
   }
 
   private failedMainSave(error: unknown): void {
-    this.dirty = true;
     const failure = error instanceof StateFileWriteError ? error : undefined;
     if (failure?.uncertain) {
       throw this.holdMainPublication(Object.freeze({
@@ -1188,11 +1161,9 @@ export class StateStore {
     this.recordSaveFailure('writes');
   }
 
-  private async _doSaveAsync(): Promise<void> {
-    const json = this.prepareOrdinarySave();
+  private async _doSaveAsync(timer: boolean): Promise<void> {
+    const json = this.prepareOrdinarySave(timer);
     if (json === null) return;
-    // Clear before dispatch so edits during the native write schedule another save.
-    this.dirty = false;
     try {
       await saveStateFile(this.filePath, json, this.#mainPublication);
       this.confirmMainState(json);
@@ -1209,11 +1180,10 @@ export class StateStore {
       this.save();
       return;
     }
-    const json = this.prepareOrdinarySave();
+    const json = this.prepareOrdinarySave(false);
     if (json === null) return;
     try {
       publishStateFile(this.filePath, json, this.#mainPublication);
-      this.dirty = false;
       this.confirmMainState(json);
     } catch (error) {
       this.failedMainSave(error);
@@ -1237,12 +1207,12 @@ export class StateStore {
         const recovered = this._mergeWithInitialState(parsed);
         this.fenceBackupCronJobs(recovered, this.state);
         recovered.config.stateFilePath = this.filePath;
-        this.saveDeb.cancel();
         this.state = this.withSessionRecords(recovered);
-        console.log('[StateStore] Successfully recovered state from backup');
-        // Reset circuit breaker after successful recovery
-        this.cancelBreakerRetry(this.#mainPublication.resetRetry());
+        this.#mainPublication.cancelSaves();
+        this.armSave();
+        this.#mainPublication.resetRetry(performance.now());
         this.save();
+        try { console.log('[StateStore] Successfully recovered state from backup'); } catch { /* Save is scheduled. */ }
         return true;
       }
     } catch (err) {
@@ -1256,7 +1226,7 @@ export class StateStore {
    */
   resetCircuitBreaker(): void {
     this.assertMainPublication();
-    this.cancelBreakerRetry(this.#mainPublication.resetRetry());
+    this.armSave(this.#mainPublication.resetRetry(performance.now()));
     console.log('[StateStore] Circuit breaker manually reset');
   }
 
@@ -1561,7 +1531,7 @@ export class StateStore {
     if (this._saveInFlight) throw new Error('State write is in progress; reset refused');
     this.state = this.withSessionRecords(createInitialState());
     this.state.config.stateFilePath = this.filePath;
-    this.dirty = true;
+    this.save();
     this.saveNow(); // Immediate save for reset operations
   }
 

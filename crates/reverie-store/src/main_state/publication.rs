@@ -1,4 +1,8 @@
-//! The running writer's acknowledged revision and retry window.
+//! The running writer's acknowledged revision and pending ordinary saves.
+
+mod schedule;
+use schedule::Schedule;
+pub use schedule::{SaveDecision, SaveWake};
 
 use crate::error::{Result, StoreError, StoreFault, need};
 use std::{
@@ -21,7 +25,7 @@ enum ObservedRevision {
 /// Every definite failure schedules a wake. Only repeated failures defer new saves.
 #[must_use]
 pub struct SaveRetry {
-    pub delay_ms: u32,
+    pub wake: SaveWake,
     pub opened: bool,
 }
 
@@ -33,21 +37,15 @@ struct RetryWindow {
 }
 
 impl RetryWindow {
-    fn record_failure(&mut self, now_ms: f64) -> SaveRetry {
+    fn record_failure(&mut self, now_ms: f64) -> (u32, bool) {
         self.failures = self.failures.saturating_add(1);
         if self.failures < FAILURES_BEFORE_BACKOFF {
-            return SaveRetry {
-                delay_ms: FIRST_RETRY_MS,
-                opened: false,
-            };
+            return (FIRST_RETRY_MS, false);
         }
         let opened = self.delay_ms == 0;
         self.delay_ms = (self.delay_ms * 2).clamp(FIRST_RETRY_MS, MAX_RETRY_MS);
         self.until_ms = now_ms + f64::from(self.delay_ms);
-        SaveRetry {
-            delay_ms: self.delay_ms,
-            opened,
-        }
+        (self.delay_ms, opened)
     }
 }
 
@@ -56,6 +54,7 @@ pub struct MainStatePublication {
     path: PathBuf,
     revision: ObservedRevision,
     retry: RetryWindow,
+    schedule: Schedule,
 }
 
 impl MainStatePublication {
@@ -65,6 +64,7 @@ impl MainStatePublication {
             path,
             revision: ObservedRevision::Unobserved,
             retry: RetryWindow::default(),
+            schedule: Schedule::default(),
         }
     }
 
@@ -106,24 +106,30 @@ impl MainStatePublication {
     /// Advance only after the transaction and its caller's post-write check succeed.
     pub fn record_acknowledged(&mut self, bytes: String) -> bool {
         self.revision = ObservedRevision::Present(Arc::from(bytes.into_bytes()));
-        self.reset_retry()
+        self.schedule.accept();
+        std::mem::take(&mut self.retry).delay_ms != 0
     }
 
     pub fn record_failure(&mut self, now_ms: f64) -> SaveRetry {
-        self.retry.record_failure(now_ms)
+        let (delay_ms, opened) = self.retry.record_failure(now_ms);
+        SaveRetry {
+            wake: self.schedule.retry(now_ms, delay_ms, self.retry.until_ms),
+            opened,
+        }
     }
 
     /// Use the same monotonic clock as record_failure. A timer may wake early.
     /// Re-arm it for the remaining whole milliseconds, rounded up.
     #[must_use]
-    pub fn retry_delay_ms(&self, now_ms: f64) -> f64 {
+    fn retry_delay_ms(&self, now_ms: f64) -> f64 {
         (self.retry.until_ms - now_ms)
             .clamp(0.0, f64::from(self.retry.delay_ms))
             .ceil()
     }
 
-    pub fn reset_retry(&mut self) -> bool {
-        std::mem::take(&mut self.retry).delay_ms != 0
+    pub fn reset_retry(&mut self, now_ms: f64) -> Option<SaveWake> {
+        self.retry = RetryWindow::default();
+        self.schedule.reset_retry(now_ms)
     }
 }
 
@@ -159,7 +165,7 @@ mod tests {
         let mut writer = MainStatePublication::new("state.json".into());
         for now in [9_000., 9_001.] {
             let retry = writer.record_failure(now);
-            assert_eq!(retry.delay_ms, 2_000);
+            assert!((retry.wake.delay_ms - 2_000.).abs() < f64::EPSILON);
             assert!(!retry.opened);
             assert!(writer.retry_delay_ms(now) <= 0.);
         }
@@ -175,7 +181,7 @@ mod tests {
         assert!(writer.retry_delay_ms(9_002.) <= 0.);
         let first = writer.record_failure(10_000.);
         assert!(first.opened);
-        assert_eq!(first.delay_ms, 2_000);
+        assert!((first.wake.delay_ms - 2_000.).abs() < f64::EPSILON);
         for early in [11_999., 11_999.9] {
             assert!((writer.retry_delay_ms(early) - 1.).abs() < f64::EPSILON);
         }
@@ -185,7 +191,7 @@ mod tests {
         for delay in [4_000, 8_000, 16_000, 32_000, 60_000, 60_000] {
             let next = writer.record_failure(now);
             assert!(!next.opened);
-            assert_eq!(next.delay_ms, delay);
+            assert!((next.wake.delay_ms - f64::from(delay)).abs() < f64::EPSILON);
             assert!(writer.retry_delay_ms(now + f64::from(delay) - 1.) > 0.);
             now += f64::from(delay);
             assert!(writer.retry_delay_ms(now) <= 0.);
