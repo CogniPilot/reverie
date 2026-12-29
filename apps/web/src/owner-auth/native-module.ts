@@ -2097,7 +2097,6 @@ export interface NativeBoxedProviderObservation {
   exit(): NativeBoxedProviderExit | null | undefined;
 }
 
-export type ProviderWriterCheck = 'prepare' | 'claim' | 'unused' | 'retire-unused';
 
 export interface NativeSaveWake {
   readonly delayMs: number;
@@ -2117,6 +2116,8 @@ export interface NativeMainStateImport {
 
 export interface NativeStoppedRevision { readonly stoppedRevision: unique symbol }
 export interface NativeStateSubmission { readonly submission: unique symbol }
+export interface NativeProviderWrite { readonly providerWrite: unique symbol }
+export interface NativeLaunchSubmission { readonly ticket: NativeStateSubmission; readonly attempted: string }
 export type CheckedStatePurpose = 'watcher' | 'provider' | 'config' | 'recovery-stopped' | 'plan-target' | 'boxed-adoption';
 
 export interface NativeMainStatePublication {
@@ -2131,6 +2132,7 @@ export interface NativeMainStatePublication {
   publicationHeld(): boolean;
   allowsRecovery(previous?: NativeStoppedRevision): boolean;
   submit(json: string, purpose: CheckedStatePurpose | 'ordinary', recovery?: NativeStoppedRevision): NativeStateSubmission;
+  submitLaunch(write: NativeProviderWrite, base: string, id: string, snapshot: string, previous?: string): NativeLaunchSubmission;
   confirmBoxed(ticket: NativeStateSubmission): boolean;
   acknowledge(ticket: NativeStateSubmission): boolean;
   rejectSubmission(uncertain: boolean, ticket?: NativeStateSubmission): boolean;
@@ -2197,17 +2199,18 @@ interface NativeProviderLaunch {
   checkBinding(original: boolean, wire: string): void;
   checkPrepare(original: boolean, wire: string): void;
   prepare(original: boolean, wire: string): string;
-  admitWriter(original: boolean, current: boolean): void;
-  acknowledge(confirmed: boolean): void;
+  admitWriter(original: boolean, current: boolean, writer: NativeMainStatePublication): NativeProviderWrite;
+  acknowledge(current: boolean): void;
   failPreparation(): void;
   checkArmed(): void;
-  claim(consumed: boolean): void;
+  claim(current: boolean): void;
   requireClaimed(wire: string): void;
   reserveDirectPty(original: boolean, wire: string): NativeDirectPtyDispatch;
   consumeConsoleDirectPty(wire: string, dispatch: NativeDirectPtyDispatch): void;
   takeMuxDispatch(original: boolean, wire: string): void;
   settle(returned: boolean): void;
-  retireUnused(acknowledged: boolean): void;
+  readonly acknowledgedUnused: boolean;
+  retireUnused(original: boolean): void;
   retireStopped(acknowledged: boolean): void;
 }
 
@@ -2444,7 +2447,6 @@ interface OfficeModule {
   officeSaveMainState(
     path: string, ticket: NativeStateSubmission, publication: NativeMainStatePublication
   ): Promise<MainStateProblem | null | undefined>;
-  OfficeProviderLaunchAcknowledgement: new () => { verify(stage: ProviderWriterCheck, current: boolean): boolean };
   OfficeProviderLaunchHistory: new () => {
     readonly observed: boolean;
     hold(): void;
@@ -2455,7 +2457,7 @@ interface OfficeModule {
   };
   officeProjectProviderState(base: string, edit: {
     sessionId: string;
-    kind: 'launch' | 'retire-unused' | 'retire-stopped';
+    kind: 'retire-unused' | 'retire-stopped';
     previous?: string;
     next?: string;
     snapshot?: string;
@@ -3369,7 +3371,7 @@ export function nativeOffice(): OfficeModule {
     'officeRecoveryComposerReady', 'officeDeliverRecoveryPrompt',
     'OfficeInputSubject', 'OfficeInputObject', 'OfficeInputReceipts', 'officeInputReceiptQuery', 'OfficeInputAttempt', 'OfficeOwnerStops', 'officeOwnerStopReply',
     'officeCaptureWorkerViewer', 'officeWorkerMuxCommand', 'officeWorkerPtyCommand',
-    'OfficeProviderLaunch', 'OfficeProviderLaunchAcknowledgement', 'OfficeProviderLaunchHistory',
+    'OfficeProviderLaunch', 'OfficeProviderLaunchHistory',
     'officeProjectProviderState',
     'officeProviderScreenEvidence',
     'officePlainTerminalPrompt', 'officeTerminalInputFingerprint',
@@ -3436,7 +3438,7 @@ export function nativeOffice(): OfficeModule {
   }
   requireNativeMethods(candidate.OfficeMainStatePublication, [
     'open', 'fresh', 'importBackup', 'prepareDirectory', 'checkLaunch', 'checkRetiredLaunch', 'selectStoppedRevision', 'checkStoppedRevision',
-    'stageChecked', 'publicationHeld', 'allowsRecovery', 'submit', 'acknowledge', 'rejectSubmission', 'confirmBoxed',
+    'stageChecked', 'publicationHeld', 'allowsRecovery', 'submit', 'submitLaunch', 'acknowledge', 'rejectSubmission', 'confirmBoxed',
   ]);
   requireNativeMethods(candidate.OfficeStateSessions, [
     'readField', 'selectField', 'patchField', 'checkpointFields', 'sealFields', 'rollbackFields', 'snapshot',

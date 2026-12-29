@@ -139,6 +139,13 @@ adoption can confirm the exact submitted revision under the file lock.
 The console still runs the timer, queues callbacks, applies the remaining
 session changes and reports failures to subscribers.
 
+The Rust writer binds a provider launch to the admitted operation and the
+current revision of the original state writer. It projects the intent from
+that launch's scope, attempt and recipe alongside the saved session. Only
+settlement of this write can arm the launch. A claim consumes the unused
+intent once. If execution authority expires first, recovery can still retire
+that unclaimed intent. The console checks the live session and row identities.
+
 Rust selects the caller's live registration for each tab setting. A closing
 session remains readable while edits are held. Only a stopped pin can reach
 the saved record, and a pending start protects that record. For a local

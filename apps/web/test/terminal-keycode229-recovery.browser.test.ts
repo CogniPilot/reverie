@@ -24,7 +24,8 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { chromium, type Browser, type Page } from 'playwright';
+import type { Browser, Page } from 'playwright';
+import { launchTerminalBrowser } from './helpers/terminal-chromium.js';
 import { WebServer } from '../src/web/server.js';
 
 import { startBehindFront } from './helpers/front.js';
@@ -39,11 +40,30 @@ describe('orphaned terminal input recovery wiring', () => {
     server = new WebServer(0, false, true);
     await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
-    browser = await chromium.launch({ headless: true });
+    browser = await launchTerminalBrowser();
     page = await browser.newPage();
-    await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+    // Open the terminal workspace with grid support. Chat hides the primary
+    // xterm, and single-session debug hides the tile mount.
+    await page.goto(`${baseUrl}/?legacy=1`, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => (window as any).app?.terminal, null, { timeout: 30000 });
     await page.waitForFunction(() => (window as any).app?._keyCode229Recovery, null, { timeout: 30000 });
+    await page.evaluate(async () => {
+      const w = window as any;
+      if (!(await w.app._inputJournalReady)) throw new Error('Input journal unavailable');
+      w.__prepareKeyboardInput = (textarea: HTMLTextAreaElement, record: (id: string, data: string) => void) => {
+        // Switching the synthetic session needs the same input check as selectSession.
+        w.app._syncRawInputAvailability();
+        textarea.focus();
+        if (document.activeElement !== textarea || textarea.readOnly || textarea.disabled) {
+          throw new Error('Expected an editable terminal with focus');
+        }
+        // Local echo queues a batch and waits for the storage acknowledgement.
+        w.app._sendInputAsync = async (id: string, data: string) => {
+          record(id, data);
+          return true;
+        };
+      };
+    });
   }, 90000);
 
   afterAll(async () => {
@@ -74,7 +94,6 @@ describe('orphaned terminal input recovery wiring', () => {
         app._localEchoEnabled = false;
         app._pendingInput = '';
         app._lastKeystrokeTime = 0;
-        app._sendInputAsync = (_sessionId: string, chunk: string) => sent.push(chunk);
         // The controller object is Object.freeze()d, so count xterm's own
         // canonical emissions by swapping the (writable) property on app.
         app._keyCode229Recovery = {
@@ -85,7 +104,7 @@ describe('orphaned terminal input recovery wiring', () => {
           },
           destroy: () => rec.destroy(),
         };
-        textarea.focus();
+        (window as any).__prepareKeyboardInput(textarea, (_id: string, chunk: string) => sent.push(chunk));
 
         const down = new KeyboardEvent('keydown', {
           key: 'Unidentified',
@@ -183,8 +202,7 @@ describe('orphaned terminal input recovery wiring', () => {
         app._localEchoEnabled = false;
         app._pendingInput = '';
         app._lastKeystrokeTime = 0;
-        app._sendInputAsync = (_sessionId: string, chunk: string) => sent.push(chunk);
-        textarea.focus();
+        (window as any).__prepareKeyboardInput(textarea, (_id: string, chunk: string) => sent.push(chunk));
 
         // One task, no awaits between the three dispatches.
         const charDown = new KeyboardEvent('keydown', {
@@ -264,9 +282,8 @@ describe('orphaned terminal input recovery wiring', () => {
         app._localEchoEnabled = false;
         app._pendingInput = '';
         app._lastKeystrokeTime = 0;
-        app._sendInputAsync = (_sessionId: string, chunk: string) => sent.push(chunk);
         textarea.value = '';
-        textarea.focus();
+        (window as any).__prepareKeyboardInput(textarea, (_id: string, chunk: string) => sent.push(chunk));
 
         for (const ch of 'testing the peompt') {
           key229();
@@ -335,9 +352,8 @@ describe('orphaned terminal input recovery wiring', () => {
         app._localEchoEnabled = localEcho;
         app._pendingInput = '';
         app._lastKeystrokeTime = 0;
-        app._sendInputAsync = (_sessionId: string, chunk: string) => sent.push(chunk);
         textarea.value = '';
-        textarea.focus();
+        (window as any).__prepareKeyboardInput(textarea, (_id: string, chunk: string) => sent.push(chunk));
 
         const typed = autocorrect ? 'testing the peompt' : 'hell';
         for (const ch of typed) {
@@ -475,7 +491,6 @@ describe('orphaned terminal input recovery wiring', () => {
           };
           try {
             app.activeSessionId = 'cod541-not-the-tile';
-            app._sendInputAsync = (sessionId: string, chunk: string) => sent.push([sessionId, chunk]);
             if (scenario === 'selfRescued') {
               // Counts xterm's own canonical emissions: the tile's onData reads the property at
               // call time, and the controller object itself is frozen.
@@ -489,7 +504,7 @@ describe('orphaned terminal input recovery wiring', () => {
               };
             }
             textarea.value = '';
-            textarea.focus();
+            w.__prepareKeyboardInput(textarea, (sessionId: string, chunk: string) => sent.push([sessionId, chunk]));
 
             if (scenario === 'autocorrect') {
               await typeKeys('testing the peompt');

@@ -1,8 +1,8 @@
 /** Private continuation of one actual Session's acknowledged launch intent.
  * The persisted row is a denial after restart, never an execution permit.
  */
-import { verifyProviderLaunchAcknowledgement, type NativeSavedSessions, type NativeTabLayouts, type NativeUsageHistory } from './state-store.js';
-import { nativeOffice, type NativeDirectPtyDispatch, type NativeHookAuthority, type NativeHookDispatch, type NativeWorkspaceCompletionTurn, type NativeWorkspaceStart, type ProviderWriterCheck } from './owner-auth/native-module.js';
+import { verifyProviderLaunchAcknowledgement, type NativeSavedSessions, type NativeTabLayouts, type NativeUsageHistory, type ProviderWriterCheck } from './state-store.js';
+import { nativeOffice, type NativeDirectPtyDispatch, type NativeHookAuthority, type NativeHookDispatch, type NativeWorkspaceCompletionTurn, type NativeWorkspaceStart, type NativeMainStatePublication, type NativeProviderWrite } from './owner-auth/native-module.js';
 
 export const PROVIDER_LAUNCH_DISK_KEY = '__providerLaunchIntentsV1';
 export type ProviderLaunchTransport =
@@ -27,7 +27,6 @@ type ProviderStateEdit = {
   sessionId: string;
   previous?: ProviderLaunchIntent;
 } & (
-  | { kind: 'launch'; next: ProviderLaunchIntent; snapshot: import('./types.js').SessionState }
   | { kind: 'retire-unused'; next?: ProviderLaunchIntent; snapshot?: undefined }
   | { kind: 'retire-stopped'; next?: undefined; snapshot: import('./types.js').SessionState }
 );
@@ -122,7 +121,7 @@ export class ProviderLaunchPublication {
       const acknowledgement = await this.#write(this, row);
       this.assertCurrent();
       this.#native.acknowledge(
-        verifyProviderLaunchAcknowledgement(acknowledgement, this, this.#source.subject, row, 'prepare')
+        verifyProviderLaunchAcknowledgement(acknowledgement, this, this.#source.subject, row, 'current')
       );
       this.#acknowledgement = acknowledgement;
     } catch (cause) {
@@ -132,17 +131,17 @@ export class ProviderLaunchPublication {
   }
 
   /** The canonical writer calls this at the head of its queue, before publishing. */
-  admitWriter(subject: object, row: ProviderLaunchIntent): void {
+  admitWriter(subject: object, row: ProviderLaunchIntent, writer: NativeMainStatePublication): NativeProviderWrite {
     const bound = this.owns(subject) && this.#row === row;
     const current = bound && operations.has(this) && this.#source.current();
-    this.#native.admitWriter(bound, current && (!this.#source.admitWrite || this.#source.admitWrite()));
+    return this.#native.admitWriter(bound, current && (!this.#source.admitWrite || this.#source.admitWrite()), writer);
   }
 
   /** Synchronous one-use claim immediately followed by the original physical effect. */
   claim(): void {
     this.#native.checkArmed();
     this.assertCurrent();
-    this.#native.claim(this.acknowledged(this.#source.subject, 'claim'));
+    this.#native.claim(this.acknowledged(this.#source.subject, 'current'));
   }
 
   assertClaimed(subject: object | undefined, execution: ProviderLaunchExecution | DirectPtyExecution): void {
@@ -219,7 +218,7 @@ export class ProviderLaunchPublication {
   }
   /** Original writer fact only; expired execution authority is intentionally irrelevant. */
   acknowledgedNeverClaimed(subject: object): boolean {
-    return this.acknowledged(subject, 'unused');
+    return this.acknowledged(subject, 'retained') && this.#native.acknowledgedUnused;
   }
   /** Denial join only: equality does not attest socket/process identity or grant execution. */
   matchesRetainedNativeEndpoint(subject: object, configuredSocket: string | undefined): boolean {
@@ -237,7 +236,7 @@ export class ProviderLaunchPublication {
     return this.#row;
   }
   consumeUnusedRetirement(subject: object): void {
-    this.#native.retireUnused(this.acknowledged(subject, 'retire-unused'));
+    this.#native.retireUnused(this.acknowledged(subject, 'retained'));
   }
   /** Invalidates only this original launch after the actual writer acknowledges
    * its exact retirement. No new launch/readiness authority is returned. */

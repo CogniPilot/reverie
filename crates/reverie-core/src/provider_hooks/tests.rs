@@ -15,7 +15,7 @@ fn claimed_publication(ticket: &mut Dispatch) -> Publication {
     let mut launch = Publication::default();
     assert!(ticket.bind_publication(&mut launch));
     launch.prepare([19; 32]).unwrap();
-    launch.admit_writer(true, true).unwrap();
+    launch.admit_writer(true, true).unwrap().committed();
     launch.acknowledge(true).unwrap();
     launch.claim(true).unwrap();
     launch

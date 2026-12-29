@@ -3,7 +3,10 @@
 
 pub mod preparation;
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Phase {
@@ -68,6 +71,7 @@ impl Denial {
 #[derive(Default)]
 pub struct Publication {
     phase: Phase,
+    writer: Writer,
     recipe: Option<[u8; 32]>,
     execution_issued: bool,
     direct_pty_reservation: Option<Arc<()>>,
@@ -122,7 +126,7 @@ impl Publication {
     }
 
     /// Give the original queued writer its only turn to publish the prepared intent.
-    pub fn admit_writer(&mut self, bound: bool, current: bool) -> Result<(), Denial> {
+    pub fn admit_writer(&mut self, bound: bool, current: bool) -> Result<WriterAdmission, Denial> {
         self.check_open()?;
         if self.phase != Phase::Preparing {
             return Err(Denial::WriterAdmission);
@@ -132,15 +136,23 @@ impl Publication {
             self.phase = Phase::Refused;
             return Err(Denial::Changed);
         }
+        let recipe = self.recipe.ok_or(Denial::WriterAdmission)?;
+        let committed = Arc::new(AtomicBool::new(false));
+        self.writer = Writer::Pending(committed.clone());
         self.phase = Phase::Writing;
-        Ok(())
+        Ok(WriterAdmission { committed, recipe })
     }
 
-    pub fn acknowledge(&mut self, confirmed: bool) -> Result<(), Denial> {
-        if self.phase != Phase::Writing || !confirmed {
+    /// The adapter observes the current owner. Only this launch's writer can
+    /// report the durable commit, including when two recipes are identical.
+    pub fn acknowledge(&mut self, current: bool) -> Result<(), Denial> {
+        let committed =
+            matches!(&self.writer, Writer::Pending(done) if done.load(Ordering::Acquire));
+        if self.phase != Phase::Writing || !current || !committed {
             self.fail_preparation();
             return Err(Denial::WriterProof);
         }
+        self.writer = Writer::Unused;
         self.phase = Phase::Armed;
         Ok(())
     }
@@ -157,12 +169,13 @@ impl Publication {
             .ok_or(Denial::MissingAcknowledgement)
     }
 
-    pub fn claim(&mut self, consumed: bool) -> Result<(), Denial> {
+    pub fn claim(&mut self, current: bool) -> Result<(), Denial> {
         self.check_armed()?;
-        if !consumed {
+        if !current || !self.acknowledged_unused() {
             self.phase = Phase::Held;
             return Err(Denial::ClaimProof);
         }
+        self.writer = Writer::None;
         self.phase = Phase::Claimed;
         Ok(())
     }
@@ -279,10 +292,16 @@ impl Publication {
         };
     }
 
-    pub fn retire_unused(&mut self, acknowledged: bool) -> Result<(), Denial> {
-        if !acknowledged {
+    /// A changed execution may still have a durable unclaimed intent.
+    pub fn acknowledged_unused(&self) -> bool {
+        matches!(self.writer, Writer::Unused)
+    }
+
+    pub fn retire_unused(&mut self, original: bool) -> Result<(), Denial> {
+        if !original || !self.acknowledged_unused() {
             return Err(Denial::UnusedRetirement);
         }
+        self.writer = Writer::None;
         self.phase = Phase::RetiredUnused;
         Ok(())
     }
@@ -291,6 +310,7 @@ impl Publication {
         if !acknowledged {
             return Err(Denial::StoppedRetirement);
         }
+        self.writer = Writer::None;
         self.phase = Phase::RetiredStopped;
         Ok(())
     }
@@ -300,37 +320,30 @@ impl Publication {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum WriterPhase {
-    #[default]
-    Issued,
-    Prepared,
-    Consumed,
-    RetiredUnused,
-}
-
-pub enum WriterCheck {
-    Prepare,
-    Claim,
-    Unused,
-    RetireUnused,
-}
-
-/// Created and retained by the canonical writer. The caller still has to
-/// identify the original operation, session, and durable row before using it.
 #[derive(Default)]
-pub struct Acknowledgement(WriterPhase);
+enum Writer {
+    #[default]
+    None,
+    Pending(Arc<AtomicBool>),
+    Unused,
+}
 
-impl Acknowledgement {
-    pub fn verify(&mut self, check: WriterCheck, current: bool) -> bool {
-        self.0 = match (check, self.0) {
-            (WriterCheck::Unused, WriterPhase::Prepared) => return true,
-            (WriterCheck::RetireUnused, WriterPhase::Prepared) => WriterPhase::RetiredUnused,
-            (WriterCheck::Prepare, WriterPhase::Issued) if current => WriterPhase::Prepared,
-            (WriterCheck::Claim, WriterPhase::Prepared) if current => WriterPhase::Consumed,
-            _ => return false,
-        };
-        true
+/// One admission for the native writer, consumed only on successful settlement.
+/// Discarding the admission leaves the launch unable to arm.
+#[derive(Debug)]
+#[must_use]
+pub struct WriterAdmission {
+    committed: Arc<AtomicBool>,
+    recipe: [u8; 32],
+}
+
+impl WriterAdmission {
+    pub fn recipe(&self) -> &[u8; 32] {
+        &self.recipe
+    }
+
+    pub fn committed(self) {
+        self.committed.store(true, Ordering::Release);
     }
 }
 
@@ -341,32 +354,32 @@ mod tests {
     #[test]
     fn launch_claim_requires_one_acknowledgement_and_the_original_recipe() {
         let mut publication = Publication::default();
-        let mut acknowledgement = Acknowledgement::default();
         let recipe = [42; 32];
         assert_eq!(publication.claim(true), Err(Denial::MissingAcknowledgement));
         publication.prepare(recipe).unwrap();
-        publication.admit_writer(true, true).unwrap();
+        let writer = publication.admit_writer(true, true).unwrap();
         assert_eq!(
-            publication.admit_writer(true, true),
+            publication.admit_writer(true, true).map(drop),
             Err(Denial::WriterAdmission)
         );
-        publication
-            .acknowledge(acknowledgement.verify(WriterCheck::Prepare, true))
-            .unwrap();
+        writer.committed();
+        publication.acknowledge(true).unwrap();
         assert_eq!(
             publication.require_claimed(recipe),
             Err(Denial::MissingClaim)
         );
-        publication
-            .claim(acknowledgement.verify(WriterCheck::Claim, true))
-            .unwrap();
+        publication.claim(true).unwrap();
         assert_eq!(
             publication.require_claimed([0; 32]),
             Err(Denial::RecipeChanged)
         );
         publication.require_claimed(recipe).unwrap();
-        assert!(!acknowledgement.verify(WriterCheck::Claim, true));
-        assert!(!acknowledgement.verify(WriterCheck::Unused, false));
+        assert_eq!(publication.claim(true), Err(Denial::MissingAcknowledgement));
+        assert!(!publication.acknowledged_unused());
+        assert_eq!(
+            publication.retire_unused(true),
+            Err(Denial::UnusedRetirement)
+        );
         publication.settle(true);
         assert!(publication.returned());
         assert_eq!(
@@ -376,11 +389,30 @@ mod tests {
     }
 
     #[test]
+    fn only_the_original_native_commit_can_arm_a_launch() {
+        let mut one = Publication::default();
+        let mut two = Publication::default();
+        for publication in [&mut one, &mut two] {
+            publication.prepare([42; 32]).unwrap();
+        }
+        let first = one.admit_writer(true, true).unwrap();
+        let second = two.admit_writer(true, true).unwrap();
+        first.committed();
+        assert_eq!(two.retire_unused(true), Err(Denial::UnusedRetirement));
+        assert_eq!(two.acknowledge(true), Err(Denial::WriterProof));
+        second.committed();
+        assert_eq!(two.acknowledge(true), Err(Denial::WriterProof));
+        assert_eq!(two.claim(true), Err(Denial::MissingAcknowledgement));
+        one.acknowledge(true).unwrap();
+        one.claim(true).unwrap();
+    }
+
+    #[test]
     fn direct_pty_uses_the_original_claim_once() {
         let mut publication = Publication::default();
         let recipe = [42; 32];
         publication.prepare(recipe).unwrap();
-        publication.admit_writer(true, true).unwrap();
+        publication.admit_writer(true, true).unwrap().committed();
         publication.acknowledge(true).unwrap();
         assert_eq!(
             publication.take_direct_pty(recipe),
@@ -408,7 +440,7 @@ mod tests {
         let mut other = Publication::default();
         for publication in [&mut original, &mut other] {
             publication.prepare(recipe).unwrap();
-            publication.admit_writer(true, true).unwrap();
+            publication.admit_writer(true, true).unwrap().committed();
             publication.acknowledge(true).unwrap();
         }
         assert!(matches!(
@@ -447,25 +479,27 @@ mod tests {
     #[test]
     fn stale_preparation_keeps_a_fence_and_can_retire_only_with_original_proof() {
         let mut publication = Publication::default();
-        let mut acknowledgement = Acknowledgement::default();
         publication.prepare([42; 32]).unwrap();
-        publication.admit_writer(true, true).unwrap();
-        publication
-            .acknowledge(acknowledgement.verify(WriterCheck::Prepare, true))
-            .unwrap();
+        publication.admit_writer(true, true).unwrap().committed();
+        publication.acknowledge(true).unwrap();
         assert_eq!(publication.check_current(false), Err(Denial::Changed));
         publication.settle(true);
         assert!(publication.fenced());
-        assert!(!acknowledgement.verify(WriterCheck::Claim, false));
-        assert!(acknowledgement.verify(WriterCheck::Unused, false));
+        assert_eq!(
+            publication.claim(false),
+            Err(Denial::MissingAcknowledgement)
+        );
+        assert!(publication.acknowledged_unused());
         assert_eq!(
             publication.retire_unused(false),
             Err(Denial::UnusedRetirement)
         );
-        publication
-            .retire_unused(acknowledgement.verify(WriterCheck::RetireUnused, false))
-            .unwrap();
-        assert!(!acknowledgement.verify(WriterCheck::Unused, true));
+        publication.retire_unused(true).unwrap();
+        assert!(!publication.acknowledged_unused());
+        assert_eq!(
+            publication.retire_unused(true),
+            Err(Denial::UnusedRetirement)
+        );
         assert_eq!(publication.check_current(true), Err(Denial::RetiredUnused));
     }
 
@@ -486,20 +520,29 @@ mod tests {
     fn a_queued_refusal_stays_clear_but_lost_writer_authority_stays_fenced() {
         let mut queued = Publication::default();
         queued.prepare([42; 32]).unwrap();
-        assert_eq!(queued.admit_writer(true, false), Err(Denial::Changed));
+        assert_eq!(
+            queued.admit_writer(true, false).map(drop),
+            Err(Denial::Changed)
+        );
         queued.fail_preparation();
         queued.settle(false);
         assert!(!queued.fenced());
-        assert_eq!(queued.admit_writer(true, true), Err(Denial::Refused));
+        assert_eq!(
+            queued.admit_writer(true, true).map(drop),
+            Err(Denial::Refused)
+        );
         assert_eq!(queued.claim(true), Err(Denial::MissingAcknowledgement));
 
         let mut writing = Publication::default();
         writing.prepare([42; 32]).unwrap();
-        writing.admit_writer(true, true).unwrap();
+        let _admission = writing.admit_writer(true, true).unwrap();
         assert_eq!(writing.check_current(false), Err(Denial::Changed));
         writing.fail_preparation();
         assert!(writing.fenced());
-        assert_eq!(writing.admit_writer(true, false), Err(Denial::Changed));
+        assert_eq!(
+            writing.admit_writer(true, false).map(drop),
+            Err(Denial::Changed)
+        );
 
         let mut unadmitted = Publication::default();
         unadmitted.prepare([42; 32]).unwrap();

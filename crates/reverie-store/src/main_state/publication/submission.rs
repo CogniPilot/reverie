@@ -8,12 +8,25 @@ use crate::{
     error::{Result, StoreError, StoreFault, need},
     main_state::{confirm_revision, location},
 };
+use reverie_contracts::provider_launch::{
+    LaunchScope,
+    state_edit::{self, Change},
+};
+use reverie_core::provider_launch::WriterAdmission;
 use std::{
     path::Path,
     sync::{Arc, OnceLock},
 };
 
 pub struct Submission(Arc<()>);
+
+/// The intent comes from the admitted operation. The writer epoch prevents
+/// moving its projection to another writer or past a later acknowledged save.
+pub struct LaunchWrite {
+    epoch: Arc<()>,
+    admission: WriterAdmission,
+    intent: String,
+}
 
 #[derive(Clone)]
 pub enum PublicationKind {
@@ -59,6 +72,7 @@ struct Pending {
     bytes: Arc<[u8]>,
     receipt: Option<Arc<OnceLock<Outcome>>>,
     confirmed: bool,
+    launch: Option<WriterAdmission>,
 }
 
 impl Pending {
@@ -155,6 +169,53 @@ impl MainStatePublication {
     }
 
     pub fn submit(&mut self, json: String, kind: PublicationKind) -> Result<Submission> {
+        self.submit_snapshot(json, kind, None)
+    }
+
+    pub fn bind_launch(
+        &self,
+        admission: WriterAdmission,
+        scope: &LaunchScope,
+        attempt: &str,
+    ) -> Result<LaunchWrite> {
+        self.require_idle()?;
+        self.observed()?;
+        Ok(LaunchWrite {
+            epoch: self.epoch.clone(),
+            intent: scope.intent(attempt, admission.recipe()),
+            admission,
+        })
+    }
+
+    pub fn submit_launch(
+        &mut self,
+        write: LaunchWrite,
+        base: &str,
+        id: &[u16],
+        previous: Option<&str>,
+        snapshot: &str,
+    ) -> Result<(Submission, String)> {
+        need(Arc::ptr_eq(&self.epoch, &write.epoch), StoreFault::Changed)?;
+        let change = Change::Launch {
+            intent: &write.intent,
+            snapshot,
+        };
+        let json = state_edit::project(base, id, previous, change)
+            .map_err(|_| StoreError::Refused(StoreFault::Changed))?;
+        let ticket = self.submit_snapshot(
+            json.clone(),
+            PublicationKind::Checked,
+            Some(write.admission),
+        )?;
+        Ok((ticket, json))
+    }
+
+    fn submit_snapshot(
+        &mut self,
+        json: String,
+        kind: PublicationKind,
+        launch: Option<WriterAdmission>,
+    ) -> Result<Submission> {
         need(
             self.publications.pending.is_none() && self.allows_recovery(kind.recovery()),
             StoreFault::Changed,
@@ -171,6 +232,7 @@ impl MainStatePublication {
             bytes: Arc::from(json.into_bytes()),
             receipt: None,
             confirmed: false,
+            launch,
         });
         Ok(Submission(ticket))
     }
@@ -235,8 +297,13 @@ impl MainStatePublication {
             StoreFault::Changed,
         )?;
         let bytes = active.bytes.clone();
+        let launch = active.launch.take();
         self.publications = Publications::default();
-        Ok(self.advance(bytes))
+        let closed = self.advance(bytes);
+        if let Some(writer) = launch {
+            writer.committed();
+        }
+        Ok(closed)
     }
 
     /// Definite pre-commit failure can retry. A dispatched operation without

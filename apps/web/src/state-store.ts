@@ -49,7 +49,7 @@ import {
   requireDockerAbsentSessionRetirement,
 } from './docker-absent-reprovision-proof.js';
 import { DockerEmployeeContinuationError } from './docker-employee-continuation.js';
-import { nativeOffice, type NativeMainStateImport, type NativeProviderLaunchHistory, type NativeMainStatePublication, type CheckedStatePurpose, type NativeStateSubmission, type NativeStoppedRevision, type NativeSaveWake, type NativeUsageUpdate, type ProviderWriterCheck } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeMainStateImport, type NativeProviderLaunchHistory, type NativeMainStatePublication, type CheckedStatePurpose, type NativeStateSubmission, type NativeStoppedRevision, type NativeSaveWake, type NativeUsageUpdate, type NativeLaunchSubmission } from './owner-auth/native-module.js';
 import { publishStateFile, saveStateFile, StateFileWriteError } from './state-file-publication.js';
 /** A local denial was written inside an office container. It may be cleared
  * only together with a saved boxed view of a container proven absent: that
@@ -91,19 +91,19 @@ export class StatePublicationUnconfirmedError extends Error {
   getPrivateEvidenceForReconciliation(): unknown { return this.#evidence; }
 }
 
-/** Acknowledgement authority stays in this canonical writer module. */
+/** The console checks the live objects. Rust owns the write and single-use claim. */
+export type ProviderWriterCheck = 'current' | 'retained';
 const providerAcknowledgements = new WeakMap<object, {
   operation: ProviderLaunchPublication; subject: object; row: ProviderLaunchIntent;
-  native: InstanceType<ReturnType<typeof nativeOffice>['OfficeProviderLaunchAcknowledgement']>;
   current(): boolean;
 }>();
-/** Read/consume only: no exported mint exists, and caller data cannot register an entry. */
+/** Retirement may check the original row even after execution authority expires. */
 export function verifyProviderLaunchAcknowledgement(ack: unknown, operation: ProviderLaunchPublication,
   subject: object, row: ProviderLaunchIntent, stage: ProviderWriterCheck): boolean {
   if (!ack || typeof ack !== 'object') return false;
   const entry = providerAcknowledgements.get(ack);
   if (!entry || entry.operation !== operation || entry.subject !== subject || entry.row !== row) return false;
-  return entry.native.verify(stage, stage === 'unused' || stage === 'retire-unused' || entry.current());
+  return stage === 'retained' || entry.current();
 }
 
 /** Serialized state/effect evidence is never an ordinary Error cause or enumerable field. */
@@ -541,7 +541,7 @@ export class StateStore {
       const old = this.#providerLaunchHistory.get(session.id);
       if (old && (old.owner !== row.owner || !this.#providerLaunchOwners.get(session.id)?.deref()?.permitsNextLocal(session)))
         throw new Error('An earlier provider launch intent remains unresolved');
-      operation.admitWriter(session, row);
+      const writer = operation.admitWriter(session, row, this.#mainPublication);
       let staged = false;
       const retain = () => {
         if (!staged) return;
@@ -555,15 +555,14 @@ export class StateStore {
       }, validate, retain, 'provider', () => {
         const latest = this.serializeState();
         if (latest === null) return null;
-        return projectProviderState(latest, {
-          kind: 'launch', sessionId: session.id, previous: old, next: row, snapshot: this.getSession(session.id)!,
-        });
+        return this.#mainPublication.submitLaunch(
+          writer, latest, session.id, JSON.stringify(this.getSession(session.id)!), JSON.stringify(old)
+        );
       });
       retain();
-      // This is the only mint: every write/fsync/consuming close and final guard above succeeded.
+      // Bind the private console references only after the original writer settled.
       const acknowledgement = Object.freeze({});
       providerAcknowledgements.set(acknowledgement, { operation, subject: session, row,
-        native: new (nativeOffice().OfficeProviderLaunchAcknowledgement)(),
         current: () => !this.statePublicationHeld && this.#providerLaunchHistory.observed &&
           this.#providerLaunchHistory.get(session.id) === row && this.#providerLaunchOwners.get(session.id)?.deref() === operation &&
           (session.owner ?? null) === row.owner && session.mode === row.mode });
@@ -957,7 +956,7 @@ export class StateStore {
     validate: () => void,
     restore: (before: string) => void,
     purpose: CheckedStatePurpose,
-    projection?: (before: string) => string | null,
+    projection?: (before: string) => string | NativeLaunchSubmission | null,
     recovery?: NativeStoppedRevision
   ): void {
     if (!this.#mainPublication.allowsRecovery(recovery)) throw this.#heldError;
@@ -974,10 +973,14 @@ export class StateStore {
     try {
       mutate();
       this.ensureDir();
-      const json = projection ? projection(before) : this.serializeState();
-      if (json === null) throw new Error('Acknowledged state publication unavailable');
-      attempted = json;
-      ticket = this.#mainPublication.submit(json, purpose, recovery);
+      const projected = projection ? projection(before) : this.serializeState();
+      if (projected === null) throw new Error('Acknowledged state publication unavailable');
+      if (typeof projected === 'string') {
+        attempted = projected;
+        ticket = this.#mainPublication.submit(projected, purpose, recovery);
+      } else {
+        ({ attempted, ticket } = projected);
+      }
       try {
         publishStateFile(this.filePath, ticket, this.#mainPublication, validate);
       } catch (error) {

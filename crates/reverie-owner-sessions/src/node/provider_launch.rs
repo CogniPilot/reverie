@@ -1,3 +1,4 @@
+use super::main_state::publication::{OfficeMainStatePublication, OfficeProviderWrite};
 use super::worker_execution::{self, OfficeWorkerSettings};
 use napi::{Error, Result, bindgen_prelude::Utf16String};
 use napi_derive::napi;
@@ -7,9 +8,7 @@ use reverie_contracts::provider_launch::direct_pty::{
 use reverie_contracts::provider_launch::state_edit::{self, Change};
 use reverie_contracts::provider_launch::{LaunchHistory, LaunchScope, Transport, fingerprint};
 use reverie_contracts::worker_launch::office_command::RecordedLaunch;
-use reverie_core::provider_launch::{
-    Acknowledgement, Denial, DirectPtyReservation, Publication, WriterCheck,
-};
+use reverie_core::provider_launch::{Denial, DirectPtyReservation, Publication};
 #[cfg(target_os = "linux")]
 use reverie_host::terminal_pty::DirectPtyLaunch;
 
@@ -93,7 +92,6 @@ pub fn office_project_provider_state(
         edit.next.as_deref(),
         edit.snapshot.as_deref(),
     ) {
-        ("launch", Some(intent), Some(snapshot)) => Change::Launch { intent, snapshot },
         ("retire-unused", restore, None) => Change::RetireUnused { restore },
         ("retire-stopped", None, Some(snapshot)) => Change::RetireStopped { snapshot },
         _ => return Err(Error::from_reason("Invalid provider state edit")),
@@ -288,15 +286,22 @@ impl OfficeProviderLaunch {
     }
 
     #[napi]
-    pub fn admit_writer(&mut self, original: bool, current: bool) -> Result<()> {
-        self.publication
+    pub fn admit_writer(
+        &mut self,
+        original: bool,
+        current: bool,
+        writer: &OfficeMainStatePublication,
+    ) -> Result<OfficeProviderWrite> {
+        let admission = self
+            .publication
             .admit_writer(original, current)
-            .map_err(deny)
+            .map_err(deny)?;
+        writer.bind_launch(admission, &self.scope, &self.attempt)
     }
 
     #[napi]
-    pub fn acknowledge(&mut self, confirmed: bool) -> Result<()> {
-        self.publication.acknowledge(confirmed).map_err(deny)
+    pub fn acknowledge(&mut self, current: bool) -> Result<()> {
+        self.publication.acknowledge(current).map_err(deny)
     }
 
     #[napi]
@@ -310,8 +315,8 @@ impl OfficeProviderLaunch {
     }
 
     #[napi]
-    pub fn claim(&mut self, consumed: bool) -> Result<()> {
-        self.publication.claim(consumed).map_err(deny)
+    pub fn claim(&mut self, current: bool) -> Result<()> {
+        self.publication.claim(current).map_err(deny)
     }
 
     #[napi]
@@ -367,8 +372,13 @@ impl OfficeProviderLaunch {
     }
 
     #[napi]
-    pub fn retire_unused(&mut self, acknowledged: bool) -> Result<()> {
-        self.publication.retire_unused(acknowledged).map_err(deny)
+    pub fn retire_unused(&mut self, original: bool) -> Result<()> {
+        self.publication.retire_unused(original).map_err(deny)
+    }
+
+    #[napi(getter)]
+    pub fn acknowledged_unused(&self) -> bool {
+        self.publication.acknowledged_unused()
     }
 
     #[napi]
@@ -384,32 +394,6 @@ impl OfficeProviderLaunch {
     #[napi(getter)]
     pub fn permits_next_local(&self) -> bool {
         self.scope.transport().local() && self.publication.returned()
-    }
-}
-
-#[napi]
-#[derive(Default)]
-pub struct OfficeProviderLaunchAcknowledgement {
-    acknowledgement: Acknowledgement,
-}
-
-#[napi]
-impl OfficeProviderLaunchAcknowledgement {
-    #[napi(constructor)]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[napi]
-    pub fn verify(&mut self, stage: String, current: bool) -> bool {
-        let stage = match stage.as_str() {
-            "prepare" => WriterCheck::Prepare,
-            "claim" => WriterCheck::Claim,
-            "unused" => WriterCheck::Unused,
-            "retire-unused" => WriterCheck::RetireUnused,
-            _ => return false,
-        };
-        self.acknowledgement.verify(stage, current)
     }
 }
 

@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { Session, ProviderDispatchUnconfirmedError } from '../src/session.js';
 import { StateStore, StatePublicationUnconfirmedError, AcknowledgedStateWriteError } from '../src/state-store.js';
 import * as storeModule from '../src/state-store.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { TmuxManager } from '../src/tmux-manager.js';
 import type { CreateSessionOptions } from '../src/mux-interface.js';
 import { prepareWorkspaceHooks } from '../src/workspace-hook-policy.js';
@@ -418,6 +419,51 @@ it.each(['noop', 'counterfeit'] as const)(
     expect(spawn).not.toHaveBeenCalled();
   }
 );
+it.each(['acknowledge', 'retireUnused'] as const)(
+  'a writer admission and a bare boolean cannot %s a provider launch',
+  (method) => {
+    const original = session();
+    const { sessionId, owner, mode, workingDir, transport } = plan(original);
+    const launch = new (nativeOffice().OfficeProviderLaunch)(
+      JSON.stringify({ sessionId, owner, mode, workingDir, transport })
+    );
+    const wire = JSON.stringify(execution(original));
+    launch.checkPrepare(true, wire);
+    launch.prepare(true, wire);
+    const writer = new (nativeOffice().OfficeMainStatePublication)(file);
+    writer.open('{}');
+    launch.admitWriter(true, true, writer);
+    // The original session is current, but no file has been published.
+    expect(() => launch[method](true)).toThrow();
+    expect(() => launch.checkArmed()).toThrow();
+    expect(launch.claimed).toBe(false);
+    expect(fs.existsSync(file)).toBe(false);
+    expect(spawn).not.toHaveBeenCalled();
+  }
+);
+it('a provider write cannot be replayed through a second writer for the same file', () => {
+  const original = session();
+  const { sessionId, owner, mode, workingDir, transport } = plan(original);
+  const native = nativeOffice();
+  const first = new native.OfficeMainStatePublication(file);
+  const second = new native.OfficeMainStatePublication(file);
+  const base = '{"sessions":{}}';
+  first.open(base);
+  second.open(base);
+  const operation = new native.OfficeProviderLaunch(JSON.stringify({ sessionId, owner, mode, workingDir, transport }));
+  operation.prepare(true, JSON.stringify(execution(original)));
+  const admission = operation.admitWriter(true, true, first);
+  const snapshot = JSON.stringify(original.toPersistedState());
+  first.stageChecked();
+  second.stageChecked();
+  expect(() => second.submitLaunch(admission, base, sessionId, snapshot)).toThrow();
+  expect(() => first.submitLaunch(admission, base, sessionId, snapshot)).toThrow();
+  expect(() => operation.acknowledge(true)).toThrow();
+  expect(() => operation.claim(true)).toThrow();
+  expect(operation.acknowledgedUnused).toBe(false);
+  expect(fs.existsSync(file)).toBe(false);
+  expect(spawn).not.toHaveBeenCalled();
+});
 it('a genuine acknowledgement cannot be borrowed by another operation or consumed twice', async () => {
   const original = session();
   let captured: unknown;

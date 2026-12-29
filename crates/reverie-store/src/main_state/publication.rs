@@ -4,7 +4,7 @@ mod disk;
 mod schedule;
 mod submission;
 pub use disk::{DiskLaunch, StoppedRevision};
-pub use submission::{MainStateTransfer, PublicationKind, Submission};
+pub use submission::{LaunchWrite, MainStateTransfer, PublicationKind, Submission};
 mod startup;
 use schedule::Schedule;
 pub use schedule::{SaveDecision, SaveWake};

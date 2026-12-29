@@ -6,11 +6,13 @@ use napi::{
     bindgen_prelude::{AsyncTask, Either, Function, Utf16String},
 };
 use napi_derive::napi;
+use reverie_contracts::provider_launch::LaunchScope;
+use reverie_core::provider_launch::WriterAdmission;
 use reverie_store::{
     StoreError,
     main_state::{
-        DiskLaunch, MainStateImport, MainStatePublication, MainStateTransfer, PublicationKind,
-        SaveDecision, SaveWake, StateOrigin, StoppedRevision, Submission,
+        DiskLaunch, LaunchWrite, MainStateImport, MainStatePublication, MainStateTransfer,
+        PublicationKind, SaveDecision, SaveWake, StateOrigin, StoppedRevision, Submission,
     },
 };
 use std::{
@@ -28,6 +30,30 @@ pub struct OfficeStoppedRevision(StoppedRevision);
 
 #[napi]
 pub struct OfficeStateSubmission(Submission);
+
+#[napi]
+pub struct OfficeProviderWrite(Option<LaunchWrite>);
+
+#[napi(object, object_from_js = false)]
+pub struct OfficeLaunchSubmission {
+    pub ticket: OfficeStateSubmission,
+    pub attempted: String,
+}
+
+impl OfficeMainStatePublication {
+    pub(in crate::node) fn bind_launch(
+        &self,
+        admission: WriterAdmission,
+        scope: &LaunchScope,
+        attempt: &str,
+    ) -> napi::Result<OfficeProviderWrite> {
+        self.0
+            .borrow()
+            .bind_launch(admission, scope, attempt)
+            .map(|write| OfficeProviderWrite(Some(write)))
+            .map_err(import_error)
+    }
+}
 
 #[napi(object, object_from_js = false)]
 pub struct OfficeMainStateImport {
@@ -183,6 +209,29 @@ impl OfficeMainStatePublication {
             .submit(json, kind)
             .map(OfficeStateSubmission)
             .map_err(import_error)
+    }
+
+    #[napi]
+    pub fn submit_launch(
+        &self,
+        admission: &mut OfficeProviderWrite,
+        base: String,
+        id: Utf16String,
+        snapshot: String,
+        previous: Option<String>,
+    ) -> napi::Result<OfficeLaunchSubmission> {
+        let write = admission.0.take().ok_or_else(|| {
+            napi::Error::from_reason("Original provider writer admission required")
+        })?;
+        let (ticket, attempted) = self
+            .0
+            .borrow_mut()
+            .submit_launch(write, &base, id.as_ref(), previous.as_deref(), &snapshot)
+            .map_err(import_error)?;
+        Ok(OfficeLaunchSubmission {
+            ticket: OfficeStateSubmission(ticket),
+            attempted,
+        })
     }
 
     #[napi]

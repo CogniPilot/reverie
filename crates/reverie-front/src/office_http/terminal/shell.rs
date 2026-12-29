@@ -301,12 +301,13 @@ impl Office {
         let owner = self.input_owner.clone();
         self.reader
             .read_from(move |root| {
-                publication
+                let admission = publication
                     .admit_writer(true, owner.check(root).is_ok())
                     .map_err(|_| ())?;
                 let intent = prepared
                     .publish(root, || owner.check(root).is_ok())
                     .map_err(|_| ())?;
+                admission.committed();
                 publication.acknowledge(true).map_err(|_| ())?;
                 Ok((Arc::new(intent), publication))
             })

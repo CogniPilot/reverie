@@ -1,5 +1,9 @@
 use super::{NEXT, ORIGINAL, Tree, fs};
-use crate::main_state::{MainStatePublication, PublicationKind, SaveDecision, Submission};
+use crate::main_state::{
+    LaunchWrite, MainStatePublication, PublicationKind, SaveDecision, Submission,
+};
+use reverie_contracts::provider_launch::LaunchScope;
+use reverie_core::provider_launch::{Denial, Publication};
 use std::path::Path;
 
 fn writer(path: &Path) -> MainStatePublication {
@@ -11,6 +15,108 @@ fn writer(path: &Path) -> MainStatePublication {
 fn checked(owner: &mut MainStatePublication) -> Submission {
     owner.stage_publication(None).unwrap();
     owner.submit("{}".into(), PublicationKind::Checked).unwrap()
+}
+
+const ATTEMPT: &str = "919f0a33-c600-4e98-94d6-1757aedbd535";
+const BASE: &str = r#"{"sessions":{},"extra":"kept"}"#;
+const SNAPSHOT: &str = r#"{"id":"a","mode":"shell","owner":"owner"}"#;
+
+fn launch(owner: &MainStatePublication) -> (Publication, LaunchWrite) {
+    let scope = LaunchScope::from_json(
+        r#"{"sessionId":"a","mode":"shell","owner":"owner","workingDir":"/work","transport":"local-pty"}"#,
+    ).unwrap();
+    let mut operation = Publication::default();
+    operation.prepare([42; 32]).unwrap();
+    let admitted = operation.admit_writer(true, true).unwrap();
+    let write = owner.bind_launch(admitted, &scope, ATTEMPT).unwrap();
+    (operation, write)
+}
+
+#[test]
+fn launch_completion_belongs_to_its_writer_and_survives_no_replay() {
+    let tree = Tree::new();
+    let path = tree.root.join("state.json");
+    let mut owner = writer(&path);
+    let mut other = writer(&path);
+    let (mut operation, write) = launch(&owner);
+    let (mut duplicate, stale) = launch(&owner);
+    let (mut foreign, alien) = launch(&owner);
+    let id = [u16::from(b'a')];
+    other.stage_publication(None).unwrap();
+    assert!(
+        other
+            .submit_launch(alien, BASE, &id, None, SNAPSHOT)
+            .is_err()
+    );
+    owner.stage_publication(None).unwrap();
+    let (ticket, json) = owner
+        .submit_launch(write, BASE, &id, None, SNAPSHOT)
+        .unwrap();
+    assert!(!operation.acknowledged_unused());
+    assert!(!path.exists());
+    owner
+        .dispatch(&path, &ticket, true)
+        .unwrap()
+        .execute(|| true)
+        .unwrap();
+    assert!(json.contains(ATTEMPT));
+    assert!(json.contains(r#""extra":"kept""#));
+    assert_eq!(fs::read_to_string(&path).unwrap(), json);
+    assert!(other.acknowledge(&ticket).is_err());
+    owner.acknowledge(&ticket).unwrap();
+    assert!(owner.acknowledge(&ticket).is_err());
+    owner.stage_publication(None).unwrap();
+    assert!(
+        owner
+            .submit_launch(stale, BASE, &id, None, SNAPSHOT)
+            .is_err()
+    );
+    for refused in [&mut foreign, &mut duplicate] {
+        assert_eq!(refused.acknowledge(true), Err(Denial::WriterProof));
+        assert_eq!(refused.retire_unused(true), Err(Denial::UnusedRetirement));
+    }
+    operation.acknowledge(true).unwrap();
+    operation.claim(true).unwrap();
+    assert!(operation.claim(true).is_err());
+}
+
+#[test]
+fn a_lost_reply_or_a_refused_transfer_cannot_grant_a_provider_launch() {
+    for committed in [true, false] {
+        let tree = Tree::new();
+        let path = tree.root.join("state.json");
+        let mut owner = writer(&path);
+        let (mut operation, write) = launch(&owner);
+        owner.stage_publication(None).unwrap();
+        let (ticket, _) = owner
+            .submit_launch(write, BASE, &[u16::from(b'a')], None, SNAPSHOT)
+            .unwrap();
+        let transfer = owner.dispatch(&path, &ticket, true).unwrap();
+        assert_eq!(transfer.execute(|| committed).is_ok(), committed);
+        assert_eq!(path.exists(), committed);
+        assert_eq!(owner.reject(Some(&ticket), false).unwrap(), committed);
+        assert!(owner.acknowledge(&ticket).is_err());
+        assert_eq!(operation.acknowledge(true), Err(Denial::WriterProof));
+        assert!(operation.claim(true).is_err());
+        assert!(!operation.acknowledged_unused());
+    }
+}
+
+#[test]
+fn a_different_session_cannot_receive_the_admitted_intent() {
+    let tree = Tree::new();
+    let path = tree.root.join("state.json");
+    let mut owner = writer(&path);
+    let (mut operation, write) = launch(&owner);
+    owner.stage_publication(None).unwrap();
+    let other = r#"{"id":"b","mode":"shell","owner":"owner"}"#;
+    assert!(
+        owner
+            .submit_launch(write, BASE, &[u16::from(b'b')], None, other)
+            .is_err()
+    );
+    assert!(!path.exists());
+    assert_eq!(operation.acknowledge(true), Err(Denial::WriterProof));
 }
 
 #[test]

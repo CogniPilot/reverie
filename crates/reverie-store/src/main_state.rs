@@ -11,8 +11,8 @@ pub use fields::{
 #[cfg(test)]
 pub(crate) use publication::CheckedBase;
 pub use publication::{
-    DiskLaunch, MainStateImport, MainStatePublication, MainStateTransfer, PublicationKind,
-    SaveDecision, SaveRetry, SaveWake, StateOrigin, StoppedRevision, Submission,
+    DiskLaunch, LaunchWrite, MainStateImport, MainStatePublication, MainStateTransfer,
+    PublicationKind, SaveDecision, SaveRetry, SaveWake, StateOrigin, StoppedRevision, Submission,
 };
 #[cfg(test)]
 use publication::{InitialFile, StateStartup};
