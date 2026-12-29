@@ -1,10 +1,13 @@
 //! The running writer's acknowledged revision and pending ordinary saves.
 
+mod disk;
 mod schedule;
+pub use disk::{DiskLaunch, StoppedRevision};
 mod startup;
 use schedule::Schedule;
 pub use schedule::{SaveDecision, SaveWake};
-pub use startup::{InitialFile, MainStateImport, StateOrigin, StateStartup};
+pub(super) use startup::{InitialFile, StateStartup};
+pub use startup::{MainStateImport, StateOrigin};
 
 use super::SaveKind;
 use crate::error::{Result, StoreError, StoreFault, need};
@@ -79,13 +82,14 @@ impl RetryWindow {
 /// uncertain write. It must still protect the backup used at startup.
 pub enum CheckedBase<'a> {
     Observed,
-    Reconcile(Option<&'a [u8]>),
+    Reconcile(&'a StoppedRevision),
 }
 
 /// Snapshot both inputs when queuing the write. Neither transport can mix the
 /// primary from one observation with a later backup rotation policy.
 pub struct MainStateWrite {
     path: PathBuf,
+    epoch: Arc<()>,
     main: Option<Arc<[u8]>>,
     backup: Option<Arc<[u8]>>,
 }
@@ -115,7 +119,7 @@ impl MainStateWrite {
     ) -> Result<()> {
         let expected = match base {
             CheckedBase::Observed => self.main.as_deref(),
-            CheckedBase::Reconcile(before) => before,
+            CheckedBase::Reconcile(proof) => proof.begin(&self.epoch, bytes)?,
         };
         super::publish(
             &self.path,
@@ -130,6 +134,7 @@ impl MainStateWrite {
 /// Holds the original disk revision independently of the memory being saved.
 pub struct MainStatePublication {
     path: PathBuf,
+    epoch: Arc<()>,
     revision: ObservedRevision,
     retry: RetryWindow,
     schedule: Schedule,
@@ -140,6 +145,7 @@ impl MainStatePublication {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            epoch: Arc::new(()),
             revision: ObservedRevision::Unobserved,
             retry: RetryWindow::default(),
             schedule: Schedule::default(),
@@ -155,6 +161,7 @@ impl MainStatePublication {
         };
         Ok(MainStateWrite {
             path: self.path.clone(),
+            epoch: self.epoch.clone(),
             main,
             backup,
         })
@@ -173,13 +180,14 @@ impl MainStatePublication {
 
     /// An unavailable initial read cannot prove vacancy or authorize recovery.
     #[must_use]
-    pub fn matches_observed(&self, bytes: Option<&[u8]>) -> bool {
+    fn matches_observed(&self, bytes: Option<&[u8]>) -> bool {
         self.observed()
             .is_ok_and(|revision| revision.map(AsRef::as_ref) == bytes)
     }
 
     /// Advance only after the transaction and its caller's post-write check succeed.
     pub fn record_acknowledged(&mut self, bytes: String) -> bool {
+        self.epoch = Arc::new(());
         self.revision = ObservedRevision::Present(Arc::from(bytes.into_bytes()));
         self.schedule.accept();
         std::mem::take(&mut self.retry).delay_ms != 0

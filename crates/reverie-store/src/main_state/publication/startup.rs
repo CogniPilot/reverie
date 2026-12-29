@@ -17,7 +17,7 @@ use reverie_contracts::{
 };
 use std::sync::Arc;
 
-pub enum InitialFile {
+pub(in crate::main_state) enum InitialFile {
     Missing,
     Present(Arc<[u8]>),
     Unavailable,
@@ -41,7 +41,7 @@ pub struct MainStateImport {
     pub origin: StateOrigin,
 }
 
-pub struct StateStartup {
+pub(in crate::main_state) struct StateStartup {
     state: MainStateImport,
     revision: ObservedRevision,
 }
@@ -49,7 +49,10 @@ pub struct StateStartup {
 impl MainStatePublication {
     /// Install the records together with the revision that produced them.
     /// A later read cannot upgrade a failed observation to an empty file.
-    pub fn initialize(&mut self, startup: StateStartup) -> Result<MainStateImport> {
+    pub(in crate::main_state) fn initialize(
+        &mut self,
+        startup: StateStartup,
+    ) -> Result<MainStateImport> {
         need(
             matches!(self.revision, ObservedRevision::Unobserved),
             StoreFault::Changed,
@@ -60,8 +63,8 @@ impl MainStatePublication {
 }
 
 impl StateStartup {
-    /// The adapter supplies file reads only. A valid primary never opens the backup.
-    pub fn read(
+    /// A valid primary never opens the backup.
+    pub(in crate::main_state) fn read(
         defaults: &str,
         main: InitialFile,
         backup: impl FnOnce() -> InitialFile,
@@ -127,7 +130,7 @@ impl MainStateImport {
 
     /// Explicit restoration keeps current watch and delivery evidence. It does
     /// not replace the running writer's original disk revision.
-    pub fn from_backup(
+    pub(super) fn from_backup(
         defaults: &str,
         backup: &[u8],
         retained: &ApplicationFields,

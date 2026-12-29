@@ -2115,11 +2115,17 @@ export interface NativeMainStateImport {
   readonly origin: 'new' | 'main' | 'backup' | 'held-backup' | 'held';
 }
 
+export interface NativeStoppedRevision { readonly stoppedRevision: unique symbol }
+
 export interface NativeMainStatePublication {
-  open(defaults: string, read: (backup: boolean) => Buffer | null | undefined): NativeMainStateImport;
+  open(defaults: string): NativeMainStateImport;
+  prepareDirectory(): number | null | undefined;
   fresh(defaults: string): NativeMainStateImport;
-  importBackup(defaults: string, bytes: Buffer, retained: NativeSavedSessions): NativeMainStateImport;
-  matchesObserved(bytes?: Buffer): boolean;
+  importBackup(defaults: string, retained: NativeSavedSessions): NativeMainStateImport;
+  checkLaunch(id: string, expected?: string): void;
+  checkRetiredLaunch(id: string): void;
+  selectStoppedRevision(requirePresent: boolean, previous?: NativeStoppedRevision): NativeStoppedRevision;
+  checkStoppedRevision(revision?: NativeStoppedRevision): void;
   recordAcknowledged(json: string): boolean;
   recordFailure(nowMs: number): { wake: NativeSaveWake; opened: boolean };
   requestSave(nowMs: number): NativeSaveWake | null | undefined;
@@ -2427,14 +2433,13 @@ interface OfficeModule {
   };
   officePublishMainState(
     path: string, json: string, publication: NativeMainStatePublication,
-    guard?: () => boolean, recovery?: { before?: string }
+    guard?: () => boolean, recovery?: NativeStoppedRevision
   ): MainStateProblem | null | undefined;
   officeConfirmMainStateRevision(root: string, expected: string): boolean;
   officeSaveMainState(
     path: string, json: string, publication: NativeMainStatePublication
   ): Promise<MainStateProblem | null | undefined>;
   OfficeProviderLaunchAcknowledgement: new () => { verify(stage: ProviderWriterCheck, current: boolean): boolean };
-  officeProviderLaunchHistoryMatch(wire: string | undefined, id: string, expected?: string): boolean | null | undefined;
   OfficeProviderLaunchHistory: new () => {
     readonly observed: boolean;
     hold(): void;
@@ -3360,7 +3365,7 @@ export function nativeOffice(): OfficeModule {
     'OfficeInputSubject', 'OfficeInputObject', 'OfficeInputReceipts', 'officeInputReceiptQuery', 'OfficeInputAttempt', 'OfficeOwnerStops', 'officeOwnerStopReply',
     'officeCaptureWorkerViewer', 'officeWorkerMuxCommand', 'officeWorkerPtyCommand',
     'OfficeProviderLaunch', 'OfficeProviderLaunchAcknowledgement', 'OfficeProviderLaunchHistory',
-    'officeProviderLaunchHistoryMatch', 'officeProjectProviderState',
+    'officeProjectProviderState',
     'officeProviderScreenEvidence',
     'officePlainTerminalPrompt', 'officeTerminalInputFingerprint',
     'officeReadPaneLiveness', 'officeCaptureConsolePty', 'officeSpawnDirectPty', 'OfficePtyFocus',
@@ -3424,7 +3429,9 @@ export function nativeOffice(): OfficeModule {
   ] as const) {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');
   }
-  requireNativeMethods(candidate.OfficeMainStatePublication, ['open', 'fresh', 'importBackup']);
+  requireNativeMethods(candidate.OfficeMainStatePublication, [
+    'open', 'fresh', 'importBackup', 'prepareDirectory', 'checkLaunch', 'checkRetiredLaunch', 'selectStoppedRevision', 'checkStoppedRevision',
+  ]);
   requireNativeMethods(candidate.OfficeStateSessions, [
     'readField', 'selectField', 'patchField', 'checkpointFields', 'sealFields', 'rollbackFields', 'snapshot',
   ]);

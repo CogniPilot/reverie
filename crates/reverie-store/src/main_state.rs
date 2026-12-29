@@ -9,9 +9,11 @@ pub use fields::{
     ApplicationFields, ApplicationKey, FieldCheckpoint, FieldEdit, FieldGroup, FieldRollback,
 };
 pub use publication::{
-    CheckedBase, InitialFile, MainStateImport, MainStatePublication, MainStateWrite, SaveDecision,
-    SaveRetry, SaveWake, StateOrigin, StateStartup,
+    CheckedBase, DiskLaunch, MainStateImport, MainStatePublication, MainStateWrite, SaveDecision,
+    SaveRetry, SaveWake, StateOrigin, StoppedRevision,
 };
+#[cfg(test)]
+use publication::{InitialFile, StateStartup};
 pub use records::{
     DetachedRetirement, SavedBootOffer, SavedCodexThreadRepair, SavedDeletion, SavedPaneRestore,
     SavedPin, SessionFragments, SessionRetirement, StaleSession, StaleSessionSweep,
@@ -90,18 +92,28 @@ fn confirm(root: &Path, matches: impl FnOnce(&[u8]) -> Result<bool>) -> Result<b
 fn decode_saved_state(bytes: &[u8]) -> Result<SavedState> {
     let invalid = || StoreError::Refused(StoreFault::Changed);
     let mut state = publication::decode(bytes).map_err(|_| invalid())?;
-    let launches = match state.remove_named(STATE_KEY) {
-        None => Some(LaunchHistory::default()),
-        Some(history) => {
-            let mut text = String::new();
-            js_json::stringify(&history, &mut text);
-            LaunchHistory::from_json(Some(&text)).ok()
-        }
-    };
+    let launches = launch_history(&mut state);
     match state.remove_named("sessions") {
         Some(Value::Object(sessions)) => Ok(SavedState { sessions, launches }),
         _ => Err(invalid()),
     }
+}
+
+fn launch_history(state: &mut Object) -> Option<LaunchHistory> {
+    match state.remove_named(STATE_KEY) {
+        None => Some(LaunchHistory::default()),
+        Some(history) => LaunchHistory::from_json(Some(&wire(&history))).ok(),
+    }
+}
+
+fn location(path: &Path) -> Result<(&Path, &str)> {
+    let invalid = || StoreError::Refused(StoreFault::InvalidPath);
+    let root = path.parent().ok_or_else(invalid)?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(invalid)?;
+    Ok((root, name))
 }
 
 /// A regular save retains the previous disk snapshot. An acknowledged
@@ -123,12 +135,7 @@ pub fn publish(
     kind: SaveKind,
     current: impl FnOnce() -> bool,
 ) -> Result<()> {
-    let invalid = || StoreError::Refused(StoreFault::InvalidPath);
-    let root = path.parent().ok_or_else(invalid)?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(invalid)?;
+    let (root, name) = location(path)?;
     // The installed writer already supports larger snapshots. Bound the
     // additional read by the bytes the caller has already brought to the write.
     let bound = MAX_BYTES

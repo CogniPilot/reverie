@@ -196,6 +196,43 @@ impl DirectoryMode {
         }
     }
 }
+#[derive(Clone, Copy)]
+enum MissingDirectory {
+    Refuse,
+    CreatePrivate,
+}
+
+fn make_private_child(parent: &File, component: &OsStr) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    // Both callers supply one previously validated, normal path component.
+    let directory = PathBuf::from(format!("/proc/self/fd/{}", parent.as_raw_fd()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(directory.join(component))
+}
+
+fn descend(parent: &File, component: &OsStr, missing: MissingDirectory) -> io::Result<File> {
+    let open = || {
+        open_at(
+            parent.as_raw_fd(),
+            component,
+            libc::O_RDONLY | libc::O_DIRECTORY,
+            0,
+        )
+    };
+    match open() {
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && matches!(missing, MissingDirectory::CreatePrivate) =>
+        {
+            make_private_child(parent, component)?;
+            parent.sync_all()?;
+            open()
+        }
+        result => result,
+    }
+}
+
 impl Directory {
     pub(crate) fn open_append(&self, leaf: &str) -> Result<File> {
         open_at(
@@ -223,6 +260,21 @@ impl Directory {
     }
 
     fn open_mode(path: &Path, mode: DirectoryMode) -> Result<Self> {
+        Self::walk(path, mode, MissingDirectory::Refuse)
+    }
+
+    /// Only explicit first-use preparation may create missing ancestors.
+    /// The final check and all other readers and writers remain read-only walks.
+    pub(crate) fn prepare_owner_writable(path: &Path) -> Result<()> {
+        let dir = Self::walk(
+            path,
+            DirectoryMode::OwnerWritable,
+            MissingDirectory::CreatePrivate,
+        )?;
+        finalized(dir.check(), dir.close())
+    }
+
+    fn walk(path: &Path, mode: DirectoryMode, missing: MissingDirectory) -> Result<Self> {
         need(
             path.is_absolute()
                 && path
@@ -238,12 +290,7 @@ impl Directory {
         )
         .map_err(StoreError::io)?;
         for part in path.components().skip(1) {
-            let child = match open_at(
-                file.as_raw_fd(),
-                part.as_os_str(),
-                libc::O_RDONLY | libc::O_DIRECTORY,
-                0,
-            ) {
+            let child = match descend(&file, part.as_os_str(), missing) {
                 Ok(child) => child,
                 Err(error) => {
                     return finalized(
@@ -293,14 +340,12 @@ impl Directory {
 
     /// Create a single private child through the held directory descriptor.
     pub(crate) fn prepare_named_child(&self, leaf: &str, allow_existing: bool) -> Result<PathBuf> {
-        use std::os::unix::fs::DirBuilderExt;
         need(
             Path::new(leaf).file_name() == Some(OsStr::new(leaf)),
             StoreFault::InvalidPath,
         )?;
         self.check()?;
-        let selected = format!("/proc/self/fd/{}/{leaf}", self.file.as_raw_fd());
-        match std::fs::DirBuilder::new().mode(0o700).create(selected) {
+        match make_private_child(&self.file, OsStr::new(leaf)) {
             Ok(()) => (),
             Err(error) if allow_existing && error.kind() == io::ErrorKind::AlreadyExists => (),
             Err(error) => return Err(StoreError::io(error)),

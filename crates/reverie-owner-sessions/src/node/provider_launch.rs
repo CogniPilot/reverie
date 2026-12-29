@@ -14,19 +14,6 @@ use reverie_core::provider_launch::{
 use reverie_host::terminal_pty::DirectPtyLaunch;
 
 #[napi]
-pub fn office_provider_launch_history_match(
-    wire: Option<String>,
-    id: Utf16String,
-    expected: Option<String>,
-) -> Result<Option<bool>> {
-    let history = LaunchHistory::from_json(wire.as_deref())
-        .map_err(|_| Error::from_reason("Invalid saved provider launch history"))?;
-    Ok(history
-        .observed()
-        .then(|| history.row_json(id.as_ref()) == expected))
-}
-
-#[napi]
 #[derive(Default)]
 pub struct OfficeProviderLaunchHistory(pub(super) LaunchHistory);
 

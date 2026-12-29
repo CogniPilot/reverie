@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { nativeOffice, type MainStateProblem, type NativeMainStatePublication } from './owner-auth/native-module.js';
+import { nativeOffice, type MainStateProblem, type NativeMainStatePublication, type NativeStoppedRevision } from './owner-auth/native-module.js';
 
 export class StateFileWriteError extends Error {
   constructor(
@@ -17,7 +17,7 @@ function report(problem: MainStateProblem | null | undefined, cause?: unknown): 
 
 export function publishStateFile(
   file: string, json: string, publication: NativeMainStatePublication,
-  validate?: () => void, recovery?: { before?: string }
+  validate?: () => void, recovery?: NativeStoppedRevision
 ): void {
   const office = nativeOffice();
   let cause: unknown;

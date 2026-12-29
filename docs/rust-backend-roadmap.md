@@ -124,8 +124,14 @@ a checked save fails, Rust restores both scheduler tables together only
 if neither has changed since the attempted save. Backup recovery takes
 delivery evidence directly from those tables. Retired fields and unknown
 extensions pass through without taking changes from console views.
-The console still reads file bytes, runs the timer, queues callbacks
-and coordinates publication and reconciliation.
+Rust opens the primary and backup through the same private directory
+checks used for writes. It creates missing directories on the first save
+without following links. An explicit restore checks the original primary
+before replacing the live records. Its first save protects the exact
+backup selected for restoration. After a stopped session loses a write
+acknowledgement, the writer can accept only the prior bytes or the bytes
+it submitted for that attempt. The console still runs the timer, queues
+callbacks and coordinates publication and reconciliation.
 
 Rust selects the caller's live registration for each tab setting. A closing
 session remains readable while edits are held. Only a stopped pin can reach

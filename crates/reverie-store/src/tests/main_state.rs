@@ -1,3 +1,5 @@
+mod disk;
+
 use super::{Point, Tree, faults, fs, inject};
 use crate::StoreError;
 use crate::main_state::{SaveKind, publish};

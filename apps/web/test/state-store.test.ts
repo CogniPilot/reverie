@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { existsSync, unlinkSync, mkdirSync, rmSync, readFileSync, chmodSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, statSync, symlinkSync, unlinkSync, mkdirSync, rmSync, readFileSync, chmodSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -146,6 +146,79 @@ describe('StateStore', () => {
       await expect(store.commitConfig({ maxConcurrentSessions: 8 })).rejects.toMatchObject({
         code: 'STATE_PUBLICATION_UNCONFIRMED',
       });
+    });
+
+    it.each(['sync', 'async'])('keeps the selected explicit restore source through its first %s save', async mode => {
+      writeFileSync(testFilePath, '{}');
+      writeFileSync(backup, previous);
+      const store = new StateStore(testFilePath);
+      expect(store.recoverFromBackup()).toBe(true);
+      if (mode === 'sync') store.saveNow();
+      else await store.saveNowAsync();
+      expect(readFileSync(backup, 'utf8')).toBe(previous);
+      const repaired = readFileSync(testFilePath, 'utf8');
+      expect(JSON.parse(repaired).sessions.kept.name).toBe('saved');
+      store.setConfig({ maxConcurrentSessions: 9 });
+      await store.saveNowAsync();
+      expect(readFileSync(backup, 'utf8')).toBe(repaired);
+    });
+
+    it('refuses a checked repair if the explicitly selected backup was replaced', async () => {
+      const main = '{"config":{"maxConcurrentSessions":4}}';
+      writeFileSync(testFilePath, main);
+      writeFileSync(backup, previous);
+      const store = new StateStore(testFilePath);
+      expect(store.recoverFromBackup()).toBe(true);
+      writeFileSync(backup, '{}');
+      await expect(store.commitConfig({ maxConcurrentSessions: 7 })).rejects.toThrow('save not acknowledged');
+      expect(readFileSync(testFilePath, 'utf8')).toBe(main);
+      expect(readFileSync(backup, 'utf8')).toBe('{}');
+      expect(store.getConfig().maxConcurrentSessions).toBe(3);
+      writeFileSync(backup, previous);
+      await expect(store.commitConfig({ maxConcurrentSessions: 8 })).resolves.toMatchObject({ maxConcurrentSessions: 8 });
+      expect(readFileSync(backup, 'utf8')).toBe(previous);
+    });
+
+    it('rejects an explicit restore before discarding local edits after the primary changes', async () => {
+      writeFileSync(testFilePath, '{}');
+      writeFileSync(backup, previous);
+      const store = new StateStore(testFilePath);
+      store.setConfig({ maxConcurrentSessions: 19 });
+      const newer = '{"sessions":{"new":{"id":"new"}}}';
+      writeFileSync(testFilePath, newer);
+      expect(store.recoverFromBackup()).toBe(false);
+      expect(store.getConfig().maxConcurrentSessions).toBe(19);
+      expect(store.getSession('kept')).toBeNull();
+      await store.saveNowAsync();
+      expect(readFileSync(testFilePath, 'utf8')).toBe(newer);
+      expect(readFileSync(backup, 'utf8')).toBe(previous);
+    });
+
+    it.each(['primary', 'backup'])('never imports a symbolic link in the %s slot', async slot => {
+      const foreign = join(testDir, 'other.json');
+      writeFileSync(foreign, previous);
+      symlinkSync(foreign, slot === 'primary' ? testFilePath : backup);
+      const store = new StateStore(testFilePath);
+      expect(store.getSession('kept')).toBeNull();
+      expect(store.statePublicationHeld).toBe(true);
+      await expect(store.commitConfig({ maxConcurrentSessions: 4 })).rejects.toMatchObject({
+        code: 'STATE_PUBLICATION_UNCONFIRMED',
+      });
+      expect(readFileSync(foreign, 'utf8')).toBe(previous);
+    });
+
+    it('leaves the current view and pending edits intact when an explicit backup aliases another file', async () => {
+      const foreign = join(testDir, 'other.json');
+      writeFileSync(testFilePath, '{}');
+      const store = new StateStore(testFilePath);
+      store.setConfig({ maxConcurrentSessions: 11 });
+      writeFileSync(foreign, previous);
+      linkSync(foreign, backup);
+      expect(store.recoverFromBackup()).toBe(false);
+      expect(store.getSession('kept')).toBeNull();
+      await store.saveNowAsync();
+      expect(JSON.parse(readFileSync(testFilePath, 'utf8')).config.maxConcurrentSessions).toBe(11);
+      expect(readFileSync(foreign, 'utf8')).toBe(previous);
     });
 
     it('refuses a malformed backup before replacing the registered sessions or pending edits', async () => {
@@ -820,6 +893,23 @@ describe('StateStore', () => {
       await store.saveNowAsync();
       expect(JSON.parse(readFileSync(testFilePath, 'utf8')).sessions.after).toBeDefined();
       vi.restoreAllMocks();
+    });
+
+    it('does not create a missing child through a parent link installed after opening the store', async () => {
+      const parent = join(testDir, 'parent');
+      const redirected = join(testDir, 'elsewhere');
+      const path = join(parent, 'child', 'state.json');
+      const store = new StateStore(path);
+      store.setConfig({ maxConcurrentSessions: 17 });
+      mkdirSync(redirected);
+      symlinkSync(redirected, parent);
+      await store.saveNowAsync().catch(() => undefined);
+      expect(existsSync(join(redirected, 'child'))).toBe(false);
+      unlinkSync(parent);
+      await store.saveNowAsync();
+      expect(JSON.parse(readFileSync(path, 'utf8')).config.maxConcurrentSessions).toBe(17);
+      expect(statSync(parent).mode & 0o777).toBe(0o700);
+      expect(statSync(join(parent, 'child')).mode & 0o777).toBe(0o700);
     });
 
     it('preserves a directory creation error and retries after access returns', async () => {

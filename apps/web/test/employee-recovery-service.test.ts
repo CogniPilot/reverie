@@ -3,8 +3,7 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import cookie from '@fastify/cookie';
 import { createServer, type Server, type Socket } from 'node:net';
-import { promises as fs } from 'node:fs';
-import * as syncFs from 'node:fs';
+import { promises as fs, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -75,12 +74,6 @@ vi.mock('../src/state-file-publication.js', async (original) => {
   return { ...actual, publishStateFile: vi.fn(actual.publishStateFile), saveStateFile: vi.fn(actual.saveStateFile) };
 });
 const writer = await vi.importActual<typeof import('../src/state-file-publication.js')>('../src/state-file-publication.js');
-vi.mock('node:fs', async (original) => {
-  const actual = await original<typeof import('node:fs')>();
-  return {
-    ...actual,
-  };
-});
 vi.mock('node:fs/promises', async (original) => {
   const actual = await original<typeof import('node:fs/promises')>();
   return { ...actual, rename: vi.fn(actual.rename) };
@@ -308,7 +301,6 @@ async function openRecoveryApp(): Promise<void> {
 function requireFile(): string {
   return readFileSync(store.file, 'utf8');
 }
-import { readFileSync } from 'node:fs';
 afterEach(async () => {
   for (const release of releaseFixtureWrites) release();
   if (!publicationStore.statePublicationHeld) await publicationStore.saveNowAsync();
@@ -2638,28 +2630,20 @@ it.each(['terminal', 'viewer'] as const)(
   }
 );
 
-it('refuses settlement when the main revision changes between the loaded bytes and revision capture', async () => {
+it('refuses settlement when another writer replaces the loaded main revision', async () => {
   publicationStore.setSession(session.id, session.toPersistedState());
   await publicationStore.saveNowAsync();
-  const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
   const path = join(root, 'state.json'),
-    before = actual.readFileSync(path, 'utf8');
+    before = readFileSync(path, 'utf8');
   const foreignState = JSON.parse(before);
   foreignState.config.maxConcurrentSessions = 17;
   const foreign = JSON.stringify(foreignState);
-  let interleaved = false;
-  const read = vi.spyOn(syncFs, 'readFileSync').mockImplementation((...args) => {
-    const bytes = actual.readFileSync(...args);
-    if (String(args[0]) === path && !interleaved) {
-      interleaved = true;
-      actual.writeFileSync(path + '.foreign', foreign, { mode: 0o600, flag: 'wx' });
-      actual.renameSync(path + '.foreign', path);
-    }
-    return bytes;
-  });
+  // The native store tests replace the file inside open, immediately after
+  // the byte read. Exercise the same stale writer through the recovery API.
   const loaded = new StateStore(path);
-  read.mockRestore();
-  expect(interleaved).toBe(true);
+  writeFileSync(path + '.foreign', foreign, { mode: 0o600, flag: 'wx' });
+  renameSync(path + '.foreign', path);
+  expect(readFileSync(path, 'utf8')).toBe(foreign);
   expect(loaded.getConfig().maxConcurrentSessions).not.toBe(17);
   service.close();
   publicationStore = loaded;
@@ -2674,7 +2658,7 @@ it('refuses settlement when the main revision changes between the loaded bytes a
     desiredBefore = store.snapshot().employees[0]!.desiredRunning;
   const observed = await inspect(selected);
   expect(observed.statusCode).toBe(503);
-  expect(actual.readFileSync(path, 'utf8')).toBe(foreign);
+  expect(readFileSync(path, 'utf8')).toBe(foreign);
   expect(requireFile()).toBe(companyBefore);
   expect(store.snapshot().employees[0]!.desiredRunning).toBe(desiredBefore);
   expect(company.employeeRecoveryAvailable(employeeId, undefined)).toBe(false);

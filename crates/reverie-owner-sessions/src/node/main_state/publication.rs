@@ -3,20 +3,19 @@
 use super::{OfficeStateSessions, OfficeTabLayouts, OfficeUsageHistory};
 use napi::{
     Env, Task,
-    bindgen_prelude::{AsyncTask, Buffer, Either, Either3, Function, Null, Undefined},
+    bindgen_prelude::{AsyncTask, Either, Function, Utf16String},
 };
 use napi_derive::napi;
 use reverie_store::{
     StoreError, StoreFault,
     main_state::{
-        self, CheckedBase, InitialFile, MainStateImport, MainStatePublication, MainStateWrite,
-        SaveDecision, SaveWake, StateOrigin, StateStartup,
+        self, CheckedBase, DiskLaunch, MainStateImport, MainStatePublication, MainStateWrite,
+        SaveDecision, SaveWake, StateOrigin, StoppedRevision,
     },
 };
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 // The publication guard can synchronously report a new edit. Borrow the
@@ -24,15 +23,8 @@ use std::{
 #[napi]
 pub struct OfficeMainStatePublication(RefCell<MainStatePublication>);
 
-type ReadState<'a> = Function<'a, bool, Either3<Buffer, Null, Undefined>>;
-
-fn read_file(read: &ReadState<'_>, backup: bool) -> InitialFile {
-    match read.call(backup) {
-        Ok(Either3::A(bytes)) => InitialFile::Present(Arc::from(bytes.as_ref())),
-        Ok(Either3::C(())) => InitialFile::Missing,
-        Ok(Either3::B(_)) | Err(_) => InitialFile::Unavailable,
-    }
-}
+#[napi]
+pub struct OfficeStoppedRevision(StoppedRevision);
 
 #[napi(object, object_from_js = false)]
 pub struct OfficeMainStateImport {
@@ -77,20 +69,24 @@ impl OfficeMainStatePublication {
     }
 
     #[napi]
-    pub fn open(
-        &self,
-        defaults: String,
-        read: ReadState<'_>,
-    ) -> napi::Result<OfficeMainStateImport> {
-        let startup = StateStartup::read(&defaults, read_file(&read, false), || {
-            read_file(&read, true)
-        })
-        .map_err(import_error)?;
+    pub fn open(&self, defaults: String) -> napi::Result<OfficeMainStateImport> {
         self.0
             .borrow_mut()
-            .initialize(startup)
+            .open(&defaults)
             .map(Into::into)
             .map_err(import_error)
+    }
+
+    #[napi]
+    pub fn prepare_directory(&self) -> napi::Result<Option<i32>> {
+        match self.0.borrow().prepare_directory() {
+            Ok(()) => Ok(None),
+            Err(StoreError::Io { source, .. }) => source
+                .raw_os_error()
+                .map(Some)
+                .ok_or_else(|| napi::Error::from_reason("State directory preparation failed")),
+            Err(error) => Err(import_error(error)),
+        }
     }
 
     #[napi]
@@ -104,17 +100,53 @@ impl OfficeMainStatePublication {
     pub fn import_backup(
         &self,
         defaults: String,
-        bytes: Buffer,
         retained: &OfficeStateSessions,
     ) -> napi::Result<OfficeMainStateImport> {
-        MainStateImport::from_backup(&defaults, &bytes, &retained.1)
+        self.0
+            .borrow_mut()
+            .restore_backup(&defaults, &retained.1)
             .map(Into::into)
             .map_err(import_error)
     }
 
     #[napi]
-    pub fn matches_observed(&self, bytes: Option<Buffer>) -> bool {
-        self.0.borrow().matches_observed(bytes.as_deref())
+    pub fn check_launch(&self, id: Utf16String, expected: Option<String>) -> napi::Result<()> {
+        self.0
+            .borrow()
+            .check_launch(&id, DiskLaunch::Original(expected.as_deref()))
+            .map_err(|_| napi::Error::from_reason("Unconfirmed original native intent file"))
+    }
+
+    #[napi]
+    pub fn check_retired_launch(&self, id: Utf16String) -> napi::Result<()> {
+        self.0
+            .borrow()
+            .check_launch(&id, DiskLaunch::Retired)
+            .map_err(|_| napi::Error::from_reason("The current native intent file changed"))
+    }
+
+    #[napi]
+    pub fn select_stopped_revision(
+        &self,
+        require_present: bool,
+        previous: Option<&OfficeStoppedRevision>,
+    ) -> napi::Result<OfficeStoppedRevision> {
+        self.0
+            .borrow()
+            .select_stopped(previous.map(|proof| &proof.0), require_present)
+            .map(OfficeStoppedRevision)
+            .map_err(|_| napi::Error::from_reason("Original main writer revision changed"))
+    }
+
+    #[napi]
+    pub fn check_stopped_revision(
+        &self,
+        revision: Option<&OfficeStoppedRevision>,
+    ) -> napi::Result<()> {
+        self.0
+            .borrow()
+            .check_stopped(revision.map(|proof| &proof.0))
+            .map_err(|_| napi::Error::from_reason("The original stopped writer revision changed"))
     }
 
     #[napi]
@@ -235,18 +267,13 @@ fn primary_code(error: &StoreError, cleanup: &mut Vec<String>) -> &'static str {
     }
 }
 
-#[napi(object, object_to_js = false)]
-pub struct OfficeMainStateRecoveryRevision {
-    pub before: Option<String>,
-}
-
 #[napi]
 pub fn office_publish_main_state(
     path: String,
     json: String,
     publication: &OfficeMainStatePublication,
     guard: Option<Function<'_, (), bool>>,
-    recovery: Option<OfficeMainStateRecoveryRevision>,
+    recovery: Option<&OfficeStoppedRevision>,
 ) -> Option<OfficeMainStateProblem> {
     let write = match publication.0.borrow().prepare_write(Path::new(&path)) {
         Ok(write) => write,
@@ -255,7 +282,7 @@ pub fn office_publish_main_state(
     let result = match guard {
         Some(guard) => {
             let base = match &recovery {
-                Some(old) => CheckedBase::Reconcile(old.before.as_deref().map(str::as_bytes)),
+                Some(old) => CheckedBase::Reconcile(&old.0),
                 None => CheckedBase::Observed,
             };
             write.publish_checked(json.as_bytes(), base, || guard.call(()).unwrap_or(false))
