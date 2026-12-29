@@ -570,6 +570,7 @@ let
         test/routes/session-routes-claude-model.test.ts test/routes/session-routes-codex-last-response.test.ts \
         test/routes/session-routes-external-cli-last-response.test.ts test/routes/session-routes-parent-lineage.test.ts \
         test/routes/session-routes-tab-group.test.ts test/routes/session-routes-workspace-hooks.test.ts test/routes/session-routes.test.ts \
+        test/routes/session-setting-authority.test.ts \
         test/routes/session-wait-output-routes.test.ts test/routes/session-wait-routes.test.ts test/routes/status-telemetry-routes.test.ts \
         test/routes/system-routes-settings-get-plan-usage-default.test.ts test/routes/system-routes-tunnel-guard.test.ts \
         test/routes/system-span-displays.test.ts test/routes/tab-layout-routes.test.ts test/routes/team-routes.test.ts test/routes/teammate-pane-routes.test.ts \
