@@ -6,16 +6,17 @@ use crate::node::{
 };
 use napi::{
     Env, Task,
-    bindgen_prelude::{AsyncTask, Either, Function, Utf16String},
+    bindgen_prelude::{AsyncTask, Either, Function, PromiseRaw, Utf16String},
 };
 use napi_derive::napi;
+use reverie_application::office_sessions::state_writes::{Admission, StateWrites, Turn};
 use reverie_contracts::provider_launch::{LaunchScope, state_edit::AbsentLaptop};
 use reverie_core::provider_launch::WriterAdmission;
 use reverie_store::{
     StoreError,
     main_state::{
         DiskLaunch, LaunchWrite, MainStateImport, MainStatePublication, MainStateTransfer,
-        PublicationKind, SaveDecision, SaveWake, StateOrigin, StoppedRevision, Submission,
+        PublicationKind, SaveDecision, StateOrigin, StoppedRevision, Submission,
     },
 };
 use std::{
@@ -23,10 +24,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod timer;
+pub use timer::OfficeSaveWake;
+use timer::SaveTimer;
+
 // The publication guard can synchronously report a new edit. Borrow the
 // writer only for individual transitions and release it before calling JS.
 #[napi]
-pub struct OfficeMainStatePublication(RefCell<MainStatePublication>);
+pub struct OfficeMainStatePublication {
+    writer: RefCell<MainStatePublication>,
+    turns: StateWrites,
+    timer: SaveTimer,
+}
 
 #[napi]
 pub struct OfficeStoppedRevision(StoppedRevision);
@@ -81,7 +90,7 @@ impl OfficeMainStatePublication {
         scope: &LaunchScope,
         attempt: &str,
     ) -> napi::Result<OfficeProviderWrite> {
-        self.0
+        self.writer
             .borrow()
             .bind_launch(admission, scope, attempt)
             .map(|write| OfficeProviderWrite(Some(write)))
@@ -125,15 +134,67 @@ fn import_error(error: StoreError) -> napi::Error {
 }
 
 #[napi]
+pub struct OfficeMainWriteTurn(Turn);
+
+#[napi]
+impl OfficeMainWriteTurn {
+    #[napi]
+    pub fn release(&mut self) {
+        self.0.release();
+    }
+}
+
 impl OfficeMainStatePublication {
+    fn require_turn(&self, turn: &OfficeMainWriteTurn) -> napi::Result<()> {
+        self.turns
+            .owns(&turn.0)
+            .then_some(())
+            .ok_or_else(|| napi::Error::from_reason("Original state writer required"))
+    }
+}
+
+#[napi]
+impl OfficeMainStatePublication {
+    #[napi]
+    pub fn try_write(&self) -> Option<OfficeMainWriteTurn> {
+        self.turns.try_write().map(OfficeMainWriteTurn)
+    }
+
+    #[napi]
+    pub fn pending_writes(&self) -> f64 {
+        self.turns.pending() as f64
+    }
+
+    /// Reserve synchronously. Only contending callers need a runtime wakeup.
+    #[napi]
+    pub fn queue_write<'env>(
+        &self,
+        env: &'env Env,
+    ) -> napi::Result<Either<OfficeMainWriteTurn, PromiseRaw<'env, OfficeMainWriteTurn>>> {
+        match self.turns.reserve() {
+            Admission::Now(turn) => Ok(Either::A(OfficeMainWriteTurn(turn))),
+            Admission::Waiting(receiver) => env
+                .spawn_future(async move {
+                    receiver.await.map(OfficeMainWriteTurn).map_err(|_| {
+                        napi::Error::from_reason("State writer closed before admission")
+                    })
+                })
+                .map(Either::B),
+        }
+    }
+
     #[napi(constructor)]
     pub fn new(path: String) -> Self {
-        Self(RefCell::new(MainStatePublication::new(PathBuf::from(path))))
+        Self {
+            writer: RefCell::new(MainStatePublication::new(PathBuf::from(path))),
+            turns: StateWrites::default(),
+            timer: SaveTimer::default(),
+        }
     }
 
     #[napi]
     pub fn open(&self, defaults: String) -> napi::Result<OfficeMainStateImport> {
-        self.0
+        self.writer
             .borrow_mut()
             .open(&defaults)
             .map(Into::into)
@@ -142,7 +203,7 @@ impl OfficeMainStatePublication {
 
     #[napi]
     pub fn prepare_directory(&self) -> napi::Result<Option<i32>> {
-        match self.0.borrow().prepare_directory() {
+        match self.writer.borrow().prepare_directory() {
             Ok(()) => Ok(None),
             Err(StoreError::Io { source, .. }) => source
                 .raw_os_error()
@@ -153,7 +214,12 @@ impl OfficeMainStatePublication {
     }
 
     #[napi]
-    pub fn fresh(&self, defaults: String) -> napi::Result<OfficeMainStateImport> {
+    pub fn fresh(
+        &self,
+        turn: &OfficeMainWriteTurn,
+        defaults: String,
+    ) -> napi::Result<OfficeMainStateImport> {
+        self.require_turn(turn)?;
         MainStateImport::fresh(&defaults)
             .map(Into::into)
             .map_err(import_error)
@@ -162,10 +228,12 @@ impl OfficeMainStatePublication {
     #[napi]
     pub fn import_backup(
         &self,
+        turn: &OfficeMainWriteTurn,
         defaults: String,
         retained: &OfficeStateSessions,
     ) -> napi::Result<OfficeMainStateImport> {
-        self.0
+        self.require_turn(turn)?;
+        self.writer
             .borrow_mut()
             .restore_backup(&defaults, &retained.1)
             .map(Into::into)
@@ -174,7 +242,7 @@ impl OfficeMainStatePublication {
 
     #[napi]
     pub fn check_launch(&self, id: Utf16String, expected: Option<String>) -> napi::Result<()> {
-        self.0
+        self.writer
             .borrow()
             .check_launch(&id, DiskLaunch::Original(expected.as_deref()))
             .map_err(|_| napi::Error::from_reason("Unconfirmed original native intent file"))
@@ -182,7 +250,7 @@ impl OfficeMainStatePublication {
 
     #[napi]
     pub fn check_retired_launch(&self, id: Utf16String) -> napi::Result<()> {
-        self.0
+        self.writer
             .borrow()
             .check_launch(&id, DiskLaunch::Retired)
             .map_err(|_| napi::Error::from_reason("The current native intent file changed"))
@@ -195,7 +263,7 @@ impl OfficeMainStatePublication {
         original: Option<String>,
         previous: Option<&OfficeStoppedRevision>,
     ) -> napi::Result<OfficeStoppedRevision> {
-        self.0
+        self.writer
             .borrow_mut()
             .select_stopped_launch(&id, original.as_deref(), previous.map(|proof| &proof.0))
             .map(OfficeStoppedRevision)
@@ -207,7 +275,7 @@ impl OfficeMainStatePublication {
         &self,
         revision: Option<&OfficeStoppedRevision>,
     ) -> napi::Result<()> {
-        self.0
+        self.writer
             .borrow()
             .check_stopped(revision.map(|proof| &proof.0))
             .map_err(|_| napi::Error::from_reason("The original stopped writer revision changed"))
@@ -215,12 +283,12 @@ impl OfficeMainStatePublication {
 
     #[napi]
     pub fn publication_held(&self) -> bool {
-        self.0.borrow().held()
+        self.writer.borrow().held()
     }
 
     #[napi]
     pub fn allows_recovery(&self, previous: Option<&OfficeStoppedRevision>) -> bool {
-        self.0
+        self.writer
             .borrow()
             .allows_recovery(previous.map(|proof| &proof.0))
     }
@@ -233,7 +301,7 @@ impl OfficeMainStatePublication {
             "boxed-adoption" => PublicationKind::BoxedAdoption,
             _ => return Err(napi::Error::from_reason("Invalid state publication")),
         };
-        self.0
+        self.writer
             .borrow_mut()
             .submit(json, kind)
             .map(OfficeStateSubmission)
@@ -249,7 +317,7 @@ impl OfficeMainStatePublication {
     ) -> napi::Result<OfficeProjectedSubmission> {
         issued
             .0
-            .submit_session(&mut self.0.borrow_mut(), &base, &saved)
+            .submit_session(&mut self.writer.borrow_mut(), &base, &saved)
             .map(Into::into)
             .map_err(napi::Error::from_reason)
     }
@@ -266,7 +334,7 @@ impl OfficeMainStatePublication {
         let write = admission.0.take().ok_or_else(|| {
             napi::Error::from_reason("Original provider writer admission required")
         })?;
-        self.0
+        self.writer
             .borrow_mut()
             .submit_launch(write, &base, id.as_ref(), previous.as_deref(), &snapshot)
             .map(Into::into)
@@ -281,7 +349,7 @@ impl OfficeMainStatePublication {
         id: Utf16String,
         expected_prior: Option<String>,
     ) -> napi::Result<OfficeProjectedSubmission> {
-        self.0
+        self.writer
             .borrow_mut()
             .submit_unused(
                 &mut launch.publication,
@@ -306,7 +374,7 @@ impl OfficeMainStatePublication {
             containers: &scope.absent,
         };
         let (ticket, attempted, saved) = self
-            .0
+            .writer
             .borrow_mut()
             .submit_absent(&base, &target)
             .map_err(import_error)?;
@@ -324,7 +392,7 @@ impl OfficeMainStatePublication {
         snapshot: String,
         launch: Option<&mut OfficeProviderLaunch>,
     ) -> napi::Result<OfficeProjectedSubmission> {
-        self.0
+        self.writer
             .borrow_mut()
             .submit_stopped(
                 &recovery.0,
@@ -338,7 +406,7 @@ impl OfficeMainStatePublication {
 
     #[napi]
     pub fn confirm_boxed(&self, ticket: &OfficeStateSubmission) -> napi::Result<bool> {
-        self.0
+        self.writer
             .borrow_mut()
             .confirm_boxed(&ticket.0)
             .map_err(import_error)
@@ -346,7 +414,7 @@ impl OfficeMainStatePublication {
 
     #[napi]
     pub fn acknowledge(&self, ticket: &OfficeStateSubmission) -> napi::Result<bool> {
-        self.0
+        self.writer
             .borrow_mut()
             .acknowledge(&ticket.0)
             .map_err(import_error)
@@ -358,61 +426,76 @@ impl OfficeMainStatePublication {
         uncertain: bool,
         ticket: Option<&OfficeStateSubmission>,
     ) -> napi::Result<bool> {
-        self.0
+        let held = self
+            .writer
             .borrow_mut()
             .reject(ticket.map(|submitted| &submitted.0), uncertain)
-            .map_err(import_error)
+            .map_err(import_error)?;
+        if held {
+            self.timer.cancel();
+        }
+        Ok(held)
     }
 
     #[napi]
     pub fn record_failure(&self, now_ms: f64) -> OfficeSaveRetry {
-        let retry = self.0.borrow_mut().record_failure(now_ms);
+        let retry = self.writer.borrow_mut().record_failure(now_ms);
         OfficeSaveRetry {
-            wake: retry.wake.into(),
+            wake: self.timer.start(retry.wake),
             opened: retry.opened,
         }
     }
 
     #[napi]
     pub fn request_save(&self, now_ms: f64) -> Option<OfficeSaveWake> {
-        self.0.borrow_mut().request_save(now_ms).map(Into::into)
+        // A coalesced edit preserves the original wake.
+        self.writer
+            .borrow_mut()
+            .request_save(now_ms)
+            .map(|wake| self.timer.start(wake))
     }
 
     #[napi]
     pub fn take_save(&self, now_ms: f64, timer: bool) -> Either<String, OfficeSaveWake> {
-        match self.0.borrow_mut().take_save(now_ms, timer) {
+        self.timer.cancel();
+        match self.writer.borrow_mut().take_save(now_ms, timer) {
             SaveDecision::Idle => Either::A("idle".into()),
             SaveDecision::Write => Either::A("write".into()),
-            SaveDecision::Wait(wake) => Either::B(wake.into()),
+            SaveDecision::Wait(wake) => Either::B(self.timer.start(wake)),
         }
     }
 
     #[napi]
     pub fn stage_checked(&self, recovery: Option<&OfficeStoppedRevision>) -> napi::Result<()> {
-        self.0
+        self.writer
             .borrow_mut()
             .stage_publication(recovery.map(|proof| &proof.0))
-            .map_err(import_error)
+            .map_err(import_error)?;
+        self.timer.cancel();
+        Ok(())
     }
 
     #[napi]
     pub fn decline_checked(&self, now_ms: f64) -> Option<OfficeSaveWake> {
-        self.0.borrow_mut().decline_checked(now_ms).map(Into::into)
+        self.timer
+            .replace(self.writer.borrow_mut().decline_checked(now_ms))
     }
 
     #[napi]
     pub fn cancel_saves(&self) {
-        self.0.borrow_mut().cancel_saves();
+        self.writer.borrow_mut().cancel_saves();
+        self.timer.cancel();
     }
 
     #[napi]
     pub fn next_save(&self, now_ms: f64) -> Option<OfficeSaveWake> {
-        self.0.borrow().next_save(now_ms).map(Into::into)
+        self.timer.replace(self.writer.borrow().next_save(now_ms))
     }
 
     #[napi]
     pub fn reset_retry(&self, now_ms: f64) -> Option<OfficeSaveWake> {
-        self.0.borrow_mut().reset_retry(now_ms).map(Into::into)
+        self.timer
+            .replace(self.writer.borrow_mut().reset_retry(now_ms))
     }
 }
 
@@ -420,21 +503,6 @@ impl OfficeMainStatePublication {
 pub struct OfficeSaveRetry {
     pub wake: OfficeSaveWake,
     pub opened: bool,
-}
-
-#[napi(object, object_from_js = false)]
-pub struct OfficeSaveWake {
-    pub delay_ms: f64,
-    pub retry: bool,
-}
-
-impl From<SaveWake> for OfficeSaveWake {
-    fn from(wake: SaveWake) -> Self {
-        Self {
-            delay_ms: wake.delay_ms,
-            retry: wake.retry,
-        }
-    }
 }
 
 #[napi(object)]
@@ -478,7 +546,7 @@ pub fn office_publish_main_state(
 ) -> Option<OfficeMainStateProblem> {
     let transfer =
         publication
-            .0
+            .writer
             .borrow_mut()
             .dispatch(Path::new(&path), &ticket.0, guard.is_some());
     // The JS guard may itself observe or edit the store. Never hold the native
@@ -496,7 +564,7 @@ pub fn office_save_main_state(
     publication: &OfficeMainStatePublication,
 ) -> AsyncTask<SaveState> {
     let write = publication
-        .0
+        .writer
         .borrow_mut()
         .dispatch(Path::new(&path), &ticket.0, false);
     AsyncTask::new(SaveState { write: Some(write) })

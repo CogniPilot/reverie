@@ -2100,6 +2100,8 @@ export interface NativeBoxedProviderObservation {
 
 
 export interface NativeSaveWake {
+  listen(onElapsed: () => void): void;
+  consume(): boolean;
   readonly delayMs: number;
   readonly retry: boolean;
 }
@@ -2130,11 +2132,19 @@ export interface NativeProjectedSubmission { readonly ticket: NativeStateSubmiss
 export type CheckedStatePurpose = 'watcher' | 'config' | 'boxed-adoption';
 export type NativePlanCompanyPublication = ReturnType<OfficeModule['officePlanCompanyPublication']>;
 
+export interface NativeMainWriteTurn {
+  readonly mainWriteTurn: unique symbol;
+  release(): void;
+}
+
 export interface NativeMainStatePublication {
+  tryWrite(): NativeMainWriteTurn | null | undefined;
+  queueWrite(): NativeMainWriteTurn | Promise<NativeMainWriteTurn>;
+  pendingWrites(): number;
   open(defaults: string): NativeMainStateImport;
   prepareDirectory(): number | null | undefined;
-  fresh(defaults: string): NativeMainStateImport;
-  importBackup(defaults: string, retained: NativeSavedSessions): NativeMainStateImport;
+  fresh(turn: NativeMainWriteTurn, defaults: string): NativeMainStateImport;
+  importBackup(turn: NativeMainWriteTurn, defaults: string, retained: NativeSavedSessions): NativeMainStateImport;
   checkLaunch(id: string, expected?: string): void;
   checkRetiredLaunch(id: string): void;
   selectStoppedRevision(id: string, original?: string, previous?: NativeStoppedRevision): NativeStoppedRevision;
@@ -2449,6 +2459,7 @@ interface OfficeModule {
   officeSessionSettingReply(setting: string, outcome: string, payload: string): string;
   officeSessionNameLimit(): number;
   officeTabLayoutReply(outcome: string, payload: string): { status: number; body: string };
+  OfficeSaveWake: { readonly prototype: NativeSaveWake };
   OfficeMainStatePublication: {
     new (path: string): NativeMainStatePublication;
     readonly prototype: NativeMainStatePublication;
@@ -3273,7 +3284,7 @@ export function nativeOffice(): OfficeModule {
   if (binding) return binding;
   const candidate = requireAddon(officeModulePath()) as Partial<OfficeModule>;
   for (const name of [
-    'OwnerSessions', 'OfficeBackgroundTasks', 'OfficeBashObserver', 'OfficeStateSessions', 'OfficeMainStatePublication',
+    'OwnerSessions', 'OfficeBackgroundTasks', 'OfficeBashObserver', 'OfficeStateSessions', 'OfficeMainStatePublication', 'OfficeSaveWake',
     'officePublishMainState', 'officeSaveMainState', 'admitOfficeRequest', 'admitLimitedRequest', 'classifyOfficeRoute',
     'OfficeTabLayouts', 'officeTabLayoutLimits', 'officeValidateTabLayout',
     'officeReconcileTabLayout', 'officeMaterializeTabOrphans', 'officeRankSessionTabs', 'officePrepareOwnerTabLayout',
@@ -3426,7 +3437,10 @@ export function nativeOffice(): OfficeModule {
   ] as const) {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');
   }
+  requireNativeMethods(candidate.OfficeSaveWake, ['listen', 'consume']);
   requireNativeMethods(candidate.OfficeMainStatePublication, [
+    'requestSave', 'cancelSaves', 'takeSave', 'nextSave', 'recordFailure', 'resetRetry', 'declineChecked',
+    'tryWrite', 'queueWrite', 'pendingWrites',
     'open', 'fresh', 'importBackup', 'prepareDirectory', 'checkLaunch', 'checkRetiredLaunch', 'selectStoppedRevision', 'checkStoppedRevision',
     'stageChecked', 'publicationHeld', 'allowsRecovery', 'submit', 'submitLaunch', 'submitUnused', 'submitStopped',
     'submitAbsent', 'submitPlanTarget', 'acknowledge', 'rejectSubmission', 'confirmBoxed',

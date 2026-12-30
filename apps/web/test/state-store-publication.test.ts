@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as stateFile from '../src/state-file-publication.js';
 import { StateFileWriteError } from '../src/state-file-publication.js';
 import { tmpdir } from 'node:os';
+import { useStateSaveTestClock } from './helpers/state-save-clock.js';
 import { dirname, join } from 'node:path';
 import { inspect } from 'node:util';
 import { spawnSync } from 'node:child_process';
@@ -15,10 +16,11 @@ import {
 import { dockerPlanRetirementFixture } from './helpers/docker-plan-retirement-fixture.js';
 import { planTarget } from './helpers/plan-target.js';
 import { sessionTerminal } from './helpers/session-terminal.js';
-import { StateStore, StatePublicationUnconfirmedError } from '../src/state-store.js';
+import { AcknowledgedStateWriteError, StateStore, StatePublicationUnconfirmedError } from '../src/state-store.js';
 import { Session } from '../src/session.js';
 import type { CronJob } from '../src/types/cron.js';
-import { nativeOffice } from '../src/owner-auth/native-module.js';
+import { createInitialState } from '../src/types.js';
+import { nativeOffice, officeModulePath } from '../src/owner-auth/native-module.js';
 import { dockerEmployeeProviderSourceDigest } from '../src/docker-employee-source-correlation.js';
 import { EmployeeSchema } from '../src/company-types.js';
 import type { SessionDocker } from '../src/types.js';
@@ -33,7 +35,7 @@ const retirementFixtures: Awaited<ReturnType<typeof dockerPlanRetirementFixture>
 beforeEach(() => {
   vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
   vi.mocked(stateFile.saveStateFile).mockImplementation(writer.saveStateFile);
-  vi.useFakeTimers();
+  return useStateSaveTestClock();
 });
 afterEach(async () => {
   vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
@@ -587,7 +589,7 @@ it('a checked write preserves an edit made by the native publication guard after
   expect(checks).toBeGreaterThanOrEqual(3);
   expect(new StateStore(file).getConfig().maxConcurrentSessions).not.toBe(73);
   await vi.advanceTimersByTimeAsync(500);
-  await store['_saveInFlight'];
+  await store['serializeWrite'](() => undefined);
   const reopened = new StateStore(file);
   expect(reopened.getConfig().maxConcurrentSessions).toBe(73);
   expect(reopened.getSession(target.id)?.name).toBe('registered');
@@ -610,6 +612,121 @@ it('holds ordinary saves when the checked mutation cannot be rolled back', async
   await vi.advanceTimersByTimeAsync(61_000);
   await expect(store.saveNowAsync()).rejects.toBe(failure);
   expect(fs.readFileSync(file, 'utf8')).toBe(before);
+});
+
+it('invalidates queued timer deliveries on staging, replacement, cancellation and hold', () => {
+  const publication = new (nativeOffice().OfficeMainStatePublication)(join(tmpdir(), 'synthetic-timer.json'));
+  const first = publication.requestSave(0)!;
+  expect(first.delayMs).toBe(500);
+  expect(publication.requestSave(100)).toBeFalsy();
+  publication.stageChecked();
+  expect(first.consume()).toBe(false);
+  const restored = publication.declineChecked(200)!;
+  expect(restored.delayMs).toBe(300);
+  const early = publication.takeSave(300, true);
+  if (typeof early === 'string') throw new Error('The original deadline was lost');
+  expect(restored.consume()).toBe(false);
+  expect(early.delayMs).toBe(200);
+  publication.cancelSaves();
+  expect(early.consume()).toBe(false);
+
+  const retry = publication.recordFailure(500).wake;
+  expect(retry.retry).toBe(true);
+  const edit = publication.resetRetry(600)!;
+  expect(retry.consume()).toBe(false);
+  expect(edit.retry).toBe(false);
+  expect(publication.rejectSubmission(true)).toBe(true);
+  expect(edit.consume()).toBe(false);
+  expect(publication.requestSave(700)).toBeFalsy();
+});
+
+it('keeps an ordinary save alive through delivery exactly once and lets a retry exit', () => {
+  const child = spawnSync(process.execPath, ['-e', `
+    const { OfficeMainStatePublication } = require(process.argv[1]);
+    const writer = new OfficeMainStatePublication('unused.json');
+    const wake = writer.requestSave(0);
+    writer.requestSave(100);
+    wake.listen(() => {
+      console.log(wake.consume(), wake.consume(), writer.takeSave(500, true));
+      let retry;
+      for (let i = 0; i < 12; i++) retry = writer.recordFailure(500).wake;
+      retry.listen(() => console.log('unexpected retry'));
+    });
+    wake.listen(() => console.log('duplicate listener'));
+  `, officeModulePath()], { encoding: 'utf8', timeout: 10_000, env: {} });
+  expect(child.error).toBeUndefined();
+  expect(child.status, child.stderr).toBe(0);
+  expect(child.stdout.trim()).toBe('true false write');
+}, 15_000);
+
+it('keeps each native write bound to its publisher through handoff and repeated release', async () => {
+  const { file } = await pending();
+  const { OfficeMainStatePublication, OfficeStateSessions } = nativeOffice();
+  const publication = new OfficeMainStatePublication(file);
+  const other = new OfficeMainStatePublication(file);
+  const defaults = JSON.stringify(createInitialState());
+  const saved = new OfficeStateSessions();
+  const first = publication.tryWrite()!;
+  const second = publication.queueWrite();
+  const third = publication.queueWrite();
+  expect(publication.pendingWrites()).toBe(3);
+  expect(other.pendingWrites()).toBe(0);
+  expect(() => other.fresh(first, defaults)).toThrow('Original state writer required');
+  expect(() => other.importBackup(first, defaults, saved)).toThrow('Original state writer required');
+  first.release();
+  expect(publication.tryWrite()).toBeFalsy();
+  const next = await second;
+  first.release();
+  expect(publication.pendingWrites()).toBe(2);
+  expect(() => publication.fresh(first, defaults)).toThrow('Original state writer required');
+  expect(() => publication.importBackup(first, defaults, saved)).toThrow('Original state writer required');
+  expect(publication.fresh(next, defaults)).toBeDefined();
+  next.release();
+  const last = await third;
+  expect(publication.pendingWrites()).toBe(1);
+  last.release();
+  expect(publication.pendingWrites()).toBe(0);
+});
+
+it('keeps a queued watcher ahead of synchronous changes after the first mutation throws', async () => {
+  const { store, acknowledge, file } = await pending();
+  const refusal = new Error('synthetic refusal');
+  const first = store.commitCronWatch(() => { throw refusal; });
+  const second = store.commitCronWatch(acknowledge);
+  expect(store.pendingStateWrites).toBe(2);
+  expect(store.recoverFromBackup()).toBe(false);
+  expect(() => store.reset()).toThrow('in progress');
+  const error = await first.catch((cause: unknown) => cause);
+  expect(error).toBeInstanceOf(AcknowledgedStateWriteError);
+  if (!(error instanceof AcknowledgedStateWriteError)) throw new Error('Expected the private watcher failure');
+  expect(error.message).toBe('Watcher state commit unconfirmed; delivery held');
+  expect(inspect(error)).not.toContain(refusal.message);
+  const evidence = error.getPrivateEvidenceForReconciliation() as { error: unknown; cleanupErrors: unknown[] };
+  expect(evidence.error).toBe(refusal);
+  expect(evidence.cleanupErrors).toEqual([]);
+  await second;
+  expect(store.statePublicationHeld).toBe(false);
+  expect(store.pendingStateWrites).toBe(0);
+  expect(new StateStore(file).getCronJob('watch')?.postLastText).toBe('acknowledged cursor');
+});
+
+it('refuses reentrant reset while a synchronous save owns the original snapshot', async () => {
+  const { store, file } = await pending();
+  store.setConfig({ maxConcurrentSessions: 7 });
+  const original = store.getState();
+  let resetError: unknown;
+  vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+    try { store.reset(); } catch (error) { resetError = error; }
+    writer.publishStateFile(...args);
+  });
+  store.saveNow();
+  expect(resetError).toBeInstanceOf(Error);
+  expect((resetError as Error).message).toContain('in progress');
+  expect(store.getState()).toBe(original);
+  expect(store.getConfig().maxConcurrentSessions).toBe(7);
+  expect(new StateStore(file).getConfig().maxConcurrentSessions).toBe(7);
+  expect(store.getCronJob('watch')?.watchState?.generation).toBe('original');
+  expect(store.statePublicationHeld).toBe(false);
 });
 
 it('refuses reset before changing memory while an actual asynchronous writer owns a snapshot', async () => {

@@ -50,7 +50,7 @@ import {
 } from './docker-absent-reprovision-proof.js';
 import { DockerEmployeeContinuationError } from './docker-employee-continuation.js';
 import {
-  nativeOffice, type NativeMainStateImport, type NativeProviderLaunchHistory, type NativeMainStatePublication,
+  nativeOffice, type NativeMainStateImport, type NativeProviderLaunchHistory, type NativeMainStatePublication, type NativeMainWriteTurn,
   type CheckedStatePurpose, type NativeStateSubmission, type NativeStoppedRevision, type NativeSaveWake,
   type NativeUsageUpdate, type NativeProjectedSubmission, type NativePlanCompanyPublication,
 } from './owner-auth/native-module.js';
@@ -389,11 +389,8 @@ export class StateStore {
   private state: AppState;
   readonly #mainPublication: NativeMainStatePublication;
   private filePath: string;
-  private saveTimer?: ReturnType<typeof setTimeout>;
   private savedSessions!: NativeSavedSessions;
 
-  // Guard against concurrent saveNowAsync() calls (debounce can race with in-flight write)
-  private _saveInFlight: Promise<unknown> | null = null;
   // Private diagnostic evidence for the current native hold.
   #heldError?: StatePublicationUnconfirmedError;
   // Serialized in the SAME main file, kept out of public AppState and DTOs.
@@ -591,7 +588,6 @@ export class StateStore {
     if (this.#mainPublication.publicationHeld()) throw this.#heldError;
   }
   private holdMainPublication(cause: unknown): StatePublicationUnconfirmedError {
-    this.armSave();
     if (!this.#heldError) {
       this.#heldError = new StatePublicationUnconfirmedError(cause);
       const diagnostic = (message: string) => {
@@ -692,17 +688,13 @@ export class StateStore {
   }
 
   /** The native writer rechecks the current deadline inside the serialized turn. */
-  private armSave(wake?: NativeSaveWake | null): void {
-    if (this.saveTimer) clearTimeout(this.saveTimer);
-    this.saveTimer = undefined;
-    if (!wake || this.#mainPublication.publicationHeld()) return;
-    this.saveTimer = setTimeout(() => {
-      this.saveTimer = undefined;
+  private armSave(wake: NativeSaveWake | null | undefined): void {
+    wake?.listen(() => {
+      if (!wake.consume()) return;
       this.serializeWrite(() => this._doSaveAsync(true)).catch((err) => {
         console.error('[StateStore] Async save failed:', err);
       });
-    }, wake.delayMs);
-    if (wake.retry) this.saveTimer.unref?.();
+    });
   }
 
   private ensureDir(): void {
@@ -715,8 +707,7 @@ export class StateStore {
 
   /** Notify the native writer of an edit. Already scheduled edits share a wake. */
   save(): void {
-    const wake = this.#mainPublication.requestSave(performance.now());
-    if (wake) this.armSave(wake);
+    this.armSave(this.#mainPublication.requestSave(performance.now()));
   }
 
   /**
@@ -727,13 +718,22 @@ export class StateStore {
     return this.serializeWrite(() => this._doSaveAsync(false));
   }
 
-  /** All main-state writers share this queue, including acknowledged watcher intents. */
+  /** Includes the current writer and callers waiting for it. */
+  get pendingStateWrites(): number { return this.#mainPublication.pendingWrites(); }
+
   private async serializeWrite<T>(write: () => T | Promise<T>): Promise<T> {
-    const task = (this._saveInFlight ?? Promise.resolve()).catch(() => undefined).then(write);
-    this._saveInFlight = task;
-    try { return await task; }
-    finally { if (this._saveInFlight === task) this._saveInFlight = null; }
+    const turn = await this.#mainPublication.queueWrite();
+    try { return await write(); }
+    finally { turn.release(); }
   }
+
+  private writeImmediately<T>(write: (turn: NativeMainWriteTurn) => T, busy: () => T): T {
+    const turn = this.#mainPublication.tryWrite();
+    if (!turn) return busy();
+    try { return write(turn); }
+    finally { turn.release(); }
+  }
+
   /** Existing state file, not a second ledger. The callback fences current job generation at commit. */
   async commitCronWatch(mutate: () => void): Promise<void> {
     return this.serializeWrite(() => this.acknowledgeFields('watcher', mutate));
@@ -957,7 +957,6 @@ export class StateStore {
     const before = this.serializeState();
     if (before === null) throw new Error('Acknowledged state publication unavailable');
     this.#mainPublication.stageChecked(recovery);
-    this.armSave();
     let ticket: NativeStateSubmission | undefined;
     let published = false;
     let attempted: string | null = null;
@@ -1037,7 +1036,7 @@ export class StateStore {
   private prepareOrdinarySave(timer: boolean): NativeStateSubmission | null {
     this.assertMainPublication();
     const decision = this.#mainPublication.takeSave(performance.now(), timer);
-    this.armSave(typeof decision === 'object' ? decision : undefined);
+    if (typeof decision === 'object') this.armSave(decision);
     if (decision !== 'write') return null;
     try {
       this.ensureDir();
@@ -1097,11 +1096,10 @@ export class StateStore {
   /** Immediate shutdown flush with the same native transaction as a scheduled save. */
   saveNow(): void {
     this.assertMainPublication();
-    // A synchronous flush must not overtake an older queued snapshot.
-    if (this._saveInFlight) {
-      this.save();
-      return;
-    }
+    this.writeImmediately(() => this.publishNow(), () => this.save());
+  }
+
+  private publishNow(): void {
     const ticket = this.prepareOrdinarySave(false);
     if (ticket === null) return;
     try {
@@ -1117,21 +1115,20 @@ export class StateStore {
    * Call this if main state file is corrupt.
    */
   recoverFromBackup(): boolean {
-    // This synchronous API cannot await the shared writer. Refuse rather than let an old snapshot
-    // or a queued intent race the restore. A later explicit retry uses the same fence below.
-    if (this._saveInFlight || this.#mainPublication.publicationHeld()) return false;
-    try {
-      const loaded = this.#mainPublication.importBackup(JSON.stringify(createInitialState()), this.savedSessions);
-      this.state = this.adoptState(loaded);
-      this.#mainPublication.cancelSaves();
-      this.armSave();
-      this.#mainPublication.resetRetry(performance.now());
-      this.save();
-      return true;
-    } catch {
-      try { console.error('[StateStore] Failed to recover from backup'); } catch { /* Preserve refusal. */ }
-      return false;
-    }
+    if (this.#mainPublication.publicationHeld()) return false;
+    return this.writeImmediately((turn) => {
+      try {
+        const loaded = this.#mainPublication.importBackup(turn, JSON.stringify(createInitialState()), this.savedSessions);
+        this.state = this.adoptState(loaded);
+        this.#mainPublication.cancelSaves();
+        this.#mainPublication.resetRetry(performance.now());
+        this.save();
+        return true;
+      } catch {
+        try { console.error('[StateStore] Failed to recover from backup'); } catch { /* Preserve refusal. */ }
+        return false;
+      }
+    }, () => false);
   }
 
   /**
@@ -1430,10 +1427,11 @@ export class StateStore {
   /** Resets all state to initial values and saves immediately. */
   reset(): void {
     this.assertMainPublication();
-    if (this._saveInFlight) throw new Error('State write is in progress; reset refused');
-    this.state = this.adoptState(this.#mainPublication.fresh(JSON.stringify(createInitialState())));
-    this.save();
-    this.saveNow(); // Immediate save for reset operations
+    this.writeImmediately((turn) => {
+      this.state = this.adoptState(this.#mainPublication.fresh(turn, JSON.stringify(createInitialState())));
+      this.save();
+      this.publishNow();
+    }, () => { throw new Error('State write is in progress; reset refused'); });
   }
 
   // Usage views are detached. Only native transitions change the counters.

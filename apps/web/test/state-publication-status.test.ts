@@ -408,11 +408,11 @@ it('refuses a queued Config mutation when its original preceding writer becomes 
   const preceding = x.store.saveNowAsync();
   try {
     await entered;
-    const originalFlight = x.store['_saveInFlight'];
+    expect(x.store.pendingStateWrites).toBe(1);
     const queued = x.put({ maxConcurrentSessions: before.maxConcurrentSessions + 1 });
     await requestReceived;
     await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(x.store['_saveInFlight']).not.toBe(originalFlight);
+    expect(x.store.pendingStateWrites).toBe(2);
     release();
     await expect(preceding).rejects.toMatchObject({ code: 'STATE_PUBLICATION_UNCONFIRMED' });
     expect((await queued).status).toBe(503);

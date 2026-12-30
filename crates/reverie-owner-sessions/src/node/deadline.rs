@@ -10,9 +10,12 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-// A timer should never keep a closing console alive.
-pub(super) type DeadlineListener = ThreadsafeFunction<(), (), (), Status, false, true>;
+// Background deadlines allow shutdown. An ordinary pending state save keeps
+// the console alive until delivery or explicit cancellation.
+pub(super) type DeadlineListener<const WEAK: bool = true> =
+    ThreadsafeFunction<(), (), (), Status, false, WEAK>;
 
+#[derive(Clone)]
 pub(super) struct Deadline {
     at: Instant,
     canceled: watch::Receiver<()>,
@@ -54,7 +57,7 @@ impl Deadline {
         }
     }
 
-    pub(super) fn listen(self, listener: DeadlineListener) {
+    pub(super) fn listen<const WEAK: bool>(self, listener: DeadlineListener<WEAK>) {
         drop(spawn(async move {
             if self.wait().await {
                 let _ = listener.call((), ThreadsafeFunctionCallMode::NonBlocking);

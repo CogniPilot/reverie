@@ -1363,6 +1363,16 @@ preserves the unrecorded delta. A stale or repeated timer notification cannot
 advance the counters. The console supplies the current store, schedules its
 usual main-state save on change and disposes the subscription on shutdown.
 
+The Rust main-state writer reserves one turn per asynchronous request before
+the caller can yield. Synchronous saves, explicit backup recovery and reset
+take a turn only when the writer is idle. A busy flush requests a later save.
+Reset and recovery check the original writer and turn before replacing any
+records. A rejected mutation or a dropped waiter releases the next caller in
+order. Rust owns the save timer and rejects canceled deliveries even after
+they reach the console queue. Pending edits keep the process alive for a
+save. Background retries allow it to exit. The console still supplies the
+mutation and starts the write when the native deadline fires.
+
 The native restore plan applies saved history, usage, and presentation as one
 completion before exposing a restored automation event. A fresh launch
 requires a current terminal client installed after the restore began. A

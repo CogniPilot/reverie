@@ -9,6 +9,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { existsSync, linkSync, statSync, symlinkSync, unlinkSync, mkdirSync, rmSync, readFileSync, chmodSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { useStateSaveTestClock } from './helpers/state-save-clock.js';
 
 // Import types before mocking
 import type { AppState, SessionState } from '../src/types.js';
@@ -43,7 +44,7 @@ describe('StateStore', () => {
       // Ignore cleanup errors
     }
 
-    vi.useFakeTimers();
+    return useStateSaveTestClock();
   });
 
   afterEach(() => {
@@ -139,7 +140,7 @@ describe('StateStore', () => {
       const store = new StateStore(testFilePath);
       store.setConfig({ maxConcurrentSessions: 7 });
       await vi.advanceTimersByTimeAsync(600);
-      await store['_saveInFlight'];
+      await store['serializeWrite'](() => undefined);
       expect(readFileSync(testFilePath, 'utf8')).toBe('{"sessions":');
       expect(readFileSync(backup, 'utf8')).toBe('{"kept":');
       expect(store.statePublicationHeld).toBe(true);
@@ -819,7 +820,7 @@ describe('StateStore', () => {
     // Wait for the timer's write without requesting another save.
     const settle = async (store: StateStore, ms: number) => {
       await vi.advanceTimersByTimeAsync(ms);
-      await store['_saveInFlight'];
+      await store['serializeWrite'](() => undefined);
     };
     const failSaves = async (store: StateStore, count: number) => {
       for (let i = 0; i < count; i++) {

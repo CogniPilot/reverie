@@ -136,8 +136,10 @@ only after the native transaction confirms publication and the caller
 accepts the result. A lost reply or failed rollback blocks other writes.
 Only the current stopped recovery can reconcile its own hold. Boxed
 adoption can confirm the exact submitted revision under the file lock.
-The console still runs the timer, queues callbacks, applies the remaining
-session changes and reports failures to subscribers.
+Rust serializes immediate and queued writes and owns the save timer. It
+checks for cancellation before delivery and again when the console receives
+the callback. The console still applies the remaining session changes,
+submits writes and reports failures to subscribers.
 
 The Rust writer binds a provider launch to the admitted operation and the
 current revision of the original state writer. It projects the intent from
