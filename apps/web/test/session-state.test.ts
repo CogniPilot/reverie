@@ -115,6 +115,54 @@ it('spends a native detach decision once, only on its original registration', as
   }
 });
 
+it('drains each original pending registration once and leaves edits made during the drain pending', () => {
+  const live = new LiveSessionMap();
+  const first = { id: 'first' } as Session;
+  const other = { id: 'other' } as Session;
+  const timer = vi.fn();
+  const published: string[] = [];
+  live.set(first.id, first).set(other.id, other);
+  try {
+    live.scheduleSnapshot(first, timer);
+    live.scheduleSnapshot(other, timer);
+    live.scheduleSnapshot(first, timer);
+    live.flushSnapshots((session, registration) => {
+      expect(registration.current()).toBe(true);
+      published.push(session.id);
+      live.scheduleSnapshot(first, timer);
+    });
+    expect(published.sort()).toEqual(['first', 'other']);
+    const next = vi.fn();
+    live.flushSnapshots(next);
+    live.flushSnapshots(next);
+    expect(next).toHaveBeenCalledOnce();
+    expect(next.mock.calls[0]?.[0]).toBe(first);
+    expect(timer).not.toHaveBeenCalled();
+  } finally {
+    live.clear();
+  }
+});
+
+it('rechecks other registrations when a save callback replaces a pending session', () => {
+  const live = new LiveSessionMap();
+  const first = { id: 'first' } as Session;
+  const second = { id: 'second' } as Session;
+  const publish = vi.fn((session: Session) => {
+    const other = session === first ? second : first;
+    live.delete(other.id);
+    live.set(other.id, other);
+  });
+  live.set(first.id, first).set(second.id, second);
+  try {
+    live.scheduleSnapshot(first, publish);
+    live.scheduleSnapshot(second, publish);
+    live.flushSnapshots(publish);
+    expect(publish).toHaveBeenCalledOnce();
+  } finally {
+    live.clear();
+  }
+});
+
 it('never revives pending registration effects after ownership changes away and back', async () => {
   const { Session } = await import('../src/session.js');
   const live = new LiveSessionMap();

@@ -29,11 +29,12 @@ import { TmuxManager } from '../src/tmux-manager.js';
 import { SINGLE_USER_LAYOUT_OWNER, type TabLayoutWebviewRecord } from '../src/tab-layout-persistence.js';
 import { StateStore } from '../src/state-store.js';
 import { nativeOffice } from '../src/owner-auth/native-module.js';
+import type { LiveSessionMap } from '../src/rust-front/live-session-map.js';
 import type { RunSummaries } from '../src/run-summary.js';
 
 /** Reach the private collections the discard is responsible for emptying. */
 interface ServerInternals {
-  sessions: Map<string, Session>;
+  sessions: LiveSessionMap;
   tabLayouts: {
     markRestorationComplete(): void;
     withOwner<T>(owner: string, action: () => Promise<T>): Promise<T>;
@@ -46,7 +47,7 @@ interface ServerInternals {
   setupSessionListeners(session: Session): Promise<void>;
   persistSessionState(session: Session): void;
   _persistSessionStateNow(session: Session): boolean;
-  persistDeb: { flushAll(): void };
+  flushPendingSnapshots(): void;
   stopCompanySession(sessionId: string): Promise<void>;
   discardPartiallyBuiltSession(sessionId: string, snapshot?: 'current' | 'stopped'): Promise<void>;
   cleanupSession(sessionId: string, killMux: boolean): Promise<void>;
@@ -60,9 +61,9 @@ let server: WebServer;
 let internals: ServerInternals;
 let mux: TmuxManager;
 
-function buildSession(): Session {
+function buildSession(id = SESSION_ID): Session {
   return new Session({
-    id: SESSION_ID,
+    id,
     workingDir: WORKSPACE,
     mode: 'claude',
     name: 'rebuilt session',
@@ -179,27 +180,50 @@ describe('discarding a session whose pane never started', () => {
     const session = buildSession();
     await internals.registerSessionWithLayout(session);
     const snapshot = vi.spyOn(session, 'toPersistedState');
-    vi.useFakeTimers();
-    const publish = () => {
-      if (trigger === 'timer') vi.advanceTimersByTime(100);
-      else internals.persistDeb.flushAll();
-    };
+    // The scheduler runs on a native clock. Observe a later deadline on a
+    // different registration so the test never guesses how long to sleep.
+    const marker = buildSession('77aabbccddee1122');
+    internals.sessions.set(marker.id, marker);
     try {
       internals.persistSessionState(session);
       internals.sessions.delete(SESSION_ID);
       internals.sessions.set(SESSION_ID, session);
-      publish();
+      if (trigger === 'timer') {
+        const elapsed = vi.fn();
+        internals.sessions.scheduleSnapshot(marker, elapsed);
+        await vi.waitFor(() => expect(elapsed).toHaveBeenCalledOnce(), { timeout: 3000 });
+      }
+      internals.flushPendingSnapshots();
       expect(snapshot).not.toHaveBeenCalled();
 
       internals.persistSessionState(session);
-      publish();
+      internals.persistSessionState(session);
+      if (trigger === 'timer') {
+        await vi.waitFor(() => expect(snapshot).toHaveBeenCalledOnce(), { timeout: 3000 });
+      }
+      internals.flushPendingSnapshots();
+      internals.flushPendingSnapshots();
       expect(snapshot).toHaveBeenCalledOnce();
       expect(internals.store.getSession(SESSION_ID)).toMatchObject({ id: SESSION_ID, name: session.name });
     } finally {
-      vi.useRealTimers();
+      internals.sessions.cancelSnapshot(marker.id);
+      internals.sessions.delete(marker.id);
       snapshot.mockRestore();
       internals.store.removeSession(SESSION_ID);
     }
+  });
+
+  it('cancels a pending snapshot without losing a later save at the same id', async () => {
+    const session = buildSession();
+    await internals.registerSessionWithLayout(session);
+    const canceled = vi.fn();
+    const latest = vi.fn();
+    internals.sessions.scheduleSnapshot(session, canceled);
+    internals.sessions.cancelSnapshot(session.id);
+    internals.sessions.flushSnapshots(canceled);
+    internals.sessions.scheduleSnapshot(session, latest);
+    await vi.waitFor(() => expect(latest).toHaveBeenCalledOnce(), { timeout: 3000 });
+    expect(canceled).not.toHaveBeenCalled();
   });
 
   it('preserves the saved row when registration changes while a live snapshot is assembled', async () => {

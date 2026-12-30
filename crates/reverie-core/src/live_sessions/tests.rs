@@ -14,6 +14,7 @@ fn ownership_round_trip_cannot_revive_a_snapshot_rebuild_or_delete() {
     let selected = live.capture_registration(id()).unwrap();
 
     session.set_owner(Some(vec![7]));
+    assert!(selected.current());
     assert_eq!(live.snapshot_id(&selected, Some(&[7])), Some(session.id()));
     assert!(live.snapshot_id(&selected, Some(&[8])).is_none());
     assert!(live.snapshot_id(&selected, None).is_none());
@@ -22,6 +23,7 @@ fn ownership_round_trip_cannot_revive_a_snapshot_rebuild_or_delete() {
     session.set_owner(None);
     session.set_owner(Some(vec![7]));
     assert!(!live.vacancy_published(&vacancy));
+    assert!(!selected.current());
     assert!(!live.registration_current(&selected));
     assert!(live.snapshot_id(&selected, Some(&[7])).is_none());
     assert!(live.claim_registered_cleanup(&selected, true).is_none());
@@ -234,14 +236,36 @@ fn listener_setup_refused_by_cleanup_can_retry_after_cleanup_releases() {
 }
 
 #[test]
+fn deferred_snapshot_checks_do_not_borrow_the_map_or_retarget_another_registry() {
+    let mut live = LiveSessions::default();
+    let session = test_session(id());
+    live.register(Rc::clone(&session), false).unwrap();
+    let original = live.capture_registration(id()).unwrap();
+    let mut other = LiveSessions::default();
+    other.register(Rc::clone(&session), false).unwrap();
+    assert!(original.current());
+    assert!(!other.registration_current(&original));
+    assert!(other.snapshot_id(&original, None).is_none());
+    live.remove(&id()).unwrap();
+    live.register(session, false).unwrap();
+    assert!(!original.current());
+    let next = live.capture_registration(id()).unwrap();
+    assert!(next.current());
+    drop(live);
+    assert!(!next.current());
+}
+
+#[test]
 fn cleanup_refusal_does_not_revive_an_old_registration_proof() {
     let mut live = LiveSessions::default();
     live.register(test_session(id()), false).unwrap();
     let original = live.capture_registration(id()).unwrap();
     let cleanup = live.claim_cleanup(id(), true).unwrap();
     assert!(live.capture_registration(id()).is_none());
+    assert!(!original.current());
     assert!(!live.registration_current(&original));
     assert!(live.release_cleanup(&cleanup));
+    assert!(!original.current());
     assert!(!live.registration_current(&original));
     let current = live.capture_registration(id()).unwrap();
     assert!(live.registration_current(&current));

@@ -8,7 +8,7 @@ import { NO_OWNER, type OwnerVerifier } from '../../owner-auth/marks.js';
 import { delegatedSessionStartAdmission, employeeReplacementAuthority } from '../../owner-auth/delegated-session-create.js';
 import { sessionCreateAdmission } from '../../owner-auth/session-create-admission.js';
 import { runtimeSwitches, type StartStatus } from '../../session-restart-policy.js';
-import { runOwnerRestart } from '../../session-owner-restart.js';
+import { runSelection, selectionBusy, selectionHeld } from '../../session-owner-restart.js';
 import { SessionCapacityError } from '../../session-capacity.js';
 import { clampExternalCliBypassForOwner } from '../../session-config-clamp.js';
 /**
@@ -55,7 +55,7 @@ import {
 } from '../../session.js';
 import { nativeOffice } from '../../owner-auth/native-module.js';
 import type { DeletionEndpoint, NativeDeletionTicket } from '../../rust-front/live-session-map.js';
-import { REMOTE_SSH_SESSIONS_RETIRED, type PaneCaptureOptions } from '../../mux-interface.js';
+import { captureMuxPaneTransport, REMOTE_SSH_SESSIONS_RETIRED, type PaneCaptureOptions } from '../../mux-interface.js';
 import { providerInputHeldBody } from '../../provider-hold-reconcile.js';
 import { SseEvent } from '../sse-events.js';
 import { claimEmployeeThread, type ThreadClaim, type ThreadRefusal } from '../session-launch-claims.js';
@@ -866,24 +866,11 @@ export function registerSessionRoutes(
    * runtime route (CompanyService.prepareRuntimeRestart): intent is claimed BEFORE the launch, an owner Stop or vacation
    * that lands mid-start cancels it and wins, a failed start rolls it back. Non-owner callers and every automatic path
    * (UI re-attach, respawn, cron, wake, observation) get no transaction and only fill missing intent. */
-  const ownerRestart = async (req: FastifyRequest, session: Session, original: () => boolean): Promise<boolean> => {
-    if (!original()) return false;
+  const prepareSelectionIntent = (req: FastifyRequest, session: Session, original: () => boolean) => {
     const verified = () => (options.verifiedOwner ?? NO_OWNER)(req);
-    const intent = options.company && verified()
+    return options.company && verified()
       ? options.company.prepareRuntimeRestart(session.id, ownerFor(req), () => verified() && original())
       : undefined;
-    const current = () => (!intent || intent.current()) && original();
-    const admitted = () => !session.isBusy() && current();
-    try {
-      return await runOwnerRestart({
-        'claim-intent': () => intent?.claim(),
-        launch: async () => admitted() && (await session.restartCli(current, admitted)),
-        rollback: () => intent?.rollback(),
-        'preserve-unconfirmed': () => { if (original()) ctx.persistSessionStateNow(session); },
-      });
-    } finally {
-      intent?.finish();
-    }
   };
   /** Bug 17: the start routes the UI re-attach uses (/interactive, /shell) never start an employee the owner stopped
    * (desiredRunning false, which vacation also sets). The owner restarts it through POST /api/company/employees/:id/restart,
@@ -935,7 +922,7 @@ export function registerSessionRoutes(
     };
   };
   /** Bug 19: a VERIFIED OWNER replacing an employee's session (employeeId: POST /api/sessions, quick-start) is an
-   * explicit start onto a NEW session id. It records running intent through the same guarded transaction as ownerRestart,
+   * explicit start onto a NEW session id. It records running intent through the same guarded transaction as a CLI switch,
    * claimed AFTER the thread claim has stopped the old session (that stop records false) and BEFORE the launch. rebind()
    * keeps this one transaction; a Stop or vacation that lands mid-start still wins, a failed launch rolls back. The
    * employee's own session replacing itself, every agent caller and a vacationing employee record nothing. */
@@ -1604,40 +1591,57 @@ export function registerSessionRoutes(
         'Custom model endpoints are not supported for remote (SSH) or Docker sessions yet'
       );
     }
-    if (session.isBusy()) {
-      return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'Session is busy');
-    }
-
+    const busy = () => createErrorResponse(ApiErrorCode.SESSION_BUSY, 'Session is busy');
+    if (selectionBusy(session)) return busy();
     const changedModel = () => reply.code(409).send(createErrorResponse(
       ApiErrorCode.CONFLICT, 'The session or its model changed. Check the current configuration before another switch.'
     ));
 
     // Endpoint reads can take seconds. Only serialize the actual configuration edit
     // and restart, and reject an old read even if the same model was reselected.
-    const configure = async (apply: () => void, modelSwapInProgress?: boolean) => {
-      const release = runtimeSwitches.claim(id);
-      if (!release) return changedModel();
+    const configure = async (apply: () => string | undefined, modelSwapInProgress?: boolean, warm?: () => void) => {
+      const flight = runtimeSwitches.claimSelection(id, 'model');
+      if (!flight) return changedModel();
       try {
-        if (!original()) return changedModel();
-        session.assertRestartCliPreflight();
-        if (session.isBusy()) return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'Session is busy');
-        if (!original()) return changedModel();
-        apply();
-        const current = captureRuntimeAccess(access);
-        const restarted = await ownerRestart(req, session, current);
-        persistAndBroadcastSession(ctx, session, current);
+        let runtime = original;
+        let previous: string | undefined;
+        const current = () => flight.current() && runtime();
+        const result = await runSelection(flight.driver, ctx, session, {
+          'configure-model': () => {
+            if (!current() || selectionHeld(session)) return 'stale';
+            session.assertRestartCliPreflight();
+            if (selectionBusy(session)) return 'busy';
+            if (!current()) return 'stale';
+            previous = apply();
+            runtime = captureRuntimeAccess(access);
+            return true;
+          },
+          'retire-config': () => {
+            if (!current()) return 'stale';
+            if (previous) removeConfigDir(id, previous);
+            return true;
+          },
+          'warm-model': () => {
+            if (!current()) return 'stale';
+            if (!selectionBusy(session) && !selectionHeld(session) && current()) warm?.();
+            return true;
+          },
+        }, {
+          selected: current,
+          beforeLaunch: current,
+          prepareIntent: () => prepareSelectionIntent(req, session, current),
+        });
+        if (result === 'busy') return busy();
+        if (result !== 'started' && result !== 'configured') return changedModel();
         const customModel = session.customModel;
-        return current() ? { customModel, restarted, modelSwapInProgress } : changedModel();
+        return current() ? { customModel, restarted: result === 'started', modelSwapInProgress } : changedModel();
       } finally {
-        release();
+        flight.release();
       }
     };
 
     if ('clear' in body) {
-      return configure(() => {
-        const { previousConfigDir } = session.setCustomModel(undefined);
-        removeConfigDir(session.id, previousConfigDir);
-      });
+      return configure(() => session.setCustomModel(undefined).previousConfigDir);
     }
 
     const entry = getCli(session.mode);
@@ -1681,6 +1685,7 @@ export function registerSessionRoutes(
     // server has no such endpoint and reads as `isLlamaSwap: false` — nothing to check).
     const swapStatus = await getLlamaSwapStatus(endpoint);
     if (!original()) return changedModel();
+    if (selectionBusy(session)) return busy();
     const currentlyLoaded = swapStatus.running.find((r) => r.state === 'ready')?.model ?? swapStatus.running[0]?.model;
     // Distinct from targetReady below: this is ONLY about whether proceeding would evict a
     // model another session is actively using — true even if nothing is loaded at all yet
@@ -1743,12 +1748,8 @@ export function registerSessionRoutes(
         },
         applied.envOverrides
       );
-      if (previousConfigDir && previousConfigDir !== applied.configDir) {
-        removeConfigDir(session.id, previousConfigDir);
-      }
-      // A selection alone does not reach llama-swap. Warm the model explicitly.
-      if (load) triggerLlamaSwapLoad(endpoint, body.modelId);
-    }, load);
+      return previousConfigDir !== applied.configDir ? previousConfigDir : undefined;
+    }, load, load ? () => triggerLlamaSwapLoad(endpoint, body.modelId) : undefined);
   });
 
   // ========== Delete Sessions ==========
@@ -1865,12 +1866,15 @@ export function registerSessionRoutes(
     const { prompt } = parseBody(RunPromptSchema, req.body);
     const access = sessionAccessOrFail(ctx, id, req);
     const { session } = access;
-    const admitted = captureRuntimeAccess(access);
+    const registered = captureRuntimeAccess(access);
+    const admitted = () => registered() && !ownerStopped(id);
     if (session.remote) return retiredRemoteSession(reply);
+    if (ownerStopped(id)) return stoppedByOwner();
     if (session.providerDispatchHeld) return createErrorResponse(ApiErrorCode.CONFLICT, new ProviderDispatchUnconfirmedError().message);
     if (session.terminalInputHeld) return createErrorResponse(ApiErrorCode.CONFLICT, new TerminalInputUnconfirmedError().message);
 
-    if (session.isBusy()) {
+    const busy = () => session.isBusy() || runtimeSwitches.has(id);
+    if (busy()) {
       return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'Session is busy');
     }
 
@@ -1884,7 +1888,9 @@ export function registerSessionRoutes(
       });
     }
 
-    if (!admitted()) return registrationChanged();
+    if (!registered()) return registrationChanged();
+    if (ownerStopped(id)) return stoppedByOwner();
+    if (busy()) return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'Session is busy');
     // Run async, don't wait
     session.runPrompt(prompt, { admitted }).catch((err) => {
       if (admitted()) ctx.broadcast(SseEvent.SessionError, { id, error: err.message });
@@ -2954,10 +2960,10 @@ export function registerSessionRoutes(
   // rooms, pin, employee, OpenCode thread) stay. Owner only and pinned only: a pinned record survives an exit as
   // `stopped` instead of being removed. Processes of the old command that outlive the restart are reported, never
   // signalled here.
-  const modeSwitches = runtimeSwitches;
   app.post('/api/sessions/:id/mode', async (req, reply) => {
     const { id } = req.params as { id: string };
-    if (!(options.verifiedOwner ?? NO_OWNER)(req)) {
+    const verified = () => (options.verifiedOwner ?? NO_OWNER)(req);
+    if (!verified()) {
       return reply
         .code(403)
         .send(createErrorResponse(ApiErrorCode.FORBIDDEN, 'Only the owner may switch a session CLI'));
@@ -2974,8 +2980,8 @@ export function registerSessionRoutes(
       local: !(session.remote || session.docker),
       pinned: Boolean(session.pinned),
       enabled: getCli(mode)?.enabled === true,
-      occupied: modeSwitches.has(id),
-      busy: session.isBusy(),
+      occupied: runtimeSwitches.has(id),
+      busy: selectionBusy(session),
     })) {
       case 'placement': return refuse(400, ApiErrorCode.INVALID_INPUT, 'A remote or Docker session cannot switch CLI');
       case 'unpinned': return refuse(409, ApiErrorCode.CONFLICT, 'Pin the session before switching its CLI');
@@ -2990,75 +2996,96 @@ export function registerSessionRoutes(
 
     if (session.providerDispatchHeld) return refuse(409, ApiErrorCode.CONFLICT, new ProviderDispatchUnconfirmedError().message);
     if (session.terminalInputHeld) return refuse(409, ApiErrorCode.CONFLICT, new TerminalInputUnconfirmedError().message);
-    const release = modeSwitches.claim(id);
-    if (!release) return refuse(409, ApiErrorCode.CONFLICT, 'A switch of this session is already running');
+    session.assertRestartCliPreflight();
+    const flight = runtimeSwitches.claimSelection(id, 'mode');
+    if (!flight) return refuse(409, ApiErrorCode.CONFLICT, 'A switch of this session is already running');
     try {
       const from = change.original;
-      const original = () => ctx.mux.getSession(id) === muxRecord && writable();
-      const current = () => original() && change.current();
       const oldPid = muxRecord.pid ?? null;
-      // `respawn-pane -k` replaces the command, but a CLI that ignores SIGHUP/SIGTERM can outlive it, detached from
-      // the pane. Only reported: nothing is signalled for it.
-      const oldTree = await ctx.mux.paneTree(oldPid);
-      const canSelect = () => original() && Boolean(session.pinned) && (muxRecord.pid ?? null) === oldPid;
-      const busy = session.isBusy();
-      const begin = change.begin(canSelect(), busy);
-      if (begin === 'stale') return stale();
-      if (begin === 'busy') return refuse(409, ApiErrorCode.SESSION_BUSY, 'Session is busy');
-      getLifecycleLog().log({
-        event: 'mode_set',
-        sessionId: id,
-        name: session.name,
-        mode: from,
-        reason: 'requested',
-        extra: { from, to: mode, by: 'owner', oldPid },
+      let newPid: number | null = null;
+      let oldTree: Awaited<ReturnType<typeof ctx.mux.paneTree>> = [];
+      let survivors: number[] = [];
+      const capturePane = () => captureMuxPaneTransport(ctx.mux, id, muxRecord);
+      let pane = capturePane();
+      const original = () => flight.current() && verified() && writable() && !!session.pinned &&
+        ctx.mux.getSession(id) === muxRecord;
+      const selected = () => original() && change.current();
+      const samePane = () => original() && pane();
+      const publishable = () => selected() && pane();
+      const canSelect = () => !selectionHeld(session) && getCli(mode)?.enabled === true && samePane();
+      const audit = { event: 'mode_set', sessionId: id, name: session.name } as const;
+      const extra = { from, to: mode, by: 'owner', oldPid };
+      const result = await runSelection(flight.driver, ctx, session, {
+        'inspect-pane': async () => {
+          if (!canSelect()) return 'stale';
+          oldTree = await ctx.mux.paneTree(oldPid);
+          const begin = change.begin(canSelect(), selectionBusy(session));
+          return begin === 'select' ? true : begin;
+        },
+        'audit-request': () => {
+          if (!canSelect()) return 'stale';
+          if (selectionBusy(session)) return 'busy';
+          getLifecycleLog().log({ ...audit, mode: from, reason: 'requested', extra });
+          return true;
+        },
+        'select-mode': () => {
+          return selection.select(() => !selectionBusy(session) && canSelect()) ? true : 'stale';
+        },
+        'set-mux': () => {
+          if (!publishable()) return 'stale';
+          return ctx.mux.updateSessionMode(id, mode);
+        },
+        'accept-mode': () => {
+          return change.settle(samePane(), 'restarted') === 'publish' ? true : 'stale';
+        },
+        'hold-mode': () => {
+          return change.settle(original(), 'unconfirmed') === 'hold' ? true : 'stale';
+        },
+        'restore-mode': () => {
+          if (change.settle(samePane(), 'refused') !== 'restore' || !selection.restore(samePane)) return 'stale';
+          return true;
+        },
+        'restore-mux': () => {
+          if (!publishable() || !ctx.mux.updateSessionMode(id, from)) return 'stale';
+          return true;
+        },
+        'audit-failure': () => {
+          if (!publishable()) return 'stale';
+          getLifecycleLog().log({ ...audit, mode: from, reason: 'restart_failed', extra });
+          return true;
+        },
+        survivors: async () => {
+          if (!publishable()) return 'stale';
+          // Only report surviving original processes. Never signal them.
+          survivors = (await ctx.mux.survivors(oldTree)).map(process => process.pid);
+          return true;
+        },
+        'audit-success': () => {
+          if (!publishable()) return 'stale';
+          getLifecycleLog().log({
+            ...audit, mode, reason: survivors.length ? 'switched_with_survivors' : 'switched',
+            extra: { ...extra, newPid, survivors },
+          });
+          return true;
+        },
+      }, {
+        selected,
+        beforeLaunch: publishable,
+        publishable,
+        prepareIntent: () => prepareSelectionIntent(req, session, selected),
+        launched: () => {
+          pane = capturePane();
+          newPid = muxRecord.pid ?? null;
+        },
       });
-      if (!selection.select(() => !session.isBusy() && canSelect())) return stale();
-      ctx.mux.updateSessionMode(id, mode);
-      let restarted = false;
-      try {
-        restarted = await ownerRestart(req, session, current);
-      } catch (err) {
-        if (err instanceof ProviderDispatchUnconfirmedError) {
-          if (change.settle(original(), 'unconfirmed') === 'hold') persistAndBroadcastSession(ctx, session, original);
-          return refuse(409, ApiErrorCode.CONFLICT, err.message);
-        }
-        console.error('[mode] restart failed:', getErrorMessage(err));
-      }
-      const settlement = change.settle(original(), restarted ? 'restarted' : 'refused');
-      if (settlement === 'stale') return stale();
-      if (settlement === 'restore') {
-        if (!selection.restore(original)) return stale();
-        ctx.mux.updateSessionMode(id, from);
-        persistAndBroadcastSession(ctx, session, original);
-        if (!original()) return stale();
-        getLifecycleLog().log({
-          event: 'mode_set',
-          sessionId: id,
-          name: session.name,
-          mode: from,
-          reason: 'restart_failed',
-          extra: { from, to: mode, by: 'owner', oldPid },
-        });
+      if (result === 'busy') return refuse(409, ApiErrorCode.SESSION_BUSY, 'Session is busy');
+      if (result === 'held') return refuse(409, ApiErrorCode.CONFLICT, new ProviderDispatchUnconfirmedError().message);
+      if (result === 'restored' && publishable())
         return refuse(500, ApiErrorCode.OPERATION_FAILED, 'The pane did not restart; the session keeps its CLI');
-      }
-      if (settlement !== 'publish') return stale();
-      persistAndBroadcastSession(ctx, session, current);
-      if (!current()) return stale();
-      const newPid = muxRecord.pid ?? null;
-      const leftover = (await ctx.mux.survivors(oldTree)).map((p) => p.pid);
-      if (!current()) return stale();
-      getLifecycleLog().log({
-        event: 'mode_set',
-        sessionId: id,
-        name: session.name,
-        mode,
-        reason: leftover.length ? 'switched_with_survivors' : 'switched',
-        extra: { from, to: mode, by: 'owner', oldPid, newPid, survivors: leftover },
-      });
-      return { success: true, data: { from, to: mode, oldPid, newPid, survivors: leftover } };
+      if (result !== 'started' || !publishable()) return stale();
+      return { success: true, data: { from, to: mode, oldPid, newPid, survivors } };
     } finally {
-      release();
+      flight.release();
     }
   });
 

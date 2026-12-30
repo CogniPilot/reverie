@@ -10,6 +10,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { Session, ProviderDispatchUnconfirmedError } from '../src/session.js';
+import { runtimeSwitches } from '../src/session-restart-policy.js';
 import { planTarget } from './helpers/plan-target.js';
 import { StateStore, StatePublicationUnconfirmedError, AcknowledgedStateWriteError } from '../src/state-store.js';
 import * as storeModule from '../src/state-store.js';
@@ -316,6 +317,46 @@ it('uses the SAME acknowledged UUID and original native endpoint, without changi
   expect(() => workerLaunchCommand('fixed-command', root, original.id, true, undefined, operation)).toThrow();
 });
 
+it('a prompt reserves the runtime before saving an intent and releases it after settlement', async () => {
+  const original = session({ mode: 'claude' });
+  const occupied: boolean[] = [];
+  vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+    occupied.push(runtimeSwitches.has(original.id));
+    return writer.publishStateFile(...args);
+  });
+  transport.before = () => {
+    occupied.push(runtimeSwitches.has(original.id));
+  };
+  const result = original.runPrompt('synthetic prompt');
+  try {
+    await vi.waitFor(() => expect(transport.exits).toHaveLength(1));
+    occupied.push(runtimeSwitches.has(original.id));
+  } finally {
+    for (const exit of transport.exits) exit({ exitCode: 0 });
+    await result;
+  }
+  expect(occupied).toEqual([true, true, true]);
+  expect(runtimeSwitches.has(original.id)).toBe(false);
+});
+
+it('rejects an overlapping prompt before altering a launch receipt or spawning a child', async () => {
+  const original = session({ mode: 'claude' });
+  const release = runtimeSwitches.claim(original.id);
+  expect(release).toBeTypeOf('function');
+  const before = original.workspaceHookEpoch;
+  transport.before = () => { throw new Error('unexpected physical dispatch'); };
+  try {
+    await expect(original.runPrompt('synthetic prompt')).rejects.toThrow('Session is busy');
+    expect(spawn).not.toHaveBeenCalled();
+    expect(original.workspaceHookEpoch).toBe(before);
+    expect(original.providerDispatchHeld).toBe(false);
+    expect(store.getState().sessions[original.id]).toBeUndefined();
+    expect(runtimeSwitches.has(original.id)).toBe(true);
+  } finally {
+    release?.();
+  }
+});
+
 it('gives bare runPrompt the same before-effect receipt', async () => {
   const original = session({ mode: 'claude' });
   let entered!: () => void;
@@ -361,6 +402,7 @@ it('withholds a one-shot PTY when its registration is replaced during publicatio
   );
   expect(admitted()).toBe(false);
   expect(live.get(original.id)).toBe(original);
+  expect(runtimeSwitches.has(original.id)).toBe(false);
   expect(spawn).not.toHaveBeenCalled();
   expect(disk()[PROVIDER_LAUNCH_DISK_KEY].rows[original.id].phase).toBe('dispatch-intent');
 });

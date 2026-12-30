@@ -20,7 +20,6 @@ import type { NativeLiveSessions } from '../rust-front/live-session-map.js';
 import type { NativeEffectDriver, NativeEffectTurn } from '../rust-front/session-effects.js';
 import type { NativeRunSummaries } from '../run-summary.js';
 import type { NativeRuntimeFlights, RestartEvidence } from '../session-restart-policy.js';
-import type { OwnerRestartEffect, OwnerRestartFeedback } from '../session-owner-restart.js';
 import type { NativeViewerRepairs } from '../worker-viewer-reconnect.js';
 import type { NativeSubagentBatch, NativeSubagentReadClaim, NativeSubagentSources, SubagentDirectory } from '../subagent-watcher.js';
 import type { NativeLaunchFlights } from '../web/session-launch-claims.js';
@@ -2515,8 +2514,6 @@ interface OfficeModule {
   officeDecodeRecoveryRequest(body: string): NativeRecoveryRequest | string;
   officeDecodeRuntimeRequest(body: string): NativeRuntimeRequest | string;
   officeDecodeInteractiveStart(body: string): boolean | null | undefined;
-  officeRunOwnerRestart(effect: (step: OwnerRestartEffect) => Promise<OwnerRestartFeedback>):
-    Promise<{ restarted: boolean; failed?: OwnerRestartEffect | null }>;
   OfficeLiveSessions: new () => NativeLiveSessions;
   OfficeRunSummaries: new () => NativeRunSummaries;
   officeAllowsOwned(caller: ReturnType<typeof import('../rust-front/session-reads.js').sessionCaller>, owner?: string): boolean;
@@ -3361,7 +3358,6 @@ export function nativeOffice(): OfficeModule {
     'officeScanSubagentProcesses',
     'OfficeSessionTab', 'OfficeSessionStop', 'officeSelectCandidateStop', 'officeDeleteSelected', 'OfficeSettingsRestore', 'OfficeSessionArtifacts', 'OfficeSessionConversation', 'OfficeSessionRuntime',
     'officeSessionMode', 'officeDecodeRecoveryRequest', 'officeDecodeRuntimeRequest', 'officeDecodeInteractiveStart',
-    'officeRunOwnerRestart',
     'OfficeSubmittedPromptTracker', 'officeDeriveSessionTitle',
     'officeMergeUnifiedSessions', 'officeFilterUnifiedSessions', 'officeProjectHistoryIndex', 'OfficeHistoryIndex',
     'OfficeSessionIdentity', 'OfficeSessionClock', 'OfficeSessionUsage', 'OfficeUsageHistory',
@@ -3457,7 +3453,12 @@ export function nativeOffice(): OfficeModule {
     'readField', 'selectField', 'patchField', 'checkpointFields', 'sealFields', 'rollbackFields', 'snapshot',
   ]);
   requireNativeMethods(candidate.OfficeSessionStop, ['settleRegistration']);
+  requireNativeMethods(candidate.OfficeRuntimeFlights, [
+    'claimPrompt', 'authorizePrompt', 'observeStart', 'release',
+    'claimSelection', 'claimRecipe', 'reserveRecipeDriver', 'rollbackRecipe', 'retainRecipeDispatch', 'authorizeRecipeTurn',
+  ]);
   requireNativeMethods(candidate.OfficeLiveSessions, [
+    'captureRegistration', 'publishRegisteredSnapshot', 'scheduleSnapshot', 'cancelSnapshot', 'flushSnapshots',
     'admitRebuildWorkspace', 'rebuildWorkspaceCurrent',
     'inspectSessionFiles', 'retireSessionFiles',
     'selectSessionRequest', 'sessionRequestCurrent', 'waitRegistration', 'selectSessionList', 'publishSessionList', 'clearSessionList',

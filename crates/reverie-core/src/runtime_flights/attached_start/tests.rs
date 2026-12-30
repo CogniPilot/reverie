@@ -10,6 +10,96 @@ fn ready() -> StartEvidence {
 }
 
 #[test]
+fn prompt_excludes_other_starts_and_changes_through_settlement() {
+    let id = vec![0xd800, 42];
+    let mut flights = SessionRuntimeFlights::default();
+    let first = flights.claim_prompt(id.clone(), &ready()).unwrap();
+    assert!(flights.reserve_start_driver(&id, first).is_none());
+    for dispatched in [false, true] {
+        assert_eq!(
+            flights.claim_prompt(id.clone(), &ready()),
+            Err(StartStatus::Busy)
+        );
+        assert_eq!(
+            flights.claim_start(id.clone(), &ready()),
+            Err(StartStatus::Busy)
+        );
+        assert!(flights.claim_change(id.clone()).is_none());
+        assert!(
+            flights
+                .claim_recipe(id.clone(), RuntimeAction::RecoverDead)
+                .is_none()
+        );
+        assert!(
+            flights
+                .claim_selection(id.clone(), SelectionKind::Model)
+                .is_none()
+        );
+        assert_eq!(flights.authorize_prompt(&id, first, &ready()), !dispatched);
+    }
+    let active = StartEvidence {
+        busy: true,
+        ..ready()
+    };
+    assert_eq!(
+        flights.observe_start(&id, first, &active),
+        StartStatus::Ready
+    );
+    assert!(flights.release(&id, first));
+    let second = flights.claim_start(id.clone(), &ready()).unwrap();
+    assert!(!flights.authorize_prompt(&id, second, &ready()));
+    assert!(!flights.release(&id, first));
+    assert!(flights.reserve_start_driver(&id, second).is_some());
+}
+
+#[test]
+fn a_denied_prompt_cannot_launch_after_recovery_or_steal_a_later_claim() {
+    let id = vec![7];
+    let mut flights = SessionRuntimeFlights::default();
+    for (evidence, status) in [
+        (
+            StartEvidence {
+                stopped: true,
+                ..ready()
+            },
+            StartStatus::Stopped,
+        ),
+        (
+            StartEvidence {
+                registered: false,
+                ..ready()
+            },
+            StartStatus::Changed,
+        ),
+        (
+            StartEvidence {
+                authorized: false,
+                ..ready()
+            },
+            StartStatus::Forbidden,
+        ),
+        (
+            StartEvidence {
+                busy: true,
+                ..ready()
+            },
+            StartStatus::Busy,
+        ),
+    ] {
+        assert_eq!(flights.claim_prompt(id.clone(), &evidence), Err(status));
+        let original = flights.claim_prompt(id.clone(), &ready()).unwrap();
+        assert!(!flights.authorize_prompt(&id, original, &evidence));
+        assert_eq!(flights.observe_start(&id, original, &ready()), status);
+        assert!(!flights.authorize_prompt(&id, original, &ready()));
+        assert!(flights.release(&id, original));
+        let next = flights.claim_prompt(id.clone(), &ready()).unwrap();
+        assert!(!flights.authorize_prompt(&id, original, &ready()));
+        assert!(flights.authorize_prompt(&id, next, &ready()));
+        assert!(flights.release(&id, next));
+    }
+}
+
+#[test]
 fn a_start_excludes_changes_and_dispatches_once() {
     use AttachedStartEffect::*;
     let id = vec![0xd800, 42];

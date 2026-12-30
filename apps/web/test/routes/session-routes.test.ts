@@ -28,6 +28,7 @@ import { createMockRouteContext, type MockRouteContext } from '../mocks/index.js
 import { installRouteErrorHandler } from '../../src/web/route-error-handler.js';
 import { ApiErrorCode, httpStatusForErrorCode } from '../../src/types.js';
 import { Session } from '../../src/session.js';
+import { runtimeSwitches } from '../../src/session-restart-policy.js';
 import { LiveSessionMap } from '../../src/rust-front/live-session-map.js';
 import { nativeOffice } from '../../src/owner-auth/native-module.js';
 import { PAIRED_SESSION_READ } from '../../src/rust-front/session-reads.js';
@@ -152,6 +153,29 @@ describe('effects on the originally selected live session', () => {
     sessions.set(session.id, session);
   }
 
+  it.each(['before', 'during'])('refuses a prompt when a switch starts %s provider preflight', async when => {
+    const { _session: session, broadcast } = guarded.ctx;
+    let release: (() => void) | undefined;
+    const occupy = () => {
+      release = runtimeSwitches.claim(session.id);
+      expect(release).toBeTypeOf('function');
+    };
+    if (when === 'before') occupy();
+    else session.assertProviderLaunchAdmission.mockImplementationOnce(occupy);
+    try {
+      const res = await guarded.app.inject({
+        method: 'POST', url: `/api/sessions/${session.id}/run`, payload: { prompt: 'observe' },
+      });
+      expect(res.statusCode).toBe(409);
+      expect(res.json().errorCode).toBe(ApiErrorCode.SESSION_BUSY);
+      expect(session.runPrompt).not.toHaveBeenCalled();
+      expect(broadcast).not.toHaveBeenCalled();
+      expect(runtimeSwitches.has(session.id)).toBe(true);
+    } finally {
+      release?.();
+    }
+  });
+
   it('refuses a prompt when provider preflight reselects the same CLI', async () => {
     const { _session: session, broadcast } = guarded.ctx;
     session.assertProviderLaunchAdmission.mockImplementationOnce(() => {
@@ -253,6 +277,22 @@ describe('effects on the originally selected live session', () => {
     expect(cleanup.release()).toBe(true);
     expect((await resize()).statusCode).toBe(200);
     expect(session.resize).toHaveBeenCalledOnce();
+  });
+
+  it('withholds geometry if reading the reported size replaces the registration', async () => {
+    const session = guarded.ctx._session;
+    Object.defineProperty(session, 'ptyGeometry', {
+      get() {
+        rebind();
+        return { cols: 132, rows: 52 };
+      },
+    });
+    const res = await guarded.app.inject({
+      method: 'POST', url: `/api/sessions/${session.id}/resize`, payload: { cols: 100, rows: 32 },
+    });
+    expect(session.resize).toHaveBeenCalledOnce();
+    expect(res.statusCode).toBe(409);
+    expect(res.json().data).toBeUndefined();
   });
 
   it('withholds the private resize handoff when the view is replaced during selection', async () => {
@@ -1474,7 +1514,8 @@ describe('session-routes', () => {
   // ========== POST /api/sessions/:id/resize ==========
 
   describe('POST /api/sessions/:id/resize', () => {
-    it('resizes session terminal', async () => {
+    it('returns an empty geometry report when there is no attached pane', async () => {
+      Object.assign(harness.ctx._session, { ptyGeometry: null });
       const res = await harness.app.inject({
         method: 'POST',
         url: `/api/sessions/${harness.ctx._sessionId}/resize`,
@@ -1483,10 +1524,15 @@ describe('session-routes', () => {
       expect(res.statusCode).toBe(200);
       const body = JSON.parse(res.body);
       expect(body.success).toBe(true);
+      expect(body.data).toEqual({});
       expect(harness.ctx._session.resize).toHaveBeenCalledWith(120, 40, { viewportType: undefined, force: undefined });
     });
 
-    it('passes viewport type through for resize arbitration', async () => {
+    it('reports the size held after resize arbitration when the desktop retains the pane', async () => {
+      const held = { cols: 132, rows: 52 };
+      harness.ctx._session.resize.mockImplementationOnce(() => {
+        Object.assign(harness.ctx._session, { ptyGeometry: held });
+      });
       const res = await harness.app.inject({
         method: 'POST',
         url: `/api/sessions/${harness.ctx._sessionId}/resize`,
@@ -1495,6 +1541,7 @@ describe('session-routes', () => {
       expect(res.statusCode).toBe(200);
       const body = JSON.parse(res.body);
       expect(body.success).toBe(true);
+      expect(body.data).toEqual(held);
       expect(harness.ctx._session.resize).toHaveBeenCalledWith(48, 28, { viewportType: 'mobile', force: undefined });
     });
 

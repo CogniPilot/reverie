@@ -313,6 +313,40 @@ describe('POST /api/sessions/:id/custom-model', () => {
     expect(ctx.broadcast).toHaveBeenCalledOnce();
   });
 
+  it.each(['task', 'dialog', 'submit'])('refuses new work during the model probe (%s) before changing configuration', async kind => {
+    const { app, ctx } = await setup();
+    const session = ctx._session;
+    session.mode = 'claude';
+    fetchMock.mockImplementationOnce(async () => {
+      if (kind === 'task') Object.assign(session, { runningTaskCount: 1 });
+      if (kind === 'dialog') Object.assign(session, { paneDialog: { kind: 'permission' } });
+      if (kind === 'submit') session.lastSubmitAt = Date.now();
+      return new Response('not found', { status: 404 });
+    });
+    const res = await app.inject({
+      method: 'POST', url: '/api/sessions/test-session-1/custom-model', payload: { endpointId: 'ep1', modelId: 'qwen3' },
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(session.setCustomModel).not.toHaveBeenCalled();
+    expect(session.restartCli).not.toHaveBeenCalled();
+    expect(res.json().errorCode).toBe('SESSION_BUSY');
+  });
+
+  it('does not restart over a newly opened dialog after the model was cleared', async () => {
+    const { app, ctx } = await setup();
+    const session = ctx._session;
+    session.setCustomModel.mockImplementationOnce(() => {
+      Object.assign(session, { paneDialog: { kind: 'permission' } });
+      return { previousConfigDir: undefined, removedEnvKeys: [] };
+    });
+    const res = await app.inject({
+      method: 'POST', url: '/api/sessions/test-session-1/custom-model', payload: { clear: true },
+    });
+    expect(session.setCustomModel).toHaveBeenCalledOnce();
+    expect(session.restartCli).not.toHaveBeenCalled();
+    expect(res.json().restarted).not.toBe(true);
+  });
+
   it('keeps a replacement session intact if the endpoint lookup outlives its registration', async () => {
     const { app, ctx } = await setup();
     const original = ctx.sessions.get('test-session-1')!;

@@ -83,6 +83,15 @@ pub struct OfficeStartClaim {
     pub status: String,
 }
 
+impl From<Result<u32, StartStatus>> for OfficeStartClaim {
+    fn from(result: Result<u32, StartStatus>) -> Self {
+        Self {
+            generation: result.ok(),
+            status: start_status(result.err().unwrap_or(StartStatus::Ready)),
+        }
+    }
+}
+
 fn start_status(status: StartStatus) -> String {
     match status {
         StartStatus::Ready => "ready",
@@ -117,16 +126,26 @@ impl OfficeRuntimeFlights {
         id: Utf16String,
         evidence: OfficeStartEvidence,
     ) -> OfficeStartClaim {
-        match self.0.claim_start(id.to_vec(), &evidence.into()) {
-            Ok(generation) => OfficeStartClaim {
-                generation: Some(generation),
-                status: start_status(StartStatus::Ready),
-            },
-            Err(status) => OfficeStartClaim {
-                generation: None,
-                status: start_status(status),
-            },
-        }
+        self.0.claim_start(id.to_vec(), &evidence.into()).into()
+    }
+
+    #[napi]
+    pub fn claim_prompt(
+        &mut self,
+        id: Utf16String,
+        evidence: OfficeStartEvidence,
+    ) -> OfficeStartClaim {
+        self.0.claim_prompt(id.to_vec(), &evidence.into()).into()
+    }
+
+    #[napi]
+    pub fn authorize_prompt(
+        &mut self,
+        id: Utf16String,
+        generation: u32,
+        evidence: OfficeStartEvidence,
+    ) -> bool {
+        self.0.authorize_prompt(&id, generation, &evidence.into())
     }
 
     #[napi]

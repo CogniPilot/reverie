@@ -6,6 +6,7 @@ mod reads;
 mod rebuild;
 mod removal;
 mod settings;
+mod snapshots;
 mod transcripts;
 mod usage;
 
@@ -32,6 +33,7 @@ pub use removal::{OfficeRemovalDriver, OfficeRemovalTurn};
 pub use settings::{
     AppendTitle, OfficeSessionEdit, OfficeSessionTitle, OfficeSettingTarget, OfficeStoppedPin,
 };
+pub use snapshots::{OfficeDueSnapshot, OfficeSnapshotAlarm};
 pub use transcripts::OfficeTranscriptUpdate;
 pub use usage::{OfficeUsageSubscription, OfficeUsageTick};
 
@@ -59,6 +61,7 @@ pub struct OfficeLiveSessions(
     transcripts::Watches,
     Option<usage::Sampler>,
     reads::ReadState,
+    snapshots::Saves,
 );
 
 impl OfficeLiveSessions {
@@ -198,6 +201,14 @@ impl From<Effect> for OfficeRebuildEffect {
 pub struct OfficeSessionRegistration(SessionRegistration);
 
 #[napi]
+impl OfficeSessionRegistration {
+    #[napi]
+    pub fn current(&self) -> bool {
+        self.0.current()
+    }
+}
+
+#[napi]
 impl OfficeSessionListeners {
     #[napi]
     pub fn current(&self) -> bool {
@@ -247,11 +258,6 @@ impl OfficeLiveSessions {
         self.0
             .capture_registration(id.to_vec())
             .map(OfficeSessionRegistration)
-    }
-
-    #[napi]
-    pub fn registration_current(&self, registration: &OfficeSessionRegistration) -> bool {
-        self.0.registration_current(&registration.0)
     }
 
     #[napi]
@@ -529,6 +535,7 @@ impl OfficeLiveSessions {
 
     #[napi]
     pub fn clear(&mut self) {
+        self.4.clear();
         self.1.clear();
         self.0.clear();
     }

@@ -51,7 +51,7 @@ describe('POST /api/sessions/:id/mode', () => {
     h.ctx._session.mode = 'opencode';
     h.ctx._session.pinned = true;
     muxPid = 100;
-    const record = { get pid() { return muxPid; } };
+    const record = { sessionId: h.ctx._session.id, get pid() { return muxPid; } };
     (h.ctx.mux.getSession as ReturnType<typeof vi.fn>).mockReturnValue(record);
     h.ctx._session.restartCli.mockImplementation(async () => {
       muxPid = 200;
@@ -169,6 +169,69 @@ describe('POST /api/sessions/:id/mode', () => {
     });
     expect((await post({ mode: 'claude' })).statusCode).toBe(409);
     untouched();
+  });
+
+  it.each(['task', 'working', 'dialog', 'submit'])('leaves the pane alone when inspection finds new work (%s)', async kind => {
+    tree.snapshot.mockImplementationOnce(() => {
+      const session = h.ctx._session;
+      if (kind === 'task') Object.assign(session, { runningTaskCount: 1 });
+      if (kind === 'working') session.isWorking = true;
+      if (kind === 'dialog') Object.assign(session, { paneDialog: { kind: 'permission' } });
+      if (kind === 'submit') session.lastSubmitAt = Date.now();
+      return [];
+    });
+    const res = await post({ mode: 'claude' });
+    expect(res.statusCode, res.body).toBe(409);
+    expect(res.json().errorCode).toBe('SESSION_BUSY');
+    untouched();
+  });
+
+  it('checks the original pane registration even if its object and PID were reused', async () => {
+    let registered = true;
+    Object.assign(h.ctx.mux, { capturePaneRegistration: () => () => registered });
+    tree.snapshot.mockImplementationOnce(() => { registered = false; return []; });
+    expect((await post({ mode: 'claude' })).statusCode).toBe(409);
+    untouched();
+  });
+
+  it('never starts the selected CLI when the mux refuses to record the switch', async () => {
+    vi.mocked(h.ctx.mux.updateSessionMode).mockReturnValueOnce(false);
+    const res = await post({ mode: 'claude' });
+    expect(res.statusCode, res.body).toBe(409);
+    expect(h.ctx._session.mode).toBe('opencode');
+    expect(h.ctx._session.restartCli).not.toHaveBeenCalled();
+    expect(tree.left).not.toHaveBeenCalled();
+  });
+
+  it('does not replace a different command which appeared during the mux update', async () => {
+    vi.mocked(h.ctx.mux.updateSessionMode).mockImplementationOnce(() => { muxPid = 300; return true; });
+    const res = await post({ mode: 'claude' });
+    expect(h.ctx._session.restartCli).not.toHaveBeenCalled();
+    expect(h.ctx.mux.updateSessionMode).toHaveBeenCalledOnce();
+    expect(res.statusCode, res.body).toBe(409);
+    expect(h.ctx.persistSessionState).not.toHaveBeenCalled();
+  });
+
+  it('does not publish a rollback after the restored mux mode triggers a new selection', async () => {
+    h.ctx._session.restartCli.mockResolvedValue(false);
+    vi.mocked(h.ctx.mux.updateSessionMode).mockReturnValueOnce(true).mockImplementationOnce(() => {
+      h.ctx._session.setMode('shell');
+      return true;
+    });
+    const res = await post({ mode: 'claude' });
+    expect(h.ctx._session.mode).toBe('shell');
+    expect(h.ctx.persistSessionState).not.toHaveBeenCalled();
+    expect(h.ctx.broadcast).not.toHaveBeenCalled();
+    expect(res.statusCode, res.body).toBe(409);
+    expect(log.mock.calls.map(([entry]) => entry.reason)).toEqual(['requested']);
+  });
+
+  it('never reports success for a replacement command observed during survivor lookup', async () => {
+    tree.left.mockImplementationOnce(() => { muxPid = 300; return []; });
+    const res = await post({ mode: 'claude' });
+    expect(res.statusCode, res.body).toBe(409);
+    expect(h.ctx._session.restartCli).toHaveBeenCalledOnce();
+    expect(log.mock.calls.map(([entry]) => entry.reason)).toEqual(['requested']);
   });
 
   it('refuses a source reselected by an observer after the switch was admitted', async () => {

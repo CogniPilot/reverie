@@ -7,7 +7,7 @@
  */
 
 export { CleanupManager } from './cleanup-manager.js';
-export { Debouncer, KeyedDebouncer } from './debouncer.js';
+export { Debouncer } from './debouncer.js';
 export { startEventLoopMonitor } from './event-loop-monitor.js';
 export type { EventLoopMonitorHandle } from './event-loop-monitor.js';
 export { StaleExpirationMap } from './stale-expiration-map.js';

@@ -170,6 +170,7 @@ import {
 } from './provider-hold-reconcile.js';
 import { getLifecycleLog } from './session-lifecycle-log.js';
 import { ownerStopPending } from './owner-stop-journal.js';
+import { runtimeSwitches, type PromptLaunch } from './session-restart-policy.js';
 import { launchModelFor, type ReportedModelSource } from './session-display-model.js';
 
 export type { BackgroundTask } from './types/tools.js';
@@ -5398,28 +5399,38 @@ export class Session extends EventEmitter {
     if (this._inputHeldForRecovery()) throw this.#providerDispatchUncertainty ?? this.#unconfirmedInputError() ?? new Error('Session input is held for recovery');
     if (this.viewerInputHeld || this.paneLifecycleInFlight) throw new Error('The terminal viewer is reconnecting');
     if (this.ptyProcess) throw new Error('Session already has a running process');
+    const selected = this.captureRuntimeSelection();
+    const launch = runtimeSwitches.claimPrompt(this.id, () => ({
+      registered: admitted() && selected(),
+      stopped: this._isStopped || ownerStopPending(this.id),
+      authorized: this._providerEffectsAdmitted() && !this._closing,
+      busy: !!this.ptyProcess || this.viewerInputHeld || this.paneLifecycleInFlight,
+    }));
+    try {
+      return await this.#runClaimedPrompt(prompt, options?.model, launch);
+    } finally {
+      launch.release();
+    }
+  }
+
+  async #runClaimedPrompt(prompt: string, model: string | undefined, launch: PromptLaunch) {
     this.#hooks.retainWorkspacePreparation();
     this._invalidateWorkspaceHooks();
-    const dispatch = this._stageProviderHookDispatch('opted-out', admitted, () => !this.ptyProcess, 'prompt');
+    const dispatch = this._stageProviderHookDispatch('opted-out', launch.current, () => !this.ptyProcess, 'prompt');
     const args = nativeOffice().officeDirectClaudeArguments(JSON.stringify({
-      kind: 'prompt', prompt, model: options?.model, claudeMode: this._claudeMode, allowedTools: this._allowedTools,
+      kind: 'prompt', prompt, model, claudeMode: this._claudeMode, allowedTools: this._allowedTools,
     }));
     const execution = dispatch.publication!.directPtyExecution(
       getClaudeBinaryPath(), args, directPtyEnvironmentWire('claude', this.id), dispatch.envOverrides,
     );
     try {
       await dispatch.publication!.prepare(this, execution);
+      // The intent write yields to owner stops and competing clients.
+      // Do not clear an old recording until the original prompt may proceed.
+      if (!launch.authorize() || !dispatch.current()) throw new Error('The original prompt launch changed');
     } catch (cause) {
       dispatch.settle(false);
       throw dispatch.publication!.fenced ? this._holdUnconfirmedProvider(cause) : cause;
-    }
-    if (this.viewerInputHeld || this.paneLifecycleInFlight) {
-      dispatch.settle(false);
-      throw new Error('The terminal viewer is reconnecting');
-    }
-    if (this.ptyProcess) {
-      dispatch.settle(false);
-      throw new Error('Session already has a running process');
     }
 
     let pending;
@@ -5435,7 +5446,6 @@ export class Session extends EventEmitter {
 
     try {
       // Spawn the provider using the original prepared terminal recipe.
-      const model = options?.model;
       console.log(
         '[Session] Spawning PTY for claude with prompt:',
         prompt.substring(0, 50),

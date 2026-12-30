@@ -12,6 +12,7 @@ mod request;
 mod response_pins;
 mod selection;
 mod settings;
+pub mod snapshots;
 pub mod stop;
 
 pub use files::{FileRetirement, SessionFileSelection};
@@ -83,6 +84,14 @@ pub struct SessionRegistration {
     // Only the live row may keep its proof alive. Background effects can
     // observe retirement without accessing the Office thread's map.
     proof: Weak<()>,
+}
+
+impl SessionRegistration {
+    /// Check a captured row without borrowing the registry during a timer or
+    /// listener callback. The native writer still checks the destination map.
+    pub fn current(&self) -> bool {
+        self.proof.strong_count() > 0 && self.assignment.current()
+    }
 }
 
 struct Cleanup {
@@ -192,8 +201,7 @@ impl LiveSessions {
         self.indices
             .get(&registration.id)
             .filter(|row| {
-                registration.proof.ptr_eq(&Arc::downgrade(&row.proof))
-                    && registration.assignment.current()
+                registration.proof.ptr_eq(&Arc::downgrade(&row.proof)) && registration.current()
             })
             .map(|_| registration.id.as_slice())
     }

@@ -106,8 +106,8 @@ describe('bug 11: explicit owner restarts record running intent; automatic paths
       await during?.(); // something that lands while the pane restarts
       return restarted;
     });
-    const pane = { pid: null };
-    ctx.mux = { ...(ctx.mux ?? {}), getSession: () => pane, updateSessionMode: vi.fn() };
+    const pane = { sessionId: session.id, pid: null };
+    ctx.mux = { ...(ctx.mux ?? {}), getSession: () => pane, updateSessionMode: vi.fn(() => true) };
     return app.inject({ method: 'POST', url: `/api/sessions/${session.id}/mode`, payload: { mode: 'claude' } });
   }
 
@@ -154,6 +154,23 @@ describe('bug 11: explicit owner restarts record running intent; automatic paths
       expect(ctx.persistSessionStateNow).toHaveBeenCalledOnce();
       expect(ctx.persistSessionStateNow).toHaveBeenCalledWith(session);
       expect(session.restartCli).toHaveBeenCalledOnce();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('a one-shot prompt cannot bypass a recorded owner stop', async () => {
+    const { app, session, intent } = await compose(owner);
+    const run = vi.spyOn(session, 'runPrompt').mockResolvedValue({ result: '', cost: 0 });
+    try {
+      await service.setDesiredRunning(session.id, false);
+      const response = await app.inject({
+        method: 'POST', url: `/api/sessions/${session.id}/run`, payload: { prompt: 'observe' },
+      });
+      expect(response.statusCode).toBe(409);
+      expect(response.json().error).toContain('stopped by the owner');
+      expect(run).not.toHaveBeenCalled();
+      expect(intent()).toBe(false);
     } finally {
       await app.close();
     }

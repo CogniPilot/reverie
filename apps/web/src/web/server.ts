@@ -243,7 +243,6 @@ import {
 } from '../types.js';
 import {
   CleanupManager,
-  KeyedDebouncer,
   StaleExpirationMap,
   startEventLoopMonitor,
   isSafePushEndpoint,
@@ -407,7 +406,7 @@ import type { AuthUser } from '../types/user.js';
 import { ownerIdentityInFront } from '../rust-front/owner-sessions.js';
 import { crossAccountResumeOf, setCrossAccountResumeResolver } from '../cross-account-resume-policy.js';
 import { TerminalLane, terminalReadsInFront, withPaneStats } from '../rust-front/terminals.js';
-import { LiveSessionMap, type DeletionIntent, type DeletionTransport, type LiveSessionCleanup, type LiveSessionListeners, type LiveSessionVacancy, type TranscriptObservation } from '../rust-front/live-session-map.js';
+import { LiveSessionMap, type DeletionIntent, type DeletionTransport, type LiveSessionCleanup, type LiveSessionListeners, type LiveSessionSnapshotRegistration, type LiveSessionVacancy, type TranscriptObservation } from '../rust-front/live-session-map.js';
 
 interface AttachedSessionListeners {
   session: Session;
@@ -615,7 +614,6 @@ export class WebServer extends EventEmitter {
   private lastCodexUsageSignature: string | null = null;
   // Server startup time for respawn grace period calculation
   private readonly serverStartTime: number = Date.now();
-  private persistDeb = new KeyedDebouncer(100);
   // Stored listener handlers for cleanup
   private subagentWatcherHandlers: {
     discovered: (info: SubagentInfo) => void;
@@ -3314,13 +3312,17 @@ export class WebServer extends EventEmitter {
     this.sessions.stopTranscript(sessionId);
   }
 
-  /** Debounced wrapper — coalesces rapid persistSessionState calls per session */
+  /** Rust coalesces edits and retains the original session registration. */
   private persistSessionState(session: Session): void {
-    const registration = this.sessions.captureSnapshotRegistration(session);
-    if (!registration) return;
-    this.persistDeb.schedule(session.id, () => {
-      this._persistSessionStateNow(session, registration);
-    });
+    this.sessions.scheduleSnapshot(session, this.publishSnapshot);
+  }
+
+  private readonly publishSnapshot = (session: Session, registration: LiveSessionSnapshotRegistration): void => {
+    this._persistSessionStateNow(session, registration);
+  };
+
+  private flushPendingSnapshots(): void {
+    this.sessions.flushSnapshots(this.publishSnapshot);
   }
 
   /**
@@ -3537,7 +3539,7 @@ export class WebServer extends EventEmitter {
   private detachRemovedSessionObservers(sessionId: string, session?: Session): void {
     this.stopTranscriptWatcher(sessionId);
     this.stopRunSummaryTracker(sessionId);
-    this.persistDeb.cancelKey(sessionId);
+    this.sessions.cancelSnapshot(sessionId);
     this.sse.cleanupSessionBatches(sessionId);
     if (!session) return;
     this.detachSessionListenerRefs(session);
@@ -3874,7 +3876,7 @@ export class WebServer extends EventEmitter {
       getRunSummaryTracker: (id: string) => this.runSummaryTrackers.get(id),
       stopTranscriptWatcher: this.stopTranscriptWatcher.bind(this),
       cleanupSessionBatches: (id: string) => this.sse.cleanupSessionBatches(id),
-      cancelPersistDebounce: (id: string) => this.persistDeb.cancelKey(id),
+      cancelPersistDebounce: (id: string) => this.sessions.cancelSnapshot(id),
       removeRunSummaryTracker: (id: string) => this.stopRunSummaryTracker(id),
       removeSessionListenerRefs: () => this.detachSessionListenerRefs(session),
       getStore: () => this.store,
@@ -5557,7 +5559,7 @@ export class WebServer extends EventEmitter {
 
     // --- the inverse of the construction itself ---
     this.sse.cleanupSessionBatches(sessionId);
-    this.persistDeb.cancelKey(sessionId);
+    this.sessions.cancelSnapshot(sessionId);
     fileStreamManager.closeSessionStreams(sessionId);
     // The per-session custom-model config dir carries the endpoint's API key, and
     // `before-spawn` may already have written it. Nothing else would ever remove
@@ -5926,8 +5928,7 @@ export class WebServer extends EventEmitter {
     // Stop multiplexer and flush pending saves
     this.mux.destroy();
 
-    // Flush any pending persist-debounce timers and persist dirty sessions
-    this.persistDeb.flushAll();
+    this.flushPendingSnapshots();
 
     // Clear cached state
     this.cachedLightState = null;

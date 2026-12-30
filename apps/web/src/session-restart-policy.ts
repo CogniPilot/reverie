@@ -1,4 +1,5 @@
 import type { Session } from './session.js';
+import type { NativeSelectionDriver, SelectionKind } from './session-owner-restart.js';
 import { nativeOffice } from './owner-auth/native-module.js';
 import { runSessionEffects, type NativeEffectDriver, type NativeEffectTurn, type SessionEffects } from './rust-front/session-effects.js';
 
@@ -12,10 +13,13 @@ export interface RestartEvidence {
 }
 
 export interface NativeRuntimeFlights {
+  claimSelection<K extends SelectionKind>(id: string, kind: K): NativeSelectionDriver<K> | null | undefined;
   current(id: string): number | null | undefined;
   claim(id: string): number | null | undefined;
   release(id: string, generation: number): boolean;
   claimStart(id: string, evidence: StartEvidence): { generation?: number; status: StartStatus };
+  claimPrompt(id: string, evidence: StartEvidence): { generation?: number; status: StartStatus };
+  authorizePrompt(id: string, generation: number, evidence: StartEvidence): boolean;
   observeStart(id: string, generation: number, evidence: StartEvidence): StartStatus;
   startOutcome(id: string, generation: number): { status: StartStatus; dispatched: boolean } | null | undefined;
   reserveStartDriver(id: string, generation: number): NativeEffectDriver<AttachedStartEffect> | null | undefined;
@@ -61,6 +65,12 @@ interface StartEvidence {
   busy: boolean;
 }
 
+export interface PromptLaunch {
+  current(): boolean;
+  authorize(): boolean;
+  release(): void;
+}
+
 let flights: NativeRuntimeFlights | undefined;
 
 function registry(): NativeRuntimeFlights {
@@ -76,6 +86,31 @@ export const runtimeSwitches = {
     const generation = owner.claim(id);
     if (generation == null) return undefined;
     return () => { owner.release(id, generation); };
+  },
+  claimSelection<K extends SelectionKind>(id: string, kind: K) {
+    const owner = registry();
+    const driver = owner.claimSelection(id, kind);
+    if (!driver) return undefined;
+    const { generation } = driver;
+    return {
+      driver,
+      current: () => owner.current(id) === generation,
+      release: () => owner.release(id, generation),
+    };
+  },
+  claimPrompt(id: string, observe: () => StartEvidence): PromptLaunch {
+    const owner = registry();
+    const { generation, status } = owner.claimPrompt(id, observe());
+    if (generation == null) {
+      if (status === 'busy') throw new Error('Session is busy');
+      if (status === 'stopped') throw new Error('Session is stopped');
+      throw new Error('The original session registration changed');
+    }
+    return {
+      current: () => owner.observeStart(id, generation, observe()) === 'ready',
+      authorize: () => owner.authorizePrompt(id, generation, observe()),
+      release: () => { owner.release(id, generation); },
+    };
   },
   claimStart(id: string, observe: () => StartEvidence) {
     const owner = registry();

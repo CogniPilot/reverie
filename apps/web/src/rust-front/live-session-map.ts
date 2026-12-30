@@ -70,7 +70,12 @@ type NativePaneAdoption = { readonly [paneAdoption]: true };
 declare const fileInspection: unique symbol;
 type NativeFileInspection = { readonly [fileInspection]: true };
 declare const sessionRegistration: unique symbol;
-type NativeSessionRegistration = { readonly [sessionRegistration]: true };
+type NativeSessionRegistration = { readonly [sessionRegistration]: true; current(): boolean };
+interface DueSnapshot {
+  slot: number;
+  registration: NativeSessionRegistration;
+}
+type PublishSnapshot = (session: Session, registration: LiveSessionSnapshotRegistration) => void;
 declare const sessionRead: unique symbol;
 type NativeSessionRead = { readonly [sessionRead]: true; readonly slot: number };
 interface NativeStoppedPin {
@@ -165,7 +170,9 @@ export interface NativeLiveSessions {
   publishSessionList(observation: NativeListObservation, rows: string): string | null | undefined;
   clearSessionList(): void;
   captureRegistration(id: string): NativeSessionRegistration | null | undefined;
-  registrationCurrent(registration: NativeSessionRegistration): boolean;
+  scheduleSnapshot(id: string, elapsed: () => void): { take(): DueSnapshot | null | undefined } | null | undefined;
+  cancelSnapshot(id: string): void;
+  flushSnapshots(): DueSnapshot[];
   publishRegisteredSnapshot(
     registration: NativeSessionRegistration, saved: NativeSavedSessions, snapshot: SessionSnapshot,
   ): boolean;
@@ -421,18 +428,45 @@ export class LiveSessionMap implements Map<string, Session> {
 
   captureRegistration(session: Session): () => boolean {
     const registration = this.registrationOf(session);
-    return () => registration != null && this.records.registrationCurrent(registration);
+    return () => registration?.current() === true;
   }
 
   captureSnapshotRegistration(session: Session): LiveSessionSnapshotRegistration | undefined {
     const registration = this.registrationOf(session);
-    if (registration == null) return;
+    return registration == null ? undefined : this.snapshotBinding(session, registration);
+  }
+
+  private snapshotBinding(session: Session, registration: NativeSessionRegistration): LiveSessionSnapshotRegistration {
     const owner = session.owner;
     return {
-      current: () => session.owner === owner && this.records.registrationCurrent(registration),
+      current: () => session.owner === owner && registration.current(),
       publishSnapshot: (saved, snapshot) => session.owner === owner && snapshot.owner === owner
         && this.records.publishRegisteredSnapshot(registration, saved, snapshot),
     };
+  }
+
+  scheduleSnapshot(session: Session, publish: PublishSnapshot): void {
+    const id = session.id;
+    if (this.get(id) !== session) return;
+    const alarm = this.records.scheduleSnapshot(id, () => {
+      const due = alarm?.take();
+      if (due) this.publishSnapshot(due, publish);
+    });
+  }
+
+  cancelSnapshot(id: string): void {
+    this.records.cancelSnapshot(id);
+  }
+
+  flushSnapshots(publish: PublishSnapshot): void {
+    for (const due of this.records.flushSnapshots()) this.publishSnapshot(due, publish);
+  }
+
+  private publishSnapshot({ slot, registration }: DueSnapshot, publish: PublishSnapshot): void {
+    if (!registration.current()) return;
+    const session = this.projection(slot);
+    const binding = this.snapshotBinding(session, registration);
+    if (binding.current()) publish(session, binding);
   }
 
   private registrationOf(session: Session) {

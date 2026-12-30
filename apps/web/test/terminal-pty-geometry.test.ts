@@ -384,14 +384,6 @@ describe('the server reports the geometry the PTY actually holds', () => {
     expect(session, 'the raw getters would report the defaults again').not.toMatch(/get ptyCols\(\)/);
   });
 
-  it('the HTTP resize answers with what took, not an empty object', () => {
-    const routes = read('src/web/routes/session-routes.ts');
-    const at = routes.indexOf("app.post('/api/sessions/:id/resize'");
-    expect(at).toBeGreaterThan(-1);
-    const handler = routes.slice(at, at + 1600);
-    expect(handler).toContain('return session.ptyGeometry ?? {};');
-  });
-
   it('the client adopts the report and re-bases its dedupe on it', () => {
     const terminalUi = read('src/web/public/terminal-ui.js');
     const start = terminalUi.indexOf('_onPtyGeometryReport(sessionId, cols, rows) {');

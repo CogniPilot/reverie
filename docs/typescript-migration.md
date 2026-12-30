@@ -1305,6 +1305,24 @@ and the effect handles. Rust also commits a local model and its CLI selection
 together. Replacing either one invalidates an outstanding endpoint lookup
 or rollback, even when the visible choice is unchanged.
 
+Rust coalesces pending live snapshots for 100 ms after the latest edit.
+A save belongs to the session registration and owner assignment that
+requested it. A delayed callback cannot claim a replacement save. Shutdown
+drains pending registrations once, before the console projects their state.
+The native writer checks the original registration again before saving.
+
+One-shot prompts reserve the same native session slot as an attached
+start or runtime switch. This includes queued and scheduled work. The
+reservation spans intent publication and prompt settlement. Rust checks
+the original selection and stop state before the console clears output.
+Physical dispatch still requires the prepared provider receipt.
+
+One Rust claim orders an in-place CLI or custom model switch, the owner
+restart transaction and publication. The console checks the original pane
+and any new work after inspection. A refused mux update restores the
+in-memory choice without launching a provider. Only a confirmed restart
+can adopt a new command PID for publication and survivor reporting.
+
 Rust sequences runtime changes and recovery of a dead pane. Recovery requires
 the original dead pane, no running tasks and no pending stop both when claiming
 the restart intent and before dispatch. The console supplies caller access,
