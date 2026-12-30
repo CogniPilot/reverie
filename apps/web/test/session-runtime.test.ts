@@ -7,7 +7,7 @@ import Fastify from 'fastify';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { Session } from '../src/session.js';
+import { ProviderDispatchUnconfirmedError, Session } from '../src/session.js';
 import { CompanyStore } from '../src/company-store.js';
 import { CompanyService } from '../src/company-service.js';
 import { EmployeeSchema } from '../src/company-types.js';
@@ -42,6 +42,16 @@ const makeSession = (id = 'expert-id') => new Session({ publicationStore, id, na
 afterEach(() => vi.restoreAllMocks());
 
 describe('owner runtime transaction', () => {
+  it('reads just the selected provider settings without materializing terminal state', () => {
+    const session = makeSession();
+    session.configureRuntime({ mode: 'codex', selection: { id: 'second', label: 'Second', provider: 'openai' },
+      env: {}, sourceKey: 'subscription:second', model: 'gpt-5', effort: 'high', effortField: 'reasoningEffort' });
+    const snapshot = vi.spyOn(session, 'toState');
+    expect(runtimeView(session)).toEqual({ mode: 'codex', source: { kind: 'subscription', profileId: 'second' },
+      model: 'gpt-5', effort: 'high' });
+    expect(snapshot).not.toHaveBeenCalled();
+  });
+
   it('preserves exact conversations by harness/account, identity and safe persistent state', () => {
     const session = makeSession();
     session.configureRuntime({ mode: 'codex', selection: { id: 'second', label: 'Second', provider: 'openai' },
@@ -721,6 +731,86 @@ describe('owner restart across the durable laptop boundary', () => {
         detached ? f.state : { session: f.state });
       expect(f.timeline).toEqual(detached ? ['launch', 'add', 'listeners', 'persist', 'saved', 'broadcast'] :
         ['launch', 'persist', 'saved', 'broadcast']);
+    } finally { await f.close(); }
+  });
+
+  describe.each([true, false])('publication after restart (detached=%s)', detached => {
+    it.each(['project', 'notify'] as const)('does not tear down a saved launch if %s throws', async step => {
+      const f = await fixture(detached);
+      try {
+        const start = vi.spyOn(f.session, 'startInteractive').mockResolvedValue(undefined);
+        const restart = vi.spyOn(f.session, 'restartCli').mockResolvedValue(true);
+        const unavailable = () => { throw new Error('browser observer unavailable'); };
+        if (step === 'project') f.ctx.getSessionStateWithRespawn.mockImplementationOnce(unavailable);
+        else f.ctx.broadcast.mockImplementationOnce(unavailable);
+        const response = await f.request();
+        expect(response.statusCode, response.body).toBe(409);
+        expect(f.saved).toHaveBeenCalledOnce();
+        expect(f.readEmployee().desiredRunning).toBe(true);
+        expect(f.stop).not.toHaveBeenCalled();
+        expect(f.ctx.discardPartiallyBuiltSession).not.toHaveBeenCalled();
+        expect(f.sessions.get(f.session.id)).toBe(f.session);
+        expect(start).toHaveBeenCalledTimes(detached ? 1 : 0);
+        expect(restart).toHaveBeenCalledTimes(detached ? 0 : 1);
+      } finally { await f.close(); }
+    });
+
+    it.each(['persist', 'project', 'notify'] as const)('drops the next effect after %s replaces the registration', async step => {
+      const f = await fixture(detached, true);
+      try {
+        if (detached) vi.spyOn(f.session, 'startInteractive').mockResolvedValue(undefined);
+        else vi.spyOn(f.session, 'restartCli').mockResolvedValue(true);
+        const replace = () => {
+          f.sessions.delete(f.session.id);
+          f.sessions.set(f.session.id, f.session);
+        };
+        if (step === 'persist') f.ctx.persistSessionStateNow.mockImplementationOnce(replace);
+        if (step === 'project') f.ctx.getSessionStateWithRespawn.mockImplementationOnce(() => {
+          replace();
+          return f.state;
+        });
+        if (step === 'notify') f.ctx.broadcast.mockImplementationOnce(replace);
+        const response = await f.request();
+        expect(response.statusCode, response.body).toBe(409);
+        expect(f.saved).toHaveBeenCalledTimes(step === 'persist' ? 0 : 1);
+        expect(f.ctx.broadcast).toHaveBeenCalledTimes(step === 'notify' ? 1 : 0);
+        expect(f.stop).not.toHaveBeenCalled();
+        expect(f.sessions.get(f.session.id)).toBe(f.session);
+      } finally { await f.close(); }
+    });
+  });
+
+  it('preserves and announces the original uncertain launch once without saving a successful restart', async () => {
+    const f = await fixture(false, true);
+    try {
+      const restart = vi.spyOn(f.session, 'restartCli').mockRejectedValue(new ProviderDispatchUnconfirmedError());
+      const response = await f.request();
+      expect(response.statusCode, response.body).toBe(409);
+      expect(restart).toHaveBeenCalledOnce();
+      expect(f.timeline).toEqual(['persist', 'broadcast']);
+      expect(f.ctx.broadcast).toHaveBeenCalledExactlyOnceWith(SseEvent.SessionUpdated, {session: f.state});
+      expect(f.saved).not.toHaveBeenCalled();
+      expect(f.stop).not.toHaveBeenCalled();
+    } finally { await f.close(); }
+  });
+
+  it.each(['persist', 'project'] as const)('never announces an uncertain launch after %s replaces the session', async step => {
+    const f = await fixture(false, true);
+    try {
+      const restart = vi.spyOn(f.session, 'restartCli').mockRejectedValue(new ProviderDispatchUnconfirmedError());
+      const replace = () => {
+        f.sessions.delete(f.session.id);
+        f.sessions.set(f.session.id, f.session);
+      };
+      if (step === 'persist') f.ctx.persistSessionStateNow.mockImplementationOnce(replace);
+      else f.ctx.getSessionStateWithRespawn.mockImplementationOnce(() => { replace(); return f.state; });
+      const response = await f.request();
+      expect(response.statusCode, response.body).toBe(409);
+      expect(restart).toHaveBeenCalledOnce();
+      expect(f.ctx.persistSessionStateNow).toHaveBeenCalledOnce();
+      expect(f.ctx.getSessionStateWithRespawn).toHaveBeenCalledTimes(step === 'persist' ? 0 : 1);
+      expect(f.ctx.broadcast).not.toHaveBeenCalled();
+      expect(f.stop).not.toHaveBeenCalled();
     } finally { await f.close(); }
   });
 

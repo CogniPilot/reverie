@@ -9,8 +9,42 @@ use napi::{
 use napi_derive::napi;
 use reverie_core::{
     live_sessions::effects::{Driver, Turn},
-    runtime_flights::change::{RecipeLaunch, RuntimeChangeEffect},
+    runtime_flights::change::{RecipeLaunch, RecoveryEvidence, RuntimeAction, RuntimeChangeEffect},
 };
+
+#[napi(string_enum = "kebab-case")]
+pub enum OfficeRuntimeAction {
+    StartDetached,
+    RestartAttached,
+    RecoverDead,
+}
+
+impl From<OfficeRuntimeAction> for RuntimeAction {
+    fn from(action: OfficeRuntimeAction) -> Self {
+        match action {
+            OfficeRuntimeAction::StartDetached => Self::StartDetached,
+            OfficeRuntimeAction::RestartAttached => Self::RestartAttached,
+            OfficeRuntimeAction::RecoverDead => Self::RecoverDead,
+        }
+    }
+}
+
+#[napi(object, object_to_js = false)]
+pub struct OfficePaneRecoveryEvidence {
+    pub original_pane: bool,
+    pub running_tasks: bool,
+    pub stop_pending: bool,
+}
+
+impl From<OfficePaneRecoveryEvidence> for RecoveryEvidence {
+    fn from(value: OfficePaneRecoveryEvidence) -> Self {
+        Self {
+            original_pane: value.original_pane,
+            running_tasks: value.running_tasks,
+            stop_pending: value.stop_pending,
+        }
+    }
+}
 
 #[napi]
 pub struct OfficeRecipeClaim {
@@ -29,16 +63,29 @@ impl OfficeRecipeClaim {
     pub fn launched(&self) -> bool {
         self.launch.issued()
     }
+
+    #[napi(getter)]
+    pub fn committed(&self) -> bool {
+        self.launch.committed()
+    }
 }
 
 #[napi(string_enum = "kebab-case")]
 pub enum OfficeRecipeEffect {
     ClaimIntent,
     Configure,
+    SetMuxMode,
+    Pin,
     StartDetached,
+    Register,
+    PrepareListeners,
     RestartAttached,
+    RecoverDead,
     Persist,
+    SaveRuntime,
+    Project,
     Notify,
+    Complete,
 }
 
 #[napi]
@@ -69,10 +116,18 @@ impl OfficeRecipeTurn {
         match self.0.effect() {
             RuntimeChangeEffect::ClaimIntent => OfficeRecipeEffect::ClaimIntent,
             RuntimeChangeEffect::Configure => OfficeRecipeEffect::Configure,
+            RuntimeChangeEffect::SetMuxMode => OfficeRecipeEffect::SetMuxMode,
+            RuntimeChangeEffect::Pin => OfficeRecipeEffect::Pin,
             RuntimeChangeEffect::StartDetached => OfficeRecipeEffect::StartDetached,
+            RuntimeChangeEffect::Register => OfficeRecipeEffect::Register,
+            RuntimeChangeEffect::PrepareListeners => OfficeRecipeEffect::PrepareListeners,
             RuntimeChangeEffect::RestartAttached => OfficeRecipeEffect::RestartAttached,
+            RuntimeChangeEffect::RecoverDead => OfficeRecipeEffect::RecoverDead,
             RuntimeChangeEffect::Persist => OfficeRecipeEffect::Persist,
+            RuntimeChangeEffect::SaveRuntime => OfficeRecipeEffect::SaveRuntime,
+            RuntimeChangeEffect::Project => OfficeRecipeEffect::Project,
             RuntimeChangeEffect::Notify => OfficeRecipeEffect::Notify,
+            RuntimeChangeEffect::Complete => OfficeRecipeEffect::Complete,
         }
     }
 }
@@ -80,8 +135,12 @@ impl OfficeRecipeTurn {
 #[napi]
 impl OfficeRuntimeFlights {
     #[napi]
-    pub fn claim_recipe(&mut self, id: Utf16String, detached: bool) -> Option<OfficeRecipeClaim> {
-        let (generation, launch) = self.0.claim_recipe(id.to_vec(), detached)?;
+    pub fn claim_recipe(
+        &mut self,
+        id: Utf16String,
+        action: OfficeRuntimeAction,
+    ) -> Option<OfficeRecipeClaim> {
+        let (generation, launch) = self.0.claim_recipe(id.to_vec(), action.into())?;
         Some(OfficeRecipeClaim { generation, launch })
     }
 
@@ -97,14 +156,31 @@ impl OfficeRuntimeFlights {
     }
 
     #[napi]
+    pub fn retain_recipe_dispatch(
+        &mut self,
+        id: Utf16String,
+        generation: u32,
+    ) -> Option<OfficeRecipeDriver> {
+        self.0
+            .retain_recipe_dispatch(&id, generation)
+            .map(OfficeRecipeDriver)
+    }
+
+    #[napi]
     pub fn authorize_recipe_turn(
         &mut self,
         id: Utf16String,
         generation: u32,
         turn: &OfficeRecipeTurn,
         current: bool,
+        recovery: Option<OfficePaneRecoveryEvidence>,
     ) -> bool {
-        self.0
-            .authorize_recipe_turn(&id, generation, &turn.0, current)
+        self.0.authorize_recipe_turn(
+            &id,
+            generation,
+            &turn.0,
+            current,
+            recovery.map(Into::into).as_ref(),
+        )
     }
 }

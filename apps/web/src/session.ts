@@ -2430,6 +2430,17 @@ export class Session extends EventEmitter {
     return () => this.#runtime.generationCurrent(generation);
   }
 
+  /** Only the launch fields used to select a runtime. Avoid assembling terminal, task and history state. */
+  runtimeModelSettings(effortField?: string) {
+    const key = getCli(this.mode)?.launch.legacyConfigField;
+    const field = legacyProviderFields.find(candidate => candidate === key);
+    const options = field ? this.#providerOptions(field) as Record<string, unknown> | undefined : undefined;
+    return {
+      model: options?.model ?? (cliTakesSessionModel(this.mode) ? this._model : undefined),
+      effort: effortField ? options?.[effortField] : this._effort,
+    };
+  }
+
   private get _resumeSessionId(): string | undefined {
     return this.#runtime.resumeId ?? undefined;
   }
@@ -3681,6 +3692,12 @@ export class Session extends EventEmitter {
       state = 'unreadable';
     }
     return () => pane.finish(state);
+  }
+
+  /** Bound to the original mux registration until the dead-only respawn takes over. */
+  captureRecoveryPane(): () => boolean {
+    const pane = this._captureMuxPaneObservation();
+    return () => !!pane?.current() && this.paneExitApplies && !this.paneLifecycleInFlight && !this._closing;
   }
 
   /** Retain the pane that an owner-approved stop is about to target. */

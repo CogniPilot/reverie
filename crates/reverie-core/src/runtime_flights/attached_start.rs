@@ -1,7 +1,7 @@
 //! Serialize attached starts with runtime changes for the same session.
 use super::{
     RuntimeFlights,
-    change::{RecipeChange, RecipeLaunch, RuntimeChangeEffect},
+    change::{RecipeChange, RecipeLaunch, RecoveryEvidence, RuntimeAction, RuntimeChangeEffect},
 };
 use crate::live_sessions::effects::{Driver, Sequence, Turn};
 
@@ -115,8 +115,12 @@ impl SessionRuntimeFlights {
         self.0.claim(id, RuntimeOperation::Change)
     }
 
-    pub fn claim_recipe(&mut self, id: Vec<u16>, detached: bool) -> Option<(u32, RecipeLaunch)> {
-        let recipe = RecipeChange::new(detached);
+    pub fn claim_recipe(
+        &mut self,
+        id: Vec<u16>,
+        action: RuntimeAction,
+    ) -> Option<(u32, RecipeLaunch)> {
+        let recipe = RecipeChange::new(action);
         let launch = recipe.launch();
         self.0
             .claim(id, RuntimeOperation::Recipe(recipe))
@@ -131,15 +135,24 @@ impl SessionRuntimeFlights {
         self.recipe_mut(id, generation)?.reserve_driver()
     }
 
+    pub fn retain_recipe_dispatch(
+        &mut self,
+        id: &[u16],
+        generation: u32,
+    ) -> Option<Driver<RuntimeChangeEffect>> {
+        self.recipe_mut(id, generation)?.retain_dispatch()
+    }
+
     pub fn authorize_recipe_turn(
         &mut self,
         id: &[u16],
         generation: u32,
         turn: &Turn<RuntimeChangeEffect>,
         current: bool,
+        recovery: Option<&RecoveryEvidence>,
     ) -> bool {
         self.recipe_mut(id, generation)
-            .is_some_and(|recipe| recipe.authorize(turn, current))
+            .is_some_and(|recipe| recipe.authorize(turn, current, recovery))
     }
 
     fn recipe_mut(&mut self, id: &[u16], generation: u32) -> Option<&mut RecipeChange> {

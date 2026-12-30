@@ -20,12 +20,27 @@ export interface NativeRuntimeFlights {
   startOutcome(id: string, generation: number): { status: StartStatus; dispatched: boolean } | null | undefined;
   reserveStartDriver(id: string, generation: number): NativeEffectDriver<AttachedStartEffect> | null | undefined;
   authorizeStartTurn(id: string, generation: number, turn: NativeEffectTurn<AttachedStartEffect>, evidence: StartEvidence): boolean;
-  claimRecipe(id: string, detached: boolean): {readonly generation: number; readonly launched: boolean} | null | undefined;
-  reserveRecipeDriver(id: string, generation: number): NativeEffectDriver<RuntimeChangeEffect> | null | undefined;
-  authorizeRecipeTurn(id: string, generation: number, turn: NativeEffectTurn<RuntimeChangeEffect>, current: boolean): boolean;
+  claimRecipe<A extends RuntimeAction>(id: string, action: A): {
+    readonly generation: RecipeGeneration<A>; readonly launched: boolean; readonly committed: boolean;
+  } | null | undefined;
+  reserveRecipeDriver<A extends RuntimeAction>(id: string, generation: RecipeGeneration<A>): NativeEffectDriver<RuntimeChangeEffect<A>> | null | undefined;
+  retainRecipeDispatch<A extends RuntimeAction>(id: string, generation: RecipeGeneration<A>): NativeEffectDriver<RetainedEffect> | null | undefined;
+  authorizeRecipeTurn<A extends RuntimeAction>(id: string, generation: RecipeGeneration<A>, turn: NativeEffectTurn<RuntimeChangeEffect<A>>, current: boolean, recovery?: RecoveryEvidence): boolean;
 }
 
-type RuntimeChangeEffect = 'claim-intent' | 'configure' | 'start-detached' | 'restart-attached' | 'persist' | 'notify';
+interface RecoveryEvidence {
+  originalPane: boolean;
+  runningTasks: boolean;
+  stopPending: boolean;
+}
+type RuntimeAction = 'start-detached' | 'restart-attached' | 'recover-dead';
+declare const recipeAction: unique symbol;
+type RecipeGeneration<A extends RuntimeAction> = number & { readonly [recipeAction]: A };
+type RetainedEffect = 'persist' | 'project' | 'notify';
+type RuntimeChangeEffect<A extends RuntimeAction> =
+  | 'claim-intent' | A | 'save-runtime' | RetainedEffect
+  | (A extends 'recover-dead' ? never : 'configure' | 'set-mux-mode' | 'pin')
+  | (A extends 'start-detached' ? 'register' | 'prepare-listeners' : never);
 type AttachedStartEffect = 'prepare-listeners' | 'launch' | 'record' | 'persist' | 'announce' | 'publish';
 
 export type StartStatus = 'ready' | 'changed' | 'stopped' | 'forbidden' | 'busy';
@@ -66,17 +81,27 @@ export const runtimeSwitches = {
       release: () => owner.release(id, generation),
     };
   },
-  claimRecipe(id: string, detached: boolean) {
+  claimRecipe<A extends RuntimeAction>(id: string, action: A,
+    ...[observe]: A extends 'recover-dead' ? [() => RecoveryEvidence] : []) {
     const owner = registry();
-    const claim = owner.claimRecipe(id, detached);
+    const claim = owner.claimRecipe(id, action);
     if (!claim) return undefined;
     const { generation } = claim;
     return {
       current: () => owner.current(id) === generation,
       launched: () => claim.launched,
-      run: (current: () => boolean, effects: SessionEffects<RuntimeChangeEffect>) =>
-        runSessionEffects(owner.reserveRecipeDriver(id, generation),
-          turn => owner.authorizeRecipeTurn(id, generation, turn, current()), effects),
+      committed: () => claim.committed,
+      run: (current: () => boolean, effects: SessionEffects<RuntimeChangeEffect<A>>) =>
+        runSessionEffects(owner.reserveRecipeDriver(id, generation), turn => {
+          const evidence = !claim.launched ? observe?.() : undefined;
+          return owner.authorizeRecipeTurn(id, generation, turn, current(), evidence);
+        }, effects),
+      // Preserve the attempted launch even if the request lost permission.
+      // Publishing the hold still needs the full, current authorization.
+      retain: (selected: () => boolean, current: () => boolean, effects: SessionEffects<RetainedEffect>) =>
+        runSessionEffects(owner.retainRecipeDispatch(id, generation),
+          turn => owner.authorizeRecipeTurn(id, generation, turn, turn.effect === 'persist' ? selected() : current()),
+          effects),
       release: () => owner.release(id, generation),
     };
   },

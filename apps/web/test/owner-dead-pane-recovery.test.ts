@@ -9,7 +9,7 @@ import {mkdtemp,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {randomUUID} from 'node:crypto';
-import {Session} from '../src/session.js';
+import {ProviderDispatchUnconfirmedError,Session} from '../src/session.js';
 import {WebServer} from '../src/web/server.js';
 import {CompanyStore} from '../src/company-store.js';
 import {CompanyService} from '../src/company-service.js';
@@ -39,12 +39,66 @@ async function setup(stop?:LaptopAgentStop,waitMs?:number,bounds?:StopBounds){
   chatrooms:{rooms:()=>[]},research:{}}as never);
  const employee=await company.hire({name:'Owned',icon:'🦉',position:'Engineer',expertise:['systems'],sessionId:session.id,researchEnabled:false}as never);
  const ctx={...liveSessionFixture(session),persistSessionStateNow:vi.fn(),getSessionStateWithRespawn:(s:Session)=>s.toState(),broadcast:vi.fn()};
- const app=Fastify();registerSessionRuntimeRoutes(app,ctx as never,req=>req.headers.cookie==='fixture-owner=yes',undefined,company,undefined,stop,waitMs,bounds);
+ const saved=vi.fn(async()=>{});
+ const app=Fastify();registerSessionRuntimeRoutes(app,ctx as never,req=>req.headers.cookie==='fixture-owner=yes',undefined,company,saved,stop,waitMs,bounds);
  await app.ready();cleanups.push(()=>app.close());
- return {app,session,mux,registry,publicationStore,store,company,employee,ctx,url:`/api/company/employees/${employee.id}/restart`};
+ return {app,session,mux,registry,publicationStore,store,company,employee,ctx,saved,url:`/api/company/employees/${employee.id}/restart`};
 }
 const headers={cookie:'fixture-owner=yes'};
 describe('verified owner dead-pane recovery',()=>{
+ it('preserves an unconfirmed dead-only respawn without announcing or retrying it', async () => {
+  const f = await setup();
+  const recover = vi.spyOn(f.session, 'restartDeadCli').mockRejectedValue(new ProviderDispatchUnconfirmedError());
+  const response = await f.app.inject({ method: 'POST', url: f.url, headers, payload: {} });
+  expect(response.statusCode, response.body).toBe(409);
+  expect(recover).toHaveBeenCalledOnce();
+  expect(f.ctx.persistSessionStateNow).toHaveBeenCalledExactlyOnceWith(f.session);
+  expect(f.ctx.broadcast).not.toHaveBeenCalled();
+  expect(f.saved).not.toHaveBeenCalled();
+ });
+ it.each(['pane', 'task'] as const)('rejects a %s change while the recovery intent is being saved', async change => {
+  const f = await setup();
+  const prepare = f.company.prepareRuntimeRestart.bind(f.company);
+  vi.spyOn(f.company, 'prepareRuntimeRestart').mockImplementationOnce((...args) => {
+   const intent = prepare(...args)!;
+   return { ...intent, claim: async () => {
+    await intent.claim();
+    if (change === 'task') vi.spyOn(f.session, 'runningTaskCount', 'get').mockReturnValue(1);
+    else {
+     const replacement = { ...f.registry.subject };
+     f.registry.sessions.set(f.session.id, replacement);
+     Object.assign(f.session, { _muxSession: replacement });
+    }
+   }};
+  });
+  const recover = vi.spyOn(f.session, 'restartDeadCli').mockResolvedValue(true);
+  const response = await f.app.inject({ method: 'POST', url: f.url, headers, payload: {} });
+  expect(response.statusCode, response.body).toBe(409);
+  expect(recover).not.toHaveBeenCalled();
+  expect(f.ctx.persistSessionStateNow).not.toHaveBeenCalled();
+  expect(f.saved).not.toHaveBeenCalled();
+  expect(f.ctx.broadcast).not.toHaveBeenCalled();
+ });
+ it.each(['persist', 'project', 'notify'] as const)('stops publishing when %s replaces the registration', async step => {
+  const f = await setup();
+  const recover = vi.spyOn(f.session, 'restartDeadCli').mockResolvedValue(true);
+  const replace = () => {
+   f.ctx.sessions.delete(f.session.id);
+   f.ctx.sessions.set(f.session.id, f.session);
+  };
+  if (step === 'persist') f.ctx.persistSessionStateNow.mockImplementationOnce(replace);
+  if (step === 'project') vi.spyOn(f.ctx, 'getSessionStateWithRespawn').mockImplementationOnce(session => {
+   const state = session.toState();
+   replace();
+   return state;
+  });
+  if (step === 'notify') f.ctx.broadcast.mockImplementationOnce(replace);
+  const response = await f.app.inject({ method: 'POST', url: f.url, headers, payload: {} });
+  expect(response.statusCode, response.body).toBe(409);
+  expect(recover).toHaveBeenCalledOnce();
+  expect(f.saved).toHaveBeenCalledTimes(step === 'persist' ? 0 : 1);
+  expect(f.ctx.broadcast).toHaveBeenCalledTimes(step === 'notify' ? 1 : 0);
+ });
  it('recovers the saved worker recipe despite stale busy and performs no runtime reconfiguration',async()=>{
   vi.stubEnv('REVERIE_WORKER_SOCKET','/run/fixture/broker.sock');const f=await setup();
   vi.spyOn(f.session,'isWorking','get').mockReturnValue(true);vi.spyOn(f.session,'isBusy').mockReturnValue(true);
@@ -160,6 +214,20 @@ describe('verified owner recovery of a wedged laptop agent (stop-agent)',()=>{
   return {...f,stop,settle,fences,recover};
  }
  const confirm=(f:{session:Session})=>({forceRestart:true,confirmSessionId:f.session.id});
+ it('does not launch a new runtime selection after stopping the original agent', async () => {
+  const f = await wedged(async state => {
+   state.session.configureRuntime({mode:'codex', selection:{id:'replacement',label:'New',provider:'openai'},
+    env:{CODEX_HOME:'/fixture/new-account'},sourceKey:'subscription:replacement'});
+   state.mux.isPaneDead.mockReturnValue(true);
+   return {stopped:true};
+  });
+  const response = await f.app.inject({ method: 'POST', url: f.url, headers, payload: confirm(f) });
+  expect(response.statusCode, response.body).toBe(409);
+  expect(f.stop).toHaveBeenCalledOnce();
+  expect(f.recover).not.toHaveBeenCalled();
+  expect(f.session.subscriptionProfile?.id).toBe('replacement');
+  expect(ownerStopPending(f.session.id)).toBe(false);
+ });
  it('stops only that agent through the broker, then relaunches it through dead-pane recovery',async()=>{
   const f=await wedged();expect(f.session.hasDeadPane()).toBe(false);
   const response=await f.app.inject({method:'POST',url:f.url,headers,payload:confirm(f)});

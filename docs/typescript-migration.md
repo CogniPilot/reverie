@@ -1305,6 +1305,18 @@ and the effect handles. Rust also commits a local model and its CLI selection
 together. Replacing either one invalidates an outstanding endpoint lookup
 or rollback, even when the visible choice is unchanged.
 
+Rust sequences runtime changes and recovery of a dead pane. Recovery requires
+the original dead pane, no running tasks and no pending stop both when claiming
+the restart intent and before dispatch. The console supplies caller access,
+pane observations and the handles for each step. Rust rechecks the selected
+session and runtime before registration, persistence, the runtime save and
+each browser update.
+
+If a provider launch loses its reply, Rust permits a single attempt to record
+the uncertain outcome against the same selection. Publishing it still requires
+current access. Once launch and save have succeeded, a failed browser update
+cannot undo the restart. The caller can refresh status without replaying it.
+
 Rust binds each console listener set to one live session registration. Replacing
 the Session object revokes its listeners even when the tab keeps its insertion
 slot. The console keeps the callback references for detaching and checks the

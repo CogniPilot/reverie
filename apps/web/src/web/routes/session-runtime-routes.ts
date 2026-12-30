@@ -27,16 +27,13 @@ function decodeRuntime(body: unknown): NativeRuntimeRequest {
 }
 
 export function runtimeView(session: Session) {
-  const state = session.toState();
-  const entry = getCli(session.mode);
-  const config = entry?.launch.legacyConfigField ? (state as unknown as Record<string, Record<string, unknown>>)[entry.launch.legacyConfigField] : undefined;
   const custom = session.getCustomModelForPersist();
-  const effort = hireEffort(session.mode);
+  const { model, effort } = session.runtimeModelSettings(hireEffort(session.mode).field);
   return {
     mode: session.mode,
     source: custom ? { kind: 'local', endpointId: custom.endpointId } : session.subscriptionProfile ? { kind: 'subscription', profileId: session.subscriptionProfile.id } : null,
-    model: custom?.modelId ?? config?.model ?? state.model,
-    effort: effort.field ? config?.[effort.field] : state.effort,
+    model: custom?.modelId ?? model,
+    effort,
   };
 }
 
@@ -80,6 +77,18 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
   laptopStop?: LaptopAgentStop, deadPaneWaitMs = 15_000, stopBounds: StopBounds = STOP_BOUNDS) {
   const switching = runtimeSwitches;
   const authorize = (req: FastifyRequest) => req.headers['x-reverie-parent-session'] === undefined && verifiedOwner(req);
+  const publication = (session: Session, current: () => boolean, preserveRecipe: boolean, created: boolean) => {
+    let state: unknown;
+    return {
+      persist: () => { ctx.persistSessionStateNow(session); },
+      'save-runtime': () => onRuntimeSaved?.(session, current, preserveRecipe),
+      project: () => { state = ctx.getSessionStateWithRespawn?.(session); },
+      notify: () => {
+        if (state !== undefined) ctx.broadcast?.(created ? SseEvent.SessionCreated : SseEvent.SessionUpdated,
+          created ? state : { session: state });
+      },
+    };
+  };
   app.post('/api/company/employees/:id/restart', async (req, reply) => {
     const id = (req.params as { id: string }).id;
     const self = req.headers['x-reverie-service-token'] === undefined
@@ -120,7 +129,8 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
       if (session.lastSubmitAt > 0 && Date.now() - session.lastSubmitAt < 120_000)
         return reply.code(409).send({ success: false, error: 'Input reached this expert within two minutes; wait before recovering it' });
       const registered = ctx.captureSessionRegistration(session);
-      const pane = session.captureOwnerStopPane(() => authorized() && registered());
+      const selection = session.captureRuntimeSelection();
+      const pane = session.captureOwnerStopPane(() => authorized() && registered() && selection());
       if (!pane)
         return reply.code(409).send({ success: false, error: 'The current expert pane could not be identified for recovery' });
       // The checks above and this hold run with no await between them: from here no input (a person's included) can reach
@@ -187,38 +197,44 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
         return reply.code(409).send({ success: false, error: 'Confirm this current expert session before recovery' });
       if (runtimeSwitches.has(session.id) || ownerStopPending(session.id) || session.runningTaskCount > 0)
         return reply.code(409).send({ success: false, error: 'Wait for running tasks or an existing restart to finish' });
-      const release = runtimeSwitches.claim(session.id);
-      if (!release) return reply.code(409).send({ success: false, error: 'An existing restart is holding this session' });
       const registered = ctx.captureSessionRegistration(session);
+      const pane = session.captureRecoveryPane();
+      const selection = session.captureRuntimeSelection();
+      const selected = () => registered() && selection();
+      const expectedRuntime = JSON.stringify(runtimeView(session));
+      const flight = switching.claimRecipe(session.id, 'recover-dead', () => ({
+        originalPane: pane(), runningTasks: session.runningTaskCount > 0, stopPending: ownerStopPending(session.id),
+      }));
+      if (!flight) return reply.code(409).send({ success: false, error: 'An existing restart is holding this session' });
       let intent: RuntimeRestartIntent | undefined;
+      const original = () => flight.current() && authorized() && selected() &&
+        JSON.stringify(runtimeView(session)) === expectedRuntime;
+      const current = () => !!intent?.current() && original();
+      const updates = publication(session, current, true, false);
       try {
-        const selected = session.captureRuntimeSelection();
-        const expectedRuntime = JSON.stringify(runtimeView(session));
-        const original = () => authorized() && registered() && selected() &&
-          JSON.stringify(runtimeView(session)) === expectedRuntime;
         intent = company?.prepareRuntimeRestart(session.id, ownerFor(req), original);
         if (!intent) return reply.code(409).send({ success: false, error: 'Current expert binding is unavailable' });
-        const current = () => original() && !!intent?.current();
-        await intent.claim();
-        if (!current() || !await session.restartDeadCli(current))
-          return reply.code(409).send({ success: false, error: 'Recovery was not confirmed; the expert changed, stopped or its pane is already live' });
-        if (!current()) return reply.code(409).send({ success: false, error: 'This expert changed or stopped during recovery' });
-        ctx.persistSessionStateNow(session);
-        await onRuntimeSaved?.(session, current, true);
-        if (!current()) return reply.code(409).send({ success: false, error: 'This expert changed or stopped during recovery' });
-        const state = ctx.getSessionStateWithRespawn?.(session);
-        if (state !== undefined) ctx.broadcast?.(SseEvent.SessionUpdated, { session: state });
+        const restart = intent;
+        const complete = await flight.run(current, {
+          'claim-intent': () => restart.claim(),
+          'recover-dead': async () => {
+            if (!await session.restartDeadCli(current))
+              throw new CompanyError('Recovery was not confirmed; the expert changed, stopped or its pane is already live', 409);
+          },
+          ...updates,
+        });
+        if (!complete || !current()) return reply.code(409).send({ success: false, error: 'This expert changed or stopped during recovery' });
         return { success: true, data: { employee: company?.view(ownerFor(req)).employees.find(e => e.id === employee.id),
           sessionId: session.id, recovery: 'normal-launch-requested' } };
       } catch (error) {
         if (error instanceof ProviderDispatchUnconfirmedError) {
-          if (registered()) ctx.persistSessionStateNow(session);
+          await flight.retain(selected, current, updates);
           return reply.code(409).send({ success: false, error: error.message });
         }
         if (error instanceof CompanyError) return reply.code(error.status).send({ success: false, error: error.message });
         // No automatic second launch, rollback restart, lease break or provider signal.
         return reply.code(409).send({ success: false, error: 'Recovery outcome is unconfirmed. Reconnect to inspect this expert before another action.' });
-      } finally { intent?.finish(); release(); }
+      } finally { intent?.finish(); flight.release(); }
     }
     // A live isolated laptop is never replaced in place: the runtime route refuses it before any work check, with
     // or without stalled-session recovery. Leaving and entering the office stops and starts that laptop under the same
@@ -264,7 +280,7 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
     if (!entry?.enabled || entry.kind !== 'agent') return fail(400, 'Choose an enabled agent harness');
     const effort = hireEffort(body.mode);
     if (body.effort && !effort.values.includes(body.effort)) return fail(400, 'Choose an effort supported by this harness');
-    const flight = switching.claimRecipe(id, detached);
+    const flight = switching.claimRecipe(id, detached ? 'start-detached' : 'restart-attached');
     if (!flight) return fail(409, 'An existing restart is holding this session');
     const vacancy = detached ? ctx.claimSessionVacancy(id) : undefined;
     if (detached && !vacancy) {
@@ -320,41 +336,26 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
             effort: body.effort, effortField: effort.field, preserveRecipe,
           }, current);
           runtimeCurrent = session.captureRuntimeSelection();
-          ctx.mux?.updateSessionMode(id, session.mode);
-          session.setPinned(true);
         },
-        'start-detached': async () => {
-          await session.startInteractive(current);
-          requireIntent();
-          await ctx.addSession(session, undefined, current, vacancy);
-          requireIntent();
-          await ctx.setupSessionListeners(session);
-        },
+        'set-mux-mode': () => { ctx.mux?.updateSessionMode(id, session.mode); },
+        pin: () => { session.setPinned(true); },
+        'start-detached': async () => { await session.startInteractive(current); },
+        register: async () => { await ctx.addSession(session, undefined, current, vacancy); },
+        'prepare-listeners': async () => { await ctx.setupSessionListeners(session); },
         'restart-attached': async () => {
           if (!await session.restartCli(current, () => current() && !workBlocked()))
             throw new Error('The selected runtime did not start');
         },
-        'persist': async () => {
-          ctx.persistSessionStateNow(session);
-          await onRuntimeSaved?.(session, current, preserveRecipe);
-        },
-        'notify': () => {
-          const state = ctx.getSessionStateWithRespawn?.(session);
-          if (state !== undefined) ctx.broadcast?.(detached ? SseEvent.SessionCreated : SseEvent.SessionUpdated,
-            detached ? state : { session: state });
-        },
+        ...publication(session, current, preserveRecipe, detached),
       });
       if (!complete) throw new CompanyError('This expert changed or stopped during restart', 409);
       return { success: true, data: runtimeView(session) };
     } catch (error) {
+      if (flight.committed()) return fail(409, 'The runtime was saved. Refresh its status before requesting another change.');
       if (error instanceof ProviderDispatchUnconfirmedError) {
         // Keep the attempted recipe and desired intent. Never replay a launch,
         // roll its metadata back, or stop an unknown old/new provider here.
-        if (registered()) {
-          ctx.persistSessionStateNow(session);
-          const state = ctx.getSessionStateWithRespawn?.(session);
-          if (state !== undefined) ctx.broadcast?.(SseEvent.SessionUpdated, {session: state});
-        }
+        await flight.retain(selected, current, publication(session, current, preserveRecipe, false));
         return fail(409, error.message);
       }
       const originalCurrent = registered();
