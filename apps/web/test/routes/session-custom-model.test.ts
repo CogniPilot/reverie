@@ -749,8 +749,7 @@ describe('POST /api/sessions/:id/custom-model', () => {
     });
 
     it('does not warn for a CLI whose registry entry declares no contextLengthVar (opencode)', async () => {
-      // opencode's customModelInjection kind is configContentEnv, not env+contextLengthVar,
-      // so exceedsSafeContextFloor is false by construction regardless of context size.
+      // The configContentEnv adapter does not declare a contextLengthVar.
       const { app, ctx } = await setup();
       await writeCustomModelHosts(getDataDir(), [CLAUDE_ENDPOINT, SMALL_CTX_ENDPOINT]);
       const session = ctx.sessions.get('test-session-1')!;

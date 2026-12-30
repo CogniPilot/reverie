@@ -11,7 +11,6 @@ pub enum RemovalEffect {
     RemoveWithLayout,
     AnnounceRemoval,
     StopGuarded,
-    ClearDisplacement,
     StopSubagents,
     StopSession,
     DetachObservers,
@@ -73,7 +72,6 @@ impl Removal {
         if guarded {
             effects.push(StopGuarded);
         }
-        effects.push(ClearDisplacement);
         if live && !guarded {
             if killing {
                 effects.push(StopSubagents);

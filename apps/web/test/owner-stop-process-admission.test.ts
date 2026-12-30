@@ -141,14 +141,23 @@ describe('an owner stop accepted during asynchronous pane preparation',()=>{
   recordOwnerStop(f.session.id,{fence:'3'.repeat(32),notAfter:Date.now()+25_000});
   f.mux.isPaneDead.mockReturnValue(false);
   const target=f.session as unknown as {
-   _attachExistingMuxClient:(label:string,admitted:()=>void,acknowledge:()=>void)=>Promise<void>;
+   ptyProcess: object | null;
+   _attachExistingMuxClient:(label:string,admitted:()=>void,acknowledge:()=>void)=>Promise<object>;
+   _setupOrAttachMuxSession:(o:unknown)=>Promise<()=>{kind:string;isRestored:boolean;client:object}>;
   };
+  const client = { pid: 999_999_995, kill: vi.fn() };
   const attach=vi.spyOn(target,'_attachExistingMuxClient').mockImplementation(async(_label,admitted,acknowledge)=>{
    admitted();
    acknowledge();
+   target.ptyProcess = client;
+   return client;
   });
-  const answer=await(f.session as unknown as {_setupOrAttachMuxSession:(o:unknown)=>Promise<{isRestored:boolean}>})._setupOrAttachMuxSession({
+  const deliver=await target._setupOrAttachMuxSession({
    respawnPaneOptions:{},createSessionOptions:{},spawnErrLabel:'inert live-only attach'});
+  const answer=deliver();
+  expect(answer.kind).toBe('attached');expect(answer.client).toBe(client);
+  expect(deliver).toThrow('original terminal changed');
+  target.ptyProcess = null;
   expect(answer.isRestored).toBe(true);expect(attach).toHaveBeenCalledOnce();
   expect(f.mux.respawnPane).not.toHaveBeenCalled();expect(ownerStopPending(f.session.id)).toBe(true);
  });

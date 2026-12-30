@@ -455,12 +455,6 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const SSE_CLIENT_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const CODEX_USAGE_POLL_INTERVAL_MS = 5 * 60_000;
 const CUSTOM_MODEL_REDISCOVER_INTERVAL_MS = 5 * 60_000;
-// Much shorter than the model-LIST refresh above on purpose: this catches an actual
-// eviction (a session's model no longer loaded, silently swapped out by another
-// session's use), which the user wants to know about promptly, not once every 5
-// minutes. Cheap either way — one /running GET per distinct endpoint with at least
-// one live custom-model session, not per session.
-const CUSTOM_MODEL_SWAP_CHECK_INTERVAL_MS = 20_000;
 
 function escapeHtmlText(value: string): string {
   return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -527,8 +521,6 @@ export class WebServer extends EventEmitter {
   private sessionListenerRefs = new Map<string, AttachedSessionListeners>();
   private scheduledRuns: Map<string, ScheduledRun> = new Map();
   private readonly scheduledCleanups = new WeakMap<ScheduledRun, (reason: string) => Promise<void>>();
-  /** De-dupe state for the swap-displacement sweep — see detectCustomModelSwapDisplacements. */
-  private _customModelDisplacedNotified: Set<string> = new Set();
   /** Cron service (assigned in setupRoutes). */
   private cronService!: CronService;
   private chatroomService!: ChatroomService;
@@ -3499,9 +3491,6 @@ export class WebServer extends EventEmitter {
         if (transport?.kind !== 'candidate') throw new Error('Session cleanup required: original guarded stop is unavailable');
         await transport.stop();
       },
-      'clear-displacement': () => {
-        this._customModelDisplacedNotified.delete(sessionId);
-      },
       async 'stop-subagents'() {
         const selected = requireSelected();
         const original = requireSession();
@@ -5128,34 +5117,24 @@ export class WebServer extends EventEmitter {
       );
     }
 
-    // Custom Model Endpoint Profiles: the swap-conflict check on the apply/create routes
-    // only ever runs at THAT session's own launch/apply moment — it cannot catch a LATER
-    // eviction triggered by a different session's normal use, since llama-swap has no push
-    // notification of its own and only swaps in response to a real inference request
-    // (confirmed live: a session created while nothing else conflicted at that instant can
-    // still get silently displaced afterward). This periodic sweep is what catches that
-    // case after the fact and tells the displaced session's user, rather than leaving them
-    // to discover it only when their next prompt behaves unexpectedly.
+    // A different session can evict a model long after its launch. Let the
+    // native clock await each complete sweep and stop it with this server.
     if (!this.testMode) {
-      this.cleanup.setInterval(
-        () => {
-          detectCustomModelSwapDisplacements(this.sessions.values(), this._customModelDisplacedNotified, this.modelAsleep)
-            .then((displacements) => {
-              for (const displacement of displacements) {
-                this.broadcast(SseEvent.CustomModelSwappedOut, displacement);
-              }
-            })
-            .catch((err) => {
-              console.error('[custom-model] swap-displacement check failed:', getErrorMessage(err));
-            });
-          // Same cadence, unrelated concern: close any /api/events tail (see
-          // getLatestLlamaSwapLogLine) nothing has polled in a while, so a loading banner
-          // that finished (or was abandoned) doesn't leave a connection open forever.
+      const watch = new (nativeOffice().OfficeModelWatch)(async () => {
+        if (!watch.active) return;
+        try {
           pruneIdleLlamaSwapLogTails();
-        },
-        CUSTOM_MODEL_SWAP_CHECK_INTERVAL_MS,
-        { description: 'custom model swap-displacement check' }
-      );
+          await detectCustomModelSwapDisplacements(
+            this.sessions,
+            notice => this.broadcast(SseEvent.CustomModelSwappedOut, notice),
+            this.modelAsleep,
+            () => watch.active,
+          );
+        } catch (err) {
+          console.error('[custom-model] swap-displacement check failed:', getErrorMessage(err));
+        }
+      });
+      this.cleanup.registerCleanup('interval', () => watch.stop(), 'custom model swap-displacement check');
     }
 
     // Start scheduled runs cleanup timer

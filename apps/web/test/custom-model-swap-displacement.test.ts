@@ -16,9 +16,12 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { getDataDir } from '../src/config/instance.js';
 import { writeCustomModelHosts, type CustomModelHost } from '../src/custom-model-hosts.js';
+import { LiveSessionMap } from '../src/rust-front/live-session-map.js';
+import type { Session } from '../src/session.js';
+import { createMockSession, type MockSession } from './mocks/mock-session.js';
 import {
   detectCustomModelSwapDisplacements,
-  type CustomModelSessionLike,
+  type CustomModelSwapDisplacement,
 } from '../src/web/routes/custom-model-routes.js';
 import { webviewFetch } from '../src/web/webview-egress.js';
 
@@ -36,10 +39,24 @@ const ENDPOINT: CustomModelHost = {
   apiKey: 'k',
 };
 
-function session(
-  overrides: Partial<CustomModelSessionLike> & Pick<CustomModelSessionLike, 'id'>
-): CustomModelSessionLike {
-  return { name: overrides.id, ...overrides };
+function session(overrides: Pick<MockSession, 'id'> & Partial<Pick<MockSession, 'name' | 'customModel'>>) {
+  return Object.assign(createMockSession(overrides.id), { name: overrides.id }, overrides);
+}
+
+function register(live: LiveSessionMap, row: MockSession) {
+  live.set(row.id, row as unknown as Session);
+}
+
+function registry(...rows: MockSession[]) {
+  const live = new LiveSessionMap();
+  for (const row of rows) register(live, row);
+  return live;
+}
+
+async function inspect(live: LiveSessionMap, asleep = () => false, active = () => true) {
+  const notices: CustomModelSwapDisplacement[] = [];
+  await detectCustomModelSwapDisplacements(live, notice => notices.push(notice), asleep, active);
+  return notices;
 }
 
 function mockRunning(running: Array<{ model: string; state: string }>) {
@@ -58,9 +75,9 @@ describe('detectCustomModelSwapDisplacements', () => {
     await writeCustomModelHosts(getDataDir(), [ENDPOINT]);
     mockRunning([{ model: 'fast', state: 'ready' }]);
     const w1 = session({ id: 'w1', customModel: { endpointId: 'llama-swap', modelId: 'qwen3' } });
-    const notified = new Set<string>();
+    const live = registry(w1);
 
-    const displacements = await detectCustomModelSwapDisplacements([w1], notified);
+    const displacements = await inspect(live);
 
     expect(displacements).toEqual([
       {
@@ -71,7 +88,7 @@ describe('detectCustomModelSwapDisplacements', () => {
         currentlyLoadedModel: 'fast',
       },
     ]);
-    expect(notified.has('w1')).toBe(true);
+    expect(await inspect(live)).toEqual([]);
   });
 
   it('does not flag a session whose own model is still the one loaded and ready', async () => {
@@ -79,7 +96,7 @@ describe('detectCustomModelSwapDisplacements', () => {
     mockRunning([{ model: 'qwen3', state: 'ready' }]);
     const w1 = session({ id: 'w1', customModel: { endpointId: 'llama-swap', modelId: 'qwen3' } });
 
-    const displacements = await detectCustomModelSwapDisplacements([w1], new Set());
+    const displacements = await inspect(registry(w1));
 
     expect(displacements).toEqual([]);
   });
@@ -88,10 +105,10 @@ describe('detectCustomModelSwapDisplacements', () => {
     await writeCustomModelHosts(getDataDir(), [ENDPOINT]);
     mockRunning([{ model: 'fast', state: 'ready' }]);
     const w1 = session({ id: 'w1', customModel: { endpointId: 'llama-swap', modelId: 'qwen3' } });
-    const notified = new Set<string>();
+    const live = registry(w1);
 
-    const first = await detectCustomModelSwapDisplacements([w1], notified);
-    const second = await detectCustomModelSwapDisplacements([w1], notified);
+    const first = await inspect(live);
+    const second = await inspect(live);
 
     expect(first).toHaveLength(1);
     expect(second).toEqual([]);
@@ -100,18 +117,16 @@ describe('detectCustomModelSwapDisplacements', () => {
   it('clears the notified flag once the session is back on its own model, so a later displacement flags again', async () => {
     await writeCustomModelHosts(getDataDir(), [ENDPOINT]);
     const w1 = session({ id: 'w1', customModel: { endpointId: 'llama-swap', modelId: 'qwen3' } });
-    const notified = new Set<string>();
+    const live = registry(w1);
 
     mockRunning([{ model: 'fast', state: 'ready' }]);
-    await detectCustomModelSwapDisplacements([w1], notified);
-    expect(notified.has('w1')).toBe(true);
+    expect(await inspect(live)).toHaveLength(1);
 
     mockRunning([{ model: 'qwen3', state: 'ready' }]); // back to normal
-    await detectCustomModelSwapDisplacements([w1], notified);
-    expect(notified.has('w1')).toBe(false);
+    expect(await inspect(live)).toEqual([]);
 
     mockRunning([{ model: 'fast', state: 'ready' }]); // displaced again
-    const third = await detectCustomModelSwapDisplacements([w1], notified);
+    const third = await inspect(live);
     expect(third).toHaveLength(1);
   });
 
@@ -120,7 +135,7 @@ describe('detectCustomModelSwapDisplacements', () => {
     fetchMock.mockResolvedValue(new Response('not found', { status: 404 }));
     const w1 = session({ id: 'w1', customModel: { endpointId: 'llama-swap', modelId: 'qwen3' } });
 
-    const displacements = await detectCustomModelSwapDisplacements([w1], new Set());
+    const displacements = await inspect(registry(w1));
 
     expect(displacements).toEqual([]);
   });
@@ -129,14 +144,14 @@ describe('detectCustomModelSwapDisplacements', () => {
     await writeCustomModelHosts(getDataDir(), []); // ENDPOINT never saved
     const w1 = session({ id: 'w1', customModel: { endpointId: 'llama-swap', modelId: 'qwen3' } });
 
-    const displacements = await detectCustomModelSwapDisplacements([w1], new Set());
+    const displacements = await inspect(registry(w1));
 
     expect(displacements).toEqual([]);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('ignores a plain session with no customModel selection at all', async () => {
-    const displacements = await detectCustomModelSwapDisplacements([session({ id: 'plain' })], new Set());
+    const displacements = await inspect(registry(session({ id: 'plain' })));
     expect(displacements).toEqual([]);
     expect(fetchMock).not.toHaveBeenCalled();
   });
@@ -154,7 +169,7 @@ describe('detectCustomModelSwapDisplacements', () => {
     const onDown = session({ id: 'w-down', customModel: { endpointId: 'down', modelId: 'x' } });
     const onLlamaSwap = session({ id: 'w1', customModel: { endpointId: 'llama-swap', modelId: 'qwen3' } });
 
-    const displacements = await detectCustomModelSwapDisplacements([onDown, onLlamaSwap], new Set());
+    const displacements = await inspect(registry(onDown, onLlamaSwap));
 
     expect(displacements).toEqual([
       {
@@ -173,8 +188,9 @@ describe('detectCustomModelSwapDisplacements', () => {
     const w1 = session({ id: 'w1', name: 'w1-test2', customModel: { endpointId: 'llama-swap', modelId: 'qwen3' } });
     const w2 = session({ id: 'w2', name: 'w2-test2', customModel: { endpointId: 'llama-swap', modelId: 'fast' } });
 
-    const displacements = await detectCustomModelSwapDisplacements([w1, w2], new Set());
+    const displacements = await inspect(registry(w1, w2));
 
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(displacements.map((d) => d.sessionId).sort()).toEqual(['w1', 'w2']);
   });
 });
@@ -185,8 +201,71 @@ describe('detectCustomModelSwapDisplacements and the office model loaded on dema
     mockRunning([{ model: 'gemma', state: 'ready' }]);
     const w1 = session({ id: 'w1', customModel: { endpointId: 'llama-swap', modelId: 'qwen3' } });
 
-    expect(await detectCustomModelSwapDisplacements([w1], new Set(), () => true)).toEqual([]);
+    expect(await inspect(registry(w1), () => true)).toEqual([]);
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(await detectCustomModelSwapDisplacements([w1], new Set(), () => false)).toHaveLength(1);
+    expect(await inspect(registry(w1), () => false)).toHaveLength(1);
+  });
+});
+
+describe('a model observation belongs to the captured registration', () => {
+  const choice = { endpointId: ENDPOINT.id, modelId: 'original' };
+
+  beforeEach(async () => {
+    await writeCustomModelHosts(getDataDir(), [ENDPOINT]);
+    mockRunning([{ model: 'different', state: 'ready' }]);
+  });
+
+  it('allows a replacement with the same session id to receive its own warning', async () => {
+    const live = registry(session({ id: 's', customModel: choice }));
+    expect(await inspect(live)).toHaveLength(1);
+    register(live, session({ id: 's', name: 'new', customModel: choice }));
+    expect(await inspect(live)).toMatchObject([{ sessionName: 'new' }]);
+  });
+
+  it('discards a response after replacement even if the same model was selected', async () => {
+    const live = registry(session({ id: 's', customModel: choice }));
+    fetchMock.mockImplementationOnce(async () => {
+      register(live, session({ id: 's', name: 'new', customModel: choice }));
+      return Response.json({ running: [{ model: 'different', state: 'ready' }] });
+    });
+    expect(await inspect(live)).toEqual([]);
+    expect(await inspect(live)).toMatchObject([{ sessionName: 'new' }]);
+  });
+
+  it('discards a response after the model is cleared or edited', async () => {
+    const original = session({ id: 's', customModel: choice });
+    const live = registry(original);
+    for (const next of [undefined, { ...choice, modelId: 'new' }]) {
+      original.customModel = choice;
+      fetchMock.mockImplementationOnce(async () => {
+        original.customModel = next;
+        return Response.json({ running: [{ model: 'different', state: 'ready' }] });
+      });
+      expect(await inspect(live)).toEqual([]);
+    }
+    expect(await inspect(live)).toMatchObject([{ previousModel: 'new' }]);
+  });
+
+  it('stops publishing on shutdown and leaves the next observer eligible', async () => {
+    const live = registry(session({ id: 's', customModel: choice }));
+    let active = true;
+    fetchMock.mockImplementationOnce(async () => {
+      active = false;
+      return Response.json({ running: [{ model: 'different', state: 'ready' }] });
+    });
+    expect(await inspect(live, undefined, () => active)).toEqual([]);
+    expect(await inspect(live)).toHaveLength(1);
+  });
+
+  it('ignores an older response when another check already finished', async () => {
+    const live = registry(session({ id: 's', customModel: choice }));
+    let newer: CustomModelSwapDisplacement[] = [];
+    fetchMock.mockImplementationOnce(async () => {
+      newer = await inspect(live);
+      return Response.json({ running: [{ model: 'original', state: 'ready' }] });
+    });
+    expect(await inspect(live)).toEqual([]);
+    expect(newer).toHaveLength(1);
+    expect(await inspect(live)).toEqual([]);
   });
 });

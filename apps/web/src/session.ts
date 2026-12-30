@@ -413,11 +413,19 @@ interface HookProviderDispatch {
   };
 }
 
-interface MuxStartupResult {
+interface PreparedDirectPty {
+  readonly dispatch: HookProviderDispatch;
+  readonly execution: DirectPtyExecution;
+  requireVacant(): void;
+}
+
+type MuxStartupResult = { kind: 'direct' } | { kind: 'observe'; client: SessionClient } | {
+  kind: 'attached';
+  client: SessionClient;
   isRestored: boolean;
   respawnedResumeId?: string;
   respawnedDeadPane: boolean;
-}
+};
 
 interface MuxStartupRespawn {
   resumeId?: string;
@@ -3098,7 +3106,7 @@ export class Session extends EventEmitter {
     createSessionOptions: import('./mux-interface.js').CreateSessionOptions;
     spawnErrLabel: string;
     admitted?: () => boolean;
-  }): Promise<MuxStartupResult | undefined> {
+  }): Promise<() => MuxStartupResult> {
     return this._withPaneLifecycle(async (permit) => {
       const mux = this._mux!;
       const original = this._muxSession;
@@ -3109,8 +3117,10 @@ export class Session extends EventEmitter {
       const witness = capture(original);
       const registered = (receipt: (() => boolean) | undefined) =>
         !mux.capturePaneRegistration || (receipt ? receipt() : !mux.getSession(this.id));
-      const current = () => (!options.admitted || options.admitted()) && this._hookStartCurrent() &&
-        this._mux === mux && this.owner === owner && this.mode === mode && terminal.lifecycleCurrent(permit);
+      const attempt = this.#hookStartAttempt;
+      const sameTarget = () => this._mux === mux && this.owner === owner && this.mode === mode;
+      const launchSelected = () => (!options.admitted || options.admitted()) && this._hookStartCurrent() && sameTarget();
+      const current = () => launchSelected() && terminal.lifecycleCurrent(permit);
       const originalCurrent = () => current() && this._muxSession === original && registered(witness);
       const requireCurrent = (admitted: () => boolean) => {
         if (!admitted()) throw new MuxMutationRefusedError('changed');
@@ -3162,24 +3172,21 @@ export class Session extends EventEmitter {
         console.log('[Session] Created mux session:', created.muxName);
       };
       let respawn: MuxStartupRespawn | undefined;
-      let result: MuxStartupResult | undefined;
+      let viewer: { client: SessionClient; current: () => boolean } | undefined;
       const attach = async () => {
         const attachment = terminal.takeMuxStartupAttachment(plan);
         const selected = attachment?.restored ? original : createdPane?.pane;
         const receipt = attachment?.respawned ? respawn?.registration : attachment?.restored ? witness : createdPane?.registration;
         if (!attachment || !selected || (mux.capturePaneRegistration && !receipt))
           throw new MuxMutationRefusedError('changed');
-        const selectedCurrent = () => current() && this._muxSession === selected && registered(receipt);
+        const samePane = () => this._muxSession === selected && registered(receipt);
+        const selectedCurrent = () => current() && samePane();
         requireCurrent(selectedCurrent);
         if (attachment.restored) this.clearPaneExitForNewPane(this.viewerInputHeld);
-        await this._attachExistingMuxClient(options.spawnErrLabel, () => requireCurrent(selectedCurrent), () => {
+        const client = await this._attachExistingMuxClient(options.spawnErrLabel, () => requireCurrent(selectedCurrent), () => {
           if (!terminal.acknowledgeMuxStartupAttachment(plan)) throw new MuxMutationRefusedError('changed');
         });
-        result = {
-          isRestored: attachment.restored || this.#dockerContinuationView !== undefined,
-          respawnedResumeId: respawn?.resumeId,
-          respawnedDeadPane: attachment.respawned,
-        };
+        viewer = { client, current: () => samePane() && this.ptyProcess === client };
       };
       const complete = await runNativeTurns(plan, async action => {
         switch (action) {
@@ -3207,7 +3214,34 @@ export class Session extends EventEmitter {
         return true;
       });
       if (!complete) throw new MuxMutationRefusedError('changed');
-      return result;
+      // Recheck at the consumer, after the pane permit has been released.
+      // Never infer permission to spawn from an empty client slot.
+      return (): MuxStartupResult => {
+        const admitted = launchSelected();
+        // A request can lose admission while the original paid process
+        // already exists. Keep observing its exact client for recovery.
+        const dispatched = attempt && this.#hookStartAttempt === attempt && attempt.operation?.providerAttempted();
+        const unchanged = viewer
+          ? (admitted || dispatched) && sameTarget() && viewer.current()
+          : admitted && this._muxSession === original && registered(witness) && !this.ptyProcess;
+        const delivery = terminal.takeMuxStartupDelivery(plan,
+          !unchanged ? 'changed' : viewer ? 'original' : 'vacant');
+        if (delivery.kind === 'direct') {
+          this.clearPaneExitForNewPane(this.viewerInputHeld);
+          this._useMux = false;
+          this._muxSession = null;
+          return delivery;
+        }
+        if (delivery.kind !== 'attached' || !viewer) throw new MuxMutationRefusedError('changed');
+        if (!admitted) return { kind: 'observe', client: viewer.client };
+        return {
+          kind: 'attached',
+          client: viewer.client,
+          isRestored: delivery.restored || this.#dockerContinuationView !== undefined,
+          respawnedResumeId: respawn?.resumeId,
+          respawnedDeadPane: delivery.respawned,
+        };
+      };
     });
   }
 
@@ -3236,9 +3270,6 @@ export class Session extends EventEmitter {
     if (fallback !== 'direct') throw error;
     this._requireDirectPtyMode();
     console.error('[Session] Failed to create mux session, falling back to direct PTY:', error);
-    this.clearPaneExitForNewPane(this.viewerInputHeld);
-    this._useMux = false;
-    this._muxSession = null;
   }
 
   private async _observeMuxStartupPane(mux: TerminalMultiplexer, name: string): Promise<NativeMuxStartupPane> {
@@ -3501,7 +3532,7 @@ export class Session extends EventEmitter {
       traceViewerCheck(this.id, 'client-attach');
       if (!this.ptyProcess) {
         const attached = await this._attachExistingMuxClient('Docker existing viewer reconnect', () => requireView(view));
-        this._bindInteractivePty(false);
+        this._bindInteractivePty('reconnect');
         this.#dockerViewerRepair = { client: attached, pane, outer: outer!, descriptor: view.descriptor };
       }
       const client = this.ptyProcess;
@@ -3777,7 +3808,7 @@ export class Session extends EventEmitter {
         await this._attachExistingMuxClient('worker viewer reconnect', () => {
           if (!paneCurrent()) throw Error('The terminal registration changed during attach');
         });
-        this._bindInteractivePty(false);
+        this._bindInteractivePty('reconnect');
       }
       const client = this.ptyProcess;
       if (!client || this._pid === null || !paneCurrent()) return false;
@@ -4179,8 +4210,7 @@ export class Session extends EventEmitter {
   /** Admission spans the launch. Check availability before writing the intent and claiming the effect. */
   async startInteractive(admitted?: () => boolean, beforeDispatch?: () => boolean): Promise<void> {
     if (this._remote) throw new Error(REMOTE_SSH_SESSIONS_RETIRED);
-    return this._withWorkspaceHookStart(true, () => this._runWorkspaceLaunch('interactive', admitted,
-      (mux, assertAdmission) => this._launchInteractive(mux, assertAdmission, admitted)), beforeDispatch);
+    return this._withWorkspaceHookStart(true, () => this._runWorkspaceLaunch('interactive', admitted), beforeDispatch);
   }
 
   private _workspaceLaunchRoute(kind: NativeSessionStartKind, admitted: boolean): NativeSessionStartRoute {
@@ -4214,7 +4244,6 @@ export class Session extends EventEmitter {
   private async _runWorkspaceLaunch(
     kind: NativeSessionStartKind,
     admitted: (() => boolean) | undefined,
-    launch: (mux: boolean, assertAdmission: () => void) => Promise<void>,
   ): Promise<void | 'retained-pane-restarted'> {
     const current = () => this._hookStartCurrent() && (!admitted || admitted());
     const route = this._workspaceLaunchRoute(kind, current());
@@ -4241,8 +4270,8 @@ export class Session extends EventEmitter {
             turn => this.#hooks.authorizeWorkspacePreparation(lease, turn, current()),
           ))) throw new Error('Session launch authorization changed');
         },
-        mux: () => launch(true, assertAdmission),
-        direct: () => launch(false, assertAdmission),
+        mux: () => this.#launchWorkspaceClient(kind, 'mux', assertAdmission, admitted),
+        direct: () => this.#launchWorkspaceClient(kind, 'direct', assertAdmission, admitted),
         'retained-pane': () => this._withPaneLifecycle(async permit => {
           assertAdmission();
           // The final respawn must still find the original pane dead.
@@ -4256,95 +4285,112 @@ export class Session extends EventEmitter {
     if (route === 'retained-pane') return 'retained-pane-restarted';
   }
 
-  private async _launchInteractive(useMux: boolean, assertAdmission: () => void, admitted?: () => boolean): Promise<void> {
-    assertAdmission();
-    // Bounds the first-run screen scan (see _answerFirstRunScreen). Armed here
-    // rather than at PTY spawn so a slow mux attach still counts as startup.
-    this._armFirstRunScan();
+  #workspacePaneOptions(kind: NativeSessionStartKind): import('./mux-interface.js').CreateSessionOptions {
+    const pane = {
+      workerAttachOnly: this.#identity.workerAttachOnly,
+      sessionId: this.id,
+      workingDir: this.workingDir,
+      name: this.name,
+      niceConfig: this.niceConfig,
+      envOverrides: this._launchEnvOverrides(),
+      historyLimit: this.#identity.historyLimit,
+      remote: this._remote,
+      docker: this._docker,
+      owner: this.owner,
+    };
+    if (kind === 'shell') return { ...pane, mode: 'shell' };
+    return {
+      ...this._providerLaunchOptions(false),
+      ...pane,
+      codexTrustWorkspace: this._codexTrustWorkspace,
+      codexHookTrust: this._codexHookTrust,
+      workerResourceLaunch: this._workerResourceLaunch,
+      mode: this.mode,
+      cliName: this.cliPinnedName,
+      resumeSessionId: this._resumeSessionId,
+      claudeResumeCandidates: this._claudeLaunchCandidates(),
+      dockerContinuationLaunch: this._dockerContinuationLaunch,
+      dockerContinuationView: this.#dockerContinuationView,
+    };
+  }
 
+  #directInteractiveArguments() {
+    // Share the session id with its subagents. The ephemeral status-line
+    // settings injection belongs to mux launches only.
+    return nativeOffice().officeDirectClaudeArguments(JSON.stringify({
+      kind: 'interactive',
+      sessionId: this.id,
+      claudeMode: this._claudeMode,
+      model: this._model,
+      allowedTools: this._allowedTools,
+      effort: this._effort,
+      sessionName: this.cliPinnedName,
+      cliVersion: getClaudeCliVersion(),
+      advisorModel: this._advisorModel,
+    }));
+  }
+
+  async #launchWorkspaceClient(
+    kind: NativeSessionStartKind,
+    route: 'mux' | 'direct',
+    assertAdmission: () => void,
+    admitted?: () => boolean,
+  ): Promise<void> {
+    const interactive = kind === 'interactive';
+    assertAdmission();
+    // Count the time spent attaching against the first-run screen budget.
+    if (interactive) this._armFirstRunScan();
     this._resetBuffers();
     assertAdmission();
+    const shell = interactive ? undefined : resolveLocalShell();
+    const label = interactive ? `interactive ${getModeLabel(this.mode)} session` : `shell session with: ${shell}`;
+    console.log(`[Session] Starting ${label}` + (route === 'mux' ? ` (with ${this._mux!.backend})` : ''));
+    if (interactive) this.#observeStartedCliVersion();
 
-    const modeLabel = getModeLabel(this.mode);
-    console.log(
-      `[Session] Starting interactive ${modeLabel} session` + (useMux ? ` (with ${this._mux!.backend})` : '')
-    );
-
-    // Seed the CLI version deterministically for LOCAL Claude sessions. The
-    // startup banner is unreliable — newer Claude Code
-    // builds don't print "Claude Code vX.Y.Z" at startup and resumed sessions
-    // never show it — which left cliVersion undefined and silently disabled
-    // wheel-forwarding to Claude's own transcript (the only route to history in
-    // repaint/alt-screen mode; issue #154). Remote sessions run claude on
-    // another host, so a local probe wouldn't reflect their version; they get
-    // their own over-ssh probe below. Cached process-wide, best-effort.
-    this.#observeStartedCliVersion();
-
-    let startup: MuxStartupResult | undefined;
-
-    // If mux wrapping is enabled, create or attach to a mux session
-    if (useMux) {
-      startup = await this._setupOrAttachMuxSession({
+    let startup: MuxStartupResult;
+    if (route === 'mux') {
+      const deliver = await this._setupOrAttachMuxSession({
         admitted,
-        createSessionOptions: {
-          ...this._providerLaunchOptions(false),
-          codexTrustWorkspace: this._codexTrustWorkspace,
-          codexHookTrust: this._codexHookTrust,
-          workerAttachOnly: this.#identity.workerAttachOnly,
-          workerResourceLaunch: this._workerResourceLaunch,
-          sessionId: this.id,
-          workingDir: this.workingDir,
-          mode: this.mode,
-          name: this.name,
-          cliName: this.cliPinnedName,
-          niceConfig: this.niceConfig,
-          resumeSessionId: this._resumeSessionId,
-          claudeResumeCandidates: this._claudeLaunchCandidates(),
-          envOverrides: this._launchEnvOverrides(),
-          historyLimit: this.#identity.historyLimit,
-          remote: this._remote,
-          docker: this._docker,
-          dockerContinuationLaunch:this._dockerContinuationLaunch,
-          dockerContinuationView:this.#dockerContinuationView,
-          owner: this.owner,
-        },
-        spawnErrLabel: 'mux attachment',
+        createSessionOptions: this.#workspacePaneOptions(kind),
+        spawnErrLabel: interactive ? 'mux attachment' : 'shell mux attachment',
       });
+      startup = deliver();
+    } else {
+      startup = { kind: route };
     }
-
-    // Fallback to direct PTY if mux is not used
-    if (!this.ptyProcess) {
+    if (startup.kind === 'direct') {
       this._assertProviderLaunchAdmission();
-      this._requireDirectPtyMode();
+      if (interactive) this._requireDirectPtyMode();
       try {
-        // Pass --session-id to use the SAME ID as the Reverie session
-        // This ensures subagents can be directly matched to the correct tab.
-        // No plan-usage statusLine exporter on this path: the ephemeral
-        // `--settings` injection (resolveStatusLineCliCommand, hooks-config.ts)
-        // is wired into the tmux spawn builders only, so a direct-PTY session
-        // has no Claude telemetry in the header chip. Documented in
-        // architecture-invariants (Plan-usage chip); tmux is the supported path.
-        const args = nativeOffice().officeDirectClaudeArguments(JSON.stringify({
-          kind: 'interactive',
-          sessionId: this.id,
-          claudeMode: this._claudeMode,
-          model: this._model,
-          allowedTools: this._allowedTools,
-          effort: this._effort,
-          sessionName: this.cliPinnedName,
-          cliVersion: getClaudeCliVersion(),
-          advisorModel: this._advisorModel,
-        }));
-        const start = await this.#prepareDirectPtyStart(getClaudeBinaryPath(), args, directPtyEnvironmentWire('claude', this.id), assertAdmission);
-        this.ptyProcess = this.#spawnProviderPty(start.dispatch, start.execution, assertAdmission, true);
+        const binary = shell ?? getClaudeBinaryPath();
+        const args = interactive ? this.#directInteractiveArguments() : [];
+        const environment = directPtyEnvironmentWire(interactive ? 'claude' : 'shell', this.id);
+        this._refuseNewProviderWhileRecoveryHeld();
+        assertAdmission();
+        const start = await this.#prepareDirectPtyStart(
+          this._stageStartHookDispatch(), binary, args, environment,
+        );
+        this.ptyProcess = this.#spawnProviderPty(start, assertAdmission, interactive);
       } catch (spawnErr) {
-        console.error('[Session] Failed to spawn Claude PTY:', spawnErr);
+        const target = interactive ? 'Claude' : 'shell';
+        console.error(`[Session] Failed to spawn ${target} PTY:`, spawnErr);
         this._status = 'stopped';
-        this.emit('error', `Failed to start Claude: ${spawnErr}`);
-        throw new Error(`Failed to spawn Claude process: ${spawnErr}`);
+        this.emit('error', `Failed to start ${target}: ${spawnErr}`);
+        throw new Error(`Failed to spawn ${target} process: ${spawnErr}`);
       }
     }
+    const client = startup.kind === 'direct' ? this.ptyProcess : startup.client;
+    if (!client || this.ptyProcess !== client) throw new MuxMutationRefusedError('changed');
+    if (startup.kind === 'observe') {
+      if (interactive) this._bindInteractivePty('observe');
+      else this.#bindShellPty(client, 'observe');
+      throw new MuxMutationRefusedError('changed');
+    }
+    if (interactive) this.#completeInteractiveLaunch(startup.kind === 'attached' ? startup : undefined);
+    else this.#bindShellPty(client, 'start');
+  }
 
+  #completeInteractiveLaunch(startup?: Extract<MuxStartupResult, { kind: 'attached' }>): void {
     const profile = getCli(this.mode)?.launch;
     this.#conversation.completeInteractiveLaunch({
       aliases: {
@@ -4377,16 +4423,16 @@ export class Session extends EventEmitter {
     this._bindInteractivePty();
   }
 
-  /** Normal interactive client listeners, also used for non-destructive viewer repair. */
-  private _bindInteractivePty(checkFullAccess = true): void {
+  /** An unconfirmed dispatch retains output and exit without startup automation. */
+  private _bindInteractivePty(binding: 'start' | 'reconnect' | 'observe' = 'start'): void {
     const client = this.ptyProcess!;
     const detach = this.#captureMuxDetach();
     this._sessionOutput.discardInteractive();
     this._pid = client.pid;
     console.log('[Session] Interactive PTY spawned with PID:', this._pid);
-    if (checkFullAccess) this.fullAccessCheck = this._scheduleFullAccessCheck(this._muxSession?.pid);
+    if (binding === 'start') this.fullAccessCheck = this._scheduleFullAccessCheck(this._muxSession?.pid);
 
-    this.#subscribePty(client, 'interactive', (data, current) => {
+    this.#subscribePty(client, 'interactive', binding === 'observe' ? undefined : (data, current) => {
 
       // === Answer the provider's first-run screens (theme, notes, trust, bypass) ===
       this._answerFirstRunScreen();
@@ -5259,64 +5305,13 @@ export class Session extends EventEmitter {
    */
   async startShell(admitted?: () => boolean): Promise<void> {
     if (this._remote) throw new Error(REMOTE_SSH_SESSIONS_RETIRED);
-    return this._withWorkspaceHookStart(false, () => this._runWorkspaceLaunch('shell', admitted,
-      (mux, assertAdmission) => this._launchShell(mux, assertAdmission, admitted)));
+    return this._withWorkspaceHookStart(false, () => this._runWorkspaceLaunch('shell', admitted));
   }
 
-  private async _launchShell(useMux: boolean, assertAdmission: () => void, admitted?: () => boolean): Promise<void> {
-    assertAdmission();
-    this._resetBuffers();
-    assertAdmission();
-
-    // Use user's default shell, falling back to a shell that actually exists.
-    // Shared with the tmux pane command so both paths launch the same binary.
-    const shell = resolveLocalShell();
-    console.log(
-      '[Session] Starting shell session with:',
-      shell + (useMux ? ` (with ${this._mux!.backend})` : '')
-    );
-
-    // If mux wrapping is enabled, create or attach to a mux session
-    if (useMux) {
-      await this._setupOrAttachMuxSession({
-        admitted,
-        createSessionOptions: {
-          workerAttachOnly: this.#identity.workerAttachOnly,
-          sessionId: this.id,
-          workingDir: this.workingDir,
-          mode: 'shell',
-          name: this.name,
-          niceConfig: this.niceConfig,
-          envOverrides: this._launchEnvOverrides(),
-          historyLimit: this.#identity.historyLimit,
-          remote: this._remote,
-          docker: this._docker,
-          owner: this.owner,
-        },
-        spawnErrLabel: 'shell mux attachment',
-      });
-
-      assertAdmission();
-    }
-
-    // Fallback to direct PTY if mux is not used
-    if (!this.ptyProcess) {
-      this._assertProviderLaunchAdmission();
-      try {
-        const start = await this.#prepareDirectPtyStart(shell, [], directPtyEnvironmentWire('shell', this.id), assertAdmission);
-        this.ptyProcess = this.#spawnProviderPty(start.dispatch, start.execution, assertAdmission);
-      } catch (spawnErr) {
-        console.error('[Session] Failed to spawn shell PTY:', spawnErr);
-        this._status = 'stopped';
-        this.emit('error', `Failed to start shell: ${spawnErr}`);
-        throw new Error(`Failed to spawn shell process: ${spawnErr}`);
-      }
-    }
-
-    this._pid = this.ptyProcess.pid;
+  #bindShellPty(client: SessionClient, binding: 'start' | 'observe'): void {
+    this._pid = client.pid;
     console.log('[Session] Shell PTY spawned with PID:', this._pid);
 
-    const client = this.ptyProcess;
     const detach = this.#captureMuxDetach();
     this.#subscribePty(client, 'shell', undefined, (exitCode) => {
       console.log('[Session] Shell PTY exited with code:', exitCode);
@@ -5327,6 +5322,7 @@ export class Session extends EventEmitter {
       this.emit('exit', exitCode);
     });
 
+    if (binding === 'observe') return;
     // Readiness is observational. The user can already be editing the first line.
     const settle = this.terminalState.armShellSettle(performance.now());
     if (settle) {
@@ -5420,14 +5416,15 @@ export class Session extends EventEmitter {
     const args = nativeOffice().officeDirectClaudeArguments(JSON.stringify({
       kind: 'prompt', prompt, model, claudeMode: this._claudeMode, allowedTools: this._allowedTools,
     }));
-    const execution = dispatch.publication!.directPtyExecution(
-      getClaudeBinaryPath(), args, directPtyEnvironmentWire('claude', this.id), dispatch.envOverrides,
-    );
+    let start: PreparedDirectPty;
     try {
-      await dispatch.publication!.prepare(this, execution);
+      start = await this.#prepareDirectPtyStart(
+        dispatch, getClaudeBinaryPath(), args, directPtyEnvironmentWire('claude', this.id),
+      );
       // The intent write yields to owner stops and competing clients.
       // Do not clear an old recording until the original prompt may proceed.
       if (!launch.authorize() || !dispatch.current()) throw new Error('The original prompt launch changed');
+      start.requireVacant();
     } catch (cause) {
       dispatch.settle(false);
       throw dispatch.publication!.fenced ? this._holdUnconfirmedProvider(cause) : cause;
@@ -5452,7 +5449,7 @@ export class Session extends EventEmitter {
         model ? `(model: ${model})` : ''
       );
       try {
-        this.ptyProcess = this.#spawnProviderPty(dispatch, execution);
+        this.ptyProcess = this.#spawnProviderPty(start);
       } catch (spawnErr) {
         dispatch.settle(false);
         this._holdUnconfirmedProvider(spawnErr);
@@ -6563,25 +6560,33 @@ export class Session extends EventEmitter {
     return client;
   }
 
-  async #prepareDirectPtyStart(binary: string, args: string[], environment: string,
-    requireCurrent?: () => void): Promise<{ dispatch: HookProviderDispatch; execution: DirectPtyExecution }> {
-    this._refuseNewProviderWhileRecoveryHeld();
-    requireCurrent?.();
-    const dispatch = this._stageStartHookDispatch();
+  async #prepareDirectPtyStart(
+    dispatch: HookProviderDispatch, binary: string, args: string[], environment: string,
+  ): Promise<PreparedDirectPty> {
+    const vacancy = this.terminalState.directPtyVacancy();
+    const { _mux: mux, _muxSession: pane } = this;
+    const requireVacant = () => {
+      if (this.ptyProcess) throw new Error('Session already has a running process');
+      if (this._mux !== mux || this._muxSession !== pane || !vacancy || !this.terminalState.directPtyVacancyCurrent(vacancy))
+        throw new Error('The original terminal changed before direct launch');
+    };
+    requireVacant();
     const execution = dispatch.publication!.directPtyExecution(binary, args, environment, dispatch.envOverrides);
     await dispatch.publication!.prepare(this, execution);
-    return { dispatch, execution };
+    return { dispatch, execution, requireVacant };
   }
 
-  #spawnProviderPty(dispatch: HookProviderDispatch, execution: DirectPtyExecution,
+  #spawnProviderPty({ dispatch, execution, requireVacant }: PreparedDirectPty,
     requireCurrent?: () => void, stripFormFeed = false): pty.IPty | DirectConsolePty {
     const publication = dispatch.publication!;
     const reserve = () => {
-      if (this.ptyProcess) throw new Error('Session already has a running process');
       requireCurrent?.();
       this._refuseNewProviderWhileRecoveryHeld();
+      requireVacant();
       const permit = publication.reserveDirectPty(this, execution);
       dispatch.onDispatch();
+      // The dispatch admission callback can run application code.
+      requireVacant();
       return permit;
     };
     const client = process.platform === 'linux'

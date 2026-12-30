@@ -1,6 +1,10 @@
 //! Select an initial terminal launch or recovery using the live session state.
 
-use super::{PanePlacement, SessionTerminal};
+use super::{PanePlacement, SessionTerminal, TransportCapture};
+
+/// A direct launch must find the same empty terminal after persisting intent.
+/// This observation cannot authorize a launch or replace its one-use permit.
+pub struct DirectPtyVacancy(TransportCapture);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum SessionStartKind {
@@ -38,6 +42,16 @@ pub struct SessionStartObservation {
 }
 
 impl SessionTerminal {
+    pub fn direct_pty_vacancy(&self) -> Option<DirectPtyVacancy> {
+        self.lifecycle
+            .direct_slot_available()
+            .then(|| DirectPtyVacancy(self.capture_transport()))
+    }
+
+    pub fn direct_pty_vacancy_current(&self, original: &DirectPtyVacancy) -> bool {
+        self.lifecycle.direct_slot_available() && self.capture_current(&original.0)
+    }
+
     pub fn session_start_route(
         &self,
         kind: SessionStartKind,
@@ -106,6 +120,34 @@ impl SessionTerminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_terminal::TerminalClientKind;
+
+    #[test]
+    fn a_direct_launch_cannot_follow_even_a_short_lived_client() {
+        let mut terminal = SessionTerminal::new(PanePlacement::Local, false, false, false);
+        let other = SessionTerminal::new(PanePlacement::Local, false, false, false);
+        let vacancy = terminal.direct_pty_vacancy().unwrap();
+        assert!(terminal.direct_pty_vacancy_current(&vacancy));
+        assert!(!other.direct_pty_vacancy_current(&vacancy));
+        terminal.bind_client(TerminalClientKind::Shell);
+        assert!(terminal.direct_pty_vacancy().is_none());
+        terminal.clear_client();
+        assert!(!terminal.direct_pty_vacancy_current(&vacancy));
+        let fresh = terminal.direct_pty_vacancy().unwrap();
+        assert!(terminal.direct_pty_vacancy_current(&fresh));
+    }
+
+    #[test]
+    fn a_new_pane_operation_retires_the_empty_direct_slot() {
+        let mut terminal = SessionTerminal::new(PanePlacement::Local, false, false, false);
+        let vacancy = terminal.direct_pty_vacancy().unwrap();
+        let pane = terminal.begin_lifecycle().unwrap();
+        assert!(terminal.direct_pty_vacancy().is_none());
+        assert!(!terminal.direct_pty_vacancy_current(&vacancy));
+        assert!(terminal.finish_lifecycle(&pane, 1.0));
+        assert!(!terminal.direct_pty_vacancy_current(&vacancy));
+        assert!(terminal.direct_pty_vacancy().is_some());
+    }
 
     fn observation() -> SessionStartObservation {
         SessionStartObservation {

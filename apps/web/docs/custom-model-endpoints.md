@@ -378,45 +378,34 @@ which can take anywhere from a few seconds to well over a minute:
   session's own selection** is using it, the apply returns
   `{requiresConfirmation: true, currentlyLoadedModel, affectedSessions}`
   instead of silently switching — nothing is applied or created yet.
-  Retrying with `confirmedSwap: true` skips the check (the legacy `confirmed: true`
-  still means both questions). Switching with nothing
-  else affected proceeds immediately; this is a warning about disrupting
-  another session, never a gate on the switch itself.
-- **Actually starting the load.** llama-swap has no "switch model" admin
-  call — the only thing that starts a swap is a real inference request
-  naming the model, and confirmed live: applying a selection alone never
-  reached llama-swap at all (nothing in its own server logs), since nothing
-  had actually asked it to load anything yet. Both apply routes now also
-  send the smallest real request that will —
-  `POST <baseUrl>/v1/chat/completions` with `max_tokens: 1` and one
-  throwaway message — whenever the
-  target model isn't already the one loaded and ready, fire-and-forget (its
-  response is never read; `GET /api/model-endpoints/:id/running-status`,
-  polled client-side, is what actually confirms readiness). The response
-  also carries `modelSwapInProgress: true` in that case, which is what
-  drives the Run-menu picker's own "loading model" status banner.
+  Only sessions visible to the caller are named, so the list may be empty.
+  Retrying with `confirmedSwap: true` acknowledges the displacement. The
+  legacy `confirmed: true` still answers both questions.
+- **Starting the load.** A real inference request causes the swap. Once the
+  session starts or the new selection commits, the Rust session owner
+  checks the caller, session ID, endpoint, model and remaining conflicts.
+  If the target still needs loading and the check succeeds, the console
+  sends a single `POST <baseUrl>/v1/chat/completions` with `max_tokens: 1`
+  and reports `modelSwapInProgress: true`. A refused, failed or deferred
+  start sends no request. The picker polls
+  `GET /api/model-endpoints/:id/running-status` to confirm readiness.
 
 ## Catching a swap after the fact
 
-The conflict check above only runs at the moment a session is created or a
-model is applied — it has no way to catch a swap that happens **later**.
-Confirmed live: a session created while nothing else conflicted at that
-exact instant can still get silently displaced afterward, once a
-_different_ session's own normal use (or its own create-time load trigger)
-asks llama-swap to load something else. llama-swap has no push
-notification of its own for this, so a background sweep
-(`detectCustomModelSwapDisplacements`, `CUSTOM_MODEL_SWAP_CHECK_INTERVAL_MS`
-= 20s in `server.ts`) polls `GET /running` once per distinct endpoint that
-has at least one live custom-model session, and compares each such
-session's own `modelId` against what is actually loaded. A session whose
-model is no longer in that list gets a `custom-model:swapped-out` SSE event
-(`{sessionId, sessionName, endpointId, previousModel, currentlyLoadedModel}`),
-shown as a global toast — global rather than tied to that session's tab,
-since the whole point is telling the user before they type into it
-expecting the model they picked. Notifies **once per displacement**: the
-same de-dupe `Set` clears a session's flag once its own model is loaded and
-ready again, so a later, genuinely new displacement notifies again rather
-than the session staying silently un-notified forever after the first one.
+Another session can evict a model after launch. Every 20 seconds
+`OfficeModelWatch` starts a check if the previous check has finished.
+`detectCustomModelSwapDisplacements` polls `GET /running` once per active
+endpoint, skipping sleeping servers. The Rust session registry compares
+the reported models with the selections captured before the requests.
+It ignores a result if the session was replaced, entered cleanup, changed
+owners or switched models during the request.
+
+A missing model triggers a `custom-model:swapped-out` event containing
+`{sessionId, sessionName, endpointId, previousModel, currentlyLoadedModel}`.
+The user sees a toast on any authorized tab. The registry sends one
+notification per displacement. Seeing the model return arms the next
+notification. An empty or failed endpoint response leaves the existing
+warning state unchanged.
 
 ## The office model, loaded only while someone needs it
 
@@ -486,7 +475,7 @@ anything, gated on the CLI's registry entry declaring a `contextLengthVar`
 (currently only claude — the check is a no-op for every other CLI by
 construction, never a hardcoded mode check). If the model's discovered
 context (`modelContextLengths`, from discovery above) is below
-`CLAUDE_MIN_SAFE_CONTEXT_TOKENS` (40000, comfortably above the measured
+the 40,000-token floor in `live_sessions::models` (comfortably above the measured
 ~36.4K overhead), the response is `{requiresContextWarning: true, modelId,
 contextLength, minSafeContextTokens}` instead of applying — nothing is
 restarted or created yet. A context length that was never discovered at

@@ -23,47 +23,14 @@ import { isBlockedWebviewUrl } from '../webview-egress-policy.js';
 import { egressBlockedReason, webviewFetch } from '../webview-egress.js';
 import { CustomModelHostSchema } from '../schemas.js';
 import { readCustomModelHosts, writeCustomModelHosts, type CustomModelHost } from '../../custom-model-hosts.js';
-import type { CliEntry } from '../../config/cli-registry/types.js';
+import type { LiveSessionMap } from '../../rust-front/live-session-map.js';
+import type { ModelDisplacement, ModelReading } from '../../rust-front/session-models.js';
 import { servedByOfficeModel } from '../../docker-employee-local-model.js';
 import type { LocalModelOnDemand, LocalModelView } from '../../local-model-on-demand.js';
 
 const REVERIE_CONFIG_DIR = getDataDir();
 const DISCOVER_TIMEOUT_MS = 8000;
 const PROPS_TIMEOUT_MS = 5000;
-
-/**
- * Claude Code's own system prompt + tool schemas cost roughly this many tokens on EVERY
- * request, before a single character of conversation history — confirmed live, twice, on
- * requests reporting `in:0 out:0` (the very first exchange) failing at ~36.4K tokens. No
- * `CLAUDE_CODE_MAX_CONTEXT_TOKENS` value fixes this: that setting only changes when Claude
- * Code decides to COMPACT conversation history, and there is no history yet on the first
- * message for it to trim. A model whose real context is below this floor will refuse
- * Claude Code's very first message outright, unconditionally.
- *
- * Set well above the ~36.4K actually measured — CLAUDE.md size, active MCP servers, and
- * enabled skills all add to a project's real baseline, so the observed figure is a floor
- * for THAT one workspace, not a ceiling for every one. Erring conservative here means a
- * borderline-safe model still gets warned about (the user can launch anyway), rather than
- * this floor missing a genuinely-too-small one because a smaller test project happened to
- * fit.
- */
-export const CLAUDE_MIN_SAFE_CONTEXT_TOKENS = 40000;
-
-/**
- * True when applying this model to this CLI is heading for a guaranteed first-message
- * failure per `CLAUDE_MIN_SAFE_CONTEXT_TOKENS` above. Gated on `contextLengthVar` (today,
- * only claude's registry entry declares one) rather than a hardcoded mode check: a CLI
- * with a small enough baseline of its own to never trip this would have no reason to
- * declare the field in the first place, so the check simply never applies to it.
- */
-export function exceedsSafeContextFloor(
-  entry: Pick<CliEntry, 'capabilities'>,
-  contextLength: number | undefined
-): boolean {
-  const cap = entry.capabilities.customModelInjection;
-  if (cap.kind !== 'env' || !cap.contextLengthVar) return false;
-  return typeof contextLength === 'number' && contextLength < CLAUDE_MIN_SAFE_CONTEXT_TOKENS;
-}
 
 function adminOnly(req: FastifyRequest, reply: { code: (n: number) => unknown }): ApiResponse<never> | null {
   if (!isMultiUserMode() || isAdmin(req)) return null;
@@ -650,91 +617,32 @@ export async function refreshAllCustomModelHosts(asleep: SleepingEndpoint = () =
   }
 }
 
-/** The subset of `Session` this sweep needs — kept minimal so a test can pass a plain object. */
-export interface CustomModelSessionLike {
-  id: string;
-  name: string;
-  customModel?: { endpointId: string; modelId: string; label?: string };
-}
-
-/** One session whose model was just found evicted, ready to broadcast as `CustomModelSwappedOut`. */
-export interface CustomModelSwapDisplacement {
-  sessionId: string;
+export interface CustomModelSwapDisplacement extends ModelDisplacement {
   sessionName: string;
-  endpointId: string;
-  previousModel: string;
-  currentlyLoadedModel: string;
 }
 
-/**
- * Detects when a live session's own custom-model selection is no longer the model
- * llama-swap actually has loaded — evicted by ANOTHER session's activity on the same
- * endpoint, since llama.cpp/llama-swap runs one model at a time (the apply/create routes'
- * own swap-conflict check only ever runs at THAT session's own launch/apply moment, so it
- * cannot catch a later eviction triggered by a different session's normal use — confirmed
- * live: a session created while nothing else had a live conflict at that instant can still
- * get silently displaced afterward). Read-only, and best-effort per endpoint exactly like
- * `refreshAllCustomModelHosts`'s sibling sweep — one endpoint's hiccup here never blocks
- * checking the others.
- *
- * `notifiedSessionIds` is the caller's own de-dupe state (`server.ts` keeps one `Set` across
- * sweeps), mutated in place: a session id is added once displaced and removed again once its
- * own model is loaded and ready — so a LATER, genuinely new displacement can notify again
- * rather than the session staying silently un-notified forever after the first one.
- */
+/** Inspect each active endpoint once. The native registry checks that the
+ * observed selection still belongs to this registration before publication. */
 export async function detectCustomModelSwapDisplacements(
-  sessions: Iterable<CustomModelSessionLike>,
-  notifiedSessionIds: Set<string>,
-  asleep: SleepingEndpoint = () => false
-): Promise<CustomModelSwapDisplacement[]> {
-  const byEndpoint = new Map<string, CustomModelSessionLike[]>();
-  for (const session of sessions) {
-    if (!session.customModel) continue;
-    const group = byEndpoint.get(session.customModel.endpointId);
-    if (group) group.push(session);
-    else byEndpoint.set(session.customModel.endpointId, [session]);
-  }
-  if (byEndpoint.size === 0) return [];
-
+  sessions: LiveSessionMap,
+  publish: (notice: CustomModelSwapDisplacement) => void,
+  asleep: SleepingEndpoint = () => false,
+  active: () => boolean = () => true,
+): Promise<void> {
+  if (!active()) return;
+  const sweep = sessions.inspectModels();
+  if (!sweep.endpoints.length) return;
   const hosts = await readCustomModelHosts(getDataDir());
-  const displacements: CustomModelSwapDisplacement[] = [];
-
-  for (const [endpointId, group] of byEndpoint) {
-    const host = hosts.find((h) => h.id === endpointId);
-    if (!host) continue; // endpoint deleted since these sessions were created — nothing to check
-    if (asleep(host)) continue; // the office model is unloaded: nothing is loaded to be displaced
-    let status: LlamaSwapStatus;
-    try {
-      status = await getLlamaSwapStatus(host);
-    } catch {
-      continue; // unreachable this cycle — try again next tick, not fatal to the sweep
-    }
-    // Not llama-swap (feature-detected) or nothing loaded at all: nothing has been evicted,
-    // by construction — a plain llama.cpp/OpenAI-compatible server only ever runs the one
-    // model it was started with, so there is no "current model" to conflict with.
-    if (!status.isLlamaSwap || status.running.length === 0) continue;
-    const currentlyLoaded = status.running.find((r) => r.state === 'ready')?.model ?? status.running[0]?.model;
-    if (!currentlyLoaded) continue;
-
-    for (const session of group) {
-      const modelId = session.customModel!.modelId;
-      const stillLoaded = status.running.some((r) => r.model === modelId);
-      if (stillLoaded) {
-        notifiedSessionIds.delete(session.id); // back to normal — a future eviction can notify again
-        continue;
-      }
-      if (notifiedSessionIds.has(session.id)) continue; // already told them once for this displacement
-      notifiedSessionIds.add(session.id);
-      displacements.push({
-        sessionId: session.id,
-        sessionName: session.name,
-        endpointId,
-        previousModel: modelId,
-        currentlyLoadedModel: currentlyLoaded,
-      });
-    }
+  const readings: ModelReading[] = [];
+  for (const endpointId of sweep.endpoints) {
+    if (!active()) return;
+    const host = hosts.find(h => h.id === endpointId);
+    if (!host || asleep(host)) continue;
+    // The status adapter treats a failed request as an unmanaged endpoint.
+    const status = await getLlamaSwapStatus(host);
+    if (status.isLlamaSwap) readings.push({ endpointId, running: status.running });
   }
-  return displacements;
+  if (active()) sweep.finish(readings, publish);
 }
 
 export interface CustomModelRouteDeps {

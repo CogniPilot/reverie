@@ -18,7 +18,7 @@ function bindInteractiveClient(session: Session) {
     onExit(listener: typeof exit) { exit = listener; },
   };
   Object.assign(session, { ptyProcess: client });
-  (session as unknown as { _bindInteractivePty(checkFullAccess: boolean): void })._bindInteractivePty(false);
+  (session as unknown as { _bindInteractivePty(binding: 'reconnect'): void })._bindInteractivePty('reconnect');
   return (exitCode: number) => exit({ exitCode });
 }
 
@@ -77,12 +77,12 @@ describe('interactive PTY recovery', () => {
       };
       Object.assign(session, { ptyProcess: client });
       const transport = session as unknown as {
-        _bindInteractivePty(checkFullAccess: boolean): void;
+        _bindInteractivePty(binding: 'reconnect'): void;
         _answerFirstRunScreen(): void;
         _detectInteractiveActivity(text: string): void;
         _dispatchInteractiveParserData(text: string, client: unknown): void;
       };
-      const bind = () => transport._bindInteractivePty(false);
+      const bind = () => transport._bindInteractivePty('reconnect');
       const screen = vi.spyOn(transport, '_answerFirstRunScreen').mockImplementation(() => {});
       const activity = vi.spyOn(transport, '_detectInteractiveActivity').mockImplementation(() => {});
       const parser = vi.spyOn(transport, '_dispatchInteractiveParserData').mockImplementation(() => {});
@@ -142,9 +142,9 @@ describe('interactive PTY recovery', () => {
     const published = vi.fn();
     session.on('exit', published);
     Object.assign(session, { ptyProcess: client });
-    const transport = session as unknown as { _bindInteractivePty(checkFullAccess: boolean): void };
-    transport._bindInteractivePty(false);
-    transport._bindInteractivePty(false);
+    const transport = session as unknown as { _bindInteractivePty(binding: 'reconnect'): void };
+    transport._bindInteractivePty('reconnect');
+    transport._bindInteractivePty('reconnect');
 
     exits[0]!({ exitCode: 1 });
     expect(session.pid).toBe(100);

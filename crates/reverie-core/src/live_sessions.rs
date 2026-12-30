@@ -5,6 +5,7 @@ pub mod effects;
 mod files;
 mod identity;
 mod listeners;
+pub mod models;
 mod pane_adoption;
 mod reads;
 mod removal;
@@ -51,6 +52,7 @@ pub struct LiveSessions {
     cleanup: RuntimeFlights<Cleanup>,
     vacancies: RuntimeFlights<VacancyPhase>,
     listeners: listeners::Registrations,
+    model_sweep: Arc<()>,
 }
 
 /// The original live counters stay with their slot across every effect.
@@ -62,6 +64,7 @@ struct Registered {
     session: Rc<SessionIdentity>,
     proof: Arc<()>,
     responses: Option<ResponsePins>,
+    displacement: Option<models::Displaced>,
     wait_registration: Option<(SessionRegistration, std::num::NonZeroU32)>,
 }
 
@@ -72,6 +75,7 @@ impl Registered {
             session,
             proof: Arc::new(()),
             responses: None,
+            displacement: None,
             wait_registration: None,
         }
     }

@@ -512,7 +512,6 @@ fn ordered_retirement_requires_the_original_stop_and_saved_publication() {
     let mut turns = driver.take_turns().unwrap();
     assert!(live.reserve_removal_driver(&claim).is_none());
     for expected in [
-        ClearDisplacement,
         StopSubagents,
         StopSession,
         DetachObservers,
@@ -609,7 +608,7 @@ fn guarded_removal_stops_first_and_a_replacement_revokes_completion() {
     assert_eq!(live.begin_removal(&claim, true, true), Some(false));
     let driver = live.reserve_removal_driver(&claim).unwrap();
     let mut turns = driver.take_turns().unwrap();
-    for expected in [StopGuarded, ClearDisplacement, DetachObservers, Retire] {
+    for expected in [StopGuarded, DetachObservers, Retire] {
         let turn = turns.next().unwrap();
         assert_eq!(turn.effect(), expected);
         assert!(live.authorize_removal_turn(&claim, &turn));
@@ -640,7 +639,7 @@ fn detach_releases_observers_and_waiters_with_no_saved_retirement() {
     let foreign = live.claim_cleanup(vec![2], false).unwrap();
     assert_eq!(live.begin_removal(&foreign, false, false), Some(false));
     assert!(live.reserve_removal_driver(&foreign).is_some());
-    for expected in [ClearDisplacement, StopSession, DetachObservers, RemoveSlot] {
+    for expected in [StopSession, DetachObservers, RemoveSlot] {
         let turn = turns.next().unwrap();
         assert_eq!(turn.effect(), expected);
         assert!(!live.authorize_removal_turn(&foreign, &turn));

@@ -4,8 +4,8 @@
 use super::{Revision, SessionIdentity, SessionSelection, SessionSubject};
 use crate::provider_hooks::Authority;
 use crate::session_terminal::{
-    PaneStop, SessionTerminal, StopCapture, StopClient, StopClientEffect, StopMuxEffect,
-    StopMuxObservation, StopMuxOutcome, StopRequest, StopTarget,
+    PaneStop, SessionTerminal, StopClient, StopClientEffect, StopMuxEffect, StopMuxObservation,
+    StopMuxOutcome, StopRequest, StopTarget, TransportCapture,
 };
 use std::rc::Rc;
 
@@ -24,7 +24,7 @@ pub struct StopSelection {
     session: Rc<SessionIdentity>,
     selection: SessionSelection,
     provider: Revision,
-    transport: StopCapture,
+    transport: TransportCapture,
 }
 
 impl StopSelection {
@@ -33,7 +33,7 @@ impl StopSelection {
             session: Rc::clone(&subject.session),
             selection: subject.select(),
             provider: subject.provider_revision(),
-            transport: terminal.capture_stop(),
+            transport: terminal.capture_transport(),
         }
     }
 

@@ -38,6 +38,7 @@ import { customModelConfigDir } from '../../src/custom-model-injection-apply.js'
 import { webviewFetch } from '../../src/web/webview-egress.js';
 import { registerCliRegistryRoutes } from '../../src/web/routes/cli-registry-routes.js';
 import { installResponseEnvelope } from '../../src/web/response-envelope.js';
+import { SessionCapacityError } from '../../src/session-capacity.js';
 import { getCli } from '../../src/config/cli-registry/registry.js';
 import { invalidateCliResolverCache } from '../../src/utils/cli-resolver.js';
 import { buildSpawnCommandFromRegistry } from '../../src/session-cli-registry-bridge.js';
@@ -444,6 +445,24 @@ describe('POST /api/quick-start: customModel (one-shot custom-model launch)', ()
       modelContextLengths: { 'qwen3.8-27b-ud-q4_k_xl': 16384 },
     };
 
+    it('keeps context and displacement answers independent on a new session', async () => {
+      await writeCustomModelHosts(getDataDir(), [SMALL_CTX_ENDPOINT]);
+      const other = ctx.sessions.get('test-session-1')!;
+      other.customModel = { endpointId: 'ep-small', modelId: 'earlier' };
+      fetchMock.mockImplementation(async () => new Response(JSON.stringify({
+        running: [{ model: 'earlier', state: 'ready' }],
+      })));
+      const target = { endpointId: 'ep-small', modelId: 'qwen3.8-27b-ud-q4_k_xl' };
+      const request = { caseName: 'independent-answers', mode: 'claude' };
+      const context = await quickStart({ ...request, customModel: { ...target, confirmedSwap: true } });
+      expect(context.json()).toMatchObject({ requiresContextWarning: true, contextLength: 16384 });
+      expect(fetchMock).not.toHaveBeenCalled();
+      const swap = await quickStart({ ...request, customModel: { ...target, confirmedContext: true } });
+      expect(swap.json()).toMatchObject({ requiresConfirmation: true, currentlyLoadedModel: 'earlier' });
+      expect(ctx.addSession).not.toHaveBeenCalled();
+      expect(Session.prototype.startInteractive).not.toHaveBeenCalled();
+    });
+
     it('warns instead of launching when the discovered context is below the safe floor', async () => {
       await writeCustomModelHosts(getDataDir(), [ENDPOINT, SMALL_CTX_ENDPOINT]);
 
@@ -489,7 +508,40 @@ describe('POST /api/quick-start: customModel (one-shot custom-model launch)', ()
   });
 
   describe('triggering the actual llama-swap load (not just watching for it)', () => {
-    it('sends a real inference request naming the target model, concurrently with launching the session', async () => {
+    it.each(['capacity', 'startup', 'model-changed', 'new-user'] as const)(
+      'does not evict an existing model after %s invalidates the launch',
+      async reason => {
+        const calls: string[] = [];
+        fetchMock.mockImplementation(async (url: URL) => {
+          calls.push(url.pathname);
+          return new Response(JSON.stringify({ running: [{ model: 'earlier', state: 'ready' }] }));
+        });
+        if (reason === 'capacity') {
+          vi.mocked(ctx.addSession).mockRejectedValueOnce(new SessionCapacityError({
+            atUserCap: true, atGlobalCap: false, userLimit: 1, globalLimit: 50,
+          }));
+        } else {
+          vi.mocked(Session.prototype.startInteractive).mockImplementationOnce(async function (this: Session) {
+            if (reason === 'startup') throw new Error('test launch refused');
+            if (reason === 'model-changed') this.setCustomModel(undefined);
+            if (reason === 'new-user') {
+              const other = ctx.sessions.get('test-session-1')!;
+              other.customModel = { endpointId: 'ep1', modelId: 'earlier' };
+            }
+          });
+        }
+        const res = await quickStart({
+          caseName: 'late-' + reason, mode: 'claude', customModel: { endpointId: 'ep1', modelId: 'qwen3' },
+        });
+        expect(ctx.addSession).toHaveBeenCalledOnce();
+        if (reason === 'capacity') expect(Session.prototype.startInteractive).not.toHaveBeenCalled();
+        else expect(Session.prototype.startInteractive).toHaveBeenCalledOnce();
+        expect(calls).toEqual(['/running']);
+        expect(res.json().modelSwapInProgress).not.toBe(true);
+      }
+    );
+
+    it('sends one inference request for the target after the session has started', async () => {
       const chatCalls: unknown[] = [];
       fetchMock.mockImplementation(async (url: URL, init?: { body?: unknown }) => {
         if (url.pathname === '/running') {

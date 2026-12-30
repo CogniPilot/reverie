@@ -154,7 +154,7 @@ describe('interactive recovery with a retained attach client', () => {
     });
     let exit!: (event: { exitCode: number }) => void;
     Object.assign(attach, { onData: vi.fn(), onExit: (listen: typeof exit) => { exit = listen; } });
-    (session as unknown as { _bindInteractivePty(checkFullAccess: boolean): void })._bindInteractivePty(false);
+    (session as unknown as { _bindInteractivePty(binding: 'reconnect'): void })._bindInteractivePty('reconnect');
     if (replaced) mux.sessions.set(session.id, { ...mux.subject });
 
     const emit = vi.fn();

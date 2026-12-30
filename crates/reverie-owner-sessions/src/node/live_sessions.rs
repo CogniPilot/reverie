@@ -1,6 +1,7 @@
 //! Adapt session registration slots to the console's in-process Session objects.
 mod deletion;
 mod files;
+pub mod models;
 mod pane_adoption;
 mod reads;
 mod rebuild;
@@ -114,7 +115,6 @@ pub enum OfficeRemovalEffect {
     RemoveWithLayout,
     AnnounceRemoval,
     StopGuarded,
-    ClearDisplacement,
     StopSubagents,
     StopSession,
     DetachObservers,
@@ -134,7 +134,6 @@ impl From<RemovalEffect> for OfficeRemovalEffect {
             RemovalEffect::RemoveWithLayout => Self::RemoveWithLayout,
             RemovalEffect::AnnounceRemoval => Self::AnnounceRemoval,
             RemovalEffect::StopGuarded => Self::StopGuarded,
-            RemovalEffect::ClearDisplacement => Self::ClearDisplacement,
             RemovalEffect::StopSubagents => Self::StopSubagents,
             RemovalEffect::StopSession => Self::StopSession,
             RemovalEffect::DetachObservers => Self::DetachObservers,

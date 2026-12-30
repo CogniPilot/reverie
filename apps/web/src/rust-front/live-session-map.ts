@@ -1,6 +1,7 @@
 /** Map-compatible access to native live session registrations. */
 import { nativeOffice, type NativeSessionEdit, type NativeSessionSource, type NativeSessionTerminal, type NativeSessionStop, type NativeUsageUpdate } from '../owner-auth/native-module.js';
 import type { Session } from '../session.js';
+import { observeModels, type ModelDisplacement, type ModelReading, type ModelUse, type NativeModelSweep } from './session-models.js';
 import type { RebootAdmission, RebootRestoreEntry } from '../reboot-restore.js';
 import { sessionFileLocations, type SessionFileLocations } from '../session-files.js';
 import { sessionCaller, type CodexPane, type SessionAccess, type SessionReadObservation, type SessionResponseRead } from './session-reads.js';
@@ -133,7 +134,7 @@ interface TranscriptUpdate {
 type SessionRebuildEffect = 'register' | 'prepare' | 'listen' | 'start' | 'restore-history'
   | 'persist' | 'install-hooks' | 'seed-preamble' | 'announce';
 type PaneAdoptionEffect = 'restore-saved' | 'publish' | 'listen' | 'attach' | 'record-recovery';
-type SessionRemovalEffect = 'stop-guarded' | 'clear-displacement' | 'stop-subagents' | 'stop-session'
+type SessionRemovalEffect = 'stop-guarded' | 'stop-subagents' | 'stop-session'
   | 'detach-observers' | 'remove-session-files' | 'retire' | 'remove-slot'
   | 'resolve-waits';
 type CleanupLifecycleEffect = 'prepare-cleanup' | 'clear-running-intent' | 'remove-with-layout' | 'announce-removal';
@@ -154,6 +155,8 @@ interface SessionRetirement {
 }
 
 export interface NativeLiveSessions {
+  beginModelSweep(rows: ModelUse[]): NativeModelSweep;
+  finishModelSweep(sweep: NativeModelSweep, readings: ModelReading[], current: ModelUse[]): ModelDisplacement[];
   readonly size: number;
   get(id: string): number | null | undefined;
   selectSessionRequest(id: string, caller: SessionCaller): NativeSessionRead | null | undefined;
@@ -472,6 +475,23 @@ export class LiveSessionMap implements Map<string, Session> {
   private registrationOf(session: Session) {
     const id = session.id;
     return this.get(id) === session ? this.records.captureRegistration(id) : undefined;
+  }
+
+  inspectModels() {
+    const { rows, sources } = observeModels(this.values());
+    const sweep = this.records.beginModelSweep(rows);
+    const selections = new Map(sources.map(session => [session, session.captureRuntimeSelection()]));
+    return {
+      endpoints: sweep.endpoints,
+      finish: (readings: ModelReading[], publish: (notice: ModelDisplacement & { sessionName: string }) => void) => {
+        const sameRuntime = (session: Session) => selections.get(session)?.() && this.get(session.id) === session;
+        const current = observeModels(sources.filter(sameRuntime));
+        for (const notice of this.records.finishModelSweep(sweep, readings, current.rows)) {
+          const session = this.get(notice.sessionId);
+          if (session && sameRuntime(session)) publish({ ...notice, sessionName: session.name });
+        }
+      },
+    };
   }
 
   startUsageSampling(history: () => NativeUsageHistory, save: (update: NativeUsageUpdate) => void): () => void {

@@ -37,7 +37,7 @@ pub use lifecycle::{
     PaneOperation, RestoreTarget, RestoreTransport, StartupClear, TerminalClientKind,
     TerminalClientObservation,
 };
-pub(crate) use lifecycle::{PaneStop, StopCapture};
+pub(crate) use lifecycle::{PaneStop, TransportCapture};
 pub use mux_writes::MuxWrite;
 use pane_reads::ScreenReads;
 pub use pane_reads::{
@@ -422,11 +422,11 @@ impl SessionTerminal {
         !self.transport_scope() && !self.discovered && !self.unconfirmed_input_held()
     }
 
-    pub(crate) fn capture_stop(&self) -> StopCapture {
-        self.lifecycle.capture_stop()
+    pub(crate) fn capture_transport(&self) -> TransportCapture {
+        self.lifecycle.capture_transport()
     }
 
-    pub(crate) fn capture_current(&self, capture: &StopCapture) -> bool {
+    pub(crate) fn capture_current(&self, capture: &TransportCapture) -> bool {
         self.lifecycle.capture_current(capture)
     }
 

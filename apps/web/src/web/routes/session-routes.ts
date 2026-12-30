@@ -73,14 +73,8 @@ import {
   SessionWaitOutputQuerySchema,
   CustomModelSelectionSchema,
 } from '../schemas.js';
-import { readCustomModelHosts } from '../../custom-model-hosts.js';
-import { prepareCustomModelInjection, removeConfigDir } from '../../custom-model-injection-apply.js';
-import {
-  getLlamaSwapStatus,
-  triggerLlamaSwapLoad,
-  exceedsSafeContextFloor,
-  CLAUDE_MIN_SAFE_CONTEXT_TOKENS,
-} from './custom-model-routes.js';
+import { removeConfigDir } from '../../custom-model-injection-apply.js';
+import { prepareSessionModel } from './session-model.js';
 import { registerLegacySessionOrderRoute } from './tab-layout-routes.js';
 import {
   sessionWaits,
@@ -1599,7 +1593,8 @@ export function registerSessionRoutes(
 
     // Endpoint reads can take seconds. Only serialize the actual configuration edit
     // and restart, and reject an old read even if the same model was reselected.
-    const configure = async (apply: () => string | undefined, modelSwapInProgress?: boolean, warm?: () => void) => {
+    const configure = async (apply: () => string | undefined, warm?: (target: Session, current: () => boolean) => boolean) => {
+      let modelSwapInProgress = warm ? false : undefined;
       const flight = runtimeSwitches.claimSelection(id, 'model');
       if (!flight) return changedModel();
       try {
@@ -1623,7 +1618,8 @@ export function registerSessionRoutes(
           },
           'warm-model': () => {
             if (!current()) return 'stale';
-            if (!selectionBusy(session) && !selectionHeld(session) && current()) warm?.();
+            if (warm && !selectionBusy(session) && !selectionHeld(session) && current())
+              modelSwapInProgress = warm(session, current);
             return true;
           },
         }, {
@@ -1644,112 +1640,16 @@ export function registerSessionRoutes(
       return configure(() => session.setCustomModel(undefined).previousConfigDir);
     }
 
-    const entry = getCli(session.mode);
-    if (!entry) {
-      return createErrorResponse(ApiErrorCode.INVALID_INPUT, `No CLI registry entry for mode ${session.mode}`);
-    }
-    if (entry.capabilities.customModelInjection.kind === 'unsupported') {
-      return createErrorResponse(ApiErrorCode.OPERATION_FAILED, `${session.mode} has no known custom-model mechanism`);
-    }
-
-    const hosts = await readCustomModelHosts(getDataDir());
-    if (!original()) return changedModel();
-    const endpoint = hosts.find((h) => h.id === body.endpointId);
-    if (!endpoint) {
-      return createErrorResponse(ApiErrorCode.NOT_FOUND, 'Model endpoint not found');
-    }
-    const contextLength = endpoint.modelContextLengths?.[body.modelId];
-
-    // Some CLIs (today: only claude) carry enough of their own fixed system-prompt/tool-
-    // schema overhead that a small enough real context guarantees a first-message failure
-    // no matter what CLAUDE_CODE_MAX_CONTEXT_TOKENS says — confirmed live at ~36.4K tokens
-    // against a model configured with a real 16384-token context. Warn before committing
-    // to a restart that's certain to fail, rather than letting the user discover it via a
-    // cryptic 400 from the CLI itself. Answered by `confirmedContext` (or the legacy
-    // `confirmed`, which still means both) — NOT by `confirmedSwap`: this warning is
-    // about the caller's own session, and the swap warning below is about someone
-    // else's, so an answer to one is not authorization to the other.
-    if (!(body.confirmed || body.confirmedContext) && exceedsSafeContextFloor(entry, contextLength)) {
-      return {
-        requiresContextWarning: true,
-        modelId: body.modelId,
-        contextLength,
-        minSafeContextTokens: CLAUDE_MIN_SAFE_CONTEXT_TOKENS,
-      };
-    }
-
-    // llama.cpp runs exactly one model at a time; llama-swap unloads and reloads it on
-    // demand, which can take anywhere from a few seconds to over a minute — long enough
-    // that a session mid-swap looks indistinguishable from one that never left the native
-    // backend. Feature-detected via llama-swap's own `GET /running` (a plain llama.cpp
-    // server has no such endpoint and reads as `isLlamaSwap: false` — nothing to check).
-    const swapStatus = await getLlamaSwapStatus(endpoint);
-    if (!original()) return changedModel();
-    if (selectionBusy(session)) return busy();
-    const currentlyLoaded = swapStatus.running.find((r) => r.state === 'ready')?.model ?? swapStatus.running[0]?.model;
-    // Distinct from targetReady below: this is ONLY about whether proceeding would evict a
-    // model another session is actively using — true even if nothing is loaded at all yet
-    // would be wrong here (nothing to evict), so this stays narrowly "a DIFFERENT model is
-    // currently ready".
-    const swapNeeded = swapStatus.isLlamaSwap && !!currentlyLoaded && currentlyLoaded !== body.modelId;
-    // Whether the TARGET model itself is already the one loaded and ready — false whether
-    // nothing is loaded yet, a different model is loaded, or this one is loaded but still
-    // mid-load. Drives both the actual load trigger below and modelSwapInProgress in the
-    // response; deliberately broader than swapNeeded, which only gates the confirmation ask.
-    const targetReady = swapStatus.running.some((r) => r.model === body.modelId && r.state === 'ready');
-
-    // Only ask when switching would actually take the model away from another session
-    // that is currently using it — never just because a swap is needed at all. Answered
-    // by `confirmedSwap` (or the legacy `confirmed`). ⚠ It must NOT read
-    // `confirmedContext`: this check runs second, and while the two shared one flag a
-    // user who clicked past a too-small-context warning had already, silently, agreed to
-    // evict another session's model.
-    if (swapNeeded && !(body.confirmed || body.confirmedSwap)) {
-      const conflicting = [...ctx.sessions.values()].filter(
-        (s) =>
-          s.id !== session.id && s.customModel?.endpointId === endpoint.id && s.customModel?.modelId === currentlyLoaded
-      );
-      if (conflicting.length > 0) {
-        // Applying a custom model is ungated for any session owner, so in multi-user
-        // mode a non-admin pointing their own session at a shared endpoint must not
-        // learn another user's session names in the confirm dialog — with
-        // autoNameSessions on, those names are that user's own prompts. The swap is
-        // still blocked pending confirmation regardless of ownership (a foreign
-        // session is just as real a disruption); only which ones get NAMED is scoped.
-        const requestUser = getAuthUser(req);
-        const affectedSessions = conflicting
-          .filter((s) => canAccessOwned(requestUser, s.owner))
-          .map((s) => ({ id: s.id, name: s.name }));
-        return { requiresConfirmation: true, currentlyLoadedModel: currentlyLoaded, affectedSessions };
-      }
-    }
-
-    const plan = prepareCustomModelInjection(entry, endpoint, body.modelId, contextLength);
-    if (plan.kind === 'unsupported') {
-      return createErrorResponse(ApiErrorCode.OPERATION_FAILED, `${session.mode} has no known custom-model mechanism`);
-    }
-    if (plan.kind === 'invalid-model') {
-      return createErrorResponse(
-        ApiErrorCode.INVALID_INPUT,
-        `Model id ${JSON.stringify(body.modelId)} cannot be passed to ${session.mode} on its command line`
-      );
-    }
-    const load = swapStatus.isLlamaSwap && !targetReady;
+    const plan = await prepareSessionModel(
+      req, ctx.sessions, session.mode, body, original, session.id, () => selectionBusy(session),
+    );
+    if (plan.kind === 'changed') return changedModel();
+    if (plan.kind === 'response') return plan.body;
     return configure(() => {
-      const applied = plan.apply(session.id, session.workingDir);
-      const { previousConfigDir } = session.setCustomModel(
-        {
-          endpointId: endpoint.id,
-          modelId: body.modelId,
-          label: endpoint.label,
-          envKeys: applied.envKeys,
-          configDir: applied.configDir,
-          launchModel: applied.launchModel,
-        },
-        applied.envOverrides
-      );
-      return previousConfigDir !== applied.configDir ? previousConfigDir : undefined;
-    }, load, load ? () => triggerLlamaSwapLoad(endpoint, body.modelId) : undefined);
+      const { model, envOverrides } = plan.apply(session.workingDir);
+      const { previousConfigDir } = session.setCustomModel(model, envOverrides);
+      return previousConfigDir !== model.configDir ? previousConfigDir : undefined;
+    }, plan.warm);
   });
 
   // ========== Delete Sessions ==========
@@ -3667,135 +3567,15 @@ export function registerSessionRoutes(
     const qsGatedEnvOverrides = await clampEnvOverridesForOwner(owner, envOverrides);
     const qsResolvedOmpConfig = resolveOmpConfigForCreate(mode, resolvedCasePath, qsLaunchOmpConfig);
 
-    // Custom Model Endpoint Profiles, applied AT CREATE TIME (docs/custom-model-endpoints-plan.md)
-    // rather than via the dedicated restart-in-place route (POST /api/sessions/:id/custom-
-    // model, still what an ALREADY-RUNNING session uses to switch later): computing the
-    // injection before the process exists and launching directly on it avoids the visible
-    // native-boot-then-restart the restart-after-launch design otherwise shows on every
-    // custom-model run — most jarring on a CLI like Codex whose TUI fully reinitializes.
-    // Mirrors the dedicated route's own checks (llama-swap conflict, unsupported CLI,
-    // unknown endpoint, a model id the CLI's argv pattern can't carry) rather than trusting
-    // a lighter version of them, since this is the same server-side authority reached a
-    // different way, not a separate, less-checked path.
-    let qsCustomModelEnvOverrides = qsGatedEnvOverrides;
-    // Only the INJECTED keys (never the caller's envOverrides merged in) — this is what
-    // setCustomModel() bookkeeping must be given below. The Session constructor already
-    // applies qsCustomModelEnvOverrides (the full merged set) directly; re-merging that
-    // full set into setCustomModel() would put CLAUDE_CODE_EFFORT_LEVEL back after the
-    // constructor stripped it (see setCustomModel()'s own doc comment in session.ts).
-    let qsCustomModelAppliedEnvOverrides: Record<string, string> | undefined;
-    let qsCustomModelLaunchModel: string | undefined;
-    let qsCustomModelSessionId: string | undefined;
+    // Bind the probe and any private provider files to the same session.
+    // Wait for the launch reservation before creating files or credentials.
+    const qsCustomModelSessionId = customModel ? randomUUID() : undefined;
+    const modelPlan = customModel && qsCustomModelSessionId
+      ? await prepareSessionModel(req, ctx.sessions, mode, customModel, qsProtocolAdmitted, qsCustomModelSessionId)
+      : undefined;
+    if (modelPlan?.kind === 'response') return modelPlan.body;
+    if (modelPlan?.kind === 'changed') return creationRefused();
     let qsCustomModelSwapInProgress = false;
-    let qsCustomModelBookkeeping:
-      | {
-          endpointId: string;
-          modelId: string;
-          label?: string;
-          envKeys: string[];
-          configDir?: string;
-          launchModel?: string;
-        }
-      | undefined;
-    if (customModel) {
-      const cmEntry = getCli(mode);
-      if (!cmEntry) return createErrorResponse(ApiErrorCode.INVALID_INPUT, `No CLI registry entry for mode ${mode}`);
-      if (cmEntry.capabilities.customModelInjection.kind === 'unsupported') {
-        return createErrorResponse(ApiErrorCode.OPERATION_FAILED, `${mode} has no known custom-model mechanism`);
-      }
-      const cmHosts = await readCustomModelHosts(REVERIE_CONFIG_DIR);
-      const cmEndpoint = cmHosts.find((h) => h.id === customModel.endpointId);
-      if (!cmEndpoint) return createErrorResponse(ApiErrorCode.NOT_FOUND, 'Model endpoint not found');
-      const cmContextLength = cmEndpoint.modelContextLengths?.[customModel.modelId];
-
-      // See the dedicated route's own comment for the full reasoning: some CLIs' own fixed
-      // overhead can exceed a small enough real context on the very first message,
-      // regardless of contextLengthVar. Warn before creating a session that's certain to
-      // fail immediately.
-      // See the dedicated route above for why this reads `confirmedContext` and never
-      // `confirmedSwap`.
-      if (
-        !(customModel.confirmed || customModel.confirmedContext) &&
-        exceedsSafeContextFloor(cmEntry, cmContextLength)
-      ) {
-        return {
-          requiresContextWarning: true,
-          modelId: customModel.modelId,
-          contextLength: cmContextLength,
-          minSafeContextTokens: CLAUDE_MIN_SAFE_CONTEXT_TOKENS,
-        };
-      }
-
-      // See the dedicated route's own comment for the full reasoning: llama.cpp runs one
-      // model at a time, llama-swap swaps on demand, and switching away from what another
-      // live session is actively using deserves a warning, not a silent switch. There is no
-      // "self" to exclude from the affected-sessions scan here — this session doesn't exist
-      // yet.
-      const cmSwapStatus = await getLlamaSwapStatus(cmEndpoint);
-      const cmCurrentlyLoaded =
-        cmSwapStatus.running.find((r) => r.state === 'ready')?.model ?? cmSwapStatus.running[0]?.model;
-      const cmSwapNeeded = cmSwapStatus.isLlamaSwap && !!cmCurrentlyLoaded && cmCurrentlyLoaded !== customModel.modelId;
-      // Broader than cmSwapNeeded (which only gates the confirmation ask above): true
-      // whenever the TARGET model isn't already loaded and ready, including when nothing
-      // is loaded at all yet. Drives the actual load trigger below.
-      const cmTargetReady = cmSwapStatus.running.some((r) => r.model === customModel.modelId && r.state === 'ready');
-      qsCustomModelSwapInProgress = cmSwapStatus.isLlamaSwap && !cmTargetReady;
-      if (cmSwapNeeded && !(customModel.confirmed || customModel.confirmedSwap)) {
-        const cmConflicting = [...ctx.sessions.values()].filter(
-          (s) => s.customModel?.endpointId === cmEndpoint.id && s.customModel?.modelId === cmCurrentlyLoaded
-        );
-        if (cmConflicting.length > 0) {
-          // Same reasoning as the dedicated /custom-model route above: the swap is
-          // still blocked pending confirmation regardless of ownership, but a
-          // non-admin caller only learns the names of sessions they can access.
-          const cmRequestUser = getAuthUser(req);
-          const cmAffectedSessions = cmConflicting
-            .filter((s) => canAccessOwned(cmRequestUser, s.owner))
-            .map((s) => ({ id: s.id, name: s.name }));
-          return {
-            requiresConfirmation: true,
-            currentlyLoadedModel: cmCurrentlyLoaded,
-            affectedSessions: cmAffectedSessions,
-          };
-        }
-      }
-
-      // Minted ourselves (rather than left to Session's own default) so the injection
-      // below — and any configDir it writes — can target the REAL id the session launches
-      // with, not a placeholder: `new Session({ id: ... })` accepts an explicit id for
-      // exactly this reason.
-      const plan = prepareCustomModelInjection(cmEntry, cmEndpoint, customModel.modelId, cmContextLength);
-      if (plan.kind === 'unsupported') {
-        return createErrorResponse(ApiErrorCode.OPERATION_FAILED, `${mode} has no known custom-model mechanism`);
-      }
-      if (plan.kind === 'invalid-model') {
-        return createErrorResponse(
-          ApiErrorCode.INVALID_INPUT,
-          `Model id ${JSON.stringify(customModel.modelId)} cannot be passed to ${mode} on its command line`
-        );
-      }
-      qsCustomModelSessionId = randomUUID();
-      const cmApplied = plan.apply(qsCustomModelSessionId, resolvedCasePath);
-      qsCustomModelEnvOverrides = { ...qsGatedEnvOverrides, ...cmApplied.envOverrides };
-      qsCustomModelAppliedEnvOverrides = cmApplied.envOverrides;
-      qsCustomModelLaunchModel = cmApplied.launchModel;
-      qsCustomModelBookkeeping = {
-        endpointId: cmEndpoint.id,
-        modelId: customModel.modelId,
-        label: cmEndpoint.label,
-        envKeys: cmApplied.envKeys,
-        configDir: cmApplied.configDir,
-        launchModel: cmApplied.launchModel,
-      };
-
-      // Actually kick off llama-swap's load now — see the dedicated apply route's own
-      // comment on triggerLlamaSwapLoad for why this can't just wait on the launched CLI's
-      // first prompt. Fired here, before the session is even created, so the load starts
-      // concurrently with Claude/Codex/etc. booting rather than after.
-      if (qsCustomModelSwapInProgress) {
-        triggerLlamaSwapLoad(cmEndpoint, customModel.modelId);
-      }
-    }
 
     let qsSessionOptions: ConstructorParameters<typeof Session>[0] = {
       workspaceHookPreparation,
@@ -3818,7 +3598,7 @@ export function registerSessionRoutes(
       grokConfig: mode === 'grok' ? qsGatedGrokConfig : undefined,
       deepSeekConfig: mode === 'deepseek' ? qsGatedDeepSeekConfig : undefined,
       ompConfig: qsResolvedOmpConfig,
-      envOverrides: { ...qsCustomModelEnvOverrides, ...subscriptionLaunch(req).env },
+      envOverrides: { ...qsGatedEnvOverrides, ...subscriptionLaunch(req).env },
       subscriptionProfile: subscriptionLaunch(req).selection,
       effort,
       advisorModel,
@@ -3827,13 +3607,6 @@ export function registerSessionRoutes(
       tmuxHistoryLimit: qsTerminalHistoryConfig.tmuxHistoryLimit,
       parentSessionId: qsParentSessionId,
     };
-    if (qsCustomModelLaunchModel !== undefined) {
-      const field = getCli(mode)?.launch.legacyConfigField;
-      const bag = qsSessionOptions as unknown as Record<string, unknown>;
-      const current = field && Object.hasOwn(bag, field) ? JSON.stringify(bag[field]) : undefined;
-      const patch = nativeOffice().officeCliLaunchModelOptions(qsCustomModelLaunchModel, field, current);
-      qsSessionOptions = { ...qsSessionOptions, ...JSON.parse(patch) as Partial<typeof qsSessionOptions> };
-    }
     try {
       replacement?.assert();
     } catch (error) {
@@ -3854,22 +3627,35 @@ export function registerSessionRoutes(
       return createErrorResponse(ApiErrorCode.CONFLICT, 'The original launch reservation changed before construction');
     }
     let session: Session;
+    let selectedModel: (() => boolean) | undefined;
+    let preparedDirectory: string | undefined;
     try {
+      const applied = modelPlan?.apply(resolvedCasePath);
+      if (applied) {
+        preparedDirectory = applied.model.configDir;
+        qsSessionOptions.envOverrides = { ...qsGatedEnvOverrides, ...applied.envOverrides, ...subscriptionLaunch(req).env };
+        const launchModel = applied.model.launchModel;
+        if (launchModel !== undefined) {
+          const field = getCli(mode)?.launch.legacyConfigField;
+          const bag = qsSessionOptions as unknown as Record<string, unknown>;
+          const current = field && Object.hasOwn(bag, field) ? JSON.stringify(bag[field]) : undefined;
+          const patch = nativeOffice().officeCliLaunchModelOptions(launchModel, field, current);
+          qsSessionOptions = { ...qsSessionOptions, ...JSON.parse(patch) as Partial<typeof qsSessionOptions> };
+        }
+      }
       session = new Session(qsSessionOptions);
+      bindInitialLaunchAdmission(session, qsProtocolAdmitted);
+      if (pinned) session.setPinned(true);
+      if (applied) {
+        // Only injection keys belong to the model. Reapplying the caller's
+        // environment could restore keys stripped by the Session constructor.
+        session.setCustomModel(applied.model, applied.envOverrides);
+        selectedModel = session.captureRuntimeSelection();
+      }
     } catch (error) {
       qsClaim.release();
+      if (qsCustomModelSessionId) removeConfigDir(qsCustomModelSessionId, preparedDirectory);
       throw error;
-    }
-    bindInitialLaunchAdmission(session, qsProtocolAdmitted);
-    if (pinned) session.setPinned(true);
-
-    // Records the selection for session.customModel/getCustomModelForPersist() and future
-    // clear/switch calls — the actual env vars and launch-model config are already part of
-    // the launch above (constructor envOverrides, piConfig/grokConfig/ompConfig.model), so
-    // this is bookkeeping only, never a restart: setCustomModel() is synchronous state, no
-    // tmux IO of its own (see its own doc comment in session.ts).
-    if (qsCustomModelBookkeeping) {
-      session.setCustomModel(qsCustomModelBookkeeping, qsCustomModelAppliedEnvOverrides);
     }
 
     let publication: PublishedSession | undefined;
@@ -3906,6 +3692,11 @@ export function registerSessionRoutes(
           mode: startedMode,
         });
         ctx.broadcast(SseEvent.SessionInteractive, { id: session.id, mode: startedMode });
+        // The native start driver skips this effect for a deferred launch.
+        if (modelPlan && selectedModel) {
+          const original = selectedModel;
+          qsCustomModelSwapInProgress = modelPlan.warm(session, () => startAdmitted() && original());
+        }
       };
       const started = await qsClaim.runQuickStart(qsDeferred, getCli(mode)?.capabilities.startMode === 'shell', startAdmitted, {
         'claim-intent': async () => {
@@ -3988,6 +3779,8 @@ export function registerSessionRoutes(
         replacementFailed(qsSpawnIdentity, qsClaim, err);
         if (err instanceof SessionCapacityError) {
           await session.stop(false).catch(() => undefined);
+          if (qsCustomModelSessionId && !ctx.sessions.has(qsCustomModelSessionId))
+            removeConfigDir(qsCustomModelSessionId, preparedDirectory);
           return createErrorResponse(ApiErrorCode.SESSION_BUSY, err.message);
         }
         throw err;

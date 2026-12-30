@@ -3,7 +3,7 @@ use napi::{Result, Status, bindgen_prelude::Promise, threadsafe_function::Thread
 use napi_derive::napi;
 use reverie_core::session_terminal::mux_startup::{
     MuxFallbackAction, MuxFallbackEvidence, MuxRespawnResult, MuxStartup, MuxStartupAction,
-    MuxStartupAdmission, MuxStartupPane, MuxStartupRefusal,
+    MuxStartupAdmission, MuxStartupClient, MuxStartupDelivery, MuxStartupPane, MuxStartupRefusal,
 };
 use std::{
     sync::{
@@ -155,6 +155,24 @@ pub struct OfficeMuxStartupAttachment {
     pub respawned: bool,
 }
 
+#[napi(string_enum = "kebab-case")]
+pub enum OfficeMuxStartupClient {
+    Original,
+    Vacant,
+    Changed,
+}
+
+#[napi(
+    discriminant = "kind",
+    discriminant_case = "lowercase",
+    object_from_js = false
+)]
+pub enum OfficeMuxStartupDelivery {
+    Direct,
+    Attached { restored: bool, respawned: bool },
+    Changed,
+}
+
 pub(super) fn observation(pane: &str) -> MuxStartupPane {
     match pane {
         "live" => MuxStartupPane::Live,
@@ -301,5 +319,33 @@ impl OfficeSessionTerminal {
         plan.during(&[MuxStartupAction::Attach], |plan| {
             self.terminal.acknowledge_mux_startup_attachment(plan)
         }) == Some(true)
+    }
+
+    #[napi]
+    pub fn take_mux_startup_delivery(
+        &self,
+        plan: &OfficeMuxStartup,
+        client: OfficeMuxStartupClient,
+    ) -> OfficeMuxStartupDelivery {
+        let client = match client {
+            OfficeMuxStartupClient::Original => MuxStartupClient::Original,
+            OfficeMuxStartupClient::Vacant => MuxStartupClient::Vacant,
+            OfficeMuxStartupClient::Changed => MuxStartupClient::Changed,
+        };
+        let mut execution = plan.execution();
+        if execution.issued.is_some() {
+            return OfficeMuxStartupDelivery::Changed;
+        }
+        match self
+            .terminal
+            .take_mux_startup_delivery(&mut execution.plan, client)
+        {
+            Some(MuxStartupDelivery::Direct) => OfficeMuxStartupDelivery::Direct,
+            Some(MuxStartupDelivery::Attached(viewer)) => OfficeMuxStartupDelivery::Attached {
+                restored: viewer.restored,
+                respawned: viewer.respawned,
+            },
+            None => OfficeMuxStartupDelivery::Changed,
+        }
     }
 }

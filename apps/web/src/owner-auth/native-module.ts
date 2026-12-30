@@ -17,6 +17,7 @@ import type { RebootAdmission, RebootObservations, RebootRestoreRejection } from
 import type { NativeSavedSessions, NativeTabLayouts, NativeUsageHistory } from '../state-store.js';
 import type { NativeRebootPlan } from '../web/reboot-restore-registry.js';
 import type { NativeLiveSessions } from '../rust-front/live-session-map.js';
+import type { NativeModelCheck, SessionModelTarget } from '../rust-front/session-models.js';
 import type { NativeEffectDriver, NativeEffectTurn } from '../rust-front/session-effects.js';
 import type { NativeRunSummaries } from '../run-summary.js';
 import type { NativeRuntimeFlights, RestartEvidence } from '../session-restart-policy.js';
@@ -1059,6 +1060,10 @@ interface NativeStartupClear {
   readonly _startupClear: unique symbol;
 }
 
+interface NativeDirectPtyVacancy {
+  readonly _directPtyVacancy: unique symbol;
+}
+
 export type NativeTerminalClientKind = 'interactive' | 'shell' | 'prompt';
 export type NativeSessionStartKind = 'interactive' | 'shell';
 export type NativeSessionStartRoute = 'mux' | 'direct' | 'retained-pane';
@@ -1107,6 +1112,8 @@ export interface NativeSessionTerminal {
     admitted: boolean; mux: boolean; muxRequested: boolean; pane: boolean; client: boolean;
     ownerStop: boolean; boxedContinuation: boolean; resourceReplacement: boolean;
   }): NativeSessionStartDecision;
+  directPtyVacancy(): NativeDirectPtyVacancy | null | undefined;
+  directPtyVacancyCurrent(vacancy: NativeDirectPtyVacancy): boolean;
   bindClient(kind: NativeTerminalClientKind): NativeTerminalClientObservation;
   clearClient(): void;
   armStartupClear(): NativeStartupClear | null | undefined;
@@ -1283,6 +1290,10 @@ export interface NativeSessionTerminal {
   acknowledgeMuxStartupCreation(plan: NativeMuxStartup): boolean;
   takeMuxStartupAttachment(plan: NativeMuxStartup): { restored: boolean; respawned: boolean } | null | undefined;
   acknowledgeMuxStartupAttachment(plan: NativeMuxStartup): boolean;
+  takeMuxStartupDelivery(plan: NativeMuxStartup, client: 'original' | 'vacant' | 'changed'):
+    | { kind: 'attached'; restored: boolean; respawned: boolean }
+    | { kind: 'direct' }
+    | { kind: 'changed' };
   beginViewerReconnect(operation: NativePaneOperation, requiresRegistration: boolean): NativeViewerReconnect | null | undefined;
   observeViewerReconnect(reconnect: NativeViewerReconnect, state: string,
     pid?: number): 'attach-current' | 'respawn-ended' | null | undefined;
@@ -2515,6 +2526,11 @@ interface OfficeModule {
   officeDecodeRuntimeRequest(body: string): NativeRuntimeRequest | string;
   officeDecodeInteractiveStart(body: string): boolean | null | undefined;
   OfficeLiveSessions: new () => NativeLiveSessions;
+  officeCheckSessionModel(
+    caller: ReturnType<typeof import('../rust-front/session-reads.js').sessionCaller>,
+    target: SessionModelTarget, session: string, context?: number,
+  ): NativeModelCheck;
+  OfficeModelWatch: new (check: () => Promise<void>) => { readonly active: boolean; stop(): void };
   OfficeRunSummaries: new () => NativeRunSummaries;
   officeAllowsOwned(caller: ReturnType<typeof import('../rust-front/session-reads.js').sessionCaller>, owner?: string): boolean;
   officeLightSessionRead<State extends object, Observation extends SessionReadObservation>(
@@ -3342,6 +3358,7 @@ export function nativeOffice(): OfficeModule {
     'officeBoxedRecoveryAdoption', 'officeProjectBoxedRecoveryAdoption',
     'officeBoxedProviderExitLines', 'officeRedactBoxedProviderOutput',
     'OfficeLiveSessions', 'OfficeRunSummaries', 'officeLightSessionRead', 'officeAllowsOwned',
+    'officeCheckSessionModel', 'OfficeModelWatch',
     'OfficeRuntimeFlights', 'OfficeCreationAdmission', 'OfficeLaunchFlights', 'OfficeEmployeeRuntimeFlights', 'OfficeWakeDispatch', 'officeEmployeeWakePlan', 'officeEmployeeWakeAttempt',
     'officeRestartEligibility', 'OfficeViewerRepairs', 'OfficeStartupViewerRestore',
     'OfficeSubagentSources', 'officeSubagentFile', 'officeDiscoverSubagentDirectories', 'officeReadSubagentTranscript',
@@ -3435,6 +3452,7 @@ export function nativeOffice(): OfficeModule {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');
   }
   requireNativeMethods(candidate.OfficeSessionTerminal, [
+    'takeMuxStartupDelivery', 'directPtyVacancy', 'directPtyVacancyCurrent',
     'bindClient', 'platformOutput', 'clientOutputCurrent', 'beginClientExit', 'clientExitCurrent', 'finishClientExit',
   ]);
   requireNativeMethods(candidate.OfficeSaveWake, ['listen', 'consume']);
@@ -3457,7 +3475,9 @@ export function nativeOffice(): OfficeModule {
     'claimPrompt', 'authorizePrompt', 'observeStart', 'release',
     'claimSelection', 'claimRecipe', 'reserveRecipeDriver', 'rollbackRecipe', 'retainRecipeDispatch', 'authorizeRecipeTurn',
   ]);
+  requireNativeMethods(candidate.OfficeModelWatch, ['stop']);
   requireNativeMethods(candidate.OfficeLiveSessions, [
+    'beginModelSweep', 'finishModelSweep',
     'captureRegistration', 'publishRegisteredSnapshot', 'scheduleSnapshot', 'cancelSnapshot', 'flushSnapshots',
     'admitRebuildWorkspace', 'rebuildWorkspaceCurrent',
     'inspectSessionFiles', 'retireSessionFiles',

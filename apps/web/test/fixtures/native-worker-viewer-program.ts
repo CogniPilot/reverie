@@ -92,7 +92,7 @@ try {
   session = new Session({ id: sid, workingDir: work, mode: 'codex', useMux: true, mux, muxSession: record });
   const attachment = await (session as any)._attachExistingMuxClient('isolated baseline attach', () => {});
   assert(attachment instanceof FrontAttachment);
-  (session as any)._bindInteractivePty(false);
+  (session as any)._bindInteractivePty('reconnect');
   await wait(() => session!.isWorking, 5000, 'real initial working detection');
   const recipe = JSON.stringify(expertRuntimeRecipe(session));
   const companyStore = new CompanyStore(join(root, 'company-controller.json'));

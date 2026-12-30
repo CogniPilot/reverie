@@ -53,7 +53,7 @@ pub use mux_restart::{
 };
 pub use mux_startup::{
     OfficeMuxFallbackEvidence, OfficeMuxStartup, OfficeMuxStartupAdmission,
-    OfficeMuxStartupAttachment,
+    OfficeMuxStartupAttachment, OfficeMuxStartupClient, OfficeMuxStartupDelivery,
 };
 pub use office_composer::OfficeSweepVisit;
 pub use pane_reads::{
@@ -63,7 +63,8 @@ pub use pane_reads::{
 pub use persistence::{OfficeSessionPersistence, OfficeSessionSnapshotKind};
 pub use provider_checks::OfficeProviderRead;
 pub use startup::{
-    OfficeSessionStartDecision, OfficeSessionStartKind, OfficeSessionStartObservation,
+    OfficeDirectPtyVacancy, OfficeSessionStartDecision, OfficeSessionStartKind,
+    OfficeSessionStartObservation,
 };
 pub use stop::{
     OfficeMuxEndReply, OfficeSessionStop, OfficeStopClient, OfficeStopClientEffect,

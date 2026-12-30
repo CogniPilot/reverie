@@ -66,16 +66,32 @@ pub struct MuxStartupAttachment {
     pub respawned: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MuxStartupDelivery {
+    Attached(MuxStartupAttachment),
+    Direct,
+}
+
+/// Projection observed after releasing the pane operation. Only a failed
+/// creation may leave the original slot vacant for a direct launch.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum MuxStartupClient {
+    Original,
+    Vacant,
+    Changed,
+}
+
 enum Stage {
     Attach(MuxStartupAttachment, Option<Instant>),
-    Attaching,
+    Attaching(MuxStartupAttachment),
     ConfirmHeldViewer(MuxStartupRefusal),
     Respawn,
     Respawning,
     Create(Creation),
     Creating(Creation),
     Refused(MuxStartupRefusal),
-    Complete,
+    Complete(MuxStartupDelivery),
+    Consumed,
 }
 
 #[derive(Clone, Copy)]
@@ -109,8 +125,8 @@ impl MuxStartup {
                 MuxStartupAction::Recreate
             }
             Stage::Refused(reason) => MuxStartupAction::Refused(reason),
-            Stage::Complete => MuxStartupAction::Complete,
-            Stage::Attaching | Stage::Respawning | Stage::Creating(_) => {
+            Stage::Complete(_) => MuxStartupAction::Complete,
+            Stage::Attaching(_) | Stage::Respawning | Stage::Creating(_) | Stage::Consumed => {
                 MuxStartupAction::Unsettled
             }
         }
@@ -290,7 +306,7 @@ impl SessionTerminal {
         if panes.contains(&Some(MuxStartupPane::Live)) {
             return MuxFallbackAction::Refused;
         }
-        plan.stage = Stage::Complete;
+        plan.stage = Stage::Complete(MuxStartupDelivery::Direct);
         MuxFallbackAction::Direct
     }
 
@@ -308,16 +324,37 @@ impl SessionTerminal {
         if ready_at.is_some_and(|ready_at| now < ready_at) {
             return None;
         }
-        plan.stage = Stage::Attaching;
+        plan.stage = Stage::Attaching(attachment);
         Some(attachment)
     }
 
     pub fn acknowledge_mux_startup_attachment(&self, plan: &mut MuxStartup) -> bool {
-        if !self.lifecycle_current(&plan.permit) || !matches!(plan.stage, Stage::Attaching) {
+        let Stage::Attaching(attachment) = plan.stage else {
+            return false;
+        };
+        if !self.lifecycle_current(&plan.permit) {
             return false;
         }
-        plan.stage = Stage::Complete;
+        plan.stage = Stage::Complete(MuxStartupDelivery::Attached(attachment));
         true
+    }
+
+    /// Never infer a launch from a disappearing client. Even an unsuccessful
+    /// delivery consumes this plan so a stale selection cannot be retried.
+    pub fn take_mux_startup_delivery(
+        &self,
+        plan: &mut MuxStartup,
+        client: MuxStartupClient,
+    ) -> Option<MuxStartupDelivery> {
+        let Stage::Complete(delivery) = std::mem::replace(&mut plan.stage, Stage::Consumed) else {
+            return None;
+        };
+        let matches = matches!(
+            (delivery, client),
+            (MuxStartupDelivery::Attached(_), MuxStartupClient::Original)
+                | (MuxStartupDelivery::Direct, MuxStartupClient::Vacant)
+        );
+        (matches && self.lifecycle.startup_finished(&plan.permit)).then_some(delivery)
     }
 }
 
@@ -357,6 +394,83 @@ mod tests {
             original_transport_required: false,
             dispatch_attempted: false,
         }
+    }
+
+    fn attached(session: &mut SessionTerminal) -> MuxStartup {
+        let mut view = plan(session, Some(MuxStartupPane::Live), admitted(false));
+        session
+            .take_mux_startup_attachment(&mut view, Instant::now())
+            .unwrap();
+        assert!(session.acknowledge_mux_startup_attachment(&mut view));
+        assert!(session.finish_lifecycle(&view.permit, 1.0));
+        view
+    }
+
+    fn direct(session: &mut SessionTerminal) -> MuxStartup {
+        let mut fresh = plan(session, None, admitted(false));
+        session
+            .take_mux_startup_creation(&mut fresh, None, false)
+            .unwrap();
+        assert_eq!(
+            session.take_mux_startup_fallback(&mut fresh, missing_target()),
+            MuxFallbackAction::Direct
+        );
+        assert!(session.finish_lifecycle(&fresh.permit, 2.0));
+        fresh
+    }
+
+    #[test]
+    fn a_lost_or_changed_viewer_never_permits_direct_launch_or_retry() {
+        use MuxStartupClient::{Changed, Original, Vacant};
+        let mut session = terminal();
+        for wrong in [Vacant, Changed] {
+            let mut view = attached(&mut session);
+            assert_eq!(session.take_mux_startup_delivery(&mut view, wrong), None);
+            assert_eq!(session.take_mux_startup_delivery(&mut view, Original), None);
+        }
+        let mut view = attached(&mut session);
+        assert_eq!(
+            session.take_mux_startup_delivery(&mut view, Original),
+            Some(MuxStartupDelivery::Attached(MuxStartupAttachment {
+                restored: true,
+                respawned: false,
+            }))
+        );
+        assert_eq!(session.take_mux_startup_delivery(&mut view, Original), None);
+    }
+
+    #[test]
+    fn direct_launch_requires_the_original_vacancy_and_a_consumable_fallback() {
+        use MuxStartupClient::{Changed, Original, Vacant};
+        let mut session = terminal();
+        for wrong in [Original, Changed] {
+            let mut fresh = direct(&mut session);
+            assert_eq!(session.take_mux_startup_delivery(&mut fresh, wrong), None);
+            assert_eq!(session.take_mux_startup_delivery(&mut fresh, Vacant), None);
+        }
+        let mut fresh = direct(&mut session);
+        assert_eq!(
+            session.take_mux_startup_delivery(&mut fresh, Vacant),
+            Some(MuxStartupDelivery::Direct)
+        );
+        assert_eq!(session.take_mux_startup_delivery(&mut fresh, Vacant), None);
+    }
+
+    #[test]
+    fn delivery_expires_on_another_activation_or_even_a_short_lived_client() {
+        use MuxStartupClient::{Original, Vacant};
+        let mut session = terminal();
+        let mut view = attached(&mut session);
+        let mut fresh = direct(&mut session);
+        assert_eq!(session.take_mux_startup_delivery(&mut view, Original), None);
+        session.bind_client(crate::session_terminal::TerminalClientKind::Shell);
+        session.clear_client();
+        assert_eq!(session.take_mux_startup_delivery(&mut fresh, Vacant), None);
+        let mut view = attached(&mut session);
+        assert_eq!(
+            terminal().take_mux_startup_delivery(&mut view, Original),
+            None
+        );
     }
 
     #[test]

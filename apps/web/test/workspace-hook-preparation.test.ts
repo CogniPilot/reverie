@@ -429,6 +429,36 @@ it.each(['interactive-mux','interactive-direct','shell-mux','shell-direct'] as c
     } finally {mux.destroy();}
   });
 
+it.each(['interactive', 'shell', 'prompt'] as const)(
+  'an intervening terminal client invalidates a prepared direct %s launch even after exit', async kind => {
+    vi.stubEnv('REVERIE_WORKER_SOCKET', '');
+    vi.stubEnv('REVERIE_WORKER_VIEWER_SOCKET', '');
+    const session = new Session({ workingDir: workspace, mode: kind === 'shell' ? 'shell' : 'claude', useMux: false });
+    sessions.push(session);
+    session.on('error', vi.fn());
+    const { terminalState } = session as unknown as {
+      terminalState: import('../src/owner-auth/native-module.js').NativeSessionTerminal;
+    };
+    const prepare = ProviderLaunchPublication.prototype.prepare;
+    const intervened = vi.fn();
+    vi.spyOn(ProviderLaunchPublication.prototype, 'prepare').mockImplementationOnce(
+      async function (this: ProviderLaunchPublication, subject, execution) {
+        await prepare.call(this, subject, execution);
+        terminalState.bindClient('shell');
+        terminalState.clearClient();
+        intervened();
+      },
+    );
+    vi.mocked(spawnPty).mockImplementationOnce(() => { throw new Error('stale launch reached the physical PTY'); });
+    const start = kind === 'prompt' ? session.runPrompt('do not launch')
+      : kind === 'interactive' ? session.startInteractive() : session.startShell();
+    await expect(start).rejects.toThrow();
+    expect(intervened).toHaveBeenCalledOnce();
+    expect(spawnPty).not.toHaveBeenCalled();
+    expect(session.pid).toBeNull();
+  },
+);
+
 it.each(['interactive','shell'] as const)('ordinary local %s startup still dispatches its provider without worker configuration', async kind => {
   vi.stubEnv('REVERIE_WORKER_SOCKET',''); vi.stubEnv('REVERIE_WORKER_VIEWER_SOCKET','');
   const session = new Session({workingDir:workspace,mode:kind === 'shell'?'shell':'claude',useMux:false});sessions.push(session);
@@ -450,6 +480,49 @@ it.each(['interactive','shell'] as const)('a dead attach-only %s pane uses atomi
   expect(mux.respawnPane).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({workerAttachOnly:true,onlyIfDead:true}));
   expect(mux.createSession).not.toHaveBeenCalled(); expect(spawnPty).not.toHaveBeenCalled();
   expect((session as unknown as {_muxSession:MuxSession})._muxSession).toBe(record);
+});
+
+it.each((['shell', 'interactive'] as const).flatMap(kind =>
+  (['lost', 'replaced', 'reregistered', 'unchanged'] as const).map(change => ({ kind, change }))
+))('rechecks the $kind viewer after mux attachment ($change)', async ({ kind, change }) => {
+  const id = '44444444-4444-4444-8444-444444444444';
+  const record = { sessionId: id, muxName: 'reverie-44444444', pid: 999_999_995, workingDir: workspace } as MuxSession;
+  let registered = true;
+  const mux = {
+    isAvailable: () => true, backend: 'tmux', getSession: () => record,
+    capturePaneRegistration: () => () => registered,
+    observeStartupPane: async () => 'live', setAttached: vi.fn(), clearPaneExit: vi.fn(),
+    respawnPane: vi.fn(), createSession: vi.fn(),
+  };
+  const session = new Session({
+    id, workingDir: workspace, mode: kind === 'shell' ? 'shell' : 'claude',
+    useMux: true, mux: mux as never, muxSession: record,
+    publicationStore: new StateStore(join(workspace, 'state.json')),
+  });
+  sessions.push(session);
+  const other = { pid: 999_999_991, onData: vi.fn(), onExit: vi.fn(), kill: vi.fn(), write: vi.fn(), resize: vi.fn() };
+  const target = session as unknown as { ptyProcess: unknown; _refreshConfigModel(): void };
+  const prepare = vi.spyOn(ProviderLaunchPublication.prototype, 'directPtyExecution');
+  // The pane permit has been released. Model refresh is the last hook
+  // before the workspace launch receives the completed attachment.
+  const refresh = vi.spyOn(target, '_refreshConfigModel').mockImplementationOnce(() => {
+    if (change === 'lost') target.ptyProcess = null;
+    if (change === 'replaced') target.ptyProcess = other;
+    if (change === 'reregistered') registered = false;
+  });
+  vi.mocked(spawnPty).mockClear();
+  const start = kind === 'shell' ? session.startShell() : session.startInteractive();
+  const result = await start.then(() => 'started', () => 'refused');
+  expect(refresh).toHaveBeenCalledOnce();
+  expect(prepare).not.toHaveBeenCalled();
+  expect(spawnPty).toHaveBeenCalledOnce();
+  expect(mux.createSession).not.toHaveBeenCalled();
+  expect(mux.respawnPane).not.toHaveBeenCalled();
+  expect(other.onData).not.toHaveBeenCalled();
+  expect(other.onExit).not.toHaveBeenCalled();
+  expect(other.kill).not.toHaveBeenCalled();
+  expect(result).toBe(change === 'unchanged' ? 'started' : 'refused');
+  if (change === 'replaced') expect(target.ptyProcess).toBe(other);
 });
 
 it('preserves the original mux record and refuses direct fallback after an unreadable startup observation', async () => {

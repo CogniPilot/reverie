@@ -17,14 +17,15 @@ enum Phase {
 pub struct PaneOperation {
     selection: SessionSelection,
     owner: Arc<()>,
+    transport: Arc<()>,
     sequence: u32,
 }
 
 /// The sole in-progress teardown of this session object's transports.
-pub(crate) struct PaneStop(StopCapture);
+pub(crate) struct PaneStop(TransportCapture);
 
-/// Observation alone cannot drive or release an active stop.
-pub(crate) struct StopCapture {
+/// Observation alone cannot drive or release a transport operation.
+pub(crate) struct TransportCapture {
     owner: Arc<()>,
     transport_generation: Arc<()>,
     sequence: u32,
@@ -72,10 +73,8 @@ pub enum RestoreTarget {
 }
 
 pub struct RestoreTransport {
-    owner: Arc<()>,
+    capture: TransportCapture,
     target: RestoreTarget,
-    generation: Arc<()>,
-    sequence: u32,
     attached: bool,
 }
 
@@ -212,22 +211,23 @@ impl Lifecycle {
 
     pub(super) fn restore_transport(&self, target: RestoreTarget) -> RestoreTransport {
         RestoreTransport {
-            owner: Arc::clone(&self.owner),
+            capture: self.capture_transport(),
             target,
-            generation: Arc::clone(&self.transport_generation),
-            sequence: self.sequence,
             attached: self.client.is_some(),
         }
     }
 
-    fn owns_restore(&self, restore: &RestoreTransport) -> bool {
-        self.phase == Phase::Live && Arc::ptr_eq(&self.owner, &restore.owner) && !self.in_flight()
+    pub(super) fn direct_slot_available(&self) -> bool {
+        self.phase == Phase::Live
+            && self.client.is_none()
+            && !self.in_flight()
+            && self.stop_available()
     }
 
     pub(super) fn restore_transport_original(&self, restore: &RestoreTransport) -> bool {
-        self.owns_restore(restore)
-            && self.sequence == restore.sequence
-            && Arc::ptr_eq(&self.transport_generation, &restore.generation)
+        self.phase == Phase::Live
+            && !self.in_flight()
+            && self.capture_current(&restore.capture)
             && self.client.is_some() == restore.attached
             && self.client.as_ref().is_none_or(|client| !client.exiting)
     }
@@ -236,11 +236,15 @@ impl Lifecycle {
     /// Only the first client installed from the captured generation can publish
     /// history, even if it exits before another client takes the same slot.
     fn restore_launch_ready(&self, restore: &RestoreTransport) -> bool {
-        self.owns_restore(restore)
-            && (self.sequence == restore.sequence
-                || restore.sequence.checked_add(1) == Some(self.sequence))
+        let original = &restore.capture;
+        self.phase == Phase::Live
+            && !self.in_flight()
+            && Arc::ptr_eq(&self.owner, &original.owner)
+            && (self.sequence == original.sequence
+                || original.sequence.checked_add(1) == Some(self.sequence))
             && self.client.as_ref().is_some_and(|client| {
-                !client.exiting && Arc::ptr_eq(&client.installed_from, &restore.generation)
+                !client.exiting
+                    && Arc::ptr_eq(&client.installed_from, &original.transport_generation)
             })
     }
 
@@ -270,15 +274,15 @@ impl Lifecycle {
         true
     }
 
-    pub(super) fn capture_stop(&self) -> StopCapture {
-        StopCapture {
+    pub(super) fn capture_transport(&self) -> TransportCapture {
+        TransportCapture {
             owner: Arc::clone(&self.owner),
             transport_generation: Arc::clone(&self.transport_generation),
             sequence: self.sequence,
         }
     }
 
-    pub(super) fn capture_current(&self, capture: &StopCapture) -> bool {
+    pub(super) fn capture_current(&self, capture: &TransportCapture) -> bool {
         Arc::ptr_eq(&self.owner, &capture.owner)
             && Arc::ptr_eq(&self.transport_generation, &capture.transport_generation)
             && self.sequence == capture.sequence
@@ -298,7 +302,7 @@ impl Lifecycle {
             plan: request.into(),
             stage: StopStage::Admitted,
         });
-        Some(PaneStop(self.capture_stop()))
+        Some(PaneStop(self.capture_transport()))
     }
 
     pub(super) fn stop_current(&self, claim: &PaneStop) -> bool {
@@ -363,12 +367,25 @@ impl Lifecycle {
         self.started_at
     }
 
-    pub(super) fn current(&self, operation: &PaneOperation) -> bool {
+    fn selected(&self, operation: &PaneOperation) -> bool {
         self.phase == Phase::Live
             && Arc::ptr_eq(&self.owner, &operation.owner)
             && self.sequence == operation.sequence
-            && self.active.contains(&operation.sequence)
             && operation.selection.current()
+    }
+
+    pub(super) fn current(&self, operation: &PaneOperation) -> bool {
+        self.selected(operation) && self.active.contains(&operation.sequence)
+    }
+
+    /// Only the original startup may install its first output subscription.
+    /// An intervening client invalidates delivery even if it has already exited.
+    pub(super) fn startup_finished(&self, operation: &PaneOperation) -> bool {
+        self.selected(operation)
+            && self.mux_activation == Some(operation.sequence)
+            && !self.active.contains(&operation.sequence)
+            && self.client.is_none()
+            && Arc::ptr_eq(&operation.transport, &self.transport_generation)
     }
 
     pub(super) fn claim_mux_activation(&mut self, operation: &PaneOperation) -> bool {
@@ -388,6 +405,7 @@ impl Lifecycle {
         Some(PaneOperation {
             selection: subject.select(),
             owner: Arc::clone(&self.owner),
+            transport: Arc::clone(&self.transport_generation),
             sequence: self.sequence,
         })
     }
@@ -398,10 +416,7 @@ impl Lifecycle {
         }
         // Retire even a superseded permit, but only its original live
         // selection can publish a start time or trigger a model refresh.
-        if self.phase != Phase::Live
-            || self.sequence != operation.sequence
-            || !operation.selection.current()
-        {
+        if !self.selected(operation) {
             return false;
         }
         self.started_at = at;

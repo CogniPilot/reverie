@@ -262,6 +262,9 @@ async function paidFixture(originalDead = true, canonicalReady = false) {
     launchCurrent = false;
     transport.registered = undefined;
   };
+  const target = session as unknown as { _answerFirstRunScreen(): void; _scheduleFullAccessCheck(): unknown };
+  const answer = vi.spyOn(target, '_answerFirstRunScreen');
+  const check = vi.spyOn(target, '_scheduleFullAccessCheck');
   await expect(session.startInteractive()).rejects.toThrow('unconfirmed');
   expect(transport.exits).toHaveLength(1);
   expect(() => buildDockerLaunchCommand(launchOptions)).toThrow('already held');
@@ -279,7 +282,12 @@ async function paidFixture(originalDead = true, canonicalReady = false) {
   expect(denial.rows[session.id].transport).toBe('docker');
   expect(retained()).toBe(true);
   expect(pane).toBeDefined();
+  expect(transport.data).toHaveLength(1);
   transport.data[0]!('❯ retained unsent draft');
+  expect(answer).not.toHaveBeenCalled();
+  expect(check).not.toHaveBeenCalled();
+  answer.mockRestore();
+  check.mockRestore();
   const screen = session.terminalBuffer;
   // A real public PTY exit, not a writable Session field, establishes the lost
   // outer client. Native target liveness remains independently positive.

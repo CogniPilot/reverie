@@ -1,8 +1,14 @@
 use super::OfficeSessionTerminal;
 use napi_derive::napi;
 use reverie_core::session_terminal::startup::{
-    SessionLaunchRoute, SessionStartKind, SessionStartObservation, SessionStartRefusal,
+    DirectPtyVacancy, SessionLaunchRoute, SessionStartKind, SessionStartObservation,
+    SessionStartRefusal,
 };
+
+#[napi]
+pub struct OfficeDirectPtyVacancy {
+    original: DirectPtyVacancy,
+}
 
 #[napi(string_enum = "kebab-case")]
 pub enum OfficeSessionStartKind {
@@ -49,6 +55,18 @@ pub struct OfficeSessionStartObservation {
 
 #[napi]
 impl OfficeSessionTerminal {
+    #[napi]
+    pub fn direct_pty_vacancy(&self) -> Option<OfficeDirectPtyVacancy> {
+        self.terminal
+            .direct_pty_vacancy()
+            .map(|original| OfficeDirectPtyVacancy { original })
+    }
+
+    #[napi]
+    pub fn direct_pty_vacancy_current(&self, vacancy: &OfficeDirectPtyVacancy) -> bool {
+        self.terminal.direct_pty_vacancy_current(&vacancy.original)
+    }
+
     #[napi]
     pub fn session_start_decision(
         &self,
