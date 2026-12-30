@@ -659,9 +659,9 @@ jobs:
   native-hooks:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    # Cold native compilation and console checks can consume two hours before
-    # the worker image reaches hook acceptance.
-    timeout-minutes: 200
+    # A cold worker image was still compiling at 200 minutes. Allow the same
+    # build and acceptance window as the other checked image jobs.
+    timeout-minutes: 300
     permissions:
       contents: read
     steps:
