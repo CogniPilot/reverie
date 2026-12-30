@@ -146,7 +146,6 @@ import { ownerStopPending } from '../owner-stop-journal.js';
 import { HostResumeHandler, HostWorkerResumeStream } from '../host-worker-resume.js';
 import { spendRebootRestore, autoRestorePinnedIfEnabled } from './routes/reboot-restore-routes.js';
 import { planMoveDestination } from '../plan-move-destination.js';
-import { planSavedRebootOffer } from '../reboot-restore.js';
 import { rebootRestoreRegistry } from './reboot-restore-registry.js';
 import { dataPath, getDataDir, REVERIE_INSTANCE, resolveTmuxSocketName } from '../config/instance.js';
 import { normalizeBasePath, stripBasePath, joinBasePath } from '../config/base-path.js';
@@ -5333,6 +5332,7 @@ export class WebServer extends EventEmitter {
   private async planRebootRestoreOffer(dead: string[], livePaneCount: number): Promise<number> {
     if (dead.length === 0) return 0;
 
+    const install = rebootRestoreRegistry.beginBoot();
     const personal = dead.filter(id => this.companyService.allowsPersonalSessionRestore(id));
     const codexRepairs = personal.flatMap(id => {
       const saved = this.store.getSession(id);
@@ -5368,24 +5368,23 @@ export class WebServer extends EventEmitter {
     // Company recovery owns these sessions even if a later move releases the old ID.
     const stillPersonal = personal.filter(id => this.companyService.allowsPersonalSessionRestore(id));
     const snapshot = this.store.captureBootOffer(stillPersonal);
-    const plan = planSavedRebootOffer(snapshot, {
+    const plan = install(snapshot, {
       livePaneCount,
       deadSessionCount: dead.length,
       uptimeSeconds: osUptime(),
     });
     if (!plan) return 0;
-    const { restore, skipped } = plan;
+    const { offered, skipped } = plan;
     if (skipped.length > 0) {
       console.log(`[Server] Reboot restore is passing over ${skipped.length} dead session(s):`);
       for (const rejection of skipped) {
         console.log(`[Server]   ${rejection.sessionId}: ${rejection.reason}`);
       }
     }
-    rebootRestoreRegistry.set(restore);
-    if (restore.length > 0) {
-      console.log(`[Server] Host reboot detected; offering ${restore.length} session(s) for restore`);
+    if (offered > 0) {
+      console.log(`[Server] Host reboot detected; offering ${offered} session(s) for restore`);
     }
-    return restore.length;
+    return offered;
   }
 
   /** Apply the native restore plan to this session and its application effects. */

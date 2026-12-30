@@ -8,7 +8,7 @@ import { nativeThreadProfile, observedStockThreadProtocol } from './utils/native
 import { nativeOffice } from './owner-auth/native-module.js';
 
 /** The native snapshot checks these observations against the same saved records it offers. */
-interface RebootEvidence {
+export interface RebootEvidence {
   livePaneCount: number;
   deadSessionCount: number;
   uptimeSeconds: number;
@@ -58,9 +58,26 @@ export type RebootAdmission =
     'rebuild-failed' | 'operation-unconfirmed' | 'already-live' | 'capacity-reached' | 'workspace-missing'
   >;
 
+export interface RebootRegistration {
+  id: string;
+  reported?: string;
+  selected?: string;
+}
+
+export interface NativeRebootPaneSnapshot {
+  observe(protocol: (mode: string) => string): NativeRebootLivePanes;
+}
+
+export interface NativeRebootLivePanes {
+  screen(offers: readonly Pick<RebootRestoreEntry, 'sessionId' | 'resumeConversationId'>[]): {
+    accepted: number[];
+    skipped: RebootRestoreRejection[];
+  };
+}
+
 export interface RebootObservations {
   ownerCurrent: boolean;
-  live?: { sessions: string[]; conversations: string[] };
+  live?: NativeRebootLivePanes;
 }
 
 /** One restorable session, as the banner shows it and the rebuild replays it. */
@@ -86,23 +103,17 @@ export interface RebootRestorePlan {
 
 type NativeRestorePlan = { restore: string[]; skipped: RebootRestoreRejection[] };
 
+declare const savedBootOffer: unique symbol;
 export interface NativeSavedBootOffer {
-  plan(observed: RebootEvidence, protocol: (mode: string) => string): NativeRestorePlan | null | undefined;
+  readonly [savedBootOffer]: true;
 }
 
 function decodePlan(plan: NativeRestorePlan): RebootRestorePlan {
   return { restore: plan.restore.map(wire => JSON.parse(wire) as RebootRestoreEntry), skipped: plan.skipped };
 }
 
-function stockProtocolWire(mode: string): string {
+export function stockProtocolWire(mode: string): string {
   return JSON.stringify(observedStockThreadProtocol(mode));
-}
-
-export function planSavedRebootOffer(
-  snapshot: NativeSavedBootOffer, observed: RebootEvidence
-): RebootRestorePlan | undefined {
-  const plan = snapshot.plan(observed, stockProtocolWire);
-  return plan ? decodePlan(plan) : undefined;
 }
 
 /**
@@ -156,20 +167,10 @@ export function nativeOpenCodeThread(state: Pick<SessionState, 'mode' | 'openCod
  */
 export function rejectAlreadyLive(
   entries: readonly RebootRestoreEntry[],
-  liveSessionIds: Iterable<string>,
-  liveConversationIds: Iterable<string>
+  live: NativeRebootLivePanes,
 ): RebootRestorePlan {
-  const restore: RebootRestoreEntry[] = [];
-  const skipped: RebootRestoreRejection[] = [];
-  const conflicts = nativeOffice().officeRebootRestoreConflicts(entries, [...liveSessionIds], [...liveConversationIds]);
-  entries.forEach((entry, index) => {
-    if (conflicts[index]) {
-      skipped.push({ sessionId: entry.sessionId, reason: 'already-live' });
-    } else {
-      restore.push(entry);
-    }
-  });
-  return { restore, skipped };
+  const { accepted, skipped } = live.screen(entries);
+  return { restore: accepted.map(index => entries[index]), skipped };
 }
 
 /** A registered launch and a saved record must identify the same native thread. */

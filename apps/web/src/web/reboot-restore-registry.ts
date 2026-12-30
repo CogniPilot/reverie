@@ -1,7 +1,11 @@
 /** Connect console visibility and launch effects to the native reboot offer. */
 import { nativeOffice } from '../owner-auth/native-module.js';
 import type { LaptopBinding } from '../laptop-reconnect.js';
-import type { RebootAdmission, RebootObservations, RebootRestoreEntry } from '../reboot-restore.js';
+import {
+  stockProtocolWire,
+  type NativeSavedBootOffer, type RebootAdmission, type RebootEvidence,
+  type RebootObservations, type RebootRestoreEntry, type RebootRestoreRejection,
+} from '../reboot-restore.js';
 
 type SelectSession = (owner: string | undefined, sessionId: string) => boolean;
 type RestoreRow = { id: string; owner?: string };
@@ -37,7 +41,23 @@ interface NativeLaptopAttachment {
   current(employee?: LaptopBinding): boolean;
 }
 
+declare const preparedBoot: unique symbol;
+interface NativeBootOffer {
+  readonly [preparedBoot]: true;
+}
+interface NativeBootScan {
+  prepare(
+    saved: NativeSavedBootOffer, observed: RebootEvidence, protocol: (mode: string) => string,
+  ): NativeBootOffer | null | undefined;
+}
+interface BootSummary {
+  offered: number;
+  skipped: RebootRestoreRejection[];
+}
+
 export interface NativeRebootPlan {
+  beginBoot(): NativeBootScan;
+  installBoot(offer: NativeBootOffer, now: number): BootSummary | null | undefined;
   laptopAttachments(bindings: LaptopBinding[], now: number, running?: unknown[]): NativeLaptopAttachment[];
   laptopConnected(attempt: NativeLaptopAttachment, now: number, employee?: LaptopBinding): boolean;
   review(caller: RebootCaller, operation: RebootOperation, now: number, body?: string): NativeRebootRequest | null | undefined;
@@ -114,6 +134,17 @@ export class RebootRestoreRegistry {
 
   private get plan(): NativeRebootPlan {
     return this.binding ??= new (nativeOffice().OfficeRebootPlan)();
+  }
+
+  /** Capture the current offer before account or company lookups can yield.
+   * Only the count and rejected rows return to the startup logger. */
+  beginBoot() {
+    const plan = this.plan;
+    const scan = plan.beginBoot();
+    return (saved: NativeSavedBootOffer, observed: RebootEvidence): BootSummary | undefined => {
+      const offer = scan.prepare(saved, observed, stockProtocolWire);
+      return offer ? plan.installBoot(offer, Date.now()) ?? undefined : undefined;
+    };
   }
 
   set(entries: readonly RebootRestoreEntry[]): void {

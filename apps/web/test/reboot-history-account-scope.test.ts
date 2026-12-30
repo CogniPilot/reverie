@@ -23,6 +23,49 @@ afterEach(() => {
   reloadCliRegistry();
 });
 
+const planAtBoot = (WebServer.prototype as unknown as {
+  planRebootRestoreOffer(dead: string[], live: number): Promise<number>;
+}).planRebootRestoreOffer;
+
+function bootRow(id: string): SessionState {
+  return { id, mode: 'claude', workingDir: process.cwd(), pid: 42, status: 'idle', lastActivityAt: 1 } as SessionState;
+}
+
+it('keeps a newer offer when the original startup scan returns late', async () => {
+  const old = bootRow('previous');
+  const current = bootRow('current');
+  const store = fixtureStore('boot-overlap.json', { previous: old });
+  const allowed = vi.fn(() => true).mockImplementationOnce(() => {
+    rebootRestoreRegistry.set([{
+      sessionId: current.id, workingDir: current.workingDir, mode: 'claude',
+      resumeConversationId: current.id, state: current,
+    }]);
+    return true;
+  });
+  const count = await planAtBoot.call({
+    store, companyService: { allowsPersonalSessionRestore: allowed },
+  }, [old.id], 0);
+  expect(rebootRestoreRegistry.list(() => true).map(entry => entry.sessionId)).toEqual(['current']);
+  expect(count).toBe(0);
+});
+
+it('counts each saved session once even when the mux reports a duplicate', async () => {
+  const store = fixtureStore('boot-duplicate.json', { once: bootRow('once') });
+  expect(await planAtBoot.call({
+    store, companyService: { allowsPersonalSessionRestore: () => true },
+  }, ['once', 'once'], 0)).toBe(1);
+  expect(rebootRestoreRegistry.list(() => true).map(entry => entry.sessionId)).toEqual(['once']);
+});
+
+it('rejects a malformed saved owner without losing other recovery entries', async () => {
+  const invalid = { ...bootRow('invalid'), owner: 42 } as unknown as SessionState;
+  const store = fixtureStore('boot-owner.json', { invalid, valid: bootRow('valid') });
+  expect(await planAtBoot.call({
+    store, companyService: { allowsPersonalSessionRestore: () => true },
+  }, ['invalid', 'valid'], 0)).toBe(1);
+  expect(rebootRestoreRegistry.list(() => true).map(entry => entry.sessionId)).toEqual(['valid']);
+});
+
 it('keeps the employee session out of the boot offer even if it is rebound later', async () => {
   const state = (id: string) => ({
     id, mode: 'claude', workingDir: process.cwd(), pid: 42, status: 'idle', createdAt: 1, lastActivityAt: 1,
@@ -31,10 +74,7 @@ it('keeps the employee session out of the boot offer even if it is rebound later
   const store = fixtureStore('boot-personal-state.json', rows);
   const readFullTable = vi.spyOn(store, 'getSessions');
   const companySessions = new Set(['employee']);
-  const method = (WebServer.prototype as unknown as {
-    planRebootRestoreOffer(dead: string[], live: number): Promise<number>;
-  }).planRebootRestoreOffer;
-  expect(await method.call({
+  expect(await planAtBoot.call({
     store,
     companyService: { allowsPersonalSessionRestore: (id: string) => !companySessions.has(id) },
   }, Object.keys(rows), 0)).toBe(1);
@@ -48,10 +88,7 @@ it('keeps the older activity comparison for imported string timestamps', async (
     id: 'legacy', mode: 'claude', workingDir: process.cwd(), pid: 42, status: 'idle', lastActivityAt: '1',
   } as unknown as SessionState;
   const store = fixtureStore('boot-legacy-activity.json', { legacy: row });
-  const method = (WebServer.prototype as unknown as {
-    planRebootRestoreOffer(dead: string[], live: number): Promise<number>;
-  }).planRebootRestoreOffer;
-  expect(await method.call({
+  expect(await planAtBoot.call({
     store,
     companyService: { allowsPersonalSessionRestore: () => true },
   }, ['legacy'], 0)).toBe(1);

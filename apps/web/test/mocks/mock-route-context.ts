@@ -236,8 +236,18 @@ export type MockRouteContext = ReturnType<typeof createMockRouteContext>;
 
 export function createMockRebootRestoreContext(options?: MockRouteOptions) {
   const sessions = new LiveSessionMap();
+  const context = createMockRouteContext(options, sessions);
+  const captureRebootPanes: StateStore['captureRebootPanes'] = panes => {
+    const saved = new (nativeOffice().OfficeStateSessions)();
+    for (const { id } of panes) {
+      const record: unknown = context.store.getSession(id);
+      if (record != null) saved.set(id, JSON.stringify(record));
+    }
+    return saved.captureRebootPanes(panes);
+  };
   return {
-    ...createMockRouteContext(options, sessions),
+    ...context,
+    store: { ...context.store, captureRebootPanes },
     claimSessionVacancy: sessions.claimVacancy.bind(sessions),
   };
 }

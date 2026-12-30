@@ -2890,11 +2890,6 @@ interface OfficeModule {
     read: (id: string) => { record: string; protocol: string } | undefined,
     workspaceExists: (directory: string) => boolean,
   ): { restore: string[]; skipped: RebootRestoreRejection[] };
-  officeRebootRestoreConflicts(
-    offers: readonly { sessionId: string; resumeConversationId: string }[],
-    sessions: string[],
-    conversations: string[],
-  ): boolean[];
   officeAdmitRebootRequest(entry: string, observations: RebootObservations): RebootAdmission;
   OfficeBoardIssues: { open(wire: string): NativeBoardIssues };
   officeLoadBoard(path: string): Promise<NativeBoardRevision>;
@@ -3300,7 +3295,7 @@ export function nativeOffice(): OfficeModule {
     'OfficeBoxedCompany', 'OfficeBoxedConfiguration', 'officeParseBoxedConfiguration', 'officeValidateBoxedJson',
     'officeDockerRecipeFields', 'officeDockerSource', 'officeDockerRecipeDigest', 'officeNativeThreadRead',
     'officeNativeThreadLaunch', 'officeNativeRebootSelection',
-    'officePlanRebootRestore', 'officeRebootRestoreConflicts', 'OfficeRebootPlan',
+    'officePlanRebootRestore', 'OfficeRebootPlan',
     'officeAdmitRebootRequest',
     'officeBootSessionConfig', 'officeRebootSessionConfig',
     'OfficeBoardIssues', 'officeLoadBoard', 'officeLoadBoardNow', 'officeBoardIssue', 'officeBoardTrack', 'officeBoardDecision', 'officeBoardEntry', 'officeBoardIdentity', 'officeBoardCapabilities', 'officeBoardDecisionExact', 'officeBoardNote',
@@ -3440,6 +3435,7 @@ export function nativeOffice(): OfficeModule {
     'hold', 'contains', 'canClearAbsent', 'setRow', 'removeRow', 'observeSaved',
   ]);
   requireNativeMethods(candidate.OfficeStateSessions, [
+    'captureBootOffer', 'captureRebootPanes',
     'readField', 'selectField', 'patchField', 'checkpointFields', 'sealFields', 'rollbackFields', 'snapshot',
   ]);
   requireNativeMethods(candidate.OfficeSessionStop, ['settleRegistration']);
@@ -3452,6 +3448,7 @@ export function nativeOffice(): OfficeModule {
     'settleRebuild', 'finishRebuildDiscard', 'reviewSessionDeletion', 'retireSavedDeletion', 'reviewBulkDeletion', 'bindDeletion',
   ]);
   requireNativeMethods(candidate.OfficeRebootPlan, [
+    'beginBoot', 'installBoot', 'admitRebuild',
     'review', 'settle', 'selected', 'automaticPass', 'nextAutomatic', 'laptopAttachments', 'laptopConnected',
   ]);
   // Older builds expose the same constructor but acknowledge a signal before exit.

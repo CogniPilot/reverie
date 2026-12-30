@@ -1,10 +1,13 @@
 //! Capture the boot offer's rows before invoking external observations.
 use super::{SessionFragments, Value, read_row};
+use indexmap::IndexMap;
 use serde_json::value::RawValue;
 use std::sync::Arc;
 
+pub struct SavedRebootRows(IndexMap<Vec<u16>, Option<Arc<RawValue>>>);
+
 pub struct SavedBootOffer {
-    rows: Vec<(Vec<u16>, Option<Arc<RawValue>>)>,
+    rows: SavedRebootRows,
     latest_activity: Option<f64>,
 }
 
@@ -14,7 +17,13 @@ impl SavedBootOffer {
     }
 
     pub fn rows(&self) -> impl Iterator<Item = (&[u16], Option<&str>)> {
-        self.rows
+        self.rows.rows()
+    }
+}
+
+impl SavedRebootRows {
+    pub fn rows(&self) -> impl Iterator<Item = (&[u16], Option<&str>)> {
+        self.0
             .iter()
             .map(|(id, row)| (id.as_slice(), row.as_ref().map(|row| row.get())))
     }
@@ -25,6 +34,16 @@ impl SessionFragments {
         let latest_activity = self.rows.values().try_fold(0.0_f64, |latest, raw| {
             activity_stamp(raw.get()).map(|stamp| latest.max(stamp))
         });
+        SavedBootOffer {
+            rows: self.capture_reboot_rows(ids),
+            latest_activity,
+        }
+    }
+
+    /// Read only live registrations on the dispatch path. Boot activity
+    /// is a separate whole-store observation made at startup.
+    pub fn capture_reboot_rows(&self, ids: Vec<Vec<u16>>) -> SavedRebootRows {
+        // Multiple mux observations of one ID designate one saved row, in first-seen order.
         let rows = ids
             .into_iter()
             .map(|id| {
@@ -32,10 +51,7 @@ impl SessionFragments {
                 (id, original)
             })
             .collect();
-        SavedBootOffer {
-            rows,
-            latest_activity,
-        }
+        SavedRebootRows(rows)
     }
 }
 
@@ -79,7 +95,7 @@ mod tests {
                 r#"{"id":"other","lastActivityAt":11,"createdAt":17}"#.into(),
             )
             .unwrap();
-        let snapshot = store.capture_boot_offer(vec![id("first"), id("missing")]);
+        let snapshot = store.capture_boot_offer(vec![id("first"), id("missing"), id("first")]);
         store.remove(&id("first"));
         assert_eq!(snapshot.latest_activity(), Some(11.0));
         assert_eq!(

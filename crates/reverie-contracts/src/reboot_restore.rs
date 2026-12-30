@@ -29,7 +29,11 @@ impl OfferSnapshot {
     /// Capture the original JSON without projecting away unrecognized record fields.
     pub fn capture(wire: String) -> Result<(Vec<u16>, Self), ParseError> {
         // One additional object surrounds the saved record accepted by select().
-        let Value::Object(entry) = js_json::parse(&wire, 129)? else {
+        Self::checked(js_json::parse(&wire, 129)?, wire)
+    }
+
+    fn checked(value: Value, wire: String) -> Result<(Vec<u16>, Self), ParseError> {
+        let Value::Object(entry) = value else {
             return Err(ParseError::Syntax);
         };
         let Some(Value::String(id)) = entry.get("sessionId") else {
@@ -74,6 +78,10 @@ impl OfferSnapshot {
 
     pub fn wire(&self) -> &str {
         &self.wire
+    }
+
+    pub fn into_wire(self) -> String {
+        self.wire
     }
 
     pub fn owner(&self) -> Option<&[u16]> {
@@ -133,11 +141,7 @@ fn snapshot_owner(record: &Object) -> Result<Option<&[u16]>, ParseError> {
     }
 }
 
-pub enum Selection {
-    Offer { working_dir: Vec<u16>, wire: String },
-    Skip(Rejection),
-}
-
+#[derive(Debug, Eq, PartialEq)]
 pub enum Rejection {
     WrongRecord,
     Ended,
@@ -166,15 +170,6 @@ impl Rejection {
     }
 }
 
-pub fn select(
-    id: &[u16],
-    record: &str,
-    protocol: &RebootProtocol,
-    allow_missing_pid: bool,
-) -> Result<Selection, ParseError> {
-    Ok(SavedOfferCandidate::parse(record)?.select(id, protocol, allow_missing_pid))
-}
-
 /// The original saved record, kept across the trusted registry observation.
 pub struct SavedOfferCandidate(Object);
 
@@ -192,45 +187,65 @@ impl SavedOfferCandidate {
         }
     }
 
+    pub fn effective_mode(&self) -> Vec<u16> {
+        self.mode()
+            .map_or_else(|| "claude".encode_utf16().collect(), <[u16]>::to_vec)
+    }
+
+    /// Observing a live conversation needs the active codec only. This
+    /// neither requests a launch nor depends on permission to launch again.
+    pub fn occupied_thread(
+        &self,
+        id: &[u16],
+        protocol: &RebootProtocol,
+    ) -> Result<Option<Vec<u16>>, ParseError> {
+        if !matches!(self.0.get("id"), Some(Value::String(saved)) if saved == id) {
+            return Err(ParseError::Syntax);
+        }
+        let Some(profile) = protocol.profile else {
+            return Ok(None);
+        };
+        match profile.read_from(&self.0) {
+            Some(Value::String(target)) if !target.is_empty() => Ok(Some(target.clone())),
+            Some(Value::String(_)) | None => Ok(None),
+            _ => Err(ParseError::Syntax),
+        }
+    }
+
     pub fn select(
         self,
         id: &[u16],
         protocol: &RebootProtocol,
         allow_missing_pid: bool,
-    ) -> Selection {
-        select_record(id, self.0, protocol, allow_missing_pid)
+    ) -> Result<OfferSnapshot, Rejection> {
+        let record = self.0;
+        eligible(id, &record, allow_missing_pid)?;
+        let Some((_, Value::String(target))) = protocol.select(&record) else {
+            return Err(Rejection::UnsupportedRuntime);
+        };
+        let target = target.clone();
+        let Some(Value::String(working_dir)) =
+            record.get("workingDir").filter(|value| truthy(value))
+        else {
+            return Err(Rejection::MissingWorkspace);
+        };
+        let working_dir = working_dir.clone();
+        offer_snapshot(id, record, working_dir, target)
     }
 }
 
-fn select_record(
+fn offer_snapshot(
     id: &[u16],
     record: Object,
-    protocol: &RebootProtocol,
-    allow_missing_pid: bool,
-) -> Selection {
-    if let Err(reason) = eligible(id, &record, allow_missing_pid) {
-        return Selection::Skip(reason);
-    }
-    let Some((_, Value::String(target))) = protocol.select(&record) else {
-        return Selection::Skip(Rejection::UnsupportedRuntime);
-    };
-    let Some(Value::String(working_dir)) = record.get("workingDir").filter(|value| truthy(value))
-    else {
-        return Selection::Skip(Rejection::MissingWorkspace);
-    };
-    let working_dir = working_dir.clone();
-    let target = target.clone();
-    let wire = offer_wire(id, record, &working_dir, target);
-    Selection::Offer { working_dir, wire }
-}
-
-fn offer_wire(id: &[u16], record: Object, working_dir: &[u16], target: Vec<u16>) -> String {
+    working_dir: Vec<u16>,
+    target: Vec<u16>,
+) -> Result<OfferSnapshot, Rejection> {
     let mut offer = Object::default();
     offer.set("sessionId", Value::String(id.to_vec()));
     if let Some(name) = record.get("name") {
         offer.set("name", name.clone());
     }
-    offer.set("workingDir", Value::String(working_dir.to_vec()));
+    offer.set("workingDir", Value::String(working_dir));
     if let Some(owner) = record.get("owner") {
         offer.set("owner", owner.clone());
     }
@@ -243,8 +258,11 @@ fn offer_wire(id: &[u16], record: Object, working_dir: &[u16], target: Vec<u16>)
     offer.set("resumeConversationId", Value::String(target));
     offer.set("state", Value::Object(record));
     let mut wire = String::new();
-    js_json::stringify(&Value::Object(offer), &mut wire);
-    wire
+    let value = Value::Object(offer);
+    js_json::stringify(&value, &mut wire);
+    OfferSnapshot::checked(value, wire)
+        .map(|(_, snapshot)| snapshot)
+        .map_err(|_| Rejection::WrongRecord)
 }
 
 /// The current panes observed before spending a restore plan. A conflict

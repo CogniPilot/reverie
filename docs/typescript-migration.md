@@ -1382,6 +1382,23 @@ to detect a container restart. An unavailable or inconsistent observation
 falls back to host uptime. The console supplies that fallback, the mux
 counts and the current launch protocols.
 
+The Rust application captures the current offer before the console consults
+the company and account services. It selects each saved ID once in mux order,
+keeps the original records in Rust and publishes the whole offer only if
+the plan is still current and idle. A replacement, dismissal or active
+claim prevents an older startup scan from taking over. The console gets an
+installed count and per-row rejections for its startup log. A malformed
+owner excludes only the affected row.
+
+Before a rebuild, the Rust reader takes the saved rows for the live pane
+registrations. It compares both live thread reports and the saved target
+selected by each active codec. For a Claude pane whose first provider report
+is still pending, this includes the saved chain tail, resume target or
+original session ID. The reader excludes earlier turns and inactive provider
+settings. It resolves each mode once per observation. The console supplies
+the live registrations and launch profiles and receives an opaque view.
+Each admission checks a fresh view, including after asynchronous preparation.
+
 Rust validates manual reboot recovery requests, scopes the offer to the
 caller and projects the public banner. The console checks which candidate
 IDs still belong to personal sessions. Rust checks the offer identity,

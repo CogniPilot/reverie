@@ -10,6 +10,8 @@ pub mod deletion;
 pub mod history_index;
 pub mod laptop_reconnect;
 pub mod pane_waits;
+pub mod reboot_offer;
+pub mod reboot_panes;
 pub mod reboot_request;
 pub mod settings_restore;
 pub mod subagent_descriptions;

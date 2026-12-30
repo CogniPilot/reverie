@@ -18,7 +18,8 @@ pub use publication::{
 use publication::{InitialFile, StateStartup};
 pub use records::{
     DetachedRetirement, SavedBootOffer, SavedCodexThreadRepair, SavedDeletion, SavedPaneRestore,
-    SavedPin, SessionFragments, SessionRetirement, StaleSession, StaleSessionSweep,
+    SavedPin, SavedRebootRows, SessionFragments, SessionRetirement, StaleSession,
+    StaleSessionSweep,
 };
 
 use crate::error::{Result, StoreError, StoreFault, need};

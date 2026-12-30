@@ -34,7 +34,8 @@ import {
 } from '../route-helpers.js';
 import { rebootRestoreRegistry, type RebootClaim, type RebootOperation } from '../reboot-restore-registry.js';
 import {
-  nativeResumeThread,
+  stockProtocolWire,
+  type RebootRegistration,
   rejectAlreadyLive,
   type RebootObservations,
   type RebootRestoreEntry,
@@ -115,18 +116,12 @@ function retainHeldRestore(ctx: RebootRestoreCtx, session: Session, published: (
 // The live registration can precede its saved record. Include both until
 // publication catches up and exclude only this attempt's exact registration.
 function liveRebootPanes(ctx: RebootRestoreCtx, own?: Session) {
-  const sessions: string[] = [];
-  const conversations: string[] = [];
+  const panes: RebootRegistration[] = [];
   for (const [id, session] of ctx.sessions) {
     if (own === session && id === own.id) continue;
-    sessions.push(id);
-    const record = ctx.store.getSession(id);
-    const saved = record ? nativeResumeThread(record) : undefined;
-    for (const thread of [session.claudeSessionId, session.nativeResumeThread, saved]) {
-      if (thread) conversations.push(thread);
-    }
+    panes.push({ id, reported: session.claudeSessionId ?? undefined, selected: session.nativeResumeThread });
   }
-  return { sessions, conversations };
+  return ctx.store.captureRebootPanes(panes).observe(stockProtocolWire);
 }
 
 /**
@@ -144,7 +139,7 @@ export async function spendRebootRestore(
   // Drop conversations already on screen even if the following settings
   // lookup fails. Each later admission gets a fresh observation.
   const live = liveRebootPanes(ctx);
-  const { restore, skipped } = rejectAlreadyLive(taken, live.sessions, live.conversations);
+  const { restore, skipped } = rejectAlreadyLive(taken, live);
   const flight = options.flight;
   for (const entry of skipped) flight?.consume(entry.sessionId);
 

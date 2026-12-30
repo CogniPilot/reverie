@@ -41,7 +41,7 @@ import type { TabLayoutOrderProjection, TabLayoutPublication } from './tab-layou
 import { Session, NativeProviderRetirementRequiredError, ProviderDispatchUnconfirmedError } from './session.js';
 import { legacyThreadBinding } from './legacy-thread-binding.js';
 import type { MuxSession } from './mux-interface.js';
-import type { NativeSavedBootOffer } from './reboot-restore.js';
+import type { NativeRebootPaneSnapshot, NativeSavedBootOffer, RebootRegistration } from './reboot-restore.js';
 import { dockerPlanSourceRetirementMatches, requireDockerPlanSourceRetirement } from './docker-plan-source-retirement.js';
 import { EmployeeRecoveryAttempt } from './employee-recovery-attempt.js';
 import {
@@ -182,6 +182,7 @@ export interface NativeSavedSessions {
   setFromOwner(id: string, owner: string | undefined, snapshot: string, supplied: string[]): void;
   delete(id: string): void;
   captureBootOffer(ids: string[]): NativeSavedBootOffer;
+  captureRebootPanes(panes: RebootRegistration[]): NativeRebootPaneSnapshot;
   preparePin(id: string, pinnedAt?: number): NativeSavedPin | null | undefined;
   commitPin(pin: NativeSavedPin): boolean;
   planSurvivingPane(id: string, mux: string, nestedResume: boolean): NativeSavedPaneRestore | null | undefined;
@@ -1160,6 +1161,10 @@ export class StateStore {
   /** Returns a session state by ID, or null if not found. */
   getSession(id: string) {
     return storedView<AppState['sessions'][string]>(this.savedSessions.get(id)) ?? null;
+  }
+
+  captureRebootPanes(panes: RebootRegistration[]): NativeRebootPaneSnapshot {
+    return this.savedSessions.captureRebootPanes(panes);
   }
 
   captureBootOffer(ids: string[]): NativeSavedBootOffer {

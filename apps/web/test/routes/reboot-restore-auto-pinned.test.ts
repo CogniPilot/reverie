@@ -68,6 +68,32 @@ afterEach(() => {
 });
 
 describe('autoRestorePinnedSessions', () => {
+  it.each([
+    ['chain tail', { claudeSessionChain: ['earlier', 'active'], resumeSessionId: 'earlier' }, 'active'],
+    ['resume target', { resumeSessionId: 'active' }, 'active'],
+    ['original id', {}, 'live-pane'],
+  ] satisfies [string, Partial<SessionState>, string][])('protects a saved Claude %s while the live provider is still reporting its thread', async (_, fields, target) => {
+    const ctx = createMockRebootRestoreContext({ sessionId: 'live-pane' });
+    ctx._session.claudeSessionId = null;
+    ctx.store.getSession.mockImplementation((id: string) => id === 'live-pane'
+      ? record({ id, ...fields }) : undefined);
+    offer([record({ id: 'saved', pinned: true, resumeSessionId: target })]);
+    const result = await autoRestorePinnedSessions(ctx as never, () => true);
+    expect(result).toEqual({ restored: [], skipped: [{ sessionId: 'saved', reason: 'already-live' }] });
+    expect(built).toEqual([]);
+    expect(ctx.addSession).not.toHaveBeenCalled();
+    expect(ctx.sessions.get('live-pane')).toBe(ctx._session);
+    expect(rebootRestoreRegistry.list(() => true)).toEqual([]);
+  });
+
+  it('does not treat earlier conversations or inactive provider configuration as the active thread', async () => {
+    const ctx = createMockRebootRestoreContext();
+    ctx.store.getSession.mockImplementation((id: string) => id === ctx._session.id
+      ? record({ id, claudeSessionChain: ['earlier', 'current'], codexConfig: { resumeSessionId: 'earlier' } }) : undefined);
+    offer([record({ id: 'saved', pinned: true, resumeSessionId: 'earlier' })]);
+    expect(await autoRestorePinnedSessions(ctx as never, () => true)).toEqual({ restored: ['saved'], skipped: [] });
+  });
+
   it('leaves the original offer intact when an employee takes a pinned session during startup', async () => {
     const ctx = createMockRebootRestoreContext();
     let personal = true;

@@ -34,6 +34,7 @@ impl Flight {
 }
 
 /// A visibility check is valid for one exact offer and set of rows.
+#[derive(Clone)]
 pub struct OfferStamp {
     offer: Arc<()>,
     revision: u64,
@@ -159,6 +160,21 @@ impl<T> Plan<T> {
             && flight.allowed.as_ref().is_none_or(|ids| ids.contains(id))
     }
 
+    /// A delayed scan may neither supersede a newer decision nor release an
+    /// active restore. A reservation can exist before it takes its first row.
+    pub fn install_if_idle(
+        &mut self,
+        stamp: &OfferStamp,
+        entries: Vec<(Id, T)>,
+        now: f64,
+    ) -> Option<usize> {
+        if !self.matches_stamp(stamp) || !self.spending.is_empty() || self.expired(now) {
+            return None;
+        }
+        self.replace(entries, now);
+        Some(self.pending.len())
+    }
+
     pub fn replace(&mut self, entries: Vec<(Id, T)>, now: f64) -> Vec<T> {
         let mut removed = self.drain();
         if !entries.is_empty() {
@@ -170,8 +186,12 @@ impl<T> Plan<T> {
         removed
     }
 
+    fn expired(&self, now: f64) -> bool {
+        self.built_at > 0.0 && now - self.built_at > TTL_MS
+    }
+
     pub fn expire(&mut self, now: f64) -> Vec<T> {
-        if self.built_at > 0.0 && now - self.built_at > TTL_MS {
+        if self.expired(now) {
             self.drain()
         } else {
             Vec::new()
@@ -485,6 +505,23 @@ mod tests {
         assert!(plan.consume(&old, &id("same")).is_none());
         assert!(plan.current(&current, &id("same")));
         assert!(plan.begin(owner).is_none());
+    }
+
+    #[test]
+    fn a_delayed_boot_scan_cannot_refresh_an_expired_offer() {
+        let mut plan = Plan::default();
+        plan.replace(vec![(id("one"), 1)], 1.0);
+        let stamp = plan.stamp();
+        assert_eq!(
+            plan.install_if_idle(&stamp, vec![(id("two"), 2)], TTL_MS + 2.0),
+            None
+        );
+        assert_eq!(plan.expire(TTL_MS + 2.0), vec![1]);
+        assert_eq!(
+            plan.install_if_idle(&stamp, vec![(id("two"), 2)], TTL_MS + 3.0),
+            None
+        );
+        assert_eq!(plan.rows(true).count(), 0);
     }
 
     #[test]

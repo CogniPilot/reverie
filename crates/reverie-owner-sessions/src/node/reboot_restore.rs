@@ -1,17 +1,18 @@
 //! Keep the console's reboot offer wired to the native session-record decision.
+pub mod panes;
 use napi::{
     Error, Result,
-    bindgen_prelude::{Function, Utf16String},
+    bindgen_prelude::{ClassInstance, Function, Utf16String},
 };
 use napi_derive::napi;
+use panes::OfficeRebootLivePanes;
+use reverie_application::office_sessions::reboot_offer::{
+    BootOffer, BootScan, Installed, Observation,
+};
 use reverie_contracts::{
     native_thread::RebootProtocol,
-    reboot_restore::{
-        self, Evidence, LiveSessions, OfferSnapshot, RebuildAdmission, Rejection,
-        SavedOfferCandidate, Selection,
-    },
+    reboot_restore::{OfferSnapshot, RebuildAdmission, Rejection, SavedOfferCandidate},
 };
-use reverie_host::session_artifacts::{RestoreWorkspace, session_boot_time};
 use reverie_store::main_state::SavedBootOffer;
 
 #[napi(object, object_to_js = false)]
@@ -47,25 +48,6 @@ impl OfficeRebootRestorePlan {
             reason: reason.label(),
         });
     }
-
-    fn accept(
-        &mut self,
-        id: Utf16String,
-        selection: Selection,
-        workspace_exists: impl FnOnce(Vec<u16>) -> napi::Result<bool>,
-    ) -> napi::Result<()> {
-        match selection {
-            Selection::Offer { working_dir, wire } => {
-                if workspace_exists(working_dir)? {
-                    self.restore.push(wire);
-                } else {
-                    self.skip(id, Rejection::WorkspaceMissing);
-                }
-            }
-            Selection::Skip(reason) => self.skip(id, reason),
-        }
-        Ok(())
-    }
 }
 
 #[napi]
@@ -81,20 +63,25 @@ pub fn office_plan_reboot_restore(
             plan.skip(id, Rejection::WrongRecord);
             continue;
         };
-        let selection = select(&id, &record, allow_missing_pid)?;
-        plan.accept(id, selection, |path| workspace_exists.call(path.into()))?;
+        let saved = SavedOfferCandidate::parse(&record.record)
+            .map_err(|_| Error::from_reason("Invalid reboot restore record"))?;
+        let protocol = parse_protocol(&record.protocol)?;
+        match saved.select(&id, &protocol, allow_missing_pid) {
+            Err(reason) => plan.skip(id, reason),
+            Ok(entry) => {
+                let Some(path) = entry.workspace() else {
+                    plan.skip(id, Rejection::MissingWorkspace);
+                    continue;
+                };
+                if workspace_exists.call(path.to_vec().into())? {
+                    plan.restore.push(entry.into_wire());
+                } else {
+                    plan.skip(id, Rejection::WorkspaceMissing);
+                }
+            }
+        }
     }
     Ok(plan)
-}
-
-fn select(
-    id: &[u16],
-    saved: &OfficeSavedRebootRecord,
-    allow_missing_pid: bool,
-) -> napi::Result<Selection> {
-    let protocol = parse_protocol(&saved.protocol)?;
-    reboot_restore::select(id, &saved.record, &protocol, allow_missing_pid)
-        .map_err(|_| napi::Error::from_reason("Invalid reboot restore record"))
 }
 
 fn parse_protocol(wire: &str) -> napi::Result<RebootProtocol> {
@@ -106,70 +93,67 @@ fn parse_protocol(wire: &str) -> napi::Result<RebootProtocol> {
 pub struct OfficeSavedBootOffer(pub(super) SavedBootOffer);
 
 #[napi]
-impl OfficeSavedBootOffer {
+pub struct OfficeBootScan(pub(super) BootScan);
+
+#[napi]
+pub struct OfficeBootOffer(pub(super) Option<BootOffer>);
+
+#[napi]
+impl OfficeBootScan {
     #[napi]
-    pub fn plan(
+    pub fn prepare(
         &self,
+        saved: &OfficeSavedBootOffer,
         observed: OfficeRebootEvidence,
         resolve_protocol: Function<'_, Utf16String, String>,
-    ) -> napi::Result<Option<OfficeRebootRestorePlan>> {
-        let evidence = Evidence {
+    ) -> napi::Result<Option<OfficeBootOffer>> {
+        let observation = Observation {
             live_pane_count: observed.live_pane_count,
             dead_session_count: observed.dead_session_count,
-            booted_at: session_boot_time(observed.uptime_seconds),
-            newest_persisted_activity_at: self.0.latest_activity(),
+            uptime_seconds: observed.uptime_seconds,
         };
-        if !evidence.suggests_reboot() {
-            return Ok(None);
+        let offer = self.0.prepare(&saved.0, observation, |mode| {
+            parse_protocol(&resolve_protocol.call(mode.into())?)
+        })?;
+        Ok(offer.map(|candidate| OfficeBootOffer(Some(candidate))))
+    }
+}
+
+#[napi(object, object_from_js = false)]
+pub struct OfficeBootSummary {
+    pub offered: u32,
+    pub skipped: Vec<OfficeRebootRejection>,
+}
+
+impl From<Installed> for OfficeBootSummary {
+    fn from(installed: Installed) -> Self {
+        Self {
+            offered: installed.offered as u32,
+            skipped: installed
+                .skipped
+                .into_iter()
+                .map(|(id, reason)| OfficeRebootRejection {
+                    session_id: id.into(),
+                    reason: reason.label(),
+                })
+                .collect(),
         }
-        let mut plan = OfficeRebootRestorePlan::default();
-        for (id, row) in self.0.rows() {
-            let Some(row) = row else {
-                plan.skip(id.to_vec().into(), Rejection::WrongRecord);
-                continue;
-            };
-            let saved = SavedOfferCandidate::parse(row)
-                .map_err(|_| napi::Error::from_reason("Invalid reboot restore record"))?;
-            let mode = saved
-                .mode()
-                .map_or_else(|| "claude".encode_utf16().collect(), <[u16]>::to_vec);
-            let protocol = parse_protocol(&resolve_protocol.call(mode.into())?)?;
-            plan.accept(
-                id.to_vec().into(),
-                saved.select(id, &protocol, false),
-                // The offer is only a snapshot. Reopen and hold the selected
-                // directory when the user or the pinned restore spends it.
-                |path| Ok(RestoreWorkspace::open(&path).is_some()),
-            )?;
-        }
-        Ok(Some(plan))
     }
 }
 
 #[napi(object, object_to_js = false)]
-pub struct OfficeRestoreOfferIdentity {
-    pub session_id: Utf16String,
-    pub resume_conversation_id: Utf16String,
-}
-
-#[napi(object, object_to_js = false)]
-pub struct OfficeRebootObservations {
+pub struct OfficeRebootObservations<'env> {
     pub owner_current: bool,
-    pub live: Option<OfficeRebootLivePanes>,
+    pub live: Option<ClassInstance<'env, OfficeRebootLivePanes>>,
 }
 
-#[napi(object, object_to_js = false)]
-pub struct OfficeRebootLivePanes {
-    pub sessions: Vec<Utf16String>,
-    pub conversations: Vec<Utf16String>,
-}
-
-impl OfficeRebootObservations {
+impl OfficeRebootObservations<'_> {
     pub(super) fn check(self, id: &[u16], entry: &OfferSnapshot) -> RebuildAdmission {
-        let live = self
-            .live
-            .map(|panes| live_sessions(panes.sessions, panes.conversations));
-        entry.check_rebuild(id, self.owner_current, live.as_ref())
+        entry.check_rebuild(
+            id,
+            self.owner_current,
+            self.live.as_ref().map(|panes| &panes.0),
+        )
     }
 }
 
@@ -197,29 +181,9 @@ impl From<RebuildAdmission> for OfficeRebootAdmission {
 #[napi]
 pub fn office_admit_reboot_request(
     entry_wire: String,
-    observations: OfficeRebootObservations,
+    observations: OfficeRebootObservations<'_>,
 ) -> Result<OfficeRebootAdmission> {
     let (id, entry) = OfferSnapshot::capture(entry_wire)
         .map_err(|_| Error::from_reason("Invalid reboot restore entry"))?;
     Ok(observations.check(&id, &entry).into())
-}
-
-#[napi]
-pub fn office_reboot_restore_conflicts(
-    offers: Vec<OfficeRestoreOfferIdentity>,
-    sessions: Vec<Utf16String>,
-    conversations: Vec<Utf16String>,
-) -> Vec<bool> {
-    let live = live_sessions(sessions, conversations);
-    offers
-        .iter()
-        .map(|offer| live.conflicts(&offer.session_id, &offer.resume_conversation_id))
-        .collect()
-}
-
-fn live_sessions(sessions: Vec<Utf16String>, conversations: Vec<Utf16String>) -> LiveSessions {
-    LiveSessions::observed(
-        sessions.into_iter().map(|id| id.to_vec()).collect(),
-        conversations.into_iter().map(|id| id.to_vec()).collect(),
-    )
 }

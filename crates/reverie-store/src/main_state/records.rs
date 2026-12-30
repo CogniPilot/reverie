@@ -8,7 +8,7 @@ mod surviving_pane;
 
 pub use deletion::{DetachedRetirement, SavedDeletion};
 pub use pin::SavedPin;
-pub use reboot_offer::SavedBootOffer;
+pub use reboot_offer::{SavedBootOffer, SavedRebootRows};
 pub use reboot_thread::SavedCodexThreadRepair;
 pub use surviving_pane::SavedPaneRestore;
 

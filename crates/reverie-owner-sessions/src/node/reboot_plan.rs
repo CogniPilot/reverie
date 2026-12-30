@@ -1,10 +1,16 @@
 //! Retain the saved record for each native reboot restore reservation.
 pub mod laptop;
 
-use super::reboot_restore::{OfficeRebootAdmission, OfficeRebootObservations};
+use super::reboot_restore::{
+    OfficeBootOffer, OfficeBootScan, OfficeBootSummary, OfficeRebootAdmission,
+    OfficeRebootObservations,
+};
 use napi::{Error, Result, bindgen_prelude::Utf16String};
 use napi_derive::napi;
-use reverie_application::office_sessions::reboot_request::{Caller, Decision, Review};
+use reverie_application::office_sessions::{
+    reboot_offer::BootScan,
+    reboot_request::{Caller, Decision, Review},
+};
 use reverie_contracts::reboot_restore::{OfferSnapshot, RebuildAdmission};
 use reverie_core::reboot_plan::{AutomaticPass, Flight, Plan};
 
@@ -115,6 +121,21 @@ impl OfficeRebootPlan {
     #[napi(constructor)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[napi]
+    pub fn begin_boot(&self) -> OfficeBootScan {
+        OfficeBootScan(BootScan::begin(&self.0))
+    }
+
+    #[napi]
+    pub fn install_boot(
+        &mut self,
+        prepared: &mut OfficeBootOffer,
+        now: f64,
+    ) -> Result<Option<OfficeBootSummary>> {
+        let offer = prepared.0.take().ok_or_else(spent_request)?;
+        Ok(offer.install(&mut self.0, now).map(Into::into))
     }
 
     #[napi]
@@ -247,7 +268,7 @@ impl OfficeRebootPlan {
         flight: &OfficeRebootFlight,
         id: Utf16String,
         now: f64,
-        observations: OfficeRebootObservations,
+        observations: OfficeRebootObservations<'_>,
     ) -> OfficeRebootAdmission {
         self.0.expire(now);
         let Some(entry) = self.0.claimed_entry(&flight.0, id.as_ref()) else {

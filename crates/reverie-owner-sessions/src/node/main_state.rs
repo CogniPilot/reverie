@@ -9,8 +9,13 @@ use reverie_store::main_state::{
 use std::sync::Arc;
 
 use super::{
-    provider_launch::OfficeProviderLaunchHistory, reboot_restore::OfficeSavedBootOffer,
-    tab_layouts::OfficeTabLayouts, usage_history::OfficeUsageHistory,
+    provider_launch::OfficeProviderLaunchHistory,
+    reboot_restore::{
+        OfficeSavedBootOffer,
+        panes::{OfficeRebootPaneSnapshot, OfficeRebootRegistration},
+    },
+    tab_layouts::OfficeTabLayouts,
+    usage_history::OfficeUsageHistory,
 };
 
 pub mod fields;
@@ -302,6 +307,14 @@ impl OfficeStateSessions {
     #[napi]
     pub fn delete(&mut self, id: Utf16String) {
         self.0.remove(&id);
+    }
+
+    #[napi]
+    pub fn capture_reboot_panes(
+        &self,
+        panes: Vec<OfficeRebootRegistration>,
+    ) -> OfficeRebootPaneSnapshot {
+        OfficeRebootPaneSnapshot::capture(&self.0, panes)
     }
 
     #[napi]

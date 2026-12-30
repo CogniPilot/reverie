@@ -24,11 +24,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { Session } from '../src/session.js';
 import { StateStore } from '../src/state-store.js';
+import { livePanes } from './mocks/reboot-panes.js';
 import { TmuxManager } from '../src/tmux-manager.js';
 import type { SessionState } from '../src/types.js';
 import {
   planRebootRestore,
-  planSavedRebootOffer,
   rejectAlreadyLive,
   resolveResumeConversationId,
   type RebootRestoreEntry,
@@ -53,6 +53,37 @@ function persistedSession(overrides: Partial<SessionState> & { id: string }): Se
 }
 
 describe('reboot detection', () => {
+  it('binds a prepared offer to one native plan and consumes it exactly once', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'boot-install-'));
+    const store = new StateStore(join(root, 'state.json'));
+    const observed = { livePaneCount: 0, deadSessionCount: 1, uptimeSeconds: 600 };
+    try {
+      store.setSession('same', persistedSession({ id: 'same', workingDir: root, lastActivityAt: 1 }));
+      const snapshot = store.captureBootOffer(['same']);
+      const plan = new (nativeOffice().OfficeRebootPlan)();
+      const scan = plan.beginBoot();
+      const protocol = () => JSON.stringify({ reboot: 'persistent-record' });
+      const prepared = scan.prepare(snapshot, observed, protocol)!;
+      const foreign = new (nativeOffice().OfficeRebootPlan)();
+      expect(foreign.installBoot(prepared, Date.now())).toBeNull();
+      expect(() => plan.installBoot(prepared, Date.now())).toThrow(/already been settled/);
+      expect(foreign.view(true, Date.now(), false).rows).toEqual([]);
+      const stale = scan.prepare(snapshot, observed, () => {
+        plan.reset();
+        return protocol();
+      })!;
+      expect(plan.installBoot(stale, Date.now())).toBeNull();
+      const current = plan.beginBoot().prepare(snapshot, observed, protocol)!;
+      store.removeSession('same');
+      expect(plan.installBoot(current, Date.now())).toEqual({ offered: 1, skipped: [] });
+      expect(() => plan.installBoot(current, Date.now())).toThrow(/already been settled/);
+      expect(plan.view(true, Date.now(), false).rows.map(row => row.id)).toEqual(['same']);
+    } finally {
+      await store.saveNowAsync();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('checks legacy timestamps numerically across the original snapshot before offering rows', async () => {
     const root = mkdtempSync(join(tmpdir(), 'boot-clock-'));
     const store = new StateStore(join(root, 'state.json'));
@@ -63,13 +94,16 @@ describe('reboot detection', () => {
           ...persistedSession({ id, workingDir: root }), lastActivityAt: time,
         } as unknown as SessionState);
       }
+      const registry = new RebootRestoreRegistry();
+      const install = registry.beginBoot();
       const snapshot = store.captureBootOffer(['old']);
       store.removeSession('recent');
-      expect(planSavedRebootOffer(snapshot, observed)).toBeUndefined();
+      expect(install(snapshot, observed)).toBeUndefined();
       const fresh = store.captureBootOffer(['old']);
-      expect(planSavedRebootOffer(fresh, { ...observed, livePaneCount: 1 })).toBeUndefined();
-      expect(planSavedRebootOffer(fresh, { ...observed, deadSessionCount: 0 })).toBeUndefined();
-      expect(planSavedRebootOffer(fresh, observed)?.restore[0]?.state.lastActivityAt).toBe('999999999999');
+      expect(install(fresh, { ...observed, livePaneCount: 1 })).toBeUndefined();
+      expect(install(fresh, { ...observed, deadSessionCount: 0 })).toBeUndefined();
+      expect(install(fresh, observed)).toEqual({ offered: 1, skipped: [] });
+      expect(registry.list(() => true)[0]?.state.lastActivityAt).toBe('999999999999');
     } finally {
       await store.saveNowAsync();
       rmSync(root, { recursive: true, force: true });
@@ -200,11 +234,13 @@ describe('a workspace that is no longer on disk', () => {
       writeFileSync(join(root, 'replaced'), 'file');
       const ids = ['project', 'replaced', 'missing', 'linked'];
       for (const id of ids) store.setSession(id, persistedSession({ id, workingDir: join(root, id), lastActivityAt: 1 }));
-      const plan = planSavedRebootOffer(store.captureBootOffer(ids), {
+      const registry = new RebootRestoreRegistry();
+      const plan = registry.beginBoot()(store.captureBootOffer(ids), {
         livePaneCount: 0, deadSessionCount: ids.length, uptimeSeconds: 600,
       });
       if (!plan) throw new Error('Expected a boot offer');
-      expect(plan.restore.map(entry => entry.sessionId)).toEqual(['project', 'linked']);
+      expect(plan.offered).toBe(2);
+      expect(registry.list(() => true).map(entry => entry.sessionId)).toEqual(['project', 'linked']);
       expect(plan.skipped).toEqual([
         { sessionId: 'replaced', reason: 'workspace-missing' },
         { sessionId: 'missing', reason: 'workspace-missing' },
@@ -249,18 +285,18 @@ describe('a conversation that came back on its own before the click', () => {
 
   it('is skipped when the user resumed it by hand from the Resume list', () => {
     // Same conversation, different session id: the Resume list creates a NEW id.
-    const result = rejectAlreadyLive([entry], new Set(['other']), new Set(['conv-1']));
+    const result = rejectAlreadyLive([entry], livePanes({ id: 'other', reported: 'conv-1' }));
     expect(result.restore).toEqual([]);
     expect(result.skipped).toEqual([{ sessionId: 'abc', reason: 'already-live' }]);
   });
 
   it('is skipped when a session with that id is already on the board', () => {
-    const result = rejectAlreadyLive([entry], new Set(['abc']), new Set());
+    const result = rejectAlreadyLive([entry], livePanes({ id: 'abc' }));
     expect(result.skipped).toEqual([{ sessionId: 'abc', reason: 'already-live' }]);
   });
 
   it('is rebuilt when neither its id nor its conversation is live', () => {
-    const result = rejectAlreadyLive([entry], new Set(['other']), new Set(['conv-other']));
+    const result = rejectAlreadyLive([entry], livePanes({ id: 'other', selected: 'conv-other' }));
     expect(result.restore.map((e) => e.sessionId)).toEqual(['abc']);
     expect(result.skipped).toEqual([]);
   });

@@ -15,6 +15,7 @@ import {
   rejectAlreadyLive,
 } from '../src/reboot-restore.js';
 import { StateStore } from '../src/state-store.js';
+import { livePanes } from './mocks/reboot-panes.js';
 import { RebootRestoreRegistry } from '../src/web/reboot-restore-registry.js';
 
 const HOUR = 60 * 60 * 1000;
@@ -109,9 +110,9 @@ describe('only pinned, unintentionally ended sessions come back on their own', (
       cl: record({ id: 'cl', pinned: true }),
     };
     const { restore } = planRebootRestore(['oc', 'cl'], persisted, () => true);
-    const byThread = rejectAlreadyLive(restore, new Set(), new Set(['ses_live']));
+    const byThread = rejectAlreadyLive(restore, livePanes({ id: 'other', selected: 'ses_live' }));
     expect(byThread.skipped).toEqual([{ sessionId: 'oc', reason: 'already-live' }]);
-    const byId = rejectAlreadyLive(restore, new Set(['cl']), new Set());
+    const byId = rejectAlreadyLive(restore, livePanes({ id: 'cl' }));
     expect(byId.skipped).toEqual([{ sessionId: 'cl', reason: 'already-live' }]);
   });
 });
@@ -146,7 +147,7 @@ describe('Codex durable recovery', () => {
     expect(plan.restore[0]).toMatchObject({ sessionId: 'expert', mode: 'codex', resumeConversationId: 'rollout-old', state: saved });
     expect(nativeCodexThread(saved)).toBe('rollout-old');
     expect(nativeCodexThread(saved)).toBe('rollout-old');
-    expect(rejectAlreadyLive(plan.restore, new Set(), new Set(['rollout-old'])).skipped[0].reason).toBe('already-live');
+    expect(rejectAlreadyLive(plan.restore, livePanes({ id: 'other', selected: 'rollout-old' })).skipped[0].reason).toBe('already-live');
   });
   it('allows a never-started Codex pane without inventing a rollout and respects explicit stops', () => {
     const saved = record({ id: 'expert', mode: 'codex' });
