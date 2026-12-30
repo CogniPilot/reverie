@@ -36,6 +36,7 @@ export interface TerminalInputOperation {
   readonly held: boolean;
   readonly pending: boolean;
   readonly notIssued: boolean;
+  readonly typedUnsent: boolean;
   dispatch(report: InputReportPort): TerminalInputDisposition | Promise<TerminalInputDisposition>;
   writeRaw(options?: SessionWriteOptions): boolean | Promise<boolean>;
   writeMux(options?: SessionWriteOptions): Promise<boolean>;
@@ -94,6 +95,7 @@ export class TerminalInputService {
       owner = session.owner,
       sid = session.id;
     if (!current() || session.terminalInputHeld || session.providerInputHeld !== false) return { state: 'held' };
+    const terminalScope = session.runtimeHealthScope === 'terminal';
     const { clientId, seq, input, useMux } = intent;
     const rawInput = intent.rawInput ?? input;
     const selectedMux = useMux ?? isPlainPromptInput(input);
@@ -123,8 +125,8 @@ export class TerminalInputService {
     };
     const start = (viaMux: boolean) => eligible() && receipt.start(viaMux);
     const uncertain = (cause: unknown) => {
-      receipt.unconfirmed();
       if (!uncertainty) {
+        receipt.unconfirmed();
         try {
           uncertainty = session.holdUnconfirmedInput(cause);
         } catch {
@@ -146,6 +148,13 @@ export class TerminalInputService {
         case 'authority-changed': throw uncertain(new Error('Original input subject changed after dispatch'));
       }
     };
+    // A definitive attachment refusal returned no effect. Close the original
+    // reservation before HTTP can mistake it for an ambiguous viewer failure.
+    const nativeRefusal = (viaMux: boolean): false => {
+      settle(viaMux, false);
+      operation.refuse();
+      return false;
+    };
     const settleNativeHold = (viaMux: boolean): false => {
       receipt.attachmentHeld(viaMux, stable());
       return false;
@@ -161,9 +170,7 @@ export class TerminalInputService {
       if (native === 'refused' || (native && !eligible())) {
         if (native !== 'refused' && await native.finish('refused').catch(() => 'unconfirmed') !== 'refused')
           return settleNativeHold(true);
-        settle(true, false);
-        operation.refuse();
-        return false;
+        return nativeRefusal(true);
       }
       claim();
       const authorized = {
@@ -176,8 +183,8 @@ export class TerminalInputService {
         if (outcome === 'unconfirmed' || (!stable() && outcome !== 'refused')) {
           return settleNativeHold(true);
         }
+        if (outcome === 'refused' && (terminalScope || paneRefused)) return nativeRefusal(true);
         const delivered = settle(true, outcome === 'written', outcome === 'typedUnsent');
-        if (paneRefused) operation.refuse();
         if (outcome === 'typedUnsent') {
           try { options.onTypedUnsent?.(); } catch { /* the original effect is already settled */ }
         }
@@ -195,9 +202,7 @@ export class TerminalInputService {
         return settle(true, delivered, typedUnsent);
       } catch (cause) {
         if (!(cause instanceof TerminalPaneRefusedError)) throw uncertain(cause);
-        settle(true, false);
-        operation.refuse();
-        return false;
+        return nativeRefusal(true);
       }
     };
     const operation: TerminalInputOperation = {
@@ -212,6 +217,9 @@ export class TerminalInputService {
       get pending() {
         return receipt.pending();
       },
+      get typedUnsent() {
+        return receipt.deliveryState() === 'typed-unsent';
+      },
       get notIssued() {
         return receipt.deliveryState() === 'released';
       },
@@ -223,13 +231,15 @@ export class TerminalInputService {
             ...options,
             admitted: () => admitted() && (!options.admitted || options.admitted()),
           };
-          const written = session.rawInputHasNativeOutcome
+          const attached = session.rawInputHasNativeOutcome;
+          const written = attached
             ? session.writeWithOutcome(rawInput, guarded, durableTag)
             : session.write(rawInput, guarded);
           const complete = (accepted: RawInputOutcome) => {
             // The front owns the pending ledger and the fence for the tag.
             // A second session-wide hold here would outlive native recovery.
             if (accepted === 'held' || accepted === 'unconfirmed') return settleNativeHold(false);
+            if (attached && accepted === false) return nativeRefusal(false);
             return settle(false, accepted === true);
           };
           return typeof written === 'boolean' ? complete(written) : written.then(complete).catch((cause) => {
@@ -246,7 +256,7 @@ export class TerminalInputService {
         if (state !== 'reserved') return 'held';
         const complete = (delivered: boolean): TerminalInputDisposition => {
           if (delivered) return 'confirmed';
-          if (receipt.deliveryState() === 'typed-unsent') return 'typed-unsent';
+          if (operation.typedUnsent) return 'typed-unsent';
           operation.refuse();
           return operation.held ? 'held' : 'refused';
         };

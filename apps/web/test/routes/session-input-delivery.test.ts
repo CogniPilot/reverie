@@ -442,6 +442,90 @@ describe('terminal viewer delivery never establishes native worker death', () =>
     expect(mux).toHaveBeenCalledTimes(1);
   });
 
+  const attached = (first: 'refused' | 'unconfirmed') => {
+    const session = terminal();
+    const raw = vi.fn().mockResolvedValueOnce(first === 'refused' ? false : first).mockResolvedValue(true);
+    const mux = vi.fn().mockResolvedValueOnce({ outcome: first, paneRefused: false })
+      .mockResolvedValue({ outcome: 'written', paneRefused: false });
+    Object.assign(session, {
+      rawInputHasNativeOutcome: true,
+      writeWithOutcome: raw,
+      beginPairedMuxInput: vi.fn().mockResolvedValue({ finish: vi.fn() }),
+      writeViaMuxWithReceipt: mux,
+    });
+    return { session, raw, mux };
+  };
+
+  it.each([
+    ['raw', false], ['raw', true], ['mux', false], ['mux', true],
+  ] as const)('makes a definite native %s refusal retryable with wait=%s', async (path, wait) => {
+    const { session, raw, mux } = attached('refused');
+    const opts = { wait, ...(path === 'raw' ? { useMux: false } : {}) };
+    const refused = await post(opts);
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json()).toMatchObject({ success: false, data: { delivered: false } });
+    expect(refused.json()).not.toHaveProperty('recoveryRequired');
+    expect(session.terminalInputHeld).toBe(false);
+    expect(session.lastInputSeq('viewer-client')).toBe(0);
+    expect(harness.ctx.persistSessionStateNow).not.toHaveBeenCalled();
+    expect((await post(opts)).json().success).toBe(true);
+    expect((await post(opts)).json().success).toBe(true);
+    expect(raw).toHaveBeenCalledTimes(path === 'raw' ? 2 : 0);
+    expect(mux).toHaveBeenCalledTimes(path === 'mux' ? 2 : 0);
+    expect(session.lastInputSeq('viewer-client')).toBe(1);
+  });
+
+  it.each(['raw', 'mux'])('keeps an uncertain native %s tag spent and lets the front decide when typing resumes', async path => {
+    const { session, raw, mux } = attached('unconfirmed');
+    const opts = { wait: false, ...(path === 'raw' ? { useMux: false } : {}) };
+    expect((await post(opts)).json()).toMatchObject({ success: false, recoveryRequired: true });
+    expect(session.terminalInputHeld).toBe(false);
+    expect(session.lastInputSeq('viewer-client')).toBe(1);
+    expect((await post(opts)).json().recoveryRequired).toBe(true);
+    expect(harness.ctx.persistSessionStateNow).not.toHaveBeenCalled();
+    expect((await post({ ...opts, seq: 2 })).json().success).toBe(true);
+    expect(raw).toHaveBeenCalledTimes(path === 'raw' ? 2 : 0);
+    expect(mux).toHaveBeenCalledTimes(path === 'mux' ? 2 : 0);
+  });
+
+  it.each(['raw', 'mux'])('reports an uncertain %s input once and keeps the original persistence failure', async path => {
+    const session = terminal();
+    const failure = new Error('write acknowledgement lost');
+    const raw = vi.spyOn(session, 'write').mockImplementation(() => { throw failure; });
+    const mux = vi.spyOn(session, 'writeViaMux').mockRejectedValue(failure);
+    harness.ctx.persistSessionStateNow.mockImplementationOnce(() => { throw new Error('state save failed'); });
+    const response = await post({ wait: false, ...(path === 'raw' ? { useMux: false } : {}) });
+    expect(response.json()).toMatchObject({ success: false, recoveryRequired: true });
+    expect(session.terminalInputHeld).toBe(true);
+    expect(harness.ctx.persistSessionStateNow).toHaveBeenCalledExactlyOnceWith(session);
+    expect(response.json().sessionPersistence).toBe('unconfirmed');
+    const events = harness.ctx.broadcast.mock.calls.map(([name]) => name);
+    expect(events.filter(event => event === 'session:updated')).toHaveLength(1);
+    expect(events.filter(event => event === 'session:error')).toHaveLength(1);
+    expect((await post({ wait: false })).json().recoveryRequired).toBe(true);
+    expect(raw).toHaveBeenCalledTimes(path === 'raw' ? 1 : 0);
+    expect(mux).toHaveBeenCalledTimes(path === 'mux' ? 1 : 0);
+  });
+
+  it('keeps a pre-check input off a replacement provider in the same session', async () => {
+    const session = terminal();
+    session.providerDispatchHeld = true;
+    session.reconcileProviderHold.mockImplementationOnce(async () => {
+      session.publishModeSelection(session.mode);
+      session.providerPresence = 'screen';
+      return { outcome: 'confirmed', source: 'screen', evidence: 'composer' };
+    });
+    const raw = vi.spyOn(session, 'write');
+    const response = await post({ useMux: false, wait: false });
+    expect(response.statusCode).toBe(409);
+    expect(response.json().error).toMatch(/changed.*nothing was typed/i);
+    expect(raw).not.toHaveBeenCalled();
+    expect(session.lastInputSeq('viewer-client')).toBe(0);
+    expect(session.terminalInputHeld).toBe(false);
+    expect((await post({ useMux: false, wait: false })).json().success).toBe(true);
+    expect(raw).toHaveBeenCalledOnce();
+  });
+
   it('retains an uncertain attempted seq, never raw-falls-back or calls its duplicate applied', async () => {
     const session = terminal();
     Object.assign(harness.ctx.mux, { isPaneDead: () => false });
@@ -544,6 +628,30 @@ describe('terminal viewer delivery never establishes native worker death', () =>
     expect((await post({ seq: 2, wait: false })).json().error).toMatch(/unconfirmed/i);
     expect((await post({ seq: 258, useMux: false })).json().data.duplicate).toBe(true);
     expect(session.writeBuffer).toHaveLength(257);
+  });
+
+  it.each(['terminal', 'provider'])('preserves a retained %s draft for a person sending a plain prompt', async scope => {
+    const session = Object.assign(terminal(), { runtimeHealthScope: scope });
+    const mux = vi.spyOn(session, 'writeViaMux').mockImplementation(async (_input, options) => {
+      session.writeBuffer.push('unsent draft');
+      (options as { onTypedUnsent?: () => void }).onTypedUnsent?.();
+      return false;
+    });
+    const raw = vi.spyOn(session, 'write');
+    const person = () => harness.app.inject({
+      method: 'POST', url: '/api/sessions/test-session-1/input',
+      payload: { input: 'unsent draft\r', clientId: 'person', seq: 1 },
+    });
+    for (const response of [await person(), await person()]) {
+      expect(response.statusCode).toBe(409);
+      expect(response.json().data).toEqual({ delivered: false, typedUnsent: true });
+    }
+    expect(session.writeBuffer).toEqual(['unsent draft']);
+    expect(session.terminalInputHeld).toBe(false);
+    expect(session.lastInputSeq('person')).toBe(1);
+    expect(mux).toHaveBeenCalledOnce();
+    expect(raw).not.toHaveBeenCalled();
+    expect(harness.ctx.persistSessionStateNow).not.toHaveBeenCalled();
   });
 
   it('keeps typed-unsent text and its seq without a fallback Enter or duplicate replay', async () => {

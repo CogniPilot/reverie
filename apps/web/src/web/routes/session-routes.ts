@@ -1928,13 +1928,18 @@ export function registerSessionRoutes(
         reloadRequired: true,
         recoveryRequired: true,
       });
-    // A getter over live state: read it again after the await below.
+    const currentSession = () => ctx.sessions.get(id) === session && canAccessOwned(getAuthUser(req), session.owner);
+    let currentInput = currentSession;
     const providerInputHeld = () => session.providerInputHeld !== false;
     if (providerInputHeld()) {
       // The hold releases itself once the session's own terminal shows the running agent (provider-hold-reconcile.ts).
       // Only THIS request is judged by the fresh reading: input refused earlier was never kept, so nothing is replayed.
+      // The same Session can acquire a new provider during the screen read.
+      // Capture its original terminal before awaiting, then require that subject
+      // through dispatch, including after the update notification below.
+      currentInput = session.captureInputAdmission(currentSession);
       const reconciled = await session.reconcileProviderHold();
-      if (ctx.sessions.get(id) !== session)
+      if (!currentSession() || (!providerInputHeld() && !currentInput()))
         return reply.code(409).send(createErrorResponse(ApiErrorCode.CONFLICT, 'The session changed while its terminal was being checked; nothing was typed'));
       if (providerInputHeld()) return providerInputHeldBody(id, reconciled);
       console.log(`[provider-hold] session ${id.slice(0, 8)} terminal check on input: ${reconciled.outcome}; input admitted, launch fence unchanged`);
@@ -1988,7 +1993,7 @@ export function registerSessionRoutes(
       'Session is busy or has a draft in its composer; nothing was typed.');
     const rawInput = agentCaller && cliInputProtocol(session.mode).shellKeyGuard ? guardShellKey(inputStr) : inputStr;
     const admission = ctx.terminalInput.begin(session, {input: inputStr, rawInput, clientId, seq, useMux, ifIdle: ifIdle ?? undefined, agentInput: agentCaller},
-      () => ctx.sessions.get(id) === session);
+      currentInput);
     if (admission.state === 'held') return unconfirmedInput();
     if (admission.state === 'pending') return {pending: true};
     if (admission.state === 'typed-unsent') return typedUnsentInput();
@@ -2076,11 +2081,16 @@ export function registerSessionRoutes(
     // transport may already have typed text, so its seq stays spent and its
     // receipt stays unconfirmed. A move gate that typed nothing is retryable.
     let terminalWriteUnconfirmed = false;
+    const reportUnconfirmed = (cause: unknown) => {
+      if (terminalWriteUnconfirmed) return;
+      terminalWriteUnconfirmed = true;
+      inputPersistenceUnconfirmed = receipt?.unconfirmed(cause, ctx).persistenceUnconfirmed === true;
+    };
     const undoOnFailure = () => {
-      if (receipt?.notIssued || receipt?.held) return;
-      if (terminalWriteUnconfirmed || (terminalScope && !heldByMove && !heldByDecision && !idleRefused)) {
-        terminalWriteUnconfirmed = true;
-        receipt?.unconfirmed(new TerminalInputUnconfirmedError(), ctx);
+      // The original native receipt decides whether there is unsent text.
+      if (terminalWriteUnconfirmed || receipt?.notIssued || receipt?.held || receipt?.typedUnsent) return;
+      if (terminalScope && !heldByMove && !heldByDecision && !idleRefused) {
+        reportUnconfirmed(new TerminalInputUnconfirmedError());
         return;
       }
       receipt?.refuse();
@@ -2092,9 +2102,6 @@ export function registerSessionRoutes(
     // BOTH writes, and telling the caller "delivered, but it timed out" points it at
     // the wrong recovery — wait longer, when the truth is "restart the worker".
     let delivered = false;
-    // A gated write whose text went in but whose Enter was withheld (a turn started, or a plan move took the composer, in
-    // between): reported, never retried.
-    let typedUnsent = false;
     let idleRefused = false;
     // An agent's write refused before any byte because a plan move took the composer after the early check above while the write was being prepared: busy, with the seq handed back for a retry once the move is done.
     let heldByMove = false;
@@ -2103,11 +2110,7 @@ export function registerSessionRoutes(
       'The provider is waiting at a decision screen. Automated input is held.');
     const muxFailure = (cause: unknown): false => {
       if (cause instanceof TerminalInputUnconfirmedError || session.terminalInputHeld) {
-        typedUnsent = false;
-        terminalWriteUnconfirmed = true;
-        receipt?.unconfirmed(new TerminalInputUnconfirmedError(), ctx);
-        const reported = receipt?.unconfirmed(cause, ctx);
-        inputPersistenceUnconfirmed ||= reported?.persistenceUnconfirmed === true;
+        reportUnconfirmed(cause);
       }
       return false;
     };
@@ -2132,13 +2135,13 @@ export function registerSessionRoutes(
       onDecisionHeld: () => { heldByDecision = true; },
     } : {};
     const muxOptions = agentCaller
-      ? { fromUser: true, admitted: inputAdmission, opencodeGuard: true, ...agentHold, onTypedUnsent: () => { typedUnsent = true; } }
+      ? { fromUser: true, admitted: inputAdmission, opencodeGuard: true, ...agentHold }
       : { fromUser: true, admitted: inputAdmission };
     // The direct PTY writes (a mux failure's fallback, an explicit raw write) carry the same text: an agent's goes in without "!".
     const rawOptions = { fromUser: true, admitted: inputAdmission, ...agentHold };
     // A terminal failure may have typed text: never replay through another write path.
     // Local fallback still respects the existing typed-unsent and move gates.
-    const mayFallBack = () => !terminalWriteUnconfirmed && !terminalScope && !typedUnsent && !heldByMove && !heldByDecision &&
+    const mayFallBack = () => !terminalWriteUnconfirmed && !terminalScope && !receipt?.typedUnsent && !heldByMove && !heldByDecision &&
       !receipt?.notIssued && !receipt?.held;
 
     if (workerDead && !duplicate) {
@@ -2153,11 +2156,11 @@ export function registerSessionRoutes(
       // just started a turn or holds a draft gets nothing typed.
       delivered = await receipt!
         .writeMux({ ...muxOptions, requireEmptyComposer: true, requireIdle: true,
-          onTypedUnsent: () => { typedUnsent = true; }, onIdleRefused: () => { idleRefused = true; } })
+          onIdleRefused: () => { idleRefused = true; } })
         .catch(muxFailure);
       // Typed but Enter withheld is not "nothing was typed": the text sits unsent in the composer, so the seq stays spent
       // and a retry cannot type it a second time.
-      if (!delivered && !typedUnsent) undoOnFailure();
+      if (!delivered) undoOnFailure();
     } else if ((useMux || autoMux) && wantsWait) {
       // The response is already staying open for the wait, so the tmux write can be
       // awaited here. This is the ONE path where a writeViaMux failure is observable.
@@ -2168,7 +2171,7 @@ export function registerSessionRoutes(
         console.warn(`[Server] writeViaMux failed for session ${id}, falling back to direct write`);
         delivered = await writeRaw();
         if (!delivered) undoOnFailure();
-      } else if (!typedUnsent) undoOnFailure();
+      } else undoOnFailure();
     } else if (autoMux) {
       // Awaited, unlike the explicit useMux branch below. This shape also reaches here
       // from the browser's POST fallback, which sends its frames one at a time and
@@ -2178,7 +2181,7 @@ export function registerSessionRoutes(
       if (!ok && mayFallBack()) {
         console.warn(`[Server] writeViaMux failed for session ${id}, falling back to direct write`);
         if (!await writeRaw()) undoOnFailure();
-      } else if (!ok && !typedUnsent) undoOnFailure();
+      } else if (!ok) undoOnFailure();
     } else if (useMux) {
       // Historical fire-and-forget: a 2xx accepts a still-pending write, it does
       // not confirm delivery. Only local failures may use the raw fallback;
@@ -2187,9 +2190,6 @@ export function registerSessionRoutes(
         .writeMux(muxOptions)
         .then(async (ok) => {
           if (ok) return;
-          if (typedUnsent) {
-            return;
-          }
           if (!mayFallBack()) return undoOnFailure();
           console.warn(`[Server] writeViaMux failed for session ${id}, falling back to direct write`);
           if (!await writeRaw()) undoOnFailure();
@@ -2197,7 +2197,7 @@ export function registerSessionRoutes(
         .catch(async (cause) => {
           muxFailure(cause);
           if (mayFallBack() && await writeRaw()) return;
-          if (!typedUnsent) undoOnFailure();
+          undoOnFailure();
         });
     } else {
       // A known missing PTY is retryable, never a delivery acknowledgement.
@@ -2217,11 +2217,11 @@ export function registerSessionRoutes(
     if (heldByMove) {
       return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'A plan move owns this session\'s composer; nothing was typed');
     }
-    if (typedUnsent) return typedUnsentInput();
+    if (receipt?.typedUnsent) return typedUnsentInput();
     if (heldByDecision) return decisionRefusal();
     if (terminalScope && idleRefused) return idleRefusal();
     if (terminalWriteUnconfirmed) return unconfirmedInput();
-    if (!wantsWait && receipt?.notIssued) return {...createErrorResponse(ApiErrorCode.SESSION_BUSY,
+    if ((!wantsWait || terminalScope) && receipt?.notIssued) return {...createErrorResponse(ApiErrorCode.SESSION_BUSY,
       'Input was not issued because the terminal is unavailable or not accepting input; retry the same request when available.'),
       data: {delivered: false}};
     if (!wantsWait) return ifIdle ? { delivered } : {};
