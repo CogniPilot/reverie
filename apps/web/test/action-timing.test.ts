@@ -68,6 +68,11 @@ it('fails a single slow action even if the median and P95 pass', async () => {
   expect(() => summarize(Array<number>(3))).toThrow('Missing or invalid action duration');
   vi.stubEnv('TEST_ACTION_TIMING_DIR', undefined);
   try {
+    await expect(checkTimings('terminal-split', { connectToSize: [40] })).rejects.toThrow('commandToEcho');
+    await expect(checkTimings('terminal-split', { commandToEcho: [10] })).rejects.toThrow('connectToSize');
+    await expect(checkTimings('terminal-split', {
+      connectToSize: [1001], commandToEcho: [30],
+    })).rejects.toThrow('connectToSize');
     await expect(checkTimings('chat-desktop', {})).rejects.toThrow('Empty timing report');
     await expect(checkTimings('terminal-startup', {
       navigationToEcho: [130], typingDuringStall: values, pasteDuringStall: [20], typingAfterLoad: [30],

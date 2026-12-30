@@ -147,6 +147,7 @@ where
                 Answer::TerminalResize(mut request, terminals) => {
                     terminal_resize::prepare(request.headers_mut());
                     terminal_resize::finish(terminals, forward(&sender, request, None, false).await)
+                        .await
                 }
                 Answer::TerminalOutput(mut request, terminals, route) => {
                     request.headers_mut().remove(header::ACCEPT_ENCODING);

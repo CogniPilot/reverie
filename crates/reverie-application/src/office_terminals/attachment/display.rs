@@ -24,6 +24,12 @@ impl Projection {
         self.recording == Some(id)
     }
 
+    pub(super) fn with_view<T>(&self, view: RequestId, run: impl FnOnce() -> T) -> Option<T> {
+        self.recordings
+            .with_display(view, |id| self.records(id).then(run))
+            .flatten()
+    }
+
     pub(super) fn new(
         recordings: Arc<Recordings>,
         options: AttachmentDisplayOptions,

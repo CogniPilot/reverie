@@ -86,6 +86,13 @@ including visible echo on WebSocket. A batched write must preserve the
 exact edit. The test supplies synthetic paste data and leaves the host
 clipboard alone.
 
+On a second terminal tile, measure connection through the first confirmed
+size. Then time a command through its output appearing in the terminal.
+The shell must report the same rows and columns as the tile. Run this
+check with a real shell, tmux, the paired front and Chromium in an isolated
+test session. Include both durations in the release timing report under
+`terminal-split`.
+
 Measure four more keys on the same authenticated WebSocket, each immediately
 behind 64 KiB of numbered terminal lines. Start the clock before queuing the
 output. Require both visible echo and a receipt within one second. Check

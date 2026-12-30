@@ -652,6 +652,12 @@ What the staged plan did not foresee:
   messages and encodes batched terminal output. It preserves input sequence
   tags, uses UTF-16 for the size limits and applies DEC 2026 synchronization
   at the 8 ms batch interval or when a batch exceeds 16,384 code units.
+- The viewer PTY and the pinned tmux window have independent dimensions.
+  Rust keeps the latest resize for each attachment. Before confirming the
+  change to a browser, it checks the original view and session, reads back
+  the pane dimensions and verifies the pane process. The socket continues
+  to relay input, output and heartbeats while tmux responds. A superseded
+  request cannot confirm a new size on a replacement pane.
 - The front terminates the browser WebSocket and reads display output from the
   authorized recording. It bounds messages and writes, checks the heartbeat,
   and preserves the browser's JSON and DEC 2026 framing. The attached client's

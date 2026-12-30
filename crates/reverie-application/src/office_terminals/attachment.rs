@@ -3,6 +3,7 @@ mod display;
 mod input;
 mod mux_input;
 mod sizing;
+mod window;
 
 use super::{mux::Mux, recordings::Recordings, sessions::Session, waits::WaitLane};
 use display::Projection;
@@ -169,14 +170,25 @@ impl Scope {
     }
 
     fn with_current<T>(&self, allow_mutation: bool, run: impl FnOnce(&Session) -> T) -> Option<T> {
+        self.with_target(allow_mutation, |session, _| run(session))
+    }
+
+    fn with_target<T>(
+        &self,
+        allow_mutation: bool,
+        run: impl FnOnce(&Session, Target) -> T,
+    ) -> Option<T> {
         self.mux
             .with_attachment(
                 &self.registration.session_id,
                 |session, socket, mutating| {
-                    ((allow_mutation || !mutating)
-                        && Target::from_session(session, socket)
-                            .is_some_and(|target| self.target.same_session(&target)))
-                    .then(|| run(session))
+                    if mutating && !allow_mutation {
+                        return None;
+                    }
+                    let target = Target::from_session(session, socket)?;
+                    self.target
+                        .same_session(&target)
+                        .then(|| run(session, target))
                 },
             )
             .flatten()
@@ -325,6 +337,31 @@ impl Attachments {
         })
     }
 
+    pub(super) async fn resize_view(
+        &self,
+        view: RequestId,
+        handle: RequestId,
+        request: AttachmentRead,
+    ) -> Result<AttachmentReply, Refusal> {
+        let (reply, pending) = self
+            .recordings
+            .with_display(view, |recording| {
+                let mut state = self.state();
+                let entry = state
+                    .clients
+                    .get_mut(&handle)
+                    .filter(|entry| entry.display.records(recording))
+                    .ok_or(Refusal::REPLACED)?;
+                let reply = entry.read(request, Some(view))?;
+                Ok::<_, Refusal>((reply, entry.geometry.window.pending()))
+            })
+            .ok_or(Refusal::REPLACED)??;
+        if let Some(confirmation) = pending {
+            confirmation.wait().await?;
+        }
+        Ok(reply)
+    }
+
     pub(super) fn read(
         &self,
         handle: RequestId,
@@ -336,7 +373,7 @@ impl Attachments {
             return entry.notify_hook(&self.waits, handle, signal);
         }
         let fence_hooks = request == AttachmentRead::FenceInput && entry.scope.current();
-        let answer = entry.read(request);
+        let answer = entry.read(request, None);
         if fence_hooks && answer.is_ok() {
             let id = entry.scope.registration.session_id.as_str();
             self.waits
@@ -643,6 +680,7 @@ impl Entry {
             end.send_replace(Some(ended));
             ready.send_replace(());
         });
+        let window = window::Window::new(scope.clone(), display.clone(), ended.clone());
         Self {
             client: client_identity,
             scope,
@@ -651,7 +689,7 @@ impl Entry {
             mux_input: None,
             output,
             display,
-            geometry: Geometry::new(size),
+            geometry: Geometry::new(size, window),
             sizing,
             ended,
             stop,
@@ -659,7 +697,11 @@ impl Entry {
         }
     }
 
-    fn read(&mut self, request: AttachmentRead) -> Result<AttachmentReply, Refusal> {
+    fn read(
+        &mut self,
+        request: AttachmentRead,
+        view: Option<RequestId>,
+    ) -> Result<AttachmentReply, Refusal> {
         if request == AttachmentRead::Next {
             return self.next();
         }
@@ -729,7 +771,7 @@ impl Entry {
                     AttachmentViewport::Small => Viewport::Small,
                 };
                 self.geometry
-                    .resize(&self.terminal, &self.sizing, size, viewport, force)
+                    .resize(&self.terminal, &self.sizing, size, viewport, force, view)
             }
             AttachmentRead::DesktopConnection { id, connected } => {
                 self.sizing.connected(id.get(), connected);

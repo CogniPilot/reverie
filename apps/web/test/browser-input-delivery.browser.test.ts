@@ -10,6 +10,7 @@ import { chromium, type Browser, type BrowserContext, type Page } from 'playwrig
 import type { Terminal } from '@xterm/xterm';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { checkTimings, pasteFixture, samples } from './helpers/action-timings.js';
+import { terminalChromiumOptions } from './helpers/terminal-chromium.js';
 import { terminalInputSource } from './helpers/terminal-input-source.js';
 import { Session } from '../src/session.js';
 import { OfficeAuthService } from '../src/owner-auth/office.js';
@@ -169,13 +170,7 @@ beforeAll(async () => {
   });
   await server.listen({ host: '127.0.0.1', port: 0 });
   origin = `http://127.0.0.1:${(server.server.address() as { port: number }).port}`;
-  browser = await chromium.launch({
-    headless: true,
-    chromiumSandbox: true,
-    ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
-      ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }
-      : {}),
-  });
+  browser = await chromium.launch(terminalChromiumOptions());
 });
 afterAll(async () => {
   await browser?.close();

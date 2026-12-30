@@ -150,13 +150,17 @@ impl Recordings {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn with_display<T>(&self, id: RequestId, use_view: impl FnOnce() -> T) -> Option<T> {
+    pub(super) fn with_display<T>(
+        &self,
+        id: RequestId,
+        use_view: impl FnOnce(RequestId) -> T,
+    ) -> Option<T> {
         let registry = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         registry
             .recordings
-            .values()
-            .any(|recording| recording.view == Some(id))
-            .then(use_view)
+            .iter()
+            .find(|(_, recording)| recording.view == Some(id))
+            .map(|(recording, _)| use_view(*recording))
     }
 }
 

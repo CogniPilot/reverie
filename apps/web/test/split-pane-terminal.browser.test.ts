@@ -1,47 +1,78 @@
 /** @fileoverview Real Chromium + real WebSocket coverage for TerminalTile (Task 4 of the split-pane-sessions plan). */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
+import { tmpdir } from 'node:os';
 import { WebServer } from '../src/web/server.js';
 
-import { startBehindFront } from './helpers/front.js';
-let baseUrl: string;
+import { createBehindFront } from './helpers/front.js';
+import { checkTimings } from './helpers/action-timings.js';
+import { terminalChromiumOptions } from './helpers/terminal-chromium.js';
 
 describe('TerminalTile in a real browser', () => {
   let server: WebServer;
   let browser: Browser;
   let page: Page;
+  let primary: string;
 
   beforeAll(async () => {
-    server = new WebServer(0, false, true);
-    await startBehindFront(server);
-    baseUrl = `http://localhost:${server.boundPort}`;
-    browser = await chromium.launch({ headless: true });
+    server = await createBehindFront(() => new WebServer(0, false, true));
+    const baseUrl = `http://localhost:${server.boundPort}`;
+    browser = await chromium.launch(terminalChromiumOptions());
     page = await browser.newPage();
+    // Give the main pane a session before it can auto-attach to a new secondary shell.
+    await page.goto(`${baseUrl}/api/sessions`);
+    primary = await createShell();
     await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => (window as any).app?.terminal, null, { timeout: 30000 });
   }, 90000);
 
   afterAll(async () => {
-    if (browser) await browser.close();
-    if (server) await server.stop();
+    try {
+      if (primary) await deleteShell(primary);
+    } finally {
+      await browser?.close();
+      await server?.stop();
+    }
   }, 60000);
 
-  it('connects, echoes real PTY output, and cleans up on destroy', async () => {
-    const sessionId = await page.evaluate(async () => {
-      const res = await fetch('/api/sessions', {
+  let shellId: string | undefined;
+
+  async function createShell() {
+    const id = await page.evaluate(async (workingDir) => {
+      const created = await fetch('/api/sessions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ workingDir: '/tmp', mode: 'shell' }),
+        body: JSON.stringify({ workingDir, mode: 'shell' }),
       });
-      const id = (await res.json()).data.session.id;
-      // Session creation alone leaves pid:null and no pane (per CLAUDE.md's
-      // Testing section) — the shell PTY only spawns once this is called, and
-      // without it the WS opens but no bytes ever flow, and the echo assertion
-      // below would hang until its own timeout for reasons unrelated to
-      // TerminalTile.
-      await fetch(`/api/sessions/${id}/shell`, { method: 'POST' });
-      return id;
-    });
+      if (!created.ok) throw new Error(`create failed: ${created.status} ${await created.text()}`);
+      return (await created.json()).data.session.id as string;
+    }, tmpdir());
+    await page.evaluate(async (id) => {
+      const started = await fetch(`/api/sessions/${id}/shell`, { method: 'POST' });
+      if (!started.ok) throw new Error(`shell failed: ${started.status} ${await started.text()}`);
+    }, id);
+    return id;
+  }
+
+  async function deleteShell(id: string) {
+    await page.evaluate(async (id) => {
+      const deleted = await fetch(`/api/sessions/${id}`, { method: 'DELETE' });
+      if (!deleted.ok) throw new Error(`cleanup failed: ${deleted.status} ${await deleted.text()}`);
+    }, id);
+  }
+
+  async function startShell() {
+    shellId = await createShell();
+    return shellId;
+  }
+
+  afterEach(async () => {
+    if (shellId) await deleteShell(shellId);
+    shellId = undefined;
+  });
+
+  it('core action timings for split-pane resize and actual shell echo', async () => {
+    const sessionId = await startShell();
 
     const result = await page.evaluate(async (id) => {
       const mount = document.createElement('div');
@@ -50,90 +81,85 @@ describe('TerminalTile in a real browser', () => {
       document.body.appendChild(mount);
 
       const pane = new (window as any).TerminalTile(id, mount);
-      pane.connect();
-
-      // Wait for the WS to open, then send a real input frame — testMode's
-      // echo PTY (TEST_PTY_SCRIPT) echoes each byte back exactly once, which
-      // is what proves the WS round-trip actually reaches a real PTY and back,
-      // not just that xterm can render locally-written text.
-      await new Promise((resolve) => {
-        const check = () => (pane._wsReady ? resolve(undefined) : setTimeout(check, 100));
-        check();
+      const confirmed = new Promise<{cols: number; rows: number}>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Missing resize confirmation')), 5000);
+        const receive = pane._onPtyGeometryReport.bind(pane);
+        pane._onPtyGeometryReport = (cols: number, rows: number) => {
+          receive(cols, rows);
+          clearTimeout(timer);
+          resolve({ cols, rows });
+        };
       });
-      pane.ws.send(JSON.stringify({ t: 'i', d: 'SPLITPANE_MARKER\r', useMux: false }));
+      const opening = performance.now();
+      await pane.connect();
+      const size = await confirmed;
+      const connectToSize = performance.now() - opening;
+      if (size.cols !== pane.terminal.cols || size.rows !== pane.terminal.rows) {
+        throw new Error('Tile and confirmed terminal sizes differ');
+      }
+      // Only the shell can produce the marker with the PTY size it actually observes.
+      const marker = `SPLITPANE_MARKER=${size.rows} ${size.cols}`;
+      const sending = performance.now();
+      pane.terminal.input("printf 'SPLITPANE_%s=%s\\n' MARKER \"$(stty size)\"\r", true);
 
       const hasEcho = await new Promise((resolve) => {
         const deadline = Date.now() + 5000;
         const poll = () => {
           const buf = pane.terminal.buffer.active;
           for (let i = 0; i < buf.length; i++) {
-            if (buf.getLine(i)?.translateToString(true).includes('SPLITPANE_MARKER')) {
+            if (buf.getLine(i)?.translateToString(true).includes(marker)) {
               resolve(true);
               return;
             }
           }
           if (Date.now() > deadline) resolve(false);
-          else setTimeout(poll, 100);
+          else requestAnimationFrame(poll);
         };
         poll();
       });
+      const commandToEcho = performance.now() - sending;
 
       pane.destroy();
       const cleanedUp = mount.querySelector('.xterm') === null;
       document.body.removeChild(mount);
 
-      return { hasEcho, cleanedUp };
+      return { hasEcho, cleanedUp, connectToSize, commandToEcho };
     }, sessionId);
 
+    await checkTimings('terminal-split', {
+      connectToSize: [result.connectToSize],
+      commandToEcho: [result.commandToEcho],
+    });
     expect(result.hasEcho).toBe(true);
     expect(result.cleanedUp).toBe(true);
-
-    await page.evaluate(async (id) => {
-      await fetch(`/api/sessions/${id}`, { method: 'DELETE' });
-    }, sessionId);
   });
 
-  it('shows existing scrollback immediately on connect, before any new output', async () => {
-    // Regression guard: connect() previously only opened the WS and waited for
-    // live 'terminal' events (ws-routes.ts sends nothing on connect), so a pane
-    // opened onto an already-quiet session stayed blank until either new output
-    // arrived or a resize happened to trigger a tmux repaint. Writing a marker
-    // and letting the echo settle BEFORE connect() proves the fetched buffer,
-    // not a live echo, is what populates the pane.
-    const sessionId = await page.evaluate(async () => {
-      const res = await fetch('/api/sessions', {
+  async function startWithHistory() {
+    const sessionId = await startShell();
+    // Confirm the shell output exists before attaching the tile. Send the command only once.
+    await page.evaluate(async (id) => {
+      const input = await fetch(`/api/sessions/${id}/input`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ workingDir: '/tmp', mode: 'shell' }),
+        headers: { 'Content-Type': 'application/json', 'X-Reverie-Input-Protocol': '2' },
+        body: JSON.stringify({ input: "printf 'PRE_EXISTING_%s\\n' MARKER\r", useMux: false }),
       });
-      const id = (await res.json()).data.session.id;
-      await fetch(`/api/sessions/${id}/shell`, { method: 'POST' });
-      // Write directly to the session (not through TerminalTile, which
-      // does not exist yet). Poll the real ?full=1 capture (same endpoint
-      // connect() below will use) rather than a fixed delay — the shell's
-      // own startup can race an early write and, on this box, a startup
-      // script issues a `clear` that erases scrollback (modern ncurses
-      // `clear` emits \x1b[3J) if the input lands before the shell is ready.
-      // Send with useMux:false: a plain prompt otherwise goes out through
-      // tmux send-keys, which test mode no-ops, so the marker never reached
-      // the PTY. Re-sending until the capture shows it is just belt and braces.
+      if (!input.ok) throw new Error(`fixture input failed: ${input.status} ${await input.text()}`);
       const deadline = Date.now() + 8000;
       for (;;) {
-        const input = await fetch(`/api/sessions/${id}/input`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Reverie-Input-Protocol': '2' },
-          body: JSON.stringify({ input: 'PRE_EXISTING_MARKER\r', useMux: false }),
-        });
-        if (!input.ok) throw new Error(`fixture input failed: ${input.status} ${await input.text()}`);
-        await new Promise((r) => setTimeout(r, 400));
-        const res2 = await fetch(`/api/sessions/${id}/terminal?full=1`);
-        const buffer = (await res2.json())?.data?.terminalBuffer ?? '';
-        if (buffer.includes('PRE_EXISTING_MARKER')) break;
-        if (Date.now() > deadline) throw new Error('marker never landed in ?full=1 capture: ' + JSON.stringify(buffer));
+        const response = await fetch(`/api/sessions/${id}/terminal?full=1`);
+        if (!response.ok) throw new Error(`capture failed: ${response.status}`);
+        const buffer = (await response.json()).data.terminalBuffer;
+        if (buffer.includes('PRE_EXISTING_MARKER')) return;
+        if (Date.now() > deadline) throw new Error('Missing marker in terminal capture');
+        await new Promise((resolve) => setTimeout(resolve, 100));
       }
-      return id;
-    });
+    }, sessionId);
 
+    return sessionId;
+  }
+
+  it('shows existing scrollback immediately on connect, before any new output', async () => {
+    const sessionId = await startWithHistory();
     const hasMarker = await page.evaluate(async (id) => {
       const mount = document.createElement('div');
       mount.style.width = '400px';
@@ -167,10 +193,6 @@ describe('TerminalTile in a real browser', () => {
     }, sessionId);
 
     expect(hasMarker).toBe(true);
-
-    await page.evaluate(async (id) => {
-      await fetch(`/api/sessions/${id}`, { method: 'DELETE' });
-    }, sessionId);
   });
 
   it('gates app-level chords out of Pane B instead of forwarding their raw bytes', async () => {
@@ -179,16 +201,7 @@ describe('TerminalTile in a real browser', () => {
     // shortcut handler's preventDefault() (which does not stop xterm) left
     // every one of these chords ALSO writing its raw byte/escape sequence into
     // Pane B's live PTY on top of whatever the app action did to Pane A.
-    const sessionId = await page.evaluate(async () => {
-      const res = await fetch('/api/sessions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ workingDir: '/tmp', mode: 'shell' }),
-      });
-      const id = (await res.json()).data.session.id;
-      await fetch(`/api/sessions/${id}/shell`, { method: 'POST' });
-      return id;
-    });
+    const sessionId = await startWithHistory();
 
     const result = await page.evaluate(async (id) => {
       const mount = document.createElement('div');
@@ -256,8 +269,7 @@ describe('TerminalTile in a real browser', () => {
       // selection, not Pane A's. app._copyText is stubbed rather than relying
       // on a real clipboard, which headless Chromium may refuse permission
       // for.
-      pane.terminal.write('SPLITPANE_COPY_MARKER');
-      await new Promise((r) => setTimeout(r, 100));
+      // Select real shell output so a tmux repaint preserves the text being copied.
       pane.terminal.selectAll();
       let copiedText: string | null = null;
       const realCopyText = app._copyText;
@@ -311,11 +323,7 @@ describe('TerminalTile in a real browser', () => {
 
     expect(result.sent.every((f) => JSON.parse(f).t !== 'i')).toBe(true);
     expect(result.sendKeyCalls).toEqual([{ key: 'S-Enter' }]);
-    expect(result.copiedText).toContain('SPLITPANE_COPY_MARKER');
+    expect(result.copiedText).toContain('PRE_EXISTING_MARKER');
     expect(result.ctrlShiftCPrevented).toBe(true);
-
-    await page.evaluate(async (id) => {
-      await fetch(`/api/sessions/${id}`, { method: 'DELETE' });
-    }, sessionId);
   });
 });

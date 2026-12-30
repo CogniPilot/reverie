@@ -1,6 +1,6 @@
 //! Browser-facing terminal socket. The private console handshake still admits
 //! the session and dispatches input receipts. Rust owns display delivery and batching.
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, future::BoxFuture};
 use hyper::{HeaderMap, Method, Request, header};
 use reverie_application::office_terminals::OfficeTerminals;
 use reverie_contracts::{
@@ -99,6 +99,10 @@ async fn exchange<P, C>(
             message = console.next() => {
                 from_console(console, peer, &mut output, message.and_then(Result::ok)).await
             }
+            frame = next_resize(&mut output.resize) => match frame {
+                Some(frame) => send(peer, frame).await,
+                None => true,
+            },
             display = next_display(&mut output.display) => output.handle_display(peer, display).await,
             () = wait_for_batch(output.deadline) => output.flush(peer).await,
             () = sleep_until(ping.deadline()) => {
@@ -118,6 +122,7 @@ struct Output {
     deadline: Option<Instant>,
     display: Option<Display>,
     native_display: bool,
+    resize: Option<BoxFuture<'static, Option<Message>>>,
     terminals: Option<OfficeTerminals>,
 }
 
@@ -126,6 +131,17 @@ async fn wait_for_batch(deadline: Option<Instant>) {
         Some(deadline) => sleep_until(deadline).await,
         None => pending().await,
     }
+}
+
+// A slow tmux command must never stall keystrokes, output or heartbeats.
+// Borrow the in-flight confirmation so other select branches cannot cancel it.
+async fn next_resize(resize: &mut Option<BoxFuture<'static, Option<Message>>>) -> Option<Message> {
+    let Some(wait) = resize.as_mut() else {
+        return pending().await;
+    };
+    let reply = wait.await;
+    *resize = None;
+    reply
 }
 
 async fn next_display(
@@ -237,20 +253,17 @@ where
         }
         #[cfg(target_os = "linux")]
         if let Some(request) = bytes.strip_prefix(RESIZE) {
-            return match output
-                .terminals
-                .as_ref()
-                .and_then(|owner| super::terminal_resize::apply(owner, request).ok())
-            {
-                Some((cols, rows)) => {
-                    send(
-                        peer,
-                        Message::text(format!(r#"{{"t":"zc","c":{cols},"r":{rows}}}"#)),
-                    )
-                    .await
-                }
-                None => true,
+            let Some(owner) = output.terminals.clone() else {
+                return true;
             };
+            let confirmation = super::terminal_resize::apply(owner, request);
+            output.resize = Some(Box::pin(async move {
+                let (cols, rows) = confirmation.await.ok()?;
+                Some(Message::text(format!(
+                    r#"{{"t":"zc","c":{cols},"r":{rows}}}"#
+                )))
+            }));
+            return true;
         }
     }
     if matches!(&message, Some(Message::Text(text)) if matches!(text.as_str(), r#"{"t":"c"}"# | r#"{"t":"r"}"#))
@@ -335,6 +348,22 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn waiting_for_resize_does_not_block_other_events_or_repeat_the_confirmation() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut resize: Option<BoxFuture<'static, Option<Message>>> =
+            Some(Box::pin(async move { rx.await.ok() }));
+        tokio::select! {
+            biased;
+            _ = next_resize(&mut resize) => panic!("resize not yet confirmed"),
+            () = std::future::ready(()) => {}
+        }
+        let frame = Message::text("confirmed");
+        tx.send(frame.clone()).unwrap();
+        assert_eq!(next_resize(&mut resize).await, Some(frame));
+        assert!(resize.is_none());
+    }
 
     #[test]
     fn heartbeat_requires_the_current_pong() {

@@ -259,8 +259,11 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
       expect(attachment.resize(60, 26, 'mobile', true)).toEqual({ cols: 104, rows: 32 });
       await expect.poll(() => tmux('list-clients', '-t', muxName, '-F', '#{client_width}x#{client_height}').trim())
         .toBe('104x32');
+      const paneSize = () => tmux('display-message', '-p', '-t', muxName, '#{pane_width}x#{pane_height}').trim();
+      await expect.poll(paneSize).toBe('104x32');
       terminalReads().request({ releaseConnection: { sessionId, connection } });
       expect(attachment.resize(60, 26, 'mobile')).toEqual({ cols: 60, rows: 26 });
+      await expect.poll(paneSize).toBe('60x26');
       attachment.write('native-passthrough-✓\n');
       await expect.poll(() => output).toContain('native-passthrough-✓');
       expect((await recording.snapshot()).match(/native-passthrough-✓/g)).toHaveLength(1);

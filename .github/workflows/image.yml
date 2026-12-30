@@ -590,8 +590,9 @@ jobs:
               --config apps/web/config/vitest.browser.config.ts \
               apps/web/test/debug-terminal-view.browser.test.ts \
               apps/web/test/browser-input-delivery.browser.test.ts \
+              apps/web/test/split-pane-terminal.browser.test.ts \
               -t 'core action timings'
-            for scenario in chat-desktop chat-phone terminal-ws terminal-http terminal-startup terminal-output; do
+            for scenario in chat-desktop chat-phone terminal-ws terminal-http terminal-startup terminal-output terminal-split; do
               test -s "$TEST_ACTION_TIMING_DIR/$scenario.json"
             done
           ) 2>&1 | tee acceptance/action-timings.log

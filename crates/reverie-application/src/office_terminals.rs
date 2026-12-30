@@ -312,7 +312,7 @@ impl OfficeTerminals {
     /// Resize the exact live attachment after the console authorized its
     /// current display. Revocation and the effect are ordered by the owner.
     #[cfg(target_os = "linux")]
-    pub fn resize_view(
+    pub async fn resize_view(
         &self,
         view: RequestId,
         handle: RequestId,
@@ -323,19 +323,18 @@ impl OfficeTerminals {
     ) -> Result<reverie_contracts::terminal_lane_v1::AttachmentReply, Refusal> {
         use reverie_contracts::terminal_lane_v1::AttachmentRead;
         self.0
-            .recordings
-            .with_display(view, || {
-                self.0.attachments.read(
-                    handle,
-                    AttachmentRead::Resize {
-                        cols,
-                        rows,
-                        viewport,
-                        force,
-                    },
-                )
-            })
-            .ok_or(Refusal::REPLACED)?
+            .attachments
+            .resize_view(
+                view,
+                handle,
+                AttachmentRead::Resize {
+                    cols,
+                    rows,
+                    viewport,
+                    force,
+                },
+            )
+            .await
     }
 
     /// The mux registry, when this owner holds one.

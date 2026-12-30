@@ -16,6 +16,7 @@ const terminal = {
   keyToFrame: 16, storageAcceptance: 8, dispatchWait: 8, settlement: 8, controlKeyThroughSettlement: 2,
 };
 const minimums = {
+  'terminal-split': { connectToSize: 1, commandToEcho: 1 },
   'chat-desktop': chat,
   'chat-phone': chat,
   'terminal-ws': {

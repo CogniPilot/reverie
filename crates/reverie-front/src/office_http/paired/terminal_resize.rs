@@ -30,7 +30,7 @@ struct Resizing {
     force: bool,
 }
 
-pub(super) fn finish(
+pub(super) async fn finish(
     terminals: OfficeTerminals,
     mut response: Response<RelayBody>,
 ) -> Response<RelayBody> {
@@ -38,7 +38,7 @@ pub(super) fn finish(
     let Some(selection) = selection.filter(|_| response.status().is_success()) else {
         return response;
     };
-    let (status, value) = match apply(&terminals, selection.as_bytes()) {
+    let (status, value) = match apply(terminals, selection.as_bytes()).await {
         Ok((cols, rows)) => (
             StatusCode::OK,
             json!({"success": true, "data": {"cols": cols, "rows": rows}}),
@@ -64,17 +64,26 @@ pub(super) fn finish(
     Response::from_parts(parts, body)
 }
 
-pub(super) fn apply(terminals: &OfficeTerminals, request: &[u8]) -> Result<(u16, u16), Refusal> {
-    let selected: Resizing = serde_json::from_slice(request).map_err(|_| Refusal::INVALID)?;
-    match terminals.resize_view(
-        selected.view,
-        selected.handle,
-        selected.cols,
-        selected.rows,
-        selected.viewport,
-        selected.force,
-    )? {
-        AttachmentReply::Sized { cols, rows } => Ok((cols, rows)),
-        _ => Err(Refusal::UNAVAILABLE),
+pub(super) fn apply(
+    terminals: OfficeTerminals,
+    request: &[u8],
+) -> impl Future<Output = Result<(u16, u16), Refusal>> + use<> {
+    let selection = serde_json::from_slice::<Resizing>(request).map_err(|_| Refusal::INVALID);
+    async move {
+        let selected = selection?;
+        match terminals
+            .resize_view(
+                selected.view,
+                selected.handle,
+                selected.cols,
+                selected.rows,
+                selected.viewport,
+                selected.force,
+            )
+            .await?
+        {
+            AttachmentReply::Sized { cols, rows } => Ok((cols, rows)),
+            _ => Err(Refusal::UNAVAILABLE),
+        }
     }
 }
