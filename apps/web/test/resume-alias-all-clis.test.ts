@@ -9,13 +9,14 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { Session } from '../src/session.js';
+import { stopTestSessions } from './helpers/session-terminal.js';
 import { TmuxManager } from '../src/tmux-manager.js';
 
 describe('every CLI resume field becomes the thread alias, and survives start()', () => {
   const workingDir = join(homedir(), 'reverie-cases', 'resume-alias-all');
   const sessions: Session[] = [];
-  afterEach(() => {
-    for (const s of sessions.splice(0)) s.stop();
+  afterEach(async () => {
+    await stopTestSessions(sessions);
     rmSync(workingDir, { recursive: true, force: true });
   });
   const make = (config: Record<string, unknown>) => {

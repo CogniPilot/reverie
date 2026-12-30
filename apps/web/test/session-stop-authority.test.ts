@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { LiveSessionMap } from '../src/rust-front/live-session-map.js';
 import { Session } from '../src/session.js';
+import { stopTestSessions } from './helpers/session-terminal.js';
 import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { sessionTerminalFixture } from './helpers/session-terminal-fixture.js';
 import type { CapturedMuxEnd, TerminalMultiplexer } from '../src/mux-interface.js';
@@ -26,6 +27,23 @@ function fixture() {
 }
 
 describe('session stop authority', () => {
+  it('settles every fixture stop before reporting a cleanup failure', async () => {
+    const failure = new Error('fixture stop failed');
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const stopped: string[] = [];
+    const sessions = [
+      { stop: async () => { stopped.push('first'); throw failure; } },
+      { stop: async () => { await gate; stopped.push('last'); } },
+    ];
+    const cleanup = stopTestSessions(sessions);
+    expect(sessions).toHaveLength(0);
+    expect(stopped).toEqual(['first']);
+    release();
+    await expect(cleanup).rejects.toMatchObject({ errors: [failure] });
+    expect(stopped).toEqual(['first', 'last']);
+  });
+
   it('rejects provider replacement during the caller’s last cleanup check', () => {
     const { session, end } = fixture();
     let invalidate = false;

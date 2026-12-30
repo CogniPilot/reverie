@@ -25,6 +25,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { muxNameForSession } from '../src/mux-interface.js';
 import { Session } from '../src/session.js';
+import { stopTestSessions } from './helpers/session-terminal.js';
 import { TmuxManager } from '../src/tmux-manager.js';
 import type { MuxSession, SessionRemote } from '../src/types.js';
 import { fakeTerminalOwner } from './helpers/fake-terminal-owner.js';
@@ -35,8 +36,8 @@ describe('OMP: fresh session vs. reattach must not share resumeSessionId resolut
   const sessionDir = join(homedir(), '.omp', 'agent', 'sessions', '-reverie-cases-resume-test');
   const sessions: Session[] = [];
 
-  afterEach(() => {
-    for (const s of sessions.splice(0)) s.stop();
+  afterEach(async () => {
+    await stopTestSessions(sessions);
     rmSync(join(homedir(), '.omp'), { recursive: true, force: true });
   });
 

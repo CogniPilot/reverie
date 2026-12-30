@@ -21,6 +21,7 @@ vi.mock('../src/user-store.js', async (importOriginal) => ({
 }));
 
 import { Session } from '../src/session.js';
+import { stopTestSessions } from './helpers/session-terminal.js';
 import { TmuxManager, buildCodexCommand } from '../src/tmux-manager.js';
 import type { CreateSessionOptions, RespawnPaneOptions } from '../src/mux-interface.js';
 import { fullAccessByDefault,
@@ -200,9 +201,9 @@ describe('codex sessions launch with full access in the container', () => {
     });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     vi.restoreAllMocks();
-    for (const s of sessions.splice(0)) s.stop();
+    await stopTestSessions(sessions);
     rmSync(workingDir, { recursive: true, force: true });
     Session.fullAccessCheckDelayMs = 5000;
     Session.fullAccessCheckRetries = 5;

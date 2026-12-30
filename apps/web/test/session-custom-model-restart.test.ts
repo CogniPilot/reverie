@@ -28,6 +28,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { Session } from '../src/session.js';
+import { stopTestSessions } from './helpers/session-terminal.js';
 import { TmuxManager } from '../src/tmux-manager.js';
 import type { MuxSession, SessionMode } from '../src/types.js';
 
@@ -35,8 +36,8 @@ const workingDir = join(homedir(), 'reverie-cases', 'custom-model-restart');
 const projectsDir = join(homedir(), '.claude', 'projects', '-custom-model-restart');
 const sessions: Session[] = [];
 
-afterEach(() => {
-  for (const s of sessions.splice(0)) s.stop();
+afterEach(async () => {
+  await stopTestSessions(sessions);
   rmSync(workingDir, { recursive: true, force: true });
   // Only the directory these tests create. `setup.ts` gives each test file a
   // temp HOME, but a wider sweep here would delete a real `~/.claude` the day

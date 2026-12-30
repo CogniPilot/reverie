@@ -26,6 +26,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { Session } from '../src/session.js';
+import { stopTestSessions } from './helpers/session-terminal.js';
 import { TmuxManager } from '../src/tmux-manager.js';
 
 describe('codex: a resumed thread id survives start()', () => {
@@ -33,8 +34,8 @@ describe('codex: a resumed thread id survives start()', () => {
   const THREAD_ID = '00000003-0003-4000-8000-000000000003';
   const sessions: Session[] = [];
 
-  afterEach(() => {
-    for (const s of sessions.splice(0)) s.stop();
+  afterEach(async () => {
+    await stopTestSessions(sessions);
     rmSync(workingDir, { recursive: true, force: true });
   });
 

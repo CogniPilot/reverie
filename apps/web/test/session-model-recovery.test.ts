@@ -21,6 +21,7 @@ import ts from 'typescript';
 
 import { captureClaudeLaunch } from './helpers/capture-claude-launch.js';
 import { Session } from '../src/session.js';
+import { stopTestSessions } from './helpers/session-terminal.js';
 import { StateStore } from '../src/state-store.js';
 import { captureDockerEmployeeProviderLaunch } from '../src/docker-employee-provider-launch.js';
 import { bindInitialLaunchAdmission } from '../src/initial-launch-admission.js';
@@ -47,7 +48,7 @@ describe('the launch model survives recovery', () => {
   const sessions: Session[] = [];
 
   afterEach(async () => {
-    for (const s of sessions.splice(0)) await s.stop();
+    await stopTestSessions(sessions);
     rmSync(workingDir, { recursive: true, force: true });
   });
 
@@ -122,7 +123,7 @@ describe('a launch model and an advisor survive recovery together', () => {
   const sessions: Session[] = [];
 
   afterEach(async () => {
-    for (const s of sessions.splice(0)) await s.stop();
+    await stopTestSessions(sessions);
   });
 
   /** The settings JSON actually received by the synthetic provider. */

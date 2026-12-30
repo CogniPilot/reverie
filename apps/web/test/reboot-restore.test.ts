@@ -23,6 +23,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 
 import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { Session } from '../src/session.js';
+import { stopTestSessions } from './helpers/session-terminal.js';
 import { StateStore } from '../src/state-store.js';
 import { livePanes } from './mocks/reboot-panes.js';
 import { TmuxManager } from '../src/tmux-manager.js';
@@ -519,8 +520,8 @@ describe('the recovery construction path can create a resumed pane', () => {
   const workingDir = join(homedir(), 'reverie-cases', 'reboot-restore-spike');
   const sessions: Session[] = [];
 
-  afterEach(() => {
-    for (const s of sessions.splice(0)) s.stop();
+  afterEach(async () => {
+    await stopTestSessions(sessions);
     rmSync(workingDir, { recursive: true, force: true });
   });
 
