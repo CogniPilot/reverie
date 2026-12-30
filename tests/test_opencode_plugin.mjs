@@ -1,7 +1,7 @@
 // Run with reverie-admin-memory on PATH and node --test tests/test_opencode_plugin.mjs.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -11,6 +11,14 @@ const NODE_SHEBANG = '#!' + process.execPath + '\n';
 for (const key of Object.keys(process.env)) {
   if (key.startsWith("REVERIE_")) delete process.env[key];
 }
+
+test("repository skill links resolve to the packaged OpenCode skills", async () => {
+  for (const name of ["reverie-context", "reverie-memory", "reverie-runtime"]) {
+    const entry = new URL(`../skills/${name}/SKILL.md`, import.meta.url);
+    const asset = new URL(`../crates/reverie-admin-memory/opencode-assets/skills/${name}/SKILL.md`, import.meta.url);
+    assert.equal(await realpath(entry), await realpath(asset));
+  }
+});
 
 test("the OpenCode journal save calls the native client with only the save fields", async () => {
   const dir = await mkdtemp(join(tmpdir(), "opencode-journal-"));
