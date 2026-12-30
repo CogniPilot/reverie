@@ -1,7 +1,7 @@
 // Run with reverie-admin-memory on PATH and node --test tests/test_opencode_plugin.mjs.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, readFile, realpath, rm, stat } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, writeFile, readFile, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -12,11 +12,20 @@ for (const key of Object.keys(process.env)) {
   if (key.startsWith("REVERIE_")) delete process.env[key];
 }
 
-test("repository skill links resolve to the packaged OpenCode skills", async () => {
+test("repository skills direct readers to the packaged instructions", async () => {
   for (const name of ["reverie-context", "reverie-memory", "reverie-runtime"]) {
     const entry = new URL(`../skills/${name}/SKILL.md`, import.meta.url);
     const asset = new URL(`../crates/reverie-admin-memory/opencode-assets/skills/${name}/SKILL.md`, import.meta.url);
-    assert.equal(await realpath(entry), await realpath(asset));
+    assert.ok((await lstat(new URL(".", entry))).isDirectory());
+    assert.ok((await lstat(entry)).isFile());
+    const packaged = await readFile(asset, "utf8");
+    const metadata = packaged.match(/^---\nname: [^\n]+\ndescription: [^\n]+\n---\n/);
+    assert.ok(metadata);
+    const source = await readFile(entry, "utf8");
+    assert.ok(source.startsWith(metadata[0]));
+    const link = source.match(/\]\(([^)]+)\)/);
+    assert.ok(link);
+    assert.equal(await realpath(new URL(link[1], entry)), await realpath(asset));
   }
 });
 
