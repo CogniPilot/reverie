@@ -1515,7 +1515,11 @@ viewer detached.
 The native session binds output and exit to one subscription for the current
 client. Rebinding retires the earlier subscription even when the transport
 object stays the same. Rust checks the exit again after final output is
-delivered so a listener cannot settle a replacement client.
+delivered so a listener cannot settle a replacement client. The platform
+reader's focus filter belongs to that subscription. Rebinding drops a
+partial control sequence without changing the pane's mouse mode. Terminal
+output, attachment events and parser callbacks check the original subscription
+after every handoff that can install another reader.
 
 Rust also stages interactive provider-parser batches and assembles one-shot
 prompt lines in UTF-16. Each pending batch has a native flush receipt. Closing

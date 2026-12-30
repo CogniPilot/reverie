@@ -2,6 +2,7 @@ use std::{collections::HashSet, sync::Arc};
 
 use super::stop::{StopPlan, StopRequest};
 use crate::live_sessions::{SessionSelection, SessionSubject};
+use crate::terminal_control::TerminalFocusFilter;
 
 #[derive(Default, Eq, PartialEq)]
 enum Phase {
@@ -60,6 +61,7 @@ struct TerminalClient {
     identity: Arc<()>,
     installed_from: Arc<()>,
     kind: TerminalClientKind,
+    focus: TerminalFocusFilter<u16>,
     exiting: bool,
 }
 
@@ -109,6 +111,7 @@ impl Lifecycle {
             identity: Arc::clone(&identity),
             installed_from,
             kind,
+            focus: TerminalFocusFilter::default(),
             exiting: false,
         });
         TerminalClientObservation(identity)
@@ -152,6 +155,33 @@ impl Lifecycle {
         self.client_current(claim, false)
     }
 
+    pub(super) fn platform_output(
+        &mut self,
+        claim: &TerminalClientObservation,
+        text: Vec<u16>,
+    ) -> Option<Vec<u16>> {
+        if !self.client_output_current(claim) {
+            return None;
+        }
+        let client = self.client.as_mut()?;
+        Some(
+            client
+                .focus
+                .feed(text, client.kind == TerminalClientKind::Interactive),
+        )
+    }
+
+    pub(super) fn client_exit_current(&self, claim: &TerminalClientObservation) -> bool {
+        self.client_current(claim, true)
+    }
+
+    pub(super) fn take_exit_tail(&mut self, claim: &TerminalClientObservation) -> Option<Vec<u16>> {
+        if !self.begin_client_exit(claim) {
+            return None;
+        }
+        Some(self.client.as_mut()?.focus.take_pending())
+    }
+
     pub(super) fn begin_client_exit(&mut self, claim: &TerminalClientObservation) -> bool {
         let Some(client) = self.client.as_mut() else {
             return false;
@@ -168,7 +198,7 @@ impl Lifecycle {
         &mut self,
         claim: &TerminalClientObservation,
     ) -> Option<TerminalClientKind> {
-        if !self.client_current(claim, true) {
+        if !self.client_exit_current(claim) {
             return None;
         }
         self.client.take().map(|client| client.kind)
@@ -473,6 +503,31 @@ mod tests {
         let retry = lifecycle.begin_stop(request).unwrap();
         assert!(!lifecycle.finish_stop(&original));
         assert!(lifecycle.stop_current(&retry));
+    }
+
+    #[test]
+    fn only_the_original_platform_reader_can_drain_its_focus_filter() {
+        let mut state = Lifecycle::default();
+        let retired = state.bind_client(TerminalClientKind::Interactive);
+        let text = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        assert_eq!(
+            state.platform_output(&retired, text("\x0c\x1b[")),
+            Some(Vec::new())
+        );
+        let next = state.bind_client(TerminalClientKind::Shell);
+        assert_eq!(state.take_exit_tail(&retired), None);
+        assert_eq!(state.platform_output(&retired, text("stale")), None);
+        assert_eq!(
+            state.platform_output(&next, text("O\x0c\x1b[")),
+            Some(text("O\x0c"))
+        );
+        assert_eq!(state.take_exit_tail(&next), Some(text("\x1b[")));
+        assert!(state.client_exit_current(&next));
+        assert_eq!(state.take_exit_tail(&next), None);
+        assert_eq!(state.platform_output(&next, text("late")), None);
+        let latest = state.bind_client(TerminalClientKind::Prompt);
+        assert!(!state.client_exit_current(&next));
+        assert!(state.client_output_current(&latest));
     }
 
     #[test]

@@ -129,8 +129,13 @@ impl LiveTerminalFilter {
         self.tracking != 0
     }
 
-    pub fn reset(&mut self) -> bool {
+    /// A partial control belongs to its byte stream. Mouse tracking belongs to the pane.
+    pub fn discard_partial(&mut self) {
         self.carry.clear();
+    }
+
+    pub fn reset(&mut self) -> bool {
+        self.discard_partial();
         std::mem::take(&mut self.tracking) != 0
     }
 

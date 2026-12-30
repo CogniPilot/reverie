@@ -1114,7 +1114,9 @@ export interface NativeSessionTerminal {
   finishStartupClear(ticket: NativeStartupClear, ready: boolean): boolean | null | undefined;
   cancelStartupClear(): void;
   clientOutputCurrent(claim: NativeTerminalClientObservation): boolean;
-  beginClientExit(claim: NativeTerminalClientObservation): boolean;
+  platformOutput(claim: NativeTerminalClientObservation, text: string): string | null | undefined;
+  beginClientExit(claim: NativeTerminalClientObservation): { tail: string } | null | undefined;
+  clientExitCurrent(claim: NativeTerminalClientObservation): boolean;
   finishClientExit(claim: NativeTerminalClientObservation, dockerContinuation: boolean, hasPane: boolean,
     exitCode: number, monotonic: number): { breakerCount?: number | null } | null | undefined;
   readonly status: SessionStatus;
@@ -3030,7 +3032,6 @@ interface OfficeModule {
   officeCaptureConsolePty(pid: number): NativeConsolePty | undefined | null;
   officeSpawnDirectPty(wire: string, publication: NativeProviderLaunch,
     dispatch?: NativeDirectPtyDispatch): NativeDirectPty;
-  OfficePtyFocus: new (stripFormFeed: boolean) => { feed(text: string): string; finish(): string };
   OfficePlanMoveCapacity: new () => NativePlanMoveCapacity;
   OfficePlanMoveActivity: new () => NativePlanMoveActivity;
   OfficePlanAccountSnapshot: {
@@ -3376,7 +3377,7 @@ export function nativeOffice(): OfficeModule {
     'OfficeProviderLaunch', 'OfficeProviderLaunchHistory',
     'officeProviderScreenEvidence',
     'officePlainTerminalPrompt', 'officeTerminalInputFingerprint',
-    'officeReadPaneLiveness', 'officeCaptureConsolePty', 'officeSpawnDirectPty', 'OfficePtyFocus',
+    'officeReadPaneLiveness', 'officeCaptureConsolePty', 'officeSpawnDirectPty',
     'officeTmuxPrepareViewerWindow', 'officeTmuxAvailable',
     'officeIsCleanPaneExit',
     'officeChatRoomAccess', 'officeChatRoomCommand', 'officeReadChatRetirement', 'officePublishChatRetirement',
@@ -3437,6 +3438,9 @@ export function nativeOffice(): OfficeModule {
   ] as const) {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');
   }
+  requireNativeMethods(candidate.OfficeSessionTerminal, [
+    'bindClient', 'platformOutput', 'clientOutputCurrent', 'beginClientExit', 'clientExitCurrent', 'finishClientExit',
+  ]);
   requireNativeMethods(candidate.OfficeSaveWake, ['listen', 'consume']);
   requireNativeMethods(candidate.OfficeMainStatePublication, [
     'requestSave', 'cancelSaves', 'takeSave', 'nextSave', 'recordFailure', 'resetRetry', 'declineChecked',

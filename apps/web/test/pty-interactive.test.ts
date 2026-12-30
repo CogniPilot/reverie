@@ -10,7 +10,7 @@
 import { once } from 'node:events';
 import { describe, it, expect } from 'vitest';
 import { Session } from '../src/session.js';
-import { nativeOffice } from '../src/owner-auth/native-module.js';
+import { sessionTerminal } from './helpers/session-terminal.js';
 
 describe('Session State Management', () => {
   const testDir = '/tmp';
@@ -80,13 +80,19 @@ describe('Session State Management', () => {
   });
 
   it('uses the native stream filter for platform PTY chunks', () => {
-    const interactive = new (nativeOffice().OfficePtyFocus)(true);
-    const shell = new (nativeOffice().OfficePtyFocus)(false);
-    expect(interactive.feed('\x0c\x1b[?100')).toBe('');
-    expect(interactive.feed('4h\x1b[?1049h')).toBe('\x1b[?1049h');
-    expect(shell.feed('\x0c\x1b[')).toBe('\x0c');
-    expect(shell.feed('O\x1b')).toBe('');
-    expect(shell.finish()).toBe('\x1b');
+    const state = sessionTerminal(new Session({ workingDir: testDir }));
+    const interactive = state.bindClient('interactive');
+    expect(state.platformOutput(interactive, '\x0c\x1b[?100')).toBe('');
+    expect(state.platformOutput(interactive, '4h\x1b[?1049h')).toBe('\x1b[?1049h');
+    const shell = state.bindClient('shell');
+    expect(state.platformOutput(interactive, 'late')).toBeFalsy();
+    expect(state.platformOutput(shell, '\x0c\x1b[')).toBe('\x0c');
+    expect(state.platformOutput(shell, 'O\x1b')).toBe('');
+    expect(state.beginClientExit(shell)?.tail).toBe('\x1b');
+    expect(state.clientExitCurrent(shell)).toBe(true);
+    expect(state.beginClientExit(shell)).toBeFalsy();
+    expect(state.finishClientExit(shell, false, false, 0, performance.now())).toBeTruthy();
+    expect(state.clientExitCurrent(shell)).toBe(false);
   });
 
   it.skipIf(process.platform !== 'linux')('delivers the direct shell output before its exit', async () => {

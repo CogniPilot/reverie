@@ -111,6 +111,11 @@ pub struct OfficePaneOperation {
 #[napi]
 pub struct OfficeTerminalClientObservation(TerminalClientObservation);
 
+#[napi(object, object_from_js = false)]
+pub struct OfficeTerminalClientDrain {
+    pub tail: Utf16String,
+}
+
 #[napi]
 pub struct OfficeStartupClear(StartupClear);
 
@@ -302,8 +307,29 @@ impl OfficeSessionTerminal {
     }
 
     #[napi]
-    pub fn begin_client_exit(&mut self, claim: &OfficeTerminalClientObservation) -> bool {
-        self.terminal.begin_client_exit(&claim.0)
+    pub fn platform_output(
+        &mut self,
+        claim: &OfficeTerminalClientObservation,
+        text: Utf16String,
+    ) -> Option<Utf16String> {
+        self.terminal
+            .platform_output(&claim.0, text.to_vec())
+            .map(Into::into)
+    }
+
+    #[napi]
+    pub fn begin_client_exit(
+        &mut self,
+        claim: &OfficeTerminalClientObservation,
+    ) -> Option<OfficeTerminalClientDrain> {
+        self.terminal
+            .take_client_exit_tail(&claim.0)
+            .map(|tail| OfficeTerminalClientDrain { tail: tail.into() })
+    }
+
+    #[napi]
+    pub fn client_exit_current(&self, claim: &OfficeTerminalClientObservation) -> bool {
+        self.terminal.client_exit_current(&claim.0)
     }
 
     #[napi]

@@ -21,7 +21,9 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { WebServer } from '../src/web/server.js';
 
-import { startBehindFront } from './helpers/front.js';
+import { createBehindFront } from './helpers/front.js';
+import { closeTerminalSession, openDebugShell, terminalChromiumOptions } from './helpers/terminal-chromium.js';
+
 let baseUrl: string;
 const IME_PUNCTUATION = '，。！？；：“”、《》、（）';
 
@@ -29,15 +31,15 @@ describe('terminal Ctrl+C smart copy', () => {
   let server: WebServer;
   let browser: Browser;
   let page: Page;
+  let shellId: string | undefined;
 
   beforeAll(async () => {
-    server = new WebServer(0, false, true);
-    await startBehindFront(server);
+    server = await createBehindFront(() => new WebServer(0, false, true));
     baseUrl = `http://localhost:${server.boundPort}`;
-    browser = await chromium.launch({ headless: true });
+    browser = await chromium.launch(terminalChromiumOptions());
     const context = await browser.newContext({ permissions: ['clipboard-read', 'clipboard-write'] });
     page = await context.newPage();
-    await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+    shellId = await openDebugShell(page, baseUrl);
     await page.waitForFunction(() => (window as any).app?.terminal, null, { timeout: 30000 });
     // The first write after load can be dropped while the app finishes wiring
     // its render pipeline, so poll until one really lands in the buffer.
@@ -57,8 +59,12 @@ describe('terminal Ctrl+C smart copy', () => {
   }, 90000);
 
   afterAll(async () => {
-    if (browser) await browser.close();
-    if (server) await server.stop();
+    try {
+      if (shellId) await closeTerminalSession(page, shellId);
+    } finally {
+      await browser?.close();
+      await server?.stop();
+    }
   }, 60000);
 
   /** Write a marker line, optionally select it, and reset the capture state. */
@@ -87,8 +93,8 @@ describe('terminal Ctrl+C smart copy', () => {
           term.select(0, row, line.length);
           if (!(term.getSelection() || '').trim()) throw new Error('selection is empty');
         }
-        document.querySelector('.xterm-helper-textarea')!.dispatchEvent(new Event('focus'));
-        (document.querySelector('.xterm-helper-textarea') as HTMLElement).focus();
+        term.focus();
+        if (document.activeElement !== term.textarea) throw new Error('The terminal did not receive keyboard focus');
         await navigator.clipboard.writeText('SENTINEL');
       },
       { line, select, overrides }
@@ -113,7 +119,8 @@ describe('terminal Ctrl+C smart copy', () => {
         term.onData((d: string) => (window as any).__data.push(d));
         (window as any).__dataHooked = true;
       }
-      (document.querySelector('.xterm-helper-textarea') as HTMLElement).focus();
+      term.focus();
+      if (document.activeElement !== term.textarea) throw new Error('The terminal did not receive IME focus');
     });
 
     const cdp = await targetPage.context().newCDPSession(targetPage);
@@ -127,7 +134,7 @@ describe('terminal Ctrl+C smart copy', () => {
       // native key default action does. Separate CDP calls can let xterm's
       // zero-delay textarea diff run before Input.insertText reaches the page.
       await targetPage.evaluate((text) => {
-        const textarea = document.querySelector('.xterm-helper-textarea') as HTMLTextAreaElement;
+        const textarea = (window as any).app.terminal.textarea as HTMLTextAreaElement;
         const down = new KeyboardEvent('keydown', {
           key: 'Process',
           code: 'Unidentified',
@@ -225,13 +232,18 @@ describe('terminal Ctrl+C smart copy', () => {
     expect(desktopChunks.join('')).toBe('中文' + IME_PUNCTUATION);
 
     const touchContext = await browser.newContext({ hasTouch: true });
+    const touchPage = await touchContext.newPage();
+    let id: string | undefined;
     try {
-      const touchPage = await touchContext.newPage();
-      await touchPage.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+      id = await openDebugShell(touchPage, baseUrl);
       const touchChunks = await captureImeInput(touchPage);
       expect(touchChunks.join('')).toBe('中文' + IME_PUNCTUATION);
     } finally {
-      await touchContext.close();
+      try {
+        if (id) await closeTerminalSession(touchPage, id);
+      } finally {
+        await touchContext.close();
+      }
     }
   });
 });

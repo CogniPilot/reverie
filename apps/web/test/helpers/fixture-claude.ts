@@ -6,7 +6,7 @@ export function installFixtureClaude(): () => void {
   return installFixtureClis('claude').restore;
 }
 
-export function installFixtureClis(...binaries: ('claude' | 'codex')[]) {
+export function installFixtureClis(...binaries: ('claude' | 'codex' | 'opencode')[]) {
   const originalPath = process.env.PATH;
   const bin = mkdtempSync(join(tmpdir(), 'reverie-test-cli-'));
   for (const binary of binaries) {

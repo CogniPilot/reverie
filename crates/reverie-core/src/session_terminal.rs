@@ -472,6 +472,7 @@ impl SessionTerminal {
     }
 
     pub fn bind_client(&mut self, kind: TerminalClientKind) -> TerminalClientObservation {
+        self.output.discard_partial();
         self.lifecycle.bind_client(kind)
     }
 
@@ -505,6 +506,22 @@ impl SessionTerminal {
 
     pub fn cancel_startup_clear(&mut self) {
         self.lifecycle.cancel_startup_clear();
+    }
+
+    pub fn platform_output(
+        &mut self,
+        claim: &TerminalClientObservation,
+        text: Vec<u16>,
+    ) -> Option<Vec<u16>> {
+        self.lifecycle.platform_output(claim, text)
+    }
+
+    pub fn take_client_exit_tail(&mut self, claim: &TerminalClientObservation) -> Option<Vec<u16>> {
+        self.lifecycle.take_exit_tail(claim)
+    }
+
+    pub fn client_exit_current(&self, claim: &TerminalClientObservation) -> bool {
+        self.lifecycle.client_exit_current(claim)
     }
 
     pub fn client_output_current(&self, claim: &TerminalClientObservation) -> bool {

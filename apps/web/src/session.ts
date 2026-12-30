@@ -4089,18 +4089,24 @@ export class Session extends EventEmitter {
     this.#runtime.setProviderOptions('ompConfig', JSON.stringify({ ...this._ompConfig, continueSession: true }));
   }
 
-  private _handleTerminalOutput(data: string, display?: AttachmentDisplay): void {
+  private _handleTerminalOutput(data: string, display?: AttachmentDisplay, current: () => boolean = () => true): void {
     if (data.length) this.#clock.recordOutput(Date.now());
     const capabilities = getCli(this.mode)?.capabilities;
     if (display) {
       if (display.text === null) return;
       data = display.text;
-      for (const active of display.mouseTrackingChanges) this.emit('mouseTrackingChanged', active);
+      for (const active of display.mouseTrackingChanges) {
+        this.emit('mouseTrackingChanged', active);
+        if (!current()) return;
+      }
     } else {
       const output = this.terminalState.filterOutput(data, capabilities?.altScreen, this._useMux);
       if (output.deferred) return;
       data = output.text ?? data;
-      for (const active of output.mouseTrackingChanges) this.emit('mouseTrackingChanged', active);
+      for (const active of output.mouseTrackingChanges) {
+        this.emit('mouseTrackingChanged', active);
+        if (!current()) return;
+      }
     }
 
     // Scan terminal output for attachment requests. `reverie://attach?...` is an
@@ -4121,6 +4127,7 @@ export class Session extends EventEmitter {
         source: request.source,
         timestamp: Date.now(),
       });
+      if (!current()) return;
     }
 
     const recordedByFront = display !== undefined
@@ -4129,10 +4136,12 @@ export class Session extends EventEmitter {
       if (this._terminalBuffer instanceof FrontTerminalRecording) this._terminalBuffer.appendOutput(data);
       else this._terminalBuffer.append(data);
     }
+    if (!current()) return;
     this._markActivity();
+    if (!current()) return;
     if (recordedByFront || this._terminalBuffer instanceof FrontTerminalRecording) this.emit('terminal', data, true);
     else this.emit('terminal', data);
-    this.emit('output', data);
+    if (current()) this.emit('output', data);
   }
 
   /** Admission spans the launch. Check availability before writing the intent and claiming the effect. */
@@ -4345,17 +4354,16 @@ export class Session extends EventEmitter {
     console.log('[Session] Interactive PTY spawned with PID:', this._pid);
     if (checkFullAccess) this.fullAccessCheck = this._scheduleFullAccessCheck(this._muxSession?.pid);
 
-    this.#subscribePty(client, 'interactive', (data, display) => {
-      this._handleTerminalOutput(data, display);
-      if (!data) return;
+    this.#subscribePty(client, 'interactive', (data, current) => {
 
       // === Answer the provider's first-run screens (theme, notes, trust, bypass) ===
       this._answerFirstRunScreen();
+      if (!current()) return;
 
       // === Idle/working detection runs on every chunk (latency-sensitive) ===
       this._detectInteractiveActivity(data);
 
-      this._dispatchInteractiveParserData(data, client);
+      this._dispatchInteractiveParserData(data, current);
     }, (exitCode, blockedCount) => {
       console.log('[Session] Interactive PTY exited with code:', exitCode);
       this.ptyProcess = null;
@@ -4378,13 +4386,13 @@ export class Session extends EventEmitter {
     });
   }
 
-  private _dispatchInteractiveParserData(data: string, client: SessionClient): void {
-    if (this._isStopped || this.ptyProcess !== client) return;
+  private _dispatchInteractiveParserData(data: string, current: () => boolean): void {
+    if (this._isStopped || !current()) return;
     const batch = this._sessionOutput.pushInteractive(data, performance.now());
     if (batch?.text) this._processExpensiveParsers(batch.text);
     const deadline = batch?.deadline;
     if (deadline) deadline.listen(() => {
-      if (this._isStopped || this.ptyProcess !== client) return;
+      if (this._isStopped || !current()) return;
       const pending = this._sessionOutput.flushInteractive(deadline.id, performance.now());
       if (pending) this._processExpensiveParsers(pending);
     });
@@ -5278,9 +5286,7 @@ export class Session extends EventEmitter {
 
     const client = this.ptyProcess;
     const detach = this.#captureMuxDetach();
-    this.#subscribePty(client, 'shell', (data, display) => {
-      this._handleTerminalOutput(data, display);
-    }, (exitCode) => {
+    this.#subscribePty(client, 'shell', undefined, (exitCode) => {
       console.log('[Session] Shell PTY exited with code:', exitCode);
       this.ptyProcess = null;
       this._discardPaneObservations();
@@ -5421,9 +5427,8 @@ export class Session extends EventEmitter {
       this._pid = client.pid;
       console.log('[Session] PTY spawned with PID:', this._pid);
 
-      this.#subscribePty(client, 'prompt', (data) => {
-        this._handleTerminalOutput(data);
-        this.processOutput(data, client, run);
+      this.#subscribePty(client, 'prompt', (data, current) => {
+        this.processOutput(data, current, run);
       }, (exitCode) => {
         console.log('[Session] PTY exited with code:', exitCode);
         const tail = this._sessionOutput.finishPrompt();
@@ -5560,18 +5565,18 @@ export class Session extends EventEmitter {
     return !report.malformed;
   }
 
-  private processOutput(data: string, client: SessionClient, run: number): void {
-    if (this._isStopped || this.ptyProcess !== client) return;
-    if (data.length) this.#clock.recordOutput(Date.now());
+  private processOutput(data: string, current: () => boolean, run: number): void {
+    if (this._isStopped || !current()) return;
 
     const { lines, overflow, deadline } = this._sessionOutput.pushPrompt(data);
     if (overflow) this._textOutput.append(overflow);
     if (deadline) deadline.listen(() => {
-      if (this._isStopped || this.ptyProcess !== client) return;
+      if (this._isStopped || !current()) return;
       const tail = this._sessionOutput.flushPrompt(deadline.id);
       if (tail) this._textOutput.append(tail);
     });
     for (const line of lines) {
+      if (!current()) return;
       const observed = this._sessionOutput.observePromptLine(run, line);
       if (!observed) return;
 
@@ -6555,23 +6560,31 @@ export class Session extends EventEmitter {
   #subscribePty(
     client: SessionClient,
     kind: NativeTerminalClientKind,
-    onData: (data: string, display?: AttachmentDisplay) => void,
+    afterOutput: ((data: string, current: () => boolean) => void) | undefined,
     onExit: (code: number, breakerCount?: number | null) => void
   ): void {
     if (this.ptyProcess !== client) return;
     const claim = this.terminalState.bindClient(kind);
-    const focus = client instanceof DirectConsolePty || client instanceof FrontAttachment
-      ? undefined : new (nativeOffice().OfficePtyFocus)(kind === 'interactive');
-    const output = (raw: string, display?: AttachmentDisplay) => {
-      if (!this.terminalState.clientOutputCurrent(claim)) return;
-      const data = display ? raw : focus?.feed(raw) ?? raw;
-      if (data || display) onData(data, display);
+    const current = () => this.terminalState.clientOutputCurrent(claim);
+    const draining = () => this.terminalState.clientExitCurrent(claim);
+    const publish = (data: string, live: () => boolean, display?: AttachmentDisplay) => {
+      if (!data && !display) return;
+      this._handleTerminalOutput(data, display, live);
+      if (afterOutput && data && live()) afterOutput(data, live);
     };
+    // The native direct and front readers already filter focus controls.
+    // Leave their output untouched to avoid copying large frames through the addon.
+    const output = client instanceof DirectConsolePty || client instanceof FrontAttachment
+      ? (data: string, display?: AttachmentDisplay) => { if (current()) publish(data, current, display); }
+      : (raw: string) => {
+          const data = this.terminalState.platformOutput(claim, raw);
+          if (data) publish(data, current);
+        };
     const exit = ({ exitCode }: { exitCode: number }) => {
-      if (!this.terminalState.beginClientExit(claim)) return;
+      const drain = this.terminalState.beginClientExit(claim);
+      if (!drain) return;
       try {
-        const tail = focus?.finish();
-        if (tail) onData(tail);
+        if (drain.tail) publish(drain.tail, draining);
       } finally {
         const exit = this.terminalState.finishClientExit(claim,
           !!this._docker?.continuation, !!this._muxSession, exitCode, performance.now());

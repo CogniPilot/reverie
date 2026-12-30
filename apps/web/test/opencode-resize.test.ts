@@ -11,46 +11,54 @@
  * Run: npx vitest run test/opencode-resize.test.ts
  */
 
-import { execSync } from 'node:child_process';
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
-import { WebServer } from '../src/web/server.js';
+import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll } from 'vitest';
+import { chromium, type Browser, type Page } from 'playwright';
+import { startInteractiveServer } from './helpers/interactive-server.js';
+import {
+  closeTerminalSession,
+  createTerminalSession,
+  openDebugShell,
+  openDebugTerminal,
+  terminalChromiumOptions,
+} from './helpers/terminal-chromium.js';
 
-import { startBehindFront } from './helpers/front.js';
 let baseUrl: string;
 
-const HAS_OPENCODE = (() => {
-  try {
-    execSync('command -v opencode', { stdio: 'ignore', shell: '/bin/bash' });
-    return true;
-  } catch {
-    return false;
-  }
-})();
-
-let server: WebServer;
+let server: Awaited<ReturnType<typeof startInteractiveServer>>;
 let browser: Browser;
 
-async function freshPage(): Promise<{ context: BrowserContext; page: Page }> {
-  const context = await browser.newContext({
-    viewport: { width: 1280, height: 800 },
-  });
-  const page = await context.newPage();
-  return { context, page };
+let page: Page;
+let created: string | undefined;
+
+beforeEach(async () => {
+  page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+});
+
+afterEach(async () => {
+  try {
+    if (created) await closeTerminalSession(page, created);
+  } finally {
+    created = undefined;
+    await page?.close();
+  }
+});
+
+async function createSession(name: string, mode: 'opencode' | 'claude'): Promise<string> {
+  created = await createTerminalSession(page, name, mode);
+  return created;
 }
 
-async function navigateAndWait(page: Page): Promise<void> {
-  await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
-  await page.waitForFunction(() => document.body.classList.contains('app-loaded'), {
-    timeout: 5000,
-  });
+async function selectSession(sessionId: string): Promise<void> {
+  await page.evaluate(async (sid) => {
+    const { app } = window as unknown as { app: { selectSession(id: string): Promise<void> } };
+    await app.selectSession(sid);
+  }, sessionId);
 }
 
 beforeAll(async () => {
-  server = new WebServer(0, false, true); // testMode
-  await startBehindFront(server);
+  server = await startInteractiveServer();
   baseUrl = `http://localhost:${server.boundPort}`;
-  browser = await chromium.launch({ headless: true });
+  browser = await chromium.launch(terminalChromiumOptions());
 }, 30_000);
 
 afterAll(async () => {
@@ -59,13 +67,6 @@ afterAll(async () => {
 }, 30_000);
 
 describe('OpenCode session initial resize', () => {
-  let context: BrowserContext;
-  let page: Page;
-
-  afterAll(async () => {
-    await context?.close();
-  });
-
   it('selectSession is not bypassed when the shared launcher sets activeSessionId', async () => {
     // This test verifies at the code level that the OpenCode launch path does
     // NOT pre-set activeSessionId before calling selectSession. If it did,
@@ -76,8 +77,7 @@ describe('OpenCode session initial resize', () => {
     // (`return this._runCliMode('opencode')`), so inspecting ITS source would
     // never see the real launch logic and this check would pass vacuously
     // regardless of what _runCliMode actually does. Inspect _runCliMode itself.
-    ({ context, page } = await freshPage());
-    await navigateAndWait(page);
+    await openDebugTerminal(page, baseUrl);
 
     const { selectIdx, assignIdx } = await page.evaluate(() => {
       const app = (window as unknown as { app: { _runCliMode: { toString: () => string } } }).app;
@@ -109,8 +109,7 @@ describe('OpenCode session initial resize', () => {
   });
 
   it('sends resize to server after creating a session via quick-start', async () => {
-    ({ context, page } = await freshPage());
-    await navigateAndWait(page);
+    await openDebugTerminal(page, baseUrl);
 
     // Intercept resize API calls to track when they happen
     const resizeCalls: Array<{ url: string; cols: number; rows: number }> = [];
@@ -139,31 +138,15 @@ describe('OpenCode session initial resize', () => {
     });
 
     // Create a session via API (simulating what quick-start does)
-    const sessionId = await page.evaluate(async () => {
-      const res = await fetch('/api/sessions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ workingDir: '/tmp', name: 'oc-resize-test' }),
-      });
-      const data = await res.json();
-      // POST /api/sessions answers in the { success, data: { session } } envelope.
-      return data.data?.session?.id;
-    });
-
-    expect(sessionId).toBeTruthy();
+    const sessionId = await createSession('oc-resize-test', 'opencode');
 
     // Call selectSession (which is what runOpenCode does after fix)
-    await page.evaluate(async (sid: string) => {
-      const app = (window as unknown as { app: { selectSession: (id: string) => Promise<void> } }).app;
-      await app.selectSession(sid);
-    }, sessionId);
+    await selectSession(sessionId);
 
-    // Wait for the resize to be sent (it's fire-and-forget in selectSession)
-    await page.waitForTimeout(500);
+    // The resize may arrive through either transport.
+    await expect.poll(() => resizeCalls.some((call) => call.url.includes(sessionId))).toBe(true);
 
-    // Verify resize was called with reasonable dimensions (not 120x40 default)
-    expect(resizeCalls.length).toBeGreaterThanOrEqual(1);
-    const lastResize = resizeCalls[resizeCalls.length - 1];
+    const lastResize = resizeCalls.filter((call) => call.url.includes(sessionId)).at(-1)!;
     expect(lastResize.url).toContain(sessionId);
     // Browser viewport is 1280x800 — terminal cols/rows should be substantially
     // different from the hardcoded 120x40 default. xterm.js calculates these
@@ -171,32 +154,13 @@ describe('OpenCode session initial resize', () => {
     // 1280x800 viewport, we should get something reasonable (>= 40 cols).
     expect(lastResize.cols).toBeGreaterThanOrEqual(40);
     expect(lastResize.rows).toBeGreaterThanOrEqual(10);
-
-    console.log(`[opencode-resize] resize sent: ${lastResize.cols}x${lastResize.rows}`);
-
-    // Cleanup
-    await page.evaluate(async (sid: string) => {
-      await fetch(`/api/sessions/${sid}`, { method: 'DELETE' });
-    }, sessionId);
   });
 
   it('selectSession does NOT early-return for a new session', async () => {
-    ({ context, page } = await freshPage());
-    await navigateAndWait(page);
+    await openDebugTerminal(page, baseUrl);
 
     // Create a session
-    const sessionId = await page.evaluate(async () => {
-      const res = await fetch('/api/sessions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ workingDir: '/tmp', name: 'oc-earlyret-test' }),
-      });
-      const data = await res.json();
-      // POST /api/sessions answers in the { success, data: { session } } envelope.
-      return data.data?.session?.id;
-    });
-
-    expect(sessionId).toBeTruthy();
+    const sessionId = await createSession('oc-earlyret-test', 'opencode');
 
     // Verify activeSessionId is NOT the new session before selectSession
     const activeBeforeSelect = await page.evaluate(() => {
@@ -208,10 +172,7 @@ describe('OpenCode session initial resize', () => {
     expect(activeBeforeSelect).not.toBe(sessionId);
 
     // Now call selectSession and verify it actually runs (sets activeSessionId)
-    await page.evaluate(async (sid: string) => {
-      const app = (window as unknown as { app: { selectSession: (id: string) => Promise<void> } }).app;
-      await app.selectSession(sid);
-    }, sessionId);
+    await selectSession(sessionId);
 
     const activeAfterSelect = await page.evaluate(() => {
       const app = (window as unknown as { app: { activeSessionId: string | null } }).app;
@@ -219,60 +180,30 @@ describe('OpenCode session initial resize', () => {
     });
 
     expect(activeAfterSelect).toBe(sessionId);
-
-    // Cleanup
-    await page.evaluate(async (sid: string) => {
-      await fetch(`/api/sessions/${sid}`, { method: 'DELETE' });
-    }, sessionId);
   });
 
-  it('needsRefresh handler includes sendResize call', async () => {
-    // The needsRefresh handler is registered inside a closure (connectSSE),
-    // so we can't directly invoke it from tests. Instead, verify that the
-    // handler source code dispatched to the EventSource includes sendResize.
-    // This is a structural test — if the handler code changes, this test
-    // ensures the resize call is preserved.
-    ({ context, page } = await freshPage());
-    await navigateAndWait(page);
+  it('resizes a refreshed terminal after the WebSocket disconnects', async () => {
+    const sessionId = await openDebugShell(page, baseUrl);
+    created = sessionId;
 
-    // Dispatch a needsRefresh event on the EventSource and intercept
-    // the resulting resize API call
-    const sessionId = await page.evaluate(async () => {
-      const res = await fetch('/api/sessions', {
+    // Seed a nonempty native recording once. Poll only the read side.
+    await page.evaluate(async (sid) => {
+      const path = '/api/sessions/' + sid;
+      const input = await fetch(path + '/input', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ workingDir: '/tmp', name: 'oc-refresh-test' }),
+        headers: { 'Content-Type': 'application/json', 'x-reverie-input-protocol': '2' },
+        body: JSON.stringify({ input: "printf 'needs-%s-seed\\n' refresh\r", useMux: false }),
       });
-      const data = await res.json();
-      // POST /api/sessions answers in the { success, data: { session } } envelope.
-      return data.data?.session?.id;
-    });
-
-    expect(sessionId).toBeTruthy();
-
-    // Select the session first so activeSessionId is set
-    await page.evaluate(async (sid: string) => {
-      const app = (window as unknown as { app: { selectSession: (id: string) => Promise<void> } }).app;
-      await app.selectSession(sid);
+      if (!input.ok) throw new Error('Shell input failed: ' + (await input.text()));
     }, sessionId);
-
-    // The handler only resizes after it has replayed a NON-EMPTY terminal
-    // buffer, so give the session a real PTY with some output first.
-    await page.evaluate(async (sid: string) => {
-      await fetch(`/api/sessions/${sid}/shell`, { method: 'POST' });
-      const deadline = Date.now() + 5000;
-      for (;;) {
-        await fetch(`/api/sessions/${sid}/input`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ input: 'echo needs-refresh-seed\r', useMux: false }),
-        });
-        await new Promise((r) => setTimeout(r, 400));
-        const res = await fetch(`/api/sessions/${sid}/terminal?full=1`);
-        if ((((await res.json())?.data?.terminalBuffer as string) ?? '').includes('needs-refresh-seed')) break;
-        if (Date.now() > deadline) throw new Error('seed output never appeared');
-      }
-    }, sessionId);
+    await page.waitForFunction(
+      async (sid) => {
+        const res = await fetch('/api/sessions/' + sid + '/terminal?full=1');
+        return (await res.json())?.data?.terminalBuffer?.includes('needs-refresh-seed');
+      },
+      sessionId,
+      { timeout: 5000 }
+    );
 
     // Intercept resize calls
     const resizeCalls: Array<{ url: string }> = [];
@@ -286,119 +217,40 @@ describe('OpenCode session initial resize', () => {
     await page.evaluate((sid: string) => {
       const app = (window as unknown as { app: { eventSource: EventSource; _disconnectWs: () => void } }).app;
       app._disconnectWs();
-      if (app.eventSource) {
-        const event = new MessageEvent('session:needsRefresh', {
-          data: JSON.stringify({ id: sid }),
-        });
-        app.eventSource.dispatchEvent(event);
-      }
+      if (!app.eventSource) throw new Error('Missing session event stream');
+      const event = new MessageEvent('session:needsRefresh', {
+        data: JSON.stringify({ id: sid }),
+      });
+      app.eventSource.dispatchEvent(event);
     }, sessionId);
 
-    // Wait for the async handler (fetches /terminal buffer + sends resize)
-    await page.waitForTimeout(1500);
-
-    // Verify resize was called
-    expect(resizeCalls.length).toBeGreaterThanOrEqual(1);
-    console.log(`[opencode-resize] needsRefresh triggered ${resizeCalls.length} resize call(s)`);
-
-    // Cleanup
-    await page.route('**/api/sessions/*/resize', (route) => route.continue());
-    await page.evaluate(async (sid: string) => {
-      await fetch(`/api/sessions/${sid}`, { method: 'DELETE' });
-    }, sessionId);
+    await expect.poll(() => resizeCalls.some((call) => call.url.includes(sessionId))).toBe(true);
   });
 });
 
 describe('OpenCode close modal text', () => {
-  let context: BrowserContext;
-  let page: Page;
-
-  afterAll(async () => {
-    await context?.close();
-  });
-
-  it.skipIf(!HAS_OPENCODE)('shows "Kill Tmux & OpenCode" for opencode sessions', async () => {
-    ({ context, page } = await freshPage());
-    await navigateAndWait(page);
-
-    // Create a session and mark it as opencode mode
-    const sessionId = await page.evaluate(async () => {
-      const res = await fetch('/api/sessions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ workingDir: '/tmp', name: 'oc-close-test', mode: 'opencode' }),
-      });
-      const data = await res.json();
-      // POST /api/sessions answers in the { success, data: { session } } envelope.
-      return data.data?.session?.id;
-    });
-
-    expect(sessionId).toBeTruthy();
-
-    // Wait for SSE to propagate the session
-    await page.waitForTimeout(500);
-
-    // Open the close confirmation modal
-    await page.evaluate((sid: string) => {
-      const app = (window as unknown as { app: { requestCloseSession: (id: string) => void } }).app;
-      app.requestCloseSession(sid);
+  it.each([
+    { mode: 'opencode', label: 'OpenCode' },
+    { mode: 'claude', label: 'Claude Code' },
+  ] as const)('shows "Kill Tmux & $label" for $mode sessions', async ({ mode, label }) => {
+    await openDebugTerminal(page, baseUrl);
+    const sessionId = await createSession('close-test', mode);
+    await page.waitForFunction(
+      (id) => {
+        const { app } = window as unknown as { app: { sessions: Map<string, unknown> } };
+        return app.sessions.has(id);
+      },
+      sessionId,
+      { timeout: 5000 }
+    );
+    await page.evaluate((id) => {
+      const { app } = window as unknown as { app: { requestCloseSession(id: string): void } };
+      app.requestCloseSession(id);
     }, sessionId);
-
-    // Check the kill button text
-    const killTitle = await page.locator('#closeConfirmKillTitle').textContent();
-    expect(killTitle).toBe('Kill Tmux & OpenCode');
-
-    // Close the modal
+    expect(await page.locator('#closeConfirmKillTitle').textContent()).toBe('Kill Tmux & ' + label);
     await page.evaluate(() => {
-      const app = (window as unknown as { app: { cancelCloseSession: () => void } }).app;
+      const { app } = window as unknown as { app: { cancelCloseSession(): void } };
       app.cancelCloseSession();
     });
-
-    // Cleanup
-    await page.evaluate(async (sid: string) => {
-      await fetch(`/api/sessions/${sid}`, { method: 'DELETE' });
-    }, sessionId);
-  });
-
-  it('shows "Kill Tmux & Claude Code" for claude sessions', async () => {
-    ({ context, page } = await freshPage());
-    await navigateAndWait(page);
-
-    // Create a standard claude session
-    const sessionId = await page.evaluate(async () => {
-      const res = await fetch('/api/sessions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ workingDir: '/tmp', name: 'cc-close-test' }),
-      });
-      const data = await res.json();
-      // POST /api/sessions answers in the { success, data: { session } } envelope.
-      return data.data?.session?.id;
-    });
-
-    expect(sessionId).toBeTruthy();
-
-    await page.waitForTimeout(500);
-
-    // Open the close confirmation modal
-    await page.evaluate((sid: string) => {
-      const app = (window as unknown as { app: { requestCloseSession: (id: string) => void } }).app;
-      app.requestCloseSession(sid);
-    }, sessionId);
-
-    // Check the kill button text
-    const killTitle = await page.locator('#closeConfirmKillTitle').textContent();
-    expect(killTitle).toBe('Kill Tmux & Claude Code');
-
-    // Close the modal
-    await page.evaluate(() => {
-      const app = (window as unknown as { app: { cancelCloseSession: () => void } }).app;
-      app.cancelCloseSession();
-    });
-
-    // Cleanup
-    await page.evaluate(async (sid: string) => {
-      await fetch(`/api/sessions/${sid}`, { method: 'DELETE' });
-    }, sessionId);
   });
 });

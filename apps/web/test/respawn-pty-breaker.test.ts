@@ -65,6 +65,72 @@ describe('interactive PTY recovery', () => {
     expect(session.respawnBlocked).toBe(false);
   });
 
+  it.each(['attachmentRequested', 'terminal', 'output', 'tail'] as const)(
+    'retires the old output when %s rebinds the same client', (step) => {
+      const session = new Session({ workingDir: '/tmp', mode: 'shell', useMux: false });
+      const output: ((text: string) => void)[] = [];
+      const exits: ((result: { exitCode: number }) => void)[] = [];
+      const client = {
+        pid: 100,
+        onData(listener: (typeof output)[number]) { output.push(listener); },
+        onExit(listener: (typeof exits)[number]) { exits.push(listener); },
+      };
+      Object.assign(session, { ptyProcess: client });
+      const transport = session as unknown as {
+        _bindInteractivePty(checkFullAccess: boolean): void;
+        _answerFirstRunScreen(): void;
+        _detectInteractiveActivity(text: string): void;
+        _dispatchInteractiveParserData(text: string, client: unknown): void;
+      };
+      const bind = () => transport._bindInteractivePty(false);
+      const screen = vi.spyOn(transport, '_answerFirstRunScreen').mockImplementation(() => {});
+      const activity = vi.spyOn(transport, '_detectInteractiveActivity').mockImplementation(() => {});
+      const parser = vi.spyOn(transport, '_dispatchInteractiveParserData').mockImplementation(() => {});
+      const published = vi.fn(), attached = vi.fn(), exit = vi.fn();
+      session.on('output', published);
+      session.on('attachmentRequested', attached);
+      session.on('exit', exit);
+      bind();
+      session.once(step === 'tail' ? 'terminal' : step, bind);
+      if (step === 'tail') {
+        output[0]!('\x1b[');
+        exits[0]!({ exitCode: 1 });
+      } else {
+        output[0]!(step === 'attachmentRequested'
+          ? 'reverie://attach?path=/tmp/a.pdf\nreverie://attach?path=/tmp/b.pdf'
+          : 'old');
+      }
+      expect(output).toHaveLength(2);
+      expect(attached).toHaveBeenCalledTimes(step === 'attachmentRequested' ? 1 : 0);
+      expect(published).toHaveBeenCalledTimes(step === 'output' ? 1 : 0);
+      expect(screen).not.toHaveBeenCalled();
+      expect(activity).not.toHaveBeenCalled();
+      expect(parser).not.toHaveBeenCalled();
+      output[0]!('late');
+      exits[0]!({ exitCode: 1 });
+      expect(exit).not.toHaveBeenCalled();
+      output[1]!('current');
+      expect(published).toHaveBeenLastCalledWith('current');
+      expect(screen).toHaveBeenCalledOnce();
+      expect(activity).toHaveBeenCalledExactlyOnceWith('current');
+      expect(parser).toHaveBeenCalledOnce();
+      exits[1]!({ exitCode: 0 });
+      expect(exit).toHaveBeenCalledExactlyOnceWith(0);
+    },
+  );
+
+  it('does not join a split control from a retired client to the next output', () => {
+    const terminal = sessionTerminal(new Session({ workingDir: '/tmp' }));
+    terminal.bindClient('interactive');
+    terminal.filterOutput('\x1b[?1000h', 'strip-full', false);
+    expect(terminal.mouseTracking).toBe(true);
+    expect(terminal.filterOutput('\x1b[?104', 'strip-full', false).deferred).toBe(true);
+    terminal.bindClient('interactive');
+    const result = terminal.filterOutput('9hcurrent', 'strip-full', false);
+    expect(result.text ?? '9hcurrent').toBe('9hcurrent');
+    expect(terminal.mouseTracking).toBe(true);
+  });
+
   it('publishes exit only from the latest subscription to the same client', () => {
     const session = new Session({ workingDir: '/tmp' });
     const exits: Array<(result: { exitCode: number }) => void> = [];

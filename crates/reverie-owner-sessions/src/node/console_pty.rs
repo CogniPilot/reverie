@@ -7,13 +7,12 @@ mod stop;
 use super::provider_launch::{OfficeDirectPtyDispatch, OfficeProviderLaunch};
 use napi::{
     Error, Result,
-    bindgen_prelude::{Buffer, Utf16String, within_runtime_if_available},
+    bindgen_prelude::{Buffer, within_runtime_if_available},
 };
 use napi_derive::napi;
 use observation::{DirectPtyExitCallback, Observation};
 use output::{DirectPtyOutput, forward_output};
 use reverie_contracts::js_json::{self, Value};
-use reverie_core::terminal_control::TerminalFocusFilter;
 use reverie_core::worker_launch::TerminalSize;
 use reverie_host::{
     console_pty::ConsolePty,
@@ -165,34 +164,6 @@ pub struct OfficeDirectPty {
 pub struct OfficeDirectPtyExit {
     pub exit_code: i32,
     pub output_error: Option<String>,
-}
-
-/// Filter output from the retained platform PTY adapter.
-#[napi]
-pub struct OfficePtyFocus {
-    filter: TerminalFocusFilter<u16>,
-    strip_form_feed: bool,
-}
-
-#[napi]
-impl OfficePtyFocus {
-    #[napi(constructor)]
-    pub fn new(strip_form_feed: bool) -> Self {
-        Self {
-            filter: TerminalFocusFilter::default(),
-            strip_form_feed,
-        }
-    }
-
-    #[napi]
-    pub fn feed(&mut self, text: Utf16String) -> Utf16String {
-        self.filter.feed(text.to_vec(), self.strip_form_feed).into()
-    }
-
-    #[napi]
-    pub fn finish(&mut self) -> Utf16String {
-        self.filter.take_pending().into()
-    }
 }
 
 #[napi]
