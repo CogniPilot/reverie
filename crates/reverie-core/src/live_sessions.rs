@@ -541,6 +541,7 @@ impl LiveSessions {
         &mut self,
         claim: &SessionCleanup,
         turn: &Turn<RemovalEffect>,
+        sources: Option<&crate::subagent_sources::SubagentSources>,
     ) -> bool {
         let Some(published) = self.cleanup_publication(claim) else {
             return false;
@@ -548,7 +549,7 @@ impl LiveSessions {
         self.cleanup
             .detail_mut(&claim.id)
             .and_then(|cleanup| cleanup.removal.as_mut())
-            .is_some_and(|removal| removal.authorize(turn, published))
+            .is_some_and(|removal| removal.authorize(turn, published, &claim.id, sources))
     }
 
     fn cleanup_publication(&self, claim: &SessionCleanup) -> Option<bool> {

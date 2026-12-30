@@ -219,10 +219,17 @@ function publicSubagent({ generation: _generation, ...info }: NativeSubagentRow)
   return info;
 }
 
-interface NativeAgentStop {
-  readonly sessionId?: string | null;
+interface AgentCensus {
+  readonly __agentCensus: unique symbol;
   close(): void;
 }
+
+interface AgentExits {
+  readonly __agentExits: unique symbol;
+  close(): void;
+}
+
+type AgentScan = Promise<AgentCensus | null | undefined>;
 
 interface MonitorPass {
   readonly current: boolean;
@@ -262,15 +269,19 @@ interface DirectoryRegistry {
   clear(): void;
 }
 
-export interface NativeSubagentSources extends DirectoryRegistry {
+export interface NativeSubagentRoster {
+  readonly __agentRoster: unique symbol;
+}
+
+export interface NativeSubagentSources extends DirectoryRegistry, NativeSubagentRoster {
   readonly running: boolean;
   startMonitor(): MonitorRun | null | undefined;
   livenessChecks(pass: MonitorPass): FileCheck[];
   settleLiveness(check: ProcessCheck, pid?: number): NativeSubagentRow | null | undefined;
-  stopAgent(id: string): NativeAgentStop | null | undefined;
-  stopSessionAgents(project: string, session: string): NativeAgentStop | null | undefined;
-  admitAgentStop(stop: NativeAgentStop, pids: number[]): boolean;
-  finishAgentStop(stop: NativeAgentStop, exited: number[]): NativeSubagentRow[] | null | undefined;
+  stopAgent(id: string): AgentScan | null | undefined;
+  stopSessionAgents(project: string, session: string): AgentScan | null | undefined;
+  dispatchAgentStop(scan: AgentCensus): Promise<AgentExits | null | undefined> | null | undefined;
+  finishAgentStop(exits: AgentExits): NativeSubagentRow[] | null | undefined;
   readonly positions: number;
   admitDiscovery(initial: boolean, modified: number, now: number): boolean;
   parentDescription(path: string, agent: string): Promise<string | null | undefined> | null | undefined;
@@ -306,6 +317,10 @@ export class SubagentWatcher extends EventEmitter {
 
   private get sources(): NativeSubagentSources {
     return this.nativeSources ??= new (nativeOffice().OfficeSubagentSources)();
+  }
+
+  get removalRoster(): NativeSubagentRoster {
+    return this.sources;
   }
 
   constructor(
@@ -389,29 +404,18 @@ export class SubagentWatcher extends EventEmitter {
       if (check && session) pending.push({ session, check });
     }
     if (pass.current && pending.length) {
-      await this.withProcesses(pending.map(item => item.session), processes => {
+      const sessions = [...new Set(pending.map(item => item.session))];
+      const observed = await this.scanProcesses(sessions).catch(() => undefined);
+      if (observed) {
+        const processes = new Map(observed.map(row => [row.session, row.pid]));
         for (const { session, check } of pending) {
           if (!pass.current) return;
-          const process = processes.find(entry => entry.matches(session));
-          const row = this.sources.settleLiveness(check, process?.pid);
+          const row = this.sources.settleLiveness(check, processes.get(session));
           if (row) this.emit('subagent:completed', publicSubagent(row));
         }
-      });
+      }
     }
     if (pass.current) this.cleanupStaleAgents();
-  }
-
-  private async withProcesses<T>(
-    sessions: string[],
-    use: (processes: NativeSubagentProcess[]) => T | Promise<T>
-  ): Promise<T | undefined> {
-    const processes = await this.scanProcesses([...new Set(sessions)]).catch(() => undefined);
-    if (!processes) return undefined;
-    try {
-      return await use(processes);
-    } finally {
-      for (const process of processes) process.close();
-    }
   }
 
   /**
@@ -538,7 +542,8 @@ export class SubagentWatcher extends EventEmitter {
    * Stop a subagent by its agent ID.
    */
   async killSubagent(agentId: string): Promise<boolean> {
-    return this.stopSubagents(this.sources.stopAgent(agentId));
+    const scan = this.sources.stopAgent(agentId);
+    return scan ? this.stopSubagents(scan) : false;
   }
 
   /**
@@ -547,62 +552,33 @@ export class SubagentWatcher extends EventEmitter {
   async killSubagentsForSession(workingDir: string, sessionId: string, requireCurrent: () => void): Promise<void> {
     requireCurrent();
     const project = this.getProjectHash(workingDir);
-    await this.stopSubagents(this.sources.stopSessionAgents(project, sessionId), requireCurrent);
+    const scan = this.sources.stopSessionAgents(project, sessionId);
+    if (scan && !(await this.stopSubagents(scan, requireCurrent)))
+      throw new Error('Session cleanup required: subagent stop unconfirmed');
   }
 
-  private async stopSubagents(
-    stop: NativeAgentStop | null | undefined,
-    requireCurrent?: () => void
-  ): Promise<boolean> {
-    if (!stop) return false;
+  private async stopSubagents(pending: AgentScan, requireCurrent?: () => void): Promise<boolean> {
+    const scan = await pending;
+    if (!scan) return false;
+    let exits: AgentExits | null | undefined;
     try {
-      const session = stop.sessionId;
-      if (!session) return false;
-      const confirmed = await this.withProcesses([session], async processes => {
-        const selected = processes.filter(process => process.matches(session));
+      requireCurrent?.();
+      exits = await this.sources.dispatchAgentStop(scan);
+      if (!exits) return false;
+      requireCurrent?.();
+      const rows = this.sources.finishAgentStop(exits);
+      if (!rows) return false;
+      for (const row of rows) {
         requireCurrent?.();
-        if (!this.sources.admitAgentStop(stop, selected.map(process => process.pid))) return false;
-
-        const exited = await this.stopProcesses(selected, session, requireCurrent);
-        requireCurrent?.();
-        const rows = this.sources.finishAgentStop(stop, exited);
-        if (!rows) return false;
-        for (const row of rows) {
-          requireCurrent?.();
-          const current = this.sources.agent(row.agentId);
-          if (current?.generation !== row.generation || current.status !== 'completed') return false;
-          this.emit('subagent:completed', publicSubagent(row));
-        }
-        return true;
-      });
-      return confirmed === true;
-    } finally {
-      stop.close();
-    }
-  }
-
-  /** Dispatch on the admitted turn. Hold the reservation until every issued
-   * stop settles, even if admission is revoked partway through dispatch. */
-  private async stopProcesses(
-    selected: NativeSubagentProcess[],
-    session: string,
-    requireCurrent?: () => void
-  ): Promise<number[]> {
-    const issued: Promise<boolean>[] = [];
-    try {
-      for (const process of selected) {
-        requireCurrent?.();
-        issued.push(process.terminate(session));
+        const current = this.sources.agent(row.agentId);
+        if (current?.generation !== row.generation || current.status !== 'completed') return false;
+        this.emit('subagent:completed', publicSubagent(row));
       }
-    } catch (error) {
-      await Promise.allSettled(issued);
-      throw error;
+      return true;
+    } finally {
+      exits?.close();
+      scan.close();
     }
-    const exits = await Promise.allSettled(issued);
-    return selected.flatMap((process, index) => {
-      const result = exits[index];
-      return result?.status === 'fulfilled' && result.value === true ? [process.pid] : [];
-    });
   }
 
   /**

@@ -3,6 +3,7 @@ use super::{
     effects::{Driver, Sequence, Turn},
     files::FileStep,
 };
+use crate::subagent_sources::{SessionRoster, SubagentSources};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemovalEffect {
@@ -62,6 +63,7 @@ impl CleanupLifecycle {
 pub(super) struct Removal {
     effects: Sequence<RemovalEffect>,
     current: Option<RemovalEffect>,
+    roster: Option<SessionRoster>,
     files: FileStep,
 }
 
@@ -101,6 +103,7 @@ impl Removal {
         Self {
             effects: Sequence::new(effects.into()),
             current: None,
+            roster: None,
             files: FileStep::Pending,
         }
     }
@@ -109,13 +112,33 @@ impl Removal {
         self.effects.reserve_driver()
     }
 
-    pub(super) fn authorize(&mut self, turn: &Turn<RemovalEffect>, published: bool) -> bool {
+    pub(super) fn authorize(
+        &mut self,
+        turn: &Turn<RemovalEffect>,
+        published: bool,
+        session: &[u16],
+        sources: Option<&SubagentSources>,
+    ) -> bool {
         use RemovalEffect::*;
         let Some(effect) = self.effects.next() else {
             return false;
         };
         let needs_publication = matches!(effect, ResolveWaits | Complete);
-        if self.effects.authorize(turn, needs_publication == published) {
+        let ready = match effect {
+            StopSubagents => sources.is_some(),
+            ResolveWaits | Complete => true,
+            _ => self
+                .roster
+                .as_ref()
+                .is_none_or(|bound| sources.is_some_and(|current| bound.empty_in(current))),
+        };
+        if self
+            .effects
+            .authorize(turn, ready && needs_publication == published)
+        {
+            if effect == StopSubagents {
+                self.roster = sources.map(|current| current.roster(session));
+            }
             self.current = Some(effect);
             return true;
         }

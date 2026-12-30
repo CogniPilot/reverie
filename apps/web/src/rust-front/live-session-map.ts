@@ -1,6 +1,7 @@
 /** Map-compatible access to native live session registrations. */
 import { nativeOffice, type NativeSessionEdit, type NativeSessionSource, type NativeSessionTerminal, type NativeSessionStop, type NativeUsageUpdate } from '../owner-auth/native-module.js';
 import type { Session } from '../session.js';
+import type { NativeSubagentRoster } from '../subagent-watcher.js';
 import { observeModels, type ModelDisplacement, type ModelReading, type ModelUse, type NativeModelSweep } from './session-models.js';
 import type { RebootAdmission, RebootRestoreEntry } from '../reboot-restore.js';
 import { sessionFileLocations, type SessionFileLocations } from '../session-files.js';
@@ -248,7 +249,9 @@ export interface NativeLiveSessions {
   reservePartialCleanupDriver(claim: NativeSessionCleanup, saved: boolean):
     NativeEffectDriver<PartialSessionCleanupEffect> | null | undefined;
   reserveRemovalDriver(claim: NativeSessionCleanup): NativeEffectDriver<SessionRemovalEffect> | null | undefined;
-  authorizeRemovalTurn(claim: NativeSessionCleanup, turn: NativeEffectTurn<SessionRemovalEffect | PartialSessionCleanupEffect>): boolean;
+  authorizeRemovalTurn(
+    claim: NativeSessionCleanup, turn: NativeEffectTurn<SessionRemovalEffect | PartialSessionCleanupEffect>, roster?: NativeSubagentRoster,
+  ): boolean;
   publishCleanup(claim: NativeSessionCleanup): { removedSlot?: number | null } | null | undefined;
   publishRetiringCleanup(claim: NativeSessionCleanup, saved: NativeSavedSessions, history: NativeUsageHistory, now: number):
     (SessionRetirement & { removedSlot?: number | null }) | null | undefined;
@@ -273,7 +276,7 @@ export interface LiveSessionCleanup {
   runLifecycle(assertCurrent: () => void, effects: SessionEffects<CleanupLifecycleEffect>): Promise<boolean>;
   runPartialCleanup(saved: boolean, assertCurrent: () => void, effects: SessionEffects<PartialSessionCleanupEffect>):
     Promise<boolean>;
-  runRemoval(assertCurrent: () => void, effects: SessionEffects<SessionRemovalEffect>): Promise<boolean>;
+  runRemoval(assertCurrent: () => void, effects: SessionEffects<SessionRemovalEffect>, roster: NativeSubagentRoster): Promise<boolean>;
   publish(): boolean;
   retireFiles(currentSaved: () => NativeSavedSessions, probed: string | undefined): Promise<void>;
   retire(saved: NativeSavedSessions, history: NativeUsageHistory): SessionRetirement | undefined;
@@ -652,9 +655,9 @@ export class LiveSessionMap implements Map<string, Session> {
         },
         effects,
       ),
-      runRemoval: (assertCurrent, effects) => runSessionEffects(this.records.reserveRemovalDriver(claim), turn => {
+      runRemoval: (assertCurrent, effects, roster) => runSessionEffects(this.records.reserveRemovalDriver(claim), turn => {
         assertCurrent();
-        return this.records.authorizeRemovalTurn(claim, turn);
+        return this.records.authorizeRemovalTurn(claim, turn, roster);
       }, effects),
       publish: () => {
         const publication = this.records.publishCleanup(claim);

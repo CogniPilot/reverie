@@ -3,6 +3,28 @@
 use super::{AgentRow, SubagentSources, Text};
 use std::sync::Arc;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum StopRefusal {
+    InvalidSession,
+    Busy,
+    ForeignProject,
+}
+
+/// A session can acquire a child between the asynchronous stop and retirement.
+/// A cleared or different watcher cannot attest that the original roster is empty.
+pub(crate) struct SessionRoster {
+    watcher: Arc<()>,
+    session: Text,
+}
+
+impl SessionRoster {
+    pub(crate) fn empty_in(&self, sources: &SubagentSources) -> bool {
+        Arc::ptr_eq(&self.watcher, &sources.identity)
+            && !sources.stopping(&self.session)
+            && sources.active_in(&self.session).next().is_none()
+    }
+}
+
 pub struct AgentStop {
     session: Text,
     members: Vec<(Text, u32)>,
@@ -11,6 +33,13 @@ pub struct AgentStop {
 }
 
 impl SubagentSources {
+    pub(crate) fn roster(&self, session: &[u16]) -> SessionRoster {
+        SessionRoster {
+            watcher: Arc::clone(&self.identity),
+            session: session.to_vec(),
+        }
+    }
+
     fn active_in(&self, session: &[u16]) -> impl Iterator<Item = &AgentRow> {
         self.agents()
             .filter(move |row| row.active() && row.info.session_id == session)
@@ -31,15 +60,25 @@ impl SubagentSources {
         self.reserve_stop(session)
     }
 
-    pub fn stop_session_agents(&mut self, project: &[u16], session: Text) -> Option<AgentStop> {
-        if project.is_empty()
-            || self
-                .active_in(&session)
-                .any(|row| row.info.project_hash != project)
-        {
-            return None;
+    /// Only an empty active roster permits deletion without a stop receipt.
+    pub fn stop_session_agents(
+        &mut self,
+        project: &[u16],
+        session: Text,
+    ) -> Result<Option<AgentStop>, StopRefusal> {
+        if project.is_empty() || session.is_empty() {
+            return Err(StopRefusal::InvalidSession);
         }
-        self.reserve_stop(session)
+        if self.stopping(&session) {
+            return Err(StopRefusal::Busy);
+        }
+        if self
+            .active_in(&session)
+            .any(|row| row.info.project_hash != project)
+        {
+            return Err(StopRefusal::ForeignProject);
+        }
+        Ok(self.reserve_stop(session))
     }
 
     fn reserve_stop(&mut self, session: Text) -> Option<AgentStop> {

@@ -2330,10 +2330,8 @@ export interface NativePlanReaderConfiguration {
 }
 
 export interface NativeSubagentProcess {
+  readonly session: string;
   readonly pid: number;
-  matches(session: string): boolean;
-  terminate(session: string): Promise<boolean>;
-  close(): void;
 }
 
 export interface NativeSubagentDirectoryChange {
@@ -3505,7 +3503,7 @@ export function nativeOffice(): OfficeModule {
   // Older builds expose the same constructor but acknowledge a signal before exit.
   requireNativeMethods(candidate.OfficeSubagentSources, [
     'parentDescription', 'watchDirectory', 'unwatchDirectory', 'admitDiscovery',
-    'stopAgent', 'stopSessionAgents', 'admitAgentStop', 'finishAgentStop', 'beginRead', 'finishRead', 'observeEntry',
+    'stopAgent', 'stopSessionAgents', 'dispatchAgentStop', 'finishAgentStop', 'beginRead', 'finishRead', 'observeEntry',
   ]);
   binding = candidate as OfficeModule;
   return binding;

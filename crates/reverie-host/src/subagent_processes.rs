@@ -19,7 +19,11 @@ mod unsupported {
             match *self {}
         }
 
-        pub fn confirm_exit(&self) -> bool {
+        pub fn selected_for_stop(&self, _session: &str) -> bool {
+            match *self {}
+        }
+
+        pub fn confirm_exit(&self, _deadline: std::time::Instant) -> bool {
             match *self {}
         }
 
@@ -28,8 +32,8 @@ mod unsupported {
         }
     }
 
-    pub fn scan(_sessions: &[String]) -> Vec<SubagentProcess> {
-        Vec::new()
+    pub fn scan(_sessions: &[String]) -> std::io::Result<Vec<SubagentProcess>> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 

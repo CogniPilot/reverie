@@ -3498,12 +3498,8 @@ export class WebServer extends EventEmitter {
           assertCurrent();
           selected.require();
         };
-        try {
-          await subagentWatcher.killSubagentsForSession(original.workingDir, sessionId, requireOriginal);
-        } catch (err) {
-          requireOriginal();
-          console.error(`[Server] Failed to kill subagents for session ${sessionId}:`, err);
-        }
+        await subagentWatcher.killSubagentsForSession(original.workingDir, sessionId, requireOriginal);
+        requireOriginal();
       },
       async 'stop-session'() {
         await requireSelected().stop();
@@ -3521,7 +3517,7 @@ export class WebServer extends EventEmitter {
         sessionWaits.endSession(sessionId);
         approvalInbox.resolveForSession(sessionId, 'session_ended');
       },
-    });
+    }, subagentWatcher.removalRoster);
     if (!completed) throw new Error('Session cleanup required: original removal is no longer current');
   }
 

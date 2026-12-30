@@ -1,4 +1,5 @@
 use super::*;
+use crate::subagent_sources::SubagentSources;
 
 fn id() -> Id {
     "session".encode_utf16().collect()
@@ -326,7 +327,7 @@ fn saved_retirement_failure_keeps_the_live_subject_and_success_spends_its_claim(
     assert_eq!(live.begin_removal(&claim, true, false), Some(true));
     let driver = live.reserve_removal_driver(&claim).unwrap();
     for turn in driver.take_turns().unwrap() {
-        assert!(live.authorize_removal_turn(&claim, &turn));
+        assert!(live.authorize_removal_turn(&claim, &turn, None));
         if turn.effect() == RemovalEffect::Retire {
             break;
         }
@@ -500,8 +501,49 @@ fn claimed_detach_skips_intent_and_cannot_announce_an_unpublished_removal() {
 }
 
 #[test]
+fn a_missing_or_restarted_watcher_revokes_removal_before_publication() {
+    use RemovalEffect::*;
+    for invalid_at in [
+        StopSubagents,
+        StopSession,
+        DetachObservers,
+        RemoveSessionFiles,
+        Retire,
+    ] {
+        let mut live = LiveSessions::default();
+        let mut sources = SubagentSources::default();
+        let slot = live.register(test_session(id()), false).unwrap();
+        let claim = live.claim_cleanup(id(), true).unwrap();
+        live.begin_removal(&claim, false, false).unwrap();
+        let driver = live.reserve_removal_driver(&claim).unwrap();
+        let mut turns = driver.take_turns().unwrap();
+        let invalid = turns
+            .find(|turn| {
+                if turn.effect() == invalid_at {
+                    return true;
+                }
+                assert!(live.authorize_removal_turn(&claim, turn, Some(&sources)));
+                false
+            })
+            .unwrap();
+        sources.clear();
+        let watcher = (invalid_at != StopSubagents).then_some(&sources);
+        assert!(!live.authorize_removal_turn(&claim, &invalid, watcher));
+        assert!(!live.authorize_removal_turn(&claim, &invalid, Some(&sources)));
+        assert!(
+            live.publish_saved_cleanup::<(), ()>(&claim, |_, _| panic!("stale watcher"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(live.release_cleanup(&claim));
+        assert_eq!(live.get(&id()), Some(slot));
+    }
+}
+
+#[test]
 fn ordered_retirement_requires_the_original_stop_and_saved_publication() {
     use RemovalEffect::*;
+    let sources = SubagentSources::default();
     let mut live = LiveSessions::default();
     let slot = live.register(test_session(id()), false).unwrap();
     let claim = live.claim_cleanup(id(), true).unwrap();
@@ -519,7 +561,7 @@ fn ordered_retirement_requires_the_original_stop_and_saved_publication() {
     ] {
         let turn = turns.next().unwrap();
         assert_eq!(turn.effect(), expected);
-        assert!(live.authorize_removal_turn(&claim, &turn));
+        assert!(live.authorize_removal_turn(&claim, &turn, Some(&sources)));
         if expected == RemoveSessionFiles {
             let files = live.select_session_files(&claim, None).unwrap();
             assert_eq!(
@@ -541,7 +583,7 @@ fn ordered_retirement_requires_the_original_stop_and_saved_publication() {
     }
     let retire = turns.next().unwrap();
     assert_eq!(retire.effect(), Retire);
-    assert!(live.authorize_removal_turn(&claim, &retire));
+    assert!(live.authorize_removal_turn(&claim, &retire, Some(&sources)));
     assert!(live.publish_cleanup(&claim).is_none());
     assert!(
         live.publish_saved_cleanup::<(), _>(&claim, |_, _| Err("storage refused"))
@@ -550,8 +592,8 @@ fn ordered_retirement_requires_the_original_stop_and_saved_publication() {
     assert_eq!(live.get(&id()), Some(slot));
     let resolve = turns.next().unwrap();
     assert_eq!(resolve.effect(), ResolveWaits);
-    assert!(!live.authorize_removal_turn(&claim, &resolve));
-    assert!(!live.authorize_removal_turn(&claim, &retire));
+    assert!(!live.authorize_removal_turn(&claim, &resolve, Some(&sources)));
+    assert!(!live.authorize_removal_turn(&claim, &retire, Some(&sources)));
     assert!(
         live.publish_saved_cleanup::<(), ()>(&claim, |_, _| panic!("retired after refusal"))
             .unwrap()
@@ -560,10 +602,11 @@ fn ordered_retirement_requires_the_original_stop_and_saved_publication() {
 }
 
 fn enter_file_turn(live: &mut LiveSessions, claim: &SessionCleanup) {
+    let sources = SubagentSources::default();
     live.begin_removal(claim, false, false).unwrap();
     let driver = live.reserve_removal_driver(claim).unwrap();
     for turn in driver.take_turns().unwrap() {
-        assert!(live.authorize_removal_turn(claim, &turn));
+        assert!(live.authorize_removal_turn(claim, &turn, Some(&sources)));
         if turn.effect() == RemovalEffect::RemoveSessionFiles {
             return;
         }
@@ -611,7 +654,7 @@ fn guarded_removal_stops_first_and_a_replacement_revokes_completion() {
     for expected in [StopGuarded, DetachObservers, Retire] {
         let turn = turns.next().unwrap();
         assert_eq!(turn.effect(), expected);
-        assert!(live.authorize_removal_turn(&claim, &turn));
+        assert!(live.authorize_removal_turn(&claim, &turn, None));
         assert!(live.select_session_files(&claim, None).is_none());
     }
     assert!(
@@ -622,8 +665,8 @@ fn guarded_removal_stops_first_and_a_replacement_revokes_completion() {
     let resolve = turns.next().unwrap();
     assert_eq!(resolve.effect(), ResolveWaits);
     let new = live.register(test_session(id()), false).unwrap();
-    assert!(!live.authorize_removal_turn(&claim, &resolve));
-    assert!(!live.authorize_removal_turn(&claim, &turns.next().unwrap()));
+    assert!(!live.authorize_removal_turn(&claim, &resolve, None));
+    assert!(!live.authorize_removal_turn(&claim, &turns.next().unwrap(), None));
     assert_eq!(live.get(&id()), Some(new));
 }
 
@@ -642,15 +685,15 @@ fn detach_releases_observers_and_waiters_with_no_saved_retirement() {
     for expected in [StopSession, DetachObservers, RemoveSlot] {
         let turn = turns.next().unwrap();
         assert_eq!(turn.effect(), expected);
-        assert!(!live.authorize_removal_turn(&foreign, &turn));
-        assert!(live.authorize_removal_turn(&claim, &turn));
+        assert!(!live.authorize_removal_turn(&foreign, &turn, None));
+        assert!(live.authorize_removal_turn(&claim, &turn, None));
     }
     assert!(live.publish_cleanup(&claim).is_some());
     for expected in [ResolveWaits, Complete] {
         let turn = turns.next().unwrap();
         assert_eq!(turn.effect(), expected);
-        assert!(live.authorize_removal_turn(&claim, &turn));
-        assert!(!live.authorize_removal_turn(&claim, &turn));
+        assert!(live.authorize_removal_turn(&claim, &turn, None));
+        assert!(!live.authorize_removal_turn(&claim, &turn, None));
     }
     assert!(turns.next().is_none());
 }
@@ -673,7 +716,7 @@ fn partial_cleanup_admits_only_the_selected_publication_after_stop() {
         );
         let turn = turns.next().unwrap();
         assert_eq!(turn.effect(), effect);
-        assert!(live.authorize_removal_turn(&claim, &turn));
+        assert!(live.authorize_removal_turn(&claim, &turn, None));
     }
     assert!(live.publish_cleanup(&claim).is_none());
     assert!(
@@ -693,7 +736,7 @@ fn partial_cleanup_admits_only_the_selected_publication_after_stop() {
     );
     let complete = turns.next().unwrap();
     assert_eq!(complete.effect(), Complete);
-    assert!(live.authorize_removal_turn(&claim, &complete));
+    assert!(live.authorize_removal_turn(&claim, &complete, None));
     assert!(turns.next().is_none());
 }
 
@@ -707,12 +750,12 @@ fn replacement_during_partial_cleanup_revokes_the_original_removal() {
     let mut turns = driver.take_turns().unwrap();
     let stop = turns.next().unwrap();
     assert_eq!(stop.effect(), StopGuarded);
-    assert!(live.authorize_removal_turn(&claim, &stop));
+    assert!(live.authorize_removal_turn(&claim, &stop, None));
 
     let replacement = live.register(test_session(id()), true).unwrap();
     let remove = turns.next().unwrap();
     assert_eq!(remove.effect(), RemoveSlot);
-    assert!(!live.authorize_removal_turn(&claim, &remove));
+    assert!(!live.authorize_removal_turn(&claim, &remove, None));
     assert!(live.publish_cleanup(&claim).is_none());
     assert_eq!(live.get(&id()), Some(replacement));
 }

@@ -170,8 +170,9 @@ mod tests {
     pub(super) fn file_turn(live: &mut LiveSessions, claim: &SessionCleanup) {
         live.begin_removal(claim, false, false).unwrap();
         let driver = live.reserve_removal_driver(claim).unwrap();
+        let sources = reverie_core::subagent_sources::SubagentSources::default();
         for turn in driver.take_turns().unwrap() {
-            assert!(live.authorize_removal_turn(claim, &turn));
+            assert!(live.authorize_removal_turn(claim, &turn, Some(&sources)));
             if turn.effect() == RemovalEffect::RemoveSessionFiles {
                 return;
             }

@@ -9,7 +9,8 @@ mod roster;
 mod stop;
 pub use liveness::{FileCheck, ProcessCheck};
 pub use roster::{AgentRegistration, AgentRow, AgentStatus, RegisteredAgent};
-pub use stop::AgentStop;
+pub(crate) use stop::SessionRoster;
+pub use stop::{AgentStop, StopRefusal};
 
 type Text = Vec<u16>;
 const TOOL_CALL_LIMIT: usize = 100;
@@ -101,6 +102,7 @@ impl Source {
 
 #[derive(Default)]
 pub struct SubagentSources {
+    identity: Arc<()>,
     sources: HashMap<Text, Source>,
     agents: IndexMap<Text, AgentRow>,
     stops: HashMap<Text, std::sync::Weak<()>>,
@@ -211,6 +213,7 @@ impl SubagentSources {
     }
 
     pub fn clear(&mut self) {
+        self.identity = Arc::new(());
         self.sources.clear();
         self.agents.clear();
         self.stops.clear();

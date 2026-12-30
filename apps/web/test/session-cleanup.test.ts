@@ -8,6 +8,7 @@ import { safeRmHomeTree } from './mocks/index.js';
 
 import { createBehindFront } from './helpers/front.js';
 import { installFixtureClaude } from './helpers/fixture-claude.js';
+import { subagentWatcher, type NativeSubagentSources } from '../src/subagent-watcher.js';
 const CASES_DIR = join(homedir(), 'reverie-cases');
 
 const restoreClaude = installFixtureClaude();
@@ -61,6 +62,43 @@ describe('Session Cleanup', () => {
   }, 60000);
 
   describe('Session Deletion', () => {
+    it.each(['unconfirmed', 'late registration'])('retains the session for retry after a subagent stop with %s', async issue => {
+      const created = await ownerFetch(`${baseUrl}/api/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workingDir: testWorkingDir }),
+      });
+      const { data } = await created.json();
+      const id = data.session.id;
+      createdSessions.push(id);
+      const url = `${baseUrl}/api/sessions/${id}`;
+      const roster = subagentWatcher.removalRoster as NativeSubagentSources;
+      const agentId = `child-${id}`;
+      let generation: number | undefined;
+      const stop = vi.spyOn(subagentWatcher, 'killSubagentsForSession').mockImplementationOnce(async () => {
+        if (issue === 'unconfirmed') throw new Error('Original subagent exit unconfirmed');
+        generation = roster.registerAgent({
+          sessionId: id, agentId, projectHash: subagentWatcher.getProjectHashForDir(testWorkingDir),
+          filePath: join(testWorkingDir, `agent-${agentId}.jsonl`), metadata: false, fileSize: 1,
+          startedAt: new Date().toISOString(), lastActivityAt: Date.now(),
+        })?.row.generation;
+      });
+      try {
+        const first = await ownerFetch(url, { method: 'DELETE' });
+        expect(stop).toHaveBeenCalledOnce();
+        if (issue === 'late registration') expect(generation).toBeDefined();
+        expect(first.ok).toBe(false);
+        expect((await ownerFetch(url)).status).toBe(200);
+        if (generation != null) roster.removeAgent(agentId, generation);
+        expect((await ownerFetch(url, { method: 'DELETE' })).ok).toBe(true);
+        expect(stop).toHaveBeenCalledTimes(2);
+        expect((await ownerFetch(url)).status).toBe(404);
+      } finally {
+        if (generation != null) roster.removeAgent(agentId, generation);
+        stop.mockRestore();
+      }
+    });
+
     it('rejects before stopping the session when layout deletion preparation fails', async () => {
       const createRes = await ownerFetch(`${baseUrl}/api/sessions`, {
         method: 'POST',

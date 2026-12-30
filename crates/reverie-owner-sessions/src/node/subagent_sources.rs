@@ -24,7 +24,7 @@ pub use monitor::{
 pub use roster::{
     OfficeAgentRegistration, OfficeAgentRow, OfficeAgentStatus, OfficeRegisteredAgent,
 };
-pub use stop::OfficeAgentStop;
+pub use stop::{OfficeAgentCensus, OfficeAgentExits, ScanStop, WaitForExits};
 pub use transcript::{
     OfficeSubagentBatch, OfficeSubagentEvent, OfficeSubagentPublication, OfficeSubagentReadClaim,
     ReadTranscript, office_read_subagent_transcript,
@@ -33,6 +33,12 @@ pub use transcript::{
 #[napi]
 #[derive(Default)]
 pub struct OfficeSubagentSources(SubagentSources, Monitor, deadlines::Pending);
+
+impl OfficeSubagentSources {
+    pub(super) fn roster(&self) -> &SubagentSources {
+        &self.0
+    }
+}
 
 #[napi(object, object_from_js = false)]
 pub struct OfficeSubagentFile {

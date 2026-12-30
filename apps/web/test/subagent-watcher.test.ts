@@ -10,6 +10,8 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi, type Mock } from 'vitest';
 import { EventEmitter } from 'events';
+import { randomUUID } from 'node:crypto';
+import { withSubagentProcesses } from './helpers/subagent-process.js';
 
 // Increase max listeners for test mock EventEmitters to suppress warnings
 // These warnings come from reusing mock EventEmitters across many tests
@@ -136,6 +138,7 @@ async function finishInitialTranscript(reader: EventEmitter): Promise<void> {
 
 describe('SubagentWatcher', () => {
   let watcher: SubagentWatcher;
+  let discoverySession: string;
   let mockExistsSync: Mock;
   let mockStatSync: Mock;
   let mockReaddirSync: Mock;
@@ -198,6 +201,7 @@ describe('SubagentWatcher', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     vi.clearAllMocks();
+    discoverySession = 'session1';
 
     mockExistsSync = fs.existsSync as Mock;
     mockStatSync = fs.statSync as Mock;
@@ -233,7 +237,7 @@ describe('SubagentWatcher', () => {
     watcher = new SubagentWatcher(async (root) => {
       const projects = await mockReaddir(root) as string[];
       return projects.flatMap((project) => {
-        const session = 'session1';
+        const session = discoverySession;
         const path = join(root, project, session, 'subagents');
         const workflows = join(path, 'workflows');
         const nested = (mockReaddirSync(workflows) as string[]).filter((name) => name.startsWith('wf_'));
@@ -2171,8 +2175,9 @@ describe('SubagentWatcher', () => {
       expect(result).toBe(false);
     });
 
-    it.each(['confirmed', 'missing', 'refused', 'ambiguous', 'lost', 'overlap', 'rejected'] as const)(
+    it.skipIf(process.platform !== 'linux').each(['confirmed', 'missing', 'refused', 'ambiguous', 'lost', 'overlap', 'rejected'] as const)(
       'only confirms a stopped agent after its original process exits (%s)', async outcome => {
+        discoverySession = 'session1-' + randomUUID();
         const mockRl = createMockRl();
         mockCreateInterface.mockReturnValue(mockRl);
         mockCreateReadStream.mockReturnValue({ destroy: vi.fn() });
@@ -2201,36 +2206,40 @@ describe('SubagentWatcher', () => {
 
         await vi.advanceTimersByTimeAsync(100);
 
-        const processView = (pid: number) => ({
-          pid, matches: (id: string) => id === 'session1', close: vi.fn(),
-          terminate: vi.fn(async () => {
-            expect(completedHandler).not.toHaveBeenCalled();
-            if (outcome === 'lost') watcher.stop();
-            if (outcome === 'rejected') throw new Error('Original process exit unconfirmed');
-            return outcome !== 'refused';
-          }),
-        });
-        const first = processView(31);
-        const other = processView(32);
-        const processes = outcome === 'missing' ? [] : outcome === 'ambiguous' ? [first, other] : [first];
-        scanProcesses.mockResolvedValueOnce(processes);
-        const result = watcher.killSubagent('killactive');
-        if (outcome === 'overlap') {
-          expect(await watcher.killSubagent('killactive')).toBe(false);
+        const roles = {
+          missing: [], confirmed: ['member'], overlap: ['member'], lost: ['observed'],
+          refused: ['incidental'], ambiguous: ['member', 'member'], rejected: ['stalled'],
+        } as const;
+        await withSubagentProcesses(discoverySession, [...roles[outcome], 'managed'], async children => {
+          if (outcome === 'lost') {
+            const original = children[0]!;
+            original.stdout!.once('data', () => {
+              watcher.stop();
+              original.stdin!.end();
+            });
+          }
+          const result = watcher.killSubagent('killactive');
           expect(completedHandler).not.toHaveBeenCalled();
-        }
-        const confirmed = outcome === 'confirmed' || outcome === 'overlap';
-        expect(await result).toBe(confirmed);
-        expect(completedHandler).toHaveBeenCalledTimes(confirmed ? 1 : 0);
-        expect(scanProcesses).toHaveBeenCalledOnce();
-        expect(first.terminate).toHaveBeenCalledTimes(processes.length === 1 ? 1 : 0);
-        expect(other.terminate).not.toHaveBeenCalled();
-        for (const observed of processes) expect(observed.close).toHaveBeenCalledOnce();
-        if (!confirmed && outcome !== 'lost') expect(watcher.getSubagent('killactive')?.status).toBe('active');
+          if (outcome === 'overlap') {
+            expect(await watcher.killSubagent('killactive')).toBe(false);
+            expect(completedHandler).not.toHaveBeenCalled();
+          }
+          const confirmed = outcome === 'confirmed' || outcome === 'overlap';
+          expect(await result).toBe(confirmed);
+          expect(completedHandler).toHaveBeenCalledTimes(confirmed ? 1 : 0);
+          expect(scanProcesses).not.toHaveBeenCalled();
+          expect(children.at(-1)?.signalCode).toBeNull();
+          if (outcome === 'lost') expect(watcher.isRunning()).toBe(false);
+          else if (!confirmed) {
+            expect(watcher.getSubagent('killactive')?.status).toBe('active');
+            expect(children.every(child => child.signalCode === null && child.exitCode === null)).toBe(true);
+          }
+        });
       }
     );
 
-    it.each(['current', 'during-scan', 'after-first', 'partial', 'refused'] as const)('uses one scan and checks session admission before every stop (%s)', async change => {
+    it.skipIf(process.platform !== 'linux').each(['current', 'during-scan', 'after-first', 'partial', 'refused'] as const)('uses one scan and checks session admission before every stop (%s)', async change => {
+      discoverySession = 'session1-' + randomUUID();
       // One readline per transcript: discovery reads each agent's file in turn.
       const rls: ReturnType<typeof createMockRl>[] = [];
       mockCreateInterface.mockImplementation(() => {
@@ -2258,51 +2267,45 @@ describe('SubagentWatcher', () => {
       const agents = watcher.getSubagentsForSession('/home/user/project');
       expect(agents.map((a) => a.agentId).sort()).toEqual(['k1', 'k2', 'k3']);
 
-      const matching = { pid: 4242, matches: (session: string) => session === 'session1',
-        terminate: vi.fn(async () => change !== 'refused'), close: vi.fn() };
-      const other = { pid: 4343, matches: () => false, terminate: vi.fn(async () => true), close: vi.fn() };
-      const siblings = [4545, 4646].map(pid => ({
-        pid, matches: matching.matches, terminate: vi.fn(async () => true), close: vi.fn(),
-      }));
       // A session binding alone cannot distinguish one of three active transcripts.
       expect(await watcher.killSubagent('k1')).toBe(false);
       expect(scanProcesses).not.toHaveBeenCalled();
+      const project = '/home/user/project';
+      await expect(watcher.killSubagentsForSession(project, 'empty', () => {})).resolves.toBeUndefined();
+      await expect(watcher.killSubagentsForSession('/wrong', discoverySession, () => {}))
+        .rejects.toThrow(/subagent stop/i);
       let current = true;
       const completed = vi.fn(() => {
         if (change === 'after-first') current = false;
       });
       watcher.on('subagent:completed', completed);
-      scanProcesses.mockImplementationOnce(async () => {
+      const roles = change === 'partial' ? ['member'] as const
+        : [change === 'refused' ? 'stalled' : 'member', 'member', 'member'] as const;
+      await withSubagentProcesses(discoverySession, [...roles, 'managed'], async children => {
+        const stopping = watcher.killSubagentsForSession(project, discoverySession, () => {
+          if (!current) throw new Error('Original selection changed');
+        });
         if (change === 'during-scan') current = false;
-        return change === 'partial' ? [matching, other] : [matching, other, ...siblings];
+        await expect(watcher.killSubagentsForSession(project, discoverySession, () => {}))
+          .rejects.toThrow(/subagent stop/i);
+        if (change === 'during-scan' || change === 'after-first')
+          await expect(stopping).rejects.toThrow('Original selection changed');
+        else if (change === 'partial' || change === 'refused')
+          await expect(stopping).rejects.toThrow(/subagent stop/i);
+        else await stopping;
+        expect(scanProcesses).not.toHaveBeenCalled();
+        expect(children.at(-1)?.signalCode).toBeNull();
+        if (change === 'during-scan' || change === 'partial' || change === 'refused') {
+          expect(children[0]?.exitCode).toBeNull();
+          expect(children[0]?.signalCode).toBeNull();
+          expect(completed).not.toHaveBeenCalled();
+          expect(watcher.getSubagentsForSession(project).every(agent => agent.status === 'active')).toBe(true);
+          return;
+        }
+        expect(completed).toHaveBeenCalledTimes(change === 'after-first' ? 1 : 3);
+        expect(watcher.getSubagentsForSession(project).map((a) => [a.agentId, a.status]).sort())
+          .toEqual([['k1', 'completed'], ['k2', 'completed'], ['k3', 'completed']]);
       });
-      const stopping = watcher.killSubagentsForSession('/home/user/project', 'session1', () => {
-        if (!current) throw new Error('Original selection changed');
-      });
-      if (change === 'during-scan' || change === 'after-first')
-        await expect(stopping).rejects.toThrow('Original selection changed');
-      else await stopping;
-      expect(scanProcesses).toHaveBeenCalledExactlyOnceWith(['session1']);
-      expect(other.terminate).not.toHaveBeenCalled();
-      expect(matching.close).toHaveBeenCalledTimes(1);
-      expect(other.close).toHaveBeenCalledTimes(1);
-      for (const sibling of siblings) expect(sibling.close).toHaveBeenCalledTimes(change === 'partial' ? 0 : 1);
-      if (change === 'during-scan' || change === 'partial') {
-        expect(matching.terminate).not.toHaveBeenCalled();
-        expect(completed).not.toHaveBeenCalled();
-        return;
-      }
-      expect(matching.terminate).toHaveBeenCalledExactlyOnceWith('session1');
-      if (change === 'refused') {
-        expect(completed).not.toHaveBeenCalled();
-        return;
-      }
-      if (change === 'after-first') {
-        expect(completed).toHaveBeenCalledOnce();
-        return;
-      }
-      expect(watcher.getSubagentsForSession('/home/user/project').map((a) => [a.agentId, a.status]).sort())
-        .toEqual([['k1', 'completed'], ['k2', 'completed'], ['k3', 'completed']]);
     });
   });
 

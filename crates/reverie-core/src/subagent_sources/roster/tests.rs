@@ -176,6 +176,28 @@ fn pruning_clears_expired_rows_and_their_sources_but_keeps_active_rows() {
 }
 
 #[test]
+fn removal_checks_the_bound_session_and_pending_stop_even_after_eviction() {
+    let mut sources = SubagentSources::default();
+    let original = sources.roster(&text("session"));
+    let unrelated = sources.roster(&text("other"));
+    assert!(original.empty_in(&sources));
+    assert!(!original.empty_in(&SubagentSources::default()));
+    let row = sources
+        .register_agent(input("a", "a.jsonl", false))
+        .unwrap()
+        .row;
+    assert!(!original.empty_in(&sources));
+    assert!(unrelated.empty_in(&sources));
+    let stop = sources.stop_agent(&text("a")).unwrap();
+    sources.remove_agent(&text("a"), row.generation).unwrap();
+    assert!(!original.empty_in(&sources));
+    drop(stop);
+    assert!(original.empty_in(&sources));
+    sources.clear();
+    assert!(!original.empty_in(&sources));
+}
+
+#[test]
 fn a_single_stop_requires_an_unambiguous_session_and_exact_exit() {
     let mut sources = SubagentSources::default();
     let row = sources
@@ -187,7 +209,7 @@ fn a_single_stop_requires_an_unambiguous_session_and_exact_exit() {
     assert!(
         sources
             .stop_session_agents(&text("project"), text("session"))
-            .is_none()
+            .is_err()
     );
     assert!(sources.complete_agent(&text("a"), row.generation).is_none());
     assert!(!stop.admit(&sources, vec![]));
@@ -216,10 +238,11 @@ fn a_shared_session_requires_the_whole_roster_and_distinct_processes() {
     assert!(
         sources
             .stop_session_agents(&text("other"), text("session"))
-            .is_none()
+            .is_err()
     );
     let mut stop = sources
         .stop_session_agents(&text("project"), text("session"))
+        .unwrap()
         .unwrap();
     assert!(!stop.admit(&sources, vec![42]));
     assert!(!stop.admit(&sources, vec![42, 42]));
@@ -228,10 +251,15 @@ fn a_shared_session_requires_the_whole_roster_and_distinct_processes() {
     assert!(sources.agents().all(AgentRow::active));
     let mut next = sources
         .stop_session_agents(&text("project"), text("session"))
+        .unwrap()
         .unwrap();
     assert!(next.admit(&sources, vec![42, 43]));
     assert_eq!(next.finish(&mut sources, &[42, 43]).unwrap().len(), 2);
     assert!(!sources.agents().any(AgentRow::active));
+    assert!(matches!(
+        sources.stop_session_agents(&text("project"), text("session")),
+        Ok(None)
+    ));
 }
 
 #[test]

@@ -204,8 +204,12 @@ Linux process descriptor after checking the session binding and excluding
 the main mux-managed process. A stop reserves the original active roster.
 A session match cannot select a single agent when several share that
 session. Session cleanup checks the project and requires one distinct
-process per active transcript. Completion waits for exit on the original
-process descriptors and a fresh check of the registered agents.
+process with an explicit parent binding per active transcript. Rust keeps
+the process descriptors through dispatch and exit, with a single one-second
+deadline for the entire group. An ambiguous binding, incomplete census or
+unconfirmed exit leaves the session registered for retry. Before stopping
+the parent, removing files and publishing retirement, Rust checks that the
+original watcher still has no active children for the session.
 Rust installs directory notifications before the console lists the
 existing files and requests reconciliation after an event queue overflow.
 Rust schedules discovery and liveness checks, coalesces file notifications

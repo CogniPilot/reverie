@@ -1,6 +1,7 @@
 //! Run the native removal plan with exact cleanup admission on the Office thread.
 use super::{OfficeLiveSessions, OfficeRemovalEffect, OfficeSessionCleanup};
 use crate::node::session_effects::drive;
+use crate::node::subagent_sources::OfficeSubagentSources;
 use napi::{Result, Status, bindgen_prelude::Promise, threadsafe_function::ThreadsafeFunction};
 use napi_derive::napi;
 use reverie_core::live_sessions::{
@@ -87,7 +88,12 @@ impl OfficeLiveSessions {
         &mut self,
         cleanup: &OfficeSessionCleanup,
         turn: &OfficeRemovalTurn,
+        roster: Option<&OfficeSubagentSources>,
     ) -> bool {
-        self.0.authorize_removal_turn(&cleanup.claim, &turn.0)
+        self.0.authorize_removal_turn(
+            &cleanup.claim,
+            &turn.0,
+            roster.map(OfficeSubagentSources::roster),
+        )
     }
 }
