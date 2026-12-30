@@ -1375,6 +1375,13 @@ publication, then sequences listeners, attachment and recovered state against
 the published registration. The console observes the mux and applies the
 authorized effects.
 
+Rust checks reboot evidence against the same snapshot it uses for restore
+offers. It compares activity across all saved rows, including numeric
+timestamps stored as text. The Linux host adapter uses the start of PID 1
+to detect a container restart. An unavailable or inconsistent observation
+falls back to host uptime. The console supplies that fallback, the mux
+counts and the current launch protocols.
+
 Rust validates manual reboot recovery requests, scopes the offer to the
 caller and projects the public banner. The console checks which candidate
 IDs still belong to personal sessions. Rust checks the offer identity,

@@ -146,12 +146,7 @@ import { ownerStopPending } from '../owner-stop-journal.js';
 import { HostResumeHandler, HostWorkerResumeStream } from '../host-worker-resume.js';
 import { spendRebootRestore, autoRestorePinnedIfEnabled } from './routes/reboot-restore-routes.js';
 import { planMoveDestination } from '../plan-move-destination.js';
-import {
-  initStartedAtFromProc,
-  looksLikeHostReboot,
-  newestPersistedActivity,
-  planSavedRebootOffer,
-} from '../reboot-restore.js';
+import { planSavedRebootOffer } from '../reboot-restore.js';
 import { rebootRestoreRegistry } from './reboot-restore-registry.js';
 import { dataPath, getDataDir, REVERIE_INSTANCE, resolveTmuxSocketName } from '../config/instance.js';
 import { normalizeBasePath, stripBasePath, joinBasePath } from '../config/base-path.js';
@@ -522,19 +517,6 @@ function ensureSelfSignedCert(): void {
 
   // Restrict private key to owner-only (prevent other local users from reading it)
   chmodSync(keyPath, 0o600);
-}
-
-/** PID 1's start time (ms), or undefined when /proc is unreadable. See initStartedAtFromProc. */
-function readInitStartedAt(): number | undefined {
-  try {
-    return initStartedAtFromProc(
-      readFileSync('/proc/1/stat', 'utf-8'),
-      readFileSync('/proc/uptime', 'utf-8'),
-      Date.now()
-    );
-  } catch {
-    return undefined;
-  }
 }
 
 export class WebServer extends EventEmitter {
@@ -5319,22 +5301,6 @@ export class WebServer extends EventEmitter {
   }
 
   /**
-   * Work out what a host reboot destroyed, and leave it on offer for the board.
-   *
-   * Runs inside `restoreMuxSessions()`, in the window after `reconcileSessions()`
-   * has reported the dead sessions and before `finalizeRestoredState()` prunes
-   * their records, so `state.json` is still the full picture here. That window is
-   * the only place the plan can be built, which is why the boot pass builds it
-   * even though nothing is rebuilt until a user clicks.
-   *
-   * Nothing is created here. The plan goes to `rebootRestoreRegistry`, the board
-   * offers it as a banner, and `web/routes/reboot-restore-routes` rebuilds what
-   * the user asks for. A wrong reboot guess therefore costs a line of text the
-   * user dismisses, not N CLI processes nobody asked for.
-   *
-   * @returns how many sessions are on offer.
-   */
-  /**
    * Rebuild pinned sessions from the reboot-restore plan without a click, when the owner
    * enabled `rebootRestoreAutoPinned`. Their records survived pruning because they are
    * pinned, and they come back under their saved ids, so room and company bindings keyed
@@ -5362,6 +5328,8 @@ export class WebServer extends EventEmitter {
     }
   }
 
+  /** Capture the reboot offer after mux reconciliation and before stale records are pruned.
+   * Manual restore and optional pinned restore both spend this offer. */
   private async planRebootRestoreOffer(dead: string[], livePaneCount: number): Promise<number> {
     if (dead.length === 0) return 0;
 
@@ -5400,21 +5368,13 @@ export class WebServer extends EventEmitter {
     // Company recovery owns these sessions even if a later move releases the old ID.
     const stillPersonal = personal.filter(id => this.companyService.allowsPersonalSessionRestore(id));
     const snapshot = this.store.captureBootOffer(stillPersonal);
-    if (
-      !looksLikeHostReboot({
-        livePaneCount,
-        deadSessionCount: dead.length,
-        uptimeSeconds: osUptime(),
-        // PID 1's own start: a container restart is invisible to host uptime.
-        initStartedAt: readInitStartedAt(),
-        newestPersistedActivityAt: snapshot.latestActivity ?? newestPersistedActivity(this.store.getSessions()),
-        now: Date.now(),
-      })
-    ) {
-      return 0;
-    }
-
-    const { restore, skipped } = planSavedRebootOffer(snapshot);
+    const plan = planSavedRebootOffer(snapshot, {
+      livePaneCount,
+      deadSessionCount: dead.length,
+      uptimeSeconds: osUptime(),
+    });
+    if (!plan) return 0;
+    const { restore, skipped } = plan;
     if (skipped.length > 0) {
       console.log(`[Server] Reboot restore is passing over ${skipped.length} dead session(s):`);
       for (const rejection of skipped) {

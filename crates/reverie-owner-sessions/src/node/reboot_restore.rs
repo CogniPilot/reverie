@@ -11,30 +11,14 @@ use reverie_contracts::{
         SavedOfferCandidate, Selection,
     },
 };
-use reverie_host::session_artifacts::RestoreWorkspace;
+use reverie_host::session_artifacts::{RestoreWorkspace, session_boot_time};
 use reverie_store::main_state::SavedBootOffer;
 
-#[napi(object)]
+#[napi(object, object_to_js = false)]
 pub struct OfficeRebootEvidence {
     pub live_pane_count: f64,
     pub dead_session_count: f64,
     pub uptime_seconds: f64,
-    pub init_started_at: Option<f64>,
-    pub newest_persisted_activity_at: f64,
-    pub now: f64,
-}
-
-#[napi]
-pub fn office_suggests_reboot(evidence: OfficeRebootEvidence) -> bool {
-    Evidence {
-        live_pane_count: evidence.live_pane_count,
-        dead_session_count: evidence.dead_session_count,
-        uptime_seconds: evidence.uptime_seconds,
-        init_started_at: evidence.init_started_at,
-        newest_persisted_activity_at: evidence.newest_persisted_activity_at,
-        now: evidence.now,
-    }
-    .suggests_reboot()
 }
 
 #[napi(object, object_to_js = false)]
@@ -123,16 +107,21 @@ pub struct OfficeSavedBootOffer(pub(super) SavedBootOffer);
 
 #[napi]
 impl OfficeSavedBootOffer {
-    #[napi(getter)]
-    pub fn latest_activity(&self) -> Option<f64> {
-        self.0.latest_activity()
-    }
-
     #[napi]
     pub fn plan(
         &self,
+        observed: OfficeRebootEvidence,
         resolve_protocol: Function<'_, Utf16String, String>,
-    ) -> napi::Result<OfficeRebootRestorePlan> {
+    ) -> napi::Result<Option<OfficeRebootRestorePlan>> {
+        let evidence = Evidence {
+            live_pane_count: observed.live_pane_count,
+            dead_session_count: observed.dead_session_count,
+            booted_at: session_boot_time(observed.uptime_seconds),
+            newest_persisted_activity_at: self.0.latest_activity(),
+        };
+        if !evidence.suggests_reboot() {
+            return Ok(None);
+        }
         let mut plan = OfficeRebootRestorePlan::default();
         for (id, row) in self.0.rows() {
             let Some(row) = row else {
@@ -153,7 +142,7 @@ impl OfficeSavedBootOffer {
                 |path| Ok(RestoreWorkspace::open(&path).is_some()),
             )?;
         }
-        Ok(plan)
+        Ok(Some(plan))
     }
 }
 

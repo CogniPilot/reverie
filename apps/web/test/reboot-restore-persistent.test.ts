@@ -1,6 +1,6 @@
 /**
- * Persistent sessions across a container-only restart: the boot signal, OpenCode's
- * native thread, the pinned-only auto-restore set, duplicate refusal and pinned records
+ * Persistent sessions across a container restart. OpenCode's native thread,
+ * the pinned-only auto-restore set, duplicate refusal and pinned records
  * surviving the post-restore prune. Pure functions plus a real StateStore on a temp file.
  */
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -9,8 +9,6 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { SessionState } from '../src/types.js';
 import {
-  initStartedAtFromProc,
-  looksLikeHostReboot,
   nativeOpenCodeThread,
   nativeCodexThread,
   planRebootRestore,
@@ -34,39 +32,6 @@ function record(overrides: Partial<SessionState> & { id: string }): SessionState
     ...overrides,
   } as SessionState;
 }
-
-describe('a container-only restart is recognised from PID 1, not host uptime', () => {
-  const longHostUptime = 18 * 24 * 60 * 60; // the host itself has been up for weeks
-  const base = {
-    livePaneCount: 0,
-    deadSessionCount: 4,
-    uptimeSeconds: longHostUptime,
-    newestPersistedActivityAt: NOW - 2 * 60 * 1000,
-    now: NOW,
-  };
-
-  it('restores when the container started after the last activity, whatever the host uptime', () => {
-    expect(looksLikeHostReboot(base)).toBe(false); // the old test can never see it
-    expect(looksLikeHostReboot({ ...base, initStartedAt: NOW - 60 * 1000 })).toBe(true);
-  });
-
-  it('refuses when PID 1 is older than the last activity: the panes died some other way', () => {
-    expect(looksLikeHostReboot({ ...base, initStartedAt: NOW - 3 * HOUR })).toBe(false);
-  });
-
-  it('still refuses an ordinary server restart, where panes survived', () => {
-    expect(looksLikeHostReboot({ ...base, livePaneCount: 2, initStartedAt: NOW - 60 * 1000 })).toBe(false);
-  });
-
-  it('reads PID 1 start time from /proc, robust to a command name with spaces and parentheses', () => {
-    // fields 3..22 after "pid (comm) "; field 22 (starttime) = 150000 ticks = 1500 s after boot
-    const rest = ['S', ...Array.from({ length: 18 }, (_, i) => String(i + 1)), '150000', '0'].join(' ');
-    const stat = `1 (init (container) x) ${rest}`;
-    expect(initStartedAtFromProc(stat, '1600.00 9999.00', NOW)).toBe(NOW - 100 * 1000);
-    expect(initStartedAtFromProc('garbage', '1600.00 1.00', NOW)).toBeUndefined();
-    expect(initStartedAtFromProc(stat, 'not-a-number', NOW)).toBeUndefined();
-  });
-});
 
 describe('OpenCode sessions are restored on their native thread', () => {
   it('plans an OpenCode record that names its thread, resuming that thread', () => {

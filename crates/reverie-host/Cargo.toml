@@ -40,7 +40,7 @@ regex.workspace = true
 idna.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["event", "fs", "process"] }
+rustix = { workspace = true, features = ["event", "fs", "param", "process"] }
 
 [dev-dependencies]
 nix = { workspace = true, features = ["mount"] }

@@ -46,9 +46,16 @@ fn activity_stamp(raw: &str) -> Option<f64> {
         .filter(|stamp| **stamp != Value::Null)
         .or_else(|| row.get("createdAt"))
     {
-        Some(Value::Number(stamp)) => Some(*stamp),
+        Some(Value::Number(stamp)) => stamp.is_finite().then_some(*stamp),
         Some(Value::Null) | None => Some(0.0),
-        // Imported nonnumeric stamps keep the original application's coercion.
+        // Earlier records can encode milliseconds as text. Compare numbers
+        // across the snapshot without rewriting any imported field.
+        Some(Value::String(text)) => String::from_utf16(text)
+            .ok()?
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|stamp| stamp.is_finite()),
         Some(_) => None,
     }
 }
@@ -82,10 +89,29 @@ mod tests {
     }
 
     #[test]
-    fn legacy_string_timestamp_requests_compatibility_projection() {
+    fn legacy_timestamps_compare_numerically_in_the_original_snapshot() {
         let mut store = SessionFragments::default();
+        let legacy = r#"{"id":"legacy","createdAt":"999999999999"}"#;
+        store.set(id("legacy"), legacy.to_owned()).unwrap();
         store
-            .set(id("legacy"), r#"{"createdAt":"123"}"#.into())
+            .set(id("recent"), r#"{"lastActivityAt":"1759999999000"}"#.into())
+            .unwrap();
+        let original = store.capture_boot_offer(vec![id("legacy")]);
+        store.remove(&id("recent"));
+        assert_eq!(original.latest_activity(), Some(1_759_999_999_000.0));
+        assert_eq!(original.rows().next().unwrap().1, Some(legacy));
+        assert_eq!(
+            store.capture_boot_offer(vec![]).latest_activity(),
+            Some(999_999_999_999.0)
+        );
+    }
+
+    #[test]
+    fn unreadable_activity_cannot_prove_the_last_session_predated_boot() {
+        let mut store = SessionFragments::default();
+        store.set(id("ready"), r#"{"createdAt":1}"#.into()).unwrap();
+        store
+            .set(id("unknown"), r#"{"lastActivityAt":"NaN"}"#.into())
             .unwrap();
         assert_eq!(store.capture_boot_offer(vec![]).latest_activity(), None);
     }

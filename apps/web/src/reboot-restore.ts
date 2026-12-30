@@ -7,55 +7,11 @@ import type { SessionState } from './types.js';
 import { nativeThreadProfile, observedStockThreadProtocol } from './utils/native-thread-profile.js';
 import { nativeOffice } from './owner-auth/native-module.js';
 
-/** Observations the reboot heuristic reads. Gathered by the caller, never here. */
-export interface RebootEvidence {
-  /** Sessions that still had a live pane during reconciliation. */
+/** The native snapshot checks these observations against the same saved records it offers. */
+interface RebootEvidence {
   livePaneCount: number;
-  /** Sessions reconciliation just marked dead. */
   deadSessionCount: number;
-  /** `os.uptime()`, in seconds. */
   uptimeSeconds: number;
-  /**
-   * When PID 1 of this process's namespace started, in ms since the epoch, when the
-   * caller could read it. On a bare host that is init, i.e. the host boot; in a
-   * container it is the container's init, i.e. the container start. Preferred over
-   * `uptimeSeconds`, which a container shares with its host and so cannot see a
-   * container-only restart.
-   */
-  initStartedAt?: number;
-  /** Newest `lastActivityAt` across the persisted records, in ms since the epoch. */
-  newestPersistedActivityAt: number;
-  /** `Date.now()` when the evidence was gathered, in ms. */
-  now: number;
-}
-
-/**
- * Decide whether the machine plausibly rebooted rather than the server restarting.
- *
- * Two signals have to agree. The socket must hold no panes at all while state
- * still lists sessions, which rules out an ordinary server restart. The host
- * must also have booted after the newest persisted session activity, which is
- * the corroboration `os.uptime()` provides cheaply. A wiped tmux socket on a
- * long-uptime host fails the second test, so a user who killed the tmux server
- * by hand does not get every session offered back to them.
- *
- * This heuristic decides whether to ASK, never whether to act. A wrong yes costs
- * the user a banner they dismiss, because the restore itself waits for a click.
- *
- * ⚠️ `os.uptime()` reports the HOST's uptime, which a container shares, and that
- * cuts BOTH ways rather than simply switching the feature off in Docker. After a
- * genuine host reboot a containerized Reverie sees the host's short uptime, so the
- * banner DOES appear and the feature works. What it cannot see is a container-only
- * restart: the host uptime is long, the boot test fails, and no banner appears
- * although every in-container pane is gone (`docker/server.Dockerfile` installs
- * tmux inside the Reverie container, and the self-updater restarts the Compose
- * deployment by exiting the container, so that is the case where this would help
- * most). Failing quiet is the safe direction, and closing the gap needs a boot
- * signal the container owns (PID 1's start time, gated on the existing
- * `isRunningInContainer()`) rather than a wider heuristic.
- */
-export function looksLikeHostReboot(evidence: RebootEvidence): boolean {
-  return nativeOffice().officeSuggestsReboot(evidence);
 }
 
 /**
@@ -131,8 +87,7 @@ export interface RebootRestorePlan {
 type NativeRestorePlan = { restore: string[]; skipped: RebootRestoreRejection[] };
 
 export interface NativeSavedBootOffer {
-  readonly latestActivity?: number | null;
-  plan(protocol: (mode: string) => string): NativeRestorePlan;
+  plan(observed: RebootEvidence, protocol: (mode: string) => string): NativeRestorePlan | null | undefined;
 }
 
 function decodePlan(plan: NativeRestorePlan): RebootRestorePlan {
@@ -143,8 +98,11 @@ function stockProtocolWire(mode: string): string {
   return JSON.stringify(observedStockThreadProtocol(mode));
 }
 
-export function planSavedRebootOffer(snapshot: NativeSavedBootOffer): RebootRestorePlan {
-  return decodePlan(snapshot.plan(stockProtocolWire));
+export function planSavedRebootOffer(
+  snapshot: NativeSavedBootOffer, observed: RebootEvidence
+): RebootRestorePlan | undefined {
+  const plan = snapshot.plan(observed, stockProtocolWire);
+  return plan ? decodePlan(plan) : undefined;
 }
 
 /**
@@ -188,27 +146,6 @@ export function nativeOpenCodeThread(state: Pick<SessionState, 'mode' | 'openCod
 }
 
 /**
- * Start time of PID 1, in ms since the epoch, from `/proc/1/stat` field 22 (clock ticks
- * since boot) and `/proc/uptime`. Linux reports both in USER_HZ, which is 100 on every
- * supported architecture. Undefined when either file is unreadable or malformed, so the
- * caller falls back to host uptime.
- */
-export function initStartedAtFromProc(
-  stat: string,
-  uptime: string,
-  now: number,
-  ticksPerSecond = 100
-): number | undefined {
-  const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-  const startTicks = Number(fields[19]);
-  const uptimeSeconds = Number(uptime.split(' ')[0]);
-  if (!Number.isFinite(startTicks) || !Number.isFinite(uptimeSeconds) || startTicks < 0 || uptimeSeconds <= 0) {
-    return undefined;
-  }
-  return now - (uptimeSeconds - startTicks / ticksPerSecond) * 1000;
-}
-
-/**
  * Drop the entries whose conversation is already on screen.
  *
  * Hours can pass between the boot that built the plan and the click that spends
@@ -233,17 +170,6 @@ export function rejectAlreadyLive(
     }
   });
   return { restore, skipped };
-}
-
-/** Newest `lastActivityAt` across persisted records, or 0 when there are none. */
-export function newestPersistedActivity(persisted: Readonly<Record<string, SessionState>>): number {
-  let newest = 0;
-  for (const state of Object.values(persisted)) {
-    const stamp = state.lastActivityAt ?? state.createdAt ?? 0;
-    if (stamp > newest) newest = stamp;
-  }
-  // Legacy strings still participate in the original selection; reboot evidence needs a number.
-  return Number(newest);
 }
 
 /** A registered launch and a saved record must identify the same native thread. */

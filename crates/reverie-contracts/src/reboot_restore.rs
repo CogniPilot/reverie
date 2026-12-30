@@ -309,28 +309,50 @@ fn clean_exit(exit: &Object) -> bool {
 pub struct Evidence {
     pub live_pane_count: f64,
     pub dead_session_count: f64,
-    pub uptime_seconds: f64,
-    pub init_started_at: Option<f64>,
-    pub newest_persisted_activity_at: f64,
-    pub now: f64,
+    pub booted_at: Option<f64>,
+    pub newest_persisted_activity_at: Option<f64>,
 }
 
 impl Evidence {
     /// A missing pane only warrants an offer when boot time corroborates it.
     pub fn suggests_reboot(self) -> bool {
-        let booted_at = self
-            .init_started_at
-            .unwrap_or(self.now - self.uptime_seconds * 1000.0);
-        self.dead_session_count > 0.0
-            && self.live_pane_count <= 0.0
-            && self.newest_persisted_activity_at > 0.0
-            && booted_at > self.newest_persisted_activity_at
+        let (Some(boot), Some(last)) = (self.booted_at, self.newest_persisted_activity_at) else {
+            return false;
+        };
+        self.live_pane_count == 0.0
+            && self.dead_session_count.is_finite()
+            && self.dead_session_count >= 1.0
+            && last > 0.0
+            && boot.is_finite()
+            && boot > last
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveSessions, OfferSnapshot, RebuildAdmission};
+    use super::{Evidence, LiveSessions, OfferSnapshot, RebuildAdmission};
+
+    #[test]
+    fn reboot_requires_empty_mux_dead_sessions_and_boot_after_all_activity() {
+        let observed = |live, dead, boot, activity| {
+            Evidence {
+                live_pane_count: live,
+                dead_session_count: dead,
+                booted_at: boot,
+                newest_persisted_activity_at: activity,
+            }
+            .suggests_reboot()
+        };
+        assert!(observed(0.0, 2.0, Some(20.0), Some(19.0)));
+        assert!(!observed(1.0, 2.0, Some(20.0), Some(19.0)));
+        assert!(!observed(0.0, 0.0, Some(20.0), Some(19.0)));
+        for start in [None, Some(17.0), Some(19.0), Some(f64::INFINITY)] {
+            assert!(!observed(0.0, 2.0, start, Some(19.0)));
+        }
+        for activity in [None, Some(0.0), Some(f64::NAN)] {
+            assert!(!observed(0.0, 2.0, Some(20.0), activity));
+        }
+    }
 
     #[test]
     fn reboot_workspace_must_match_the_record_used_for_launch() {

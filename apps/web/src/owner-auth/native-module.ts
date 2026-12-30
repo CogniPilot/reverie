@@ -13,7 +13,7 @@ import type { DockerAbsentSessionScope } from '../docker-absent-reprovision-proo
 import type { FullAccessCheck } from '../full-access-default.js';
 import type { NativePendingDeliveries } from '../chatroom-pending-delivery.js';
 import type { ActiveBashTool, BackgroundTask, BackgroundTaskStats } from '../types/tools.js';
-import type { RebootAdmission, RebootEvidence, RebootObservations, RebootRestoreRejection } from '../reboot-restore.js';
+import type { RebootAdmission, RebootObservations, RebootRestoreRejection } from '../reboot-restore.js';
 import type { NativeSavedSessions, NativeTabLayouts, NativeUsageHistory } from '../state-store.js';
 import type { NativeRebootPlan } from '../web/reboot-restore-registry.js';
 import type { NativeLiveSessions } from '../rust-front/live-session-map.js';
@@ -2878,7 +2878,6 @@ interface OfficeModule {
   officeNativeThreadRead(profile: string, state: string): string | null | undefined;
   officeNativeThreadLaunch(profile: string, state: string, target: string): string;
   officeNativeRebootSelection(state: string, protocol: string): string | null | undefined;
-  officeSuggestsReboot(evidence: RebootEvidence): boolean;
   officeBootSessionConfig(mux: string, saved: string, nestedResume: boolean): string | null | undefined;
   officeRebootSessionConfig(saved: string): string;
   OfficeRebootPlan: {
@@ -3301,7 +3300,7 @@ export function nativeOffice(): OfficeModule {
     'OfficeBoxedCompany', 'OfficeBoxedConfiguration', 'officeParseBoxedConfiguration', 'officeValidateBoxedJson',
     'officeDockerRecipeFields', 'officeDockerSource', 'officeDockerRecipeDigest', 'officeNativeThreadRead',
     'officeNativeThreadLaunch', 'officeNativeRebootSelection',
-    'officeSuggestsReboot', 'officePlanRebootRestore', 'officeRebootRestoreConflicts', 'OfficeRebootPlan',
+    'officePlanRebootRestore', 'officeRebootRestoreConflicts', 'OfficeRebootPlan',
     'officeAdmitRebootRequest',
     'officeBootSessionConfig', 'officeRebootSessionConfig',
     'OfficeBoardIssues', 'officeLoadBoard', 'officeLoadBoardNow', 'officeBoardIssue', 'officeBoardTrack', 'officeBoardDecision', 'officeBoardEntry', 'officeBoardIdentity', 'officeBoardCapabilities', 'officeBoardDecisionExact', 'officeBoardNote',

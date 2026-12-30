@@ -1,10 +1,12 @@
 //! Observe a session's original workspace and the artifacts in it.
+mod boot;
 mod files;
 pub mod preamble;
 mod restore;
 mod retirement;
 pub mod uploads;
 
+pub use boot::session_boot_time;
 pub use files::{FileInspection, FileLocations};
 pub use restore::RestoreWorkspace;
 pub use retirement::RetiredFiles;

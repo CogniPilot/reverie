@@ -2,8 +2,8 @@
  * @fileoverview The decision half of reboot restore, and proof that the existing
  * recovery construction path can CREATE a resumed pane.
  *
- * Three things are under test. `src/reboot-restore.ts` decides whether the
- * machine rebooted and which dead sessions may be offered back. The plan
+ * The Rust boot snapshot decides whether a reboot occurred and which dead
+ * sessions may be offered back. The plan
  * registry in `src/web/reboot-restore-registry.ts` holds that offer between the
  * boot that builds it and the click that spends it. The third is the claim the
  * whole feature rests on: a `Session` built the way `restoreMuxSessions()`
@@ -27,8 +27,6 @@ import { StateStore } from '../src/state-store.js';
 import { TmuxManager } from '../src/tmux-manager.js';
 import type { SessionState } from '../src/types.js';
 import {
-  looksLikeHostReboot,
-  newestPersistedActivity,
   planRebootRestore,
   planSavedRebootOffer,
   rejectAlreadyLive,
@@ -55,39 +53,27 @@ function persistedSession(overrides: Partial<SessionState> & { id: string }): Se
 }
 
 describe('reboot detection', () => {
-  const base = {
-    livePaneCount: 0,
-    deadSessionCount: 2,
-    // The host came up 10 minutes ago, well after the sessions were last active.
-    uptimeSeconds: 600,
-    newestPersistedActivityAt: NOW - 2 * HOUR,
-    now: NOW,
-  };
-
-  it('calls it a reboot when the socket is empty and the host booted after the last activity', () => {
-    expect(looksLikeHostReboot(base)).toBe(true);
-  });
-
-  it('refuses when some panes survived, which is an ordinary server restart', () => {
-    expect(looksLikeHostReboot({ ...base, livePaneCount: 3 })).toBe(false);
-  });
-
-  it('refuses on a long-uptime host, where someone wiped the tmux socket by hand', () => {
-    // Up for 30 days: the sessions were active long AFTER this boot, so the panes
-    // went away for some reason other than the machine restarting.
-    expect(looksLikeHostReboot({ ...base, uptimeSeconds: 30 * 24 * 60 * 60 })).toBe(false);
-  });
-
-  it('refuses when nothing died', () => {
-    expect(looksLikeHostReboot({ ...base, deadSessionCount: 0 })).toBe(false);
-  });
-
-  it('reads the newest activity stamp across the persisted records', () => {
-    const persisted = {
-      a: persistedSession({ id: 'a', lastActivityAt: NOW - 5 * HOUR }),
-      b: persistedSession({ id: 'b', lastActivityAt: NOW - 1 * HOUR }),
-    };
-    expect(newestPersistedActivity(persisted)).toBe(NOW - 1 * HOUR);
+  it('checks legacy timestamps numerically across the original snapshot before offering rows', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'boot-clock-'));
+    const store = new StateStore(join(root, 'state.json'));
+    const observed = { livePaneCount: 0, deadSessionCount: 1, uptimeSeconds: 600 };
+    try {
+      for (const [id, time] of [['old', '999999999999'], ['recent', '4000000000000']] as const) {
+        store.setSession(id, {
+          ...persistedSession({ id, workingDir: root }), lastActivityAt: time,
+        } as unknown as SessionState);
+      }
+      const snapshot = store.captureBootOffer(['old']);
+      store.removeSession('recent');
+      expect(planSavedRebootOffer(snapshot, observed)).toBeUndefined();
+      const fresh = store.captureBootOffer(['old']);
+      expect(planSavedRebootOffer(fresh, { ...observed, livePaneCount: 1 })).toBeUndefined();
+      expect(planSavedRebootOffer(fresh, { ...observed, deadSessionCount: 0 })).toBeUndefined();
+      expect(planSavedRebootOffer(fresh, observed)?.restore[0]?.state.lastActivityAt).toBe('999999999999');
+    } finally {
+      await store.saveNowAsync();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -213,8 +199,11 @@ describe('a workspace that is no longer on disk', () => {
       symlinkSync('project', join(root, 'linked'));
       writeFileSync(join(root, 'replaced'), 'file');
       const ids = ['project', 'replaced', 'missing', 'linked'];
-      for (const id of ids) store.setSession(id, persistedSession({ id, workingDir: join(root, id) }));
-      const plan = planSavedRebootOffer(store.captureBootOffer(ids));
+      for (const id of ids) store.setSession(id, persistedSession({ id, workingDir: join(root, id), lastActivityAt: 1 }));
+      const plan = planSavedRebootOffer(store.captureBootOffer(ids), {
+        livePaneCount: 0, deadSessionCount: ids.length, uptimeSeconds: 600,
+      });
+      if (!plan) throw new Error('Expected a boot offer');
       expect(plan.restore.map(entry => entry.sessionId)).toEqual(['project', 'linked']);
       expect(plan.skipped).toEqual([
         { sessionId: 'replaced', reason: 'workspace-missing' },
