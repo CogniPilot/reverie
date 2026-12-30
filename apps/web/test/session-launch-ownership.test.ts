@@ -11,7 +11,8 @@ describe('native session launch ownership', () => {
       const { terminal, identity, runtime, hooks } = sessionTerminalFixture();
       const original = hooks.beginWorkspaceStart(false)!;
       expect(hooks.configureWorkspaceStart(original, 'prepared')).toBe(true);
-      const ticket = hooks.stage(undefined, false, true, false, original);
+      const observed = { multiplexed: false, dockerLaunch: false };
+      const ticket = hooks.stage(original, observed);
       const permit = terminal.beginLifecycle()!;
       const started = terminal.startedAt;
       const stop = new (nativeOffice().OfficeSessionStop)(terminal, true, false);
@@ -31,7 +32,7 @@ describe('native session launch ownership', () => {
       expect(hooks.workspaceStartCurrent(original, true)).toBe(false);
       expect(hooks.workspaceStartCurrent(original, false)).toBe(false);
       expect(hooks.current(ticket)).toBe(false);
-      expect(() => hooks.stage(undefined, false, true, false, original)).toThrow(/generation changed/);
+      expect(() => hooks.stage(original, observed)).toThrow(/generation changed/);
       expect(hooks.reserveWorkspaceCompletion(original, ticket).step).toBe('changed');
       expect(terminal.lifecycleCurrent(permit)).toBe(false);
       expect(stop.current(terminal)).toBe(false);
@@ -114,7 +115,7 @@ describe('provider selection continuity', () => {
       hooks.attachVerifiedWorker(generation);
       const poll = hooks.admitManagedPoll(true, 'always', generation);
       if (poll.status !== 'open') throw new Error('Expected a verified worker');
-      const dispatch = hooks.stage('prepared', false, true, false);
+      const dispatch = hooks.stagePreparedWorkspace('/fixture', undefined, { multiplexed: true, dockerLaunch: false });
       const publication = hooks.capturePublication(false);
       const recovery = hooks.capturePublication(true);
       const current = () => [

@@ -8,7 +8,8 @@ export function sessionTerminalFixture() {
   });
   const runtime = new office.OfficeSessionRuntime('shell', false);
   const { terminal, hooks } = office.officeCreateSessionControls({
-    docker: false, remote: false, workerSocket: false, discovered: false, dockerContinuation: false, restoredHold: false,
+    docker: false, remote: false, resourceLaunch: false, remoteViewer: false,
+    discovered: false, dockerContinuation: false, restoredHold: false,
   }, identity.source(), runtime);
   return { terminal, identity, runtime, hooks };
 }

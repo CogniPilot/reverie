@@ -339,6 +339,39 @@ it('a prompt reserves the runtime before saving an intent and releases it after 
   expect(runtimeSwitches.has(original.id)).toBe(false);
 });
 
+it.each([
+  ['attach-only viewer', '', '', true],
+  ['new broker', '', '/synthetic/new.sock', false],
+  ['removed broker', '/synthetic/selected.sock', '', false],
+  ['replacement broker', '/synthetic/selected.sock', '/synthetic/new.sock', false],
+] as const)('rejects a prompt on a different provider path before fencing hooks (%s)', async (_case, before, current, viewer) => {
+  vi.stubEnv('REVERIE_WORKER_SOCKET', before);
+  const original = session({ mode: 'claude', workerAttachOnly: viewer });
+  const epoch = original.workspaceHookEpoch;
+  const stage = vi.spyOn(store, 'stageProviderLaunch').mockImplementation(() => {
+    throw new Error('Unexpected launch publication');
+  });
+  vi.stubEnv('REVERIE_WORKER_SOCKET', current);
+  const reason = viewer ? /attach-only worker/i : /original provider placement/i;
+  await expect(original.runPrompt('synthetic prompt')).rejects.toThrow(reason);
+  expect(stage).not.toHaveBeenCalled();
+  expect(original.workspaceHookEpoch).toBe(epoch);
+  expect(original.providerDispatchHeld).toBe(false);
+  expect(runtimeSwitches.has(original.id)).toBe(false);
+  expect(spawn).not.toHaveBeenCalled();
+});
+
+it('records a direct prompt on its real PTY even when the session prefers mux', async () => {
+  const original = session({ mode: 'claude', useMux: true });
+  const stage = vi.spyOn(store, 'stageProviderLaunch').mockImplementation(() => {
+    throw new Error('Stop at publication');
+  });
+  await expect(original.runPrompt('synthetic prompt')).rejects.toThrow('Stop at publication');
+  expect(stage).toHaveBeenCalledOnce();
+  expect(stage.mock.calls[0]?.[1].transport).toBe('local-pty');
+  expect(spawn).not.toHaveBeenCalled();
+});
+
 it('rejects an overlapping prompt before altering a launch receipt or spawning a child', async () => {
   const original = session({ mode: 'claude' });
   const release = runtimeSwitches.claim(original.id);

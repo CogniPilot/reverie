@@ -1,6 +1,6 @@
 use super::pane_check::PaneCheck;
 use super::{Authority, Configuration, Evidence, Generation, HookEpoch, WorkspaceStart};
-use crate::provider_launch::Publication;
+use crate::provider_launch::{LaunchPath, Publication};
 use std::sync::Arc;
 
 enum Phase {
@@ -33,7 +33,7 @@ pub struct Dispatch {
     identity: Arc<()>,
     configuration: Configuration,
     generation: Option<Generation>,
-    viewer_only: bool,
+    path: LaunchPath,
     publication_key: Option<Arc<()>>,
     pane_check: PaneCheck,
     workspace_start: Option<Arc<crate::live_sessions::SessionSelection>>,
@@ -44,22 +44,29 @@ impl Dispatch {
     pub fn new(
         authority: &Authority,
         configuration: Configuration,
-        viewer_only: bool,
+        path: LaunchPath,
         generation: Option<Generation>,
-        worker_pane_required: bool,
     ) -> Self {
         Self {
             binding: authority.capture(),
             identity: Arc::new(()),
             configuration,
             generation: generation
-                .filter(|_| configuration == Configuration::Prepared && !viewer_only),
-            viewer_only,
+                .filter(|_| configuration == Configuration::Prepared && path.exports_generation()),
             publication_key: None,
-            pane_check: PaneCheck::new(worker_pane_required && !viewer_only),
+            pane_check: PaneCheck::new(path.needs_pane()),
+            path,
             workspace_start: None,
             phase: Phase::Staged,
         }
+    }
+
+    pub fn path(&self) -> &LaunchPath {
+        &self.path
+    }
+
+    fn viewer_only(&self) -> bool {
+        self.path == LaunchPath::Viewer
     }
 
     pub fn generation(&self) -> Option<&str> {
@@ -134,7 +141,7 @@ impl Dispatch {
     }
 
     pub fn bind_publication(&mut self, publication: &mut Publication) -> bool {
-        if self.viewer_only || !self.staged() || self.publication_key.is_some() {
+        if self.viewer_only() || !self.staged() || self.publication_key.is_some() {
             return false;
         }
         self.publication_key = publication.bind_hook_dispatch(&self.binding.selection);
@@ -154,7 +161,7 @@ impl Dispatch {
         {
             return Begin::Changed;
         }
-        let fenced = !self.viewer_only;
+        let fenced = !self.viewer_only();
         if fenced {
             authority.fence();
         }
@@ -222,7 +229,7 @@ impl Dispatch {
                     ..
                 }
         );
-        (!provider_only || !self.viewer_only) && (publication_fenced || attempted)
+        (!provider_only || !self.viewer_only()) && (publication_fenced || attempted)
     }
 
     pub fn settle(
@@ -277,9 +284,9 @@ impl Dispatch {
         }
         let current = self.current(authority);
         if !success || !current_transport || !current {
-            return self.fail(authority, !self.viewer_only && current);
+            return self.fail(authority, !self.viewer_only() && current);
         }
-        if !self.viewer_only {
+        if !self.viewer_only() {
             if self.workspace_start.is_some() && !authority.initial_launch.complete() {
                 return self.fail(authority, true);
             }
@@ -291,7 +298,7 @@ impl Dispatch {
     pub(super) fn matches_publication(&self, publication: Option<&Publication>) -> bool {
         match (&self.publication_key, publication) {
             (Some(key), Some(launch)) => launch.owns_hook_dispatch(key),
-            (None, None) => self.viewer_only,
+            (None, None) => self.viewer_only(),
             _ => false,
         }
     }

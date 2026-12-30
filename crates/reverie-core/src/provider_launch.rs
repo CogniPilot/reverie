@@ -1,8 +1,10 @@
 //! One launch can consume one durable publication. The writer supplies its
 //! original acknowledgement and the adapter supplies current observations.
 
+mod placement;
 pub mod preparation;
 mod writer;
+pub use placement::{LaunchPath, LaunchPlacement, LaunchRequest, Transport};
 pub use writer::{Retirement, WriterAdmission};
 use writer::{Retirements, Writer};
 

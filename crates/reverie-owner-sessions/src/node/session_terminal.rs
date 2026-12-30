@@ -79,7 +79,9 @@ pub use viewer_probe::{
 pub struct OfficeSessionPlacement {
     pub docker: bool,
     pub remote: bool,
-    pub worker_socket: bool,
+    pub worker_socket: Option<String>,
+    pub resource_launch: bool,
+    pub remote_viewer: bool,
     pub discovered: bool,
     pub docker_continuation: bool,
     pub restored_hold: bool,
@@ -234,7 +236,14 @@ pub fn office_create_session_controls(
     source: &OfficeSessionSource,
     runtime: &OfficeSessionRuntime,
 ) -> OfficeSessionControls {
-    let placement = PanePlacement::select(config.docker, config.remote, config.worker_socket);
+    let placement = PanePlacement::select(
+        config.docker,
+        config.remote,
+        config
+            .worker_socket
+            .as_ref()
+            .is_some_and(|socket| !socket.is_empty()),
+    );
     let mut terminal = SessionTerminal::new(
         placement,
         config.discovered,
@@ -245,7 +254,16 @@ pub fn office_create_session_controls(
         terminal.hold_unconfirmed_input();
     }
     let (subject, authority) = SessionSubject::with_provider(source.shared(), runtime.shared());
-    let hooks = super::provider_hooks::OfficeHookAuthority { authority };
+    let hooks = super::provider_hooks::OfficeHookAuthority {
+        authority,
+        placement: reverie_core::provider_launch::LaunchPlacement::new(
+            placement,
+            config.worker_socket,
+            source.shared().origin().worker_attach_only || config.remote_viewer,
+            config.resource_launch,
+            config.docker_continuation,
+        ),
+    };
     let terminal = OfficeSessionTerminal {
         subject,
         terminal,

@@ -9,6 +9,7 @@ pub mod direct_pty;
 pub mod shell;
 pub mod state_edit;
 use reverie_core::live_sessions::SessionSubject;
+pub use reverie_core::provider_launch::Transport;
 use sha2::{Digest, Sha256};
 
 pub const STATE_KEY: &str = "__providerLaunchIntentsV1";
@@ -174,45 +175,6 @@ fn valid_transport(transport: Option<&str>) -> bool {
     transport.and_then(Transport::parse).is_some()
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum Transport {
-    LocalPty,
-    LocalMux,
-    NativeOrdinary,
-    ProtectedResource,
-    Remote,
-    Docker,
-}
-
-impl Transport {
-    fn parse(text: &str) -> Option<Self> {
-        Some(match text {
-            "local-pty" => Self::LocalPty,
-            "local-mux" => Self::LocalMux,
-            "native-ordinary" => Self::NativeOrdinary,
-            "protected-resource" => Self::ProtectedResource,
-            "remote" => Self::Remote,
-            "docker" => Self::Docker,
-            _ => return None,
-        })
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::LocalPty => "local-pty",
-            Self::LocalMux => "local-mux",
-            Self::NativeOrdinary => "native-ordinary",
-            Self::ProtectedResource => "protected-resource",
-            Self::Remote => "remote",
-            Self::Docker => "docker",
-        }
-    }
-
-    pub fn local(self) -> bool {
-        matches!(self, Self::LocalPty | Self::LocalMux)
-    }
-}
-
 /// Immutable selector facts. The writer and launcher supply live object
 /// identity separately when they use an operation.
 pub struct LaunchScope {
@@ -289,6 +251,11 @@ impl LaunchScope {
 
     pub fn transport(&self) -> Transport {
         self.transport
+    }
+
+    pub fn matches_path(&self, path: &reverie_core::provider_launch::LaunchPath) -> bool {
+        path.transport() == Some(self.transport)
+            && path.accepts_socket(self.broker_socket.as_deref())
     }
 
     pub fn native_socket(&self) -> Option<&str> {

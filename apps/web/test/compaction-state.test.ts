@@ -95,7 +95,7 @@ it('lets a console process exit while the native compaction expiry is armed', ()
       id: 'fixture', remote: false, workerAttachOnly: false, historyLimit: 100, createdAt: 1,
     });
     const { terminal } = officeCreateSessionControls({
-      docker: false, remote: false, workerSocket: false,
+      docker: false, remote: false, resourceLaunch: false, remoteViewer: false,
       discovered: false, dockerContinuation: false, restoredHold: false,
     }, identity.source(), new OfficeSessionRuntime('shell', false));
     if (!terminal.noteCompaction('started', Date.now(), performance.now())) throw Error('Start refused');

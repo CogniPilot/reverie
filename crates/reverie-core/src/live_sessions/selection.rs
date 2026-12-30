@@ -222,7 +222,12 @@ mod tests {
             assert!(original.current(&office, true, Capability::Always));
             let mut launch = office.capture_publication(PublicationScope::Runtime);
             assert!(office.bind_initial_launch(&mut launch));
-            let ticket = Dispatch::new(&office, Configuration::Prepared, false, None, false);
+            let ticket = Dispatch::new(
+                &office,
+                Configuration::Prepared,
+                crate::provider_launch::LaunchPath::LocalMux,
+                None,
+            );
             let ManagedPollAdmission::Open(poll) =
                 office.admit_managed_poll(true, Capability::Always, Some("same"))
             else {

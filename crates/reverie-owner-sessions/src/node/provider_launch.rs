@@ -85,7 +85,7 @@ impl OfficeProviderLaunchHistory {
 
 #[napi]
 pub struct OfficeProviderLaunch {
-    scope: LaunchScope,
+    pub(super) scope: LaunchScope,
     attempt: String,
     pub(super) publication: Publication,
 }

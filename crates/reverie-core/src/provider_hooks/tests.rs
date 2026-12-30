@@ -1,13 +1,12 @@
 use super::*;
-use crate::provider_launch::Publication;
+use crate::provider_launch::{LaunchPath, Publication};
 
 fn dispatch(authority: &Authority, generation: &str) -> Dispatch {
     Dispatch::new(
         authority,
         Configuration::Prepared,
-        false,
+        LaunchPath::LocalMux,
         Generation::parse(generation.into()),
-        false,
     )
 }
 
@@ -129,9 +128,8 @@ fn viewer_activation_and_report_retries_do_not_prove_a_new_start() {
     let mut viewer = Dispatch::new(
         &authority,
         Configuration::Prepared,
-        true,
+        LaunchPath::Viewer,
         Generation::parse("unused".into()),
-        false,
     );
     assert!(viewer.generation().is_none());
     assert!(matches!(
@@ -227,9 +225,8 @@ fn worker_dispatch() -> (Authority, Dispatch, Publication) {
     let mut ticket = Dispatch::new(
         &authority,
         Configuration::Prepared,
-        false,
+        LaunchPath::WorkerPane("worker".into()),
         Generation::parse("worker".into()),
-        true,
     );
     let launch = claimed_publication(&authority, &mut ticket);
     assert!(matches!(
@@ -387,7 +384,12 @@ fn workspace_start_completion_requires_its_worker_observation_and_durable_public
     let mut unrelated = dispatch(&office, "unrelated");
     assert!(unrelated.bind_workspace_start(&office, &start));
     let other_publication = claimed_publication(&office, &mut unrelated);
-    let mut ticket = Dispatch::new(&office, Configuration::OptedOut, false, None, true);
+    let mut ticket = Dispatch::new(
+        &office,
+        Configuration::OptedOut,
+        LaunchPath::WorkerPane("worker".into()),
+        None,
+    );
     assert!(ticket.bind_workspace_start(&office, &start));
     let mut launch = claimed_publication(&office, &mut ticket);
     assert!(matches!(
@@ -494,7 +496,12 @@ fn workspace_start_abandonment_keeps_a_claimed_provider_held_until_original_reti
 fn a_missing_pane_observation_closes_the_completion_driver() {
     let mut office = Authority::default();
     let mut start = office.begin_workspace_start(false).unwrap();
-    let mut ticket = Dispatch::new(&office, Configuration::OptedOut, false, None, true);
+    let mut ticket = Dispatch::new(
+        &office,
+        Configuration::OptedOut,
+        LaunchPath::WorkerPane("worker".into()),
+        None,
+    );
     assert!(ticket.bind_workspace_start(&office, &start));
     let launch = claimed_publication(&office, &mut ticket);
     assert!(matches!(
@@ -589,7 +596,7 @@ fn attaching_a_workspace_viewer_keeps_the_initial_admission_pending() {
     let mut original = office.capture_publication(PublicationScope::Runtime);
     assert!(office.bind_initial_launch(&mut original));
     let mut start = office.begin_workspace_start(false).unwrap();
-    let mut viewer = Dispatch::new(&office, Configuration::OptedOut, true, None, false);
+    let mut viewer = Dispatch::new(&office, Configuration::OptedOut, LaunchPath::Viewer, None);
     assert!(viewer.bind_workspace_start(&office, &start));
     assert!(matches!(
         viewer.begin(&mut office, None),

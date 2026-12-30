@@ -1002,16 +1002,19 @@ export class Session extends EventEmitter {
   }
 
   /** Stage private env without revoking a provider that is still working during preparation. */
-  private _stageProviderHookDispatch(configuration: WorkspaceHookConfiguration | { preparation?: WorkspaceHookPreparation } | undefined,
-    authority: () => boolean, eligible: () => boolean = authority, kind: 'provider' | 'viewer' | 'prompt' = 'provider',
-    start?: NativeWorkspaceStart): HookProviderDispatch {
+  private _stageProviderHookDispatch(request: 'prompt' | { start: NativeWorkspaceStart } | { preparation?: WorkspaceHookPreparation },
+    authority: () => boolean, eligible: () => boolean = authority): HookProviderDispatch {
     const mode = this.mode;
-    const viewerOnly = kind === 'viewer';
-    const workerPaneRequired = kind === 'provider' && this._workerBacked && !this.#identity.workerAttachOnly && !this._remote && !this._docker;
-    const exportable = !this._remote && (!this._docker || !!this._dockerContinuationLaunch);
-    const ticket = typeof configuration === 'object'
-      ? this.#hooks.stagePreparedWorkspace(this.workingDir, configuration.preparation, viewerOnly, exportable, workerPaneRequired)
-      : this.#hooks.stage(configuration, viewerOnly, exportable, workerPaneRequired, start);
+    const socket = process.env.REVERIE_WORKER_SOCKET;
+    const dockerLaunch = this._dockerContinuationLaunch;
+    const observed = { multiplexed: this._useMux, dockerLaunch: !!dockerLaunch, workerSocket: socket };
+    const start = request !== 'prompt' && 'start' in request ? request.start : undefined;
+    const ticket = request === 'prompt' ? this.#hooks.stagePrompt(socket)
+      : 'start' in request ? this.#hooks.stage(request.start, observed)
+        : this.#hooks.stagePreparedWorkspace(this.workingDir, request.preparation, observed);
+    if (request === 'prompt') this._noticeWorkspaceHookFence();
+    const { transport, workerPaneRequired } = ticket;
+    const viewerOnly = transport == null;
     const originalMux = this._mux, originalSubject = this._muxSession;
     let identity = originalSubject ? this._captureMuxSessionIdentity() : undefined;
     let workerPaneCurrent: (() => boolean) | undefined;
@@ -1023,11 +1026,9 @@ export class Session extends EventEmitter {
     const resourceLaunch = this._workerResourceLaunch;
     const recipeCurrent = this._captureProviderLaunchRecipe();
     const protocolCurrent = captureLaunchProtocolAdmission(mode);
-    const socket = process.env.REVERIE_WORKER_SOCKET;
     const configurationCurrent = () => protocolCurrent() && recipeCurrent()
+      && this._dockerContinuationLaunch === dockerLaunch
       && this._workerResourceLaunch === resourceLaunch && socket === process.env.REVERIE_WORKER_SOCKET;
-    const transport: ProviderLaunchTransport = this._workerResourceLaunch ? 'protected-resource' :
-      this._remote ? 'remote' : this._docker ? 'docker' : socket ? 'native-ordinary' : this._useMux ? 'local-mux' : 'local-pty';
     const admitEffect = () => {
       if (current() && eligible()) return true;
       ticket.refuse();
@@ -1105,11 +1106,9 @@ export class Session extends EventEmitter {
     else this._assertProviderEffectAdmission();
     if (!attempt || !this._hookStartCurrent()) throw new Error('Session launch generation changed');
     if (attempt.operation?.attempted()) throw new Error('A provider dispatch is already unsettled');
-    const viewerOnly = this.#identity.workerAttachOnly || this._remote?.owned === false || (!!this._docker?.continuation && !this._dockerContinuationLaunch);
-    const operation = this._stageProviderHookDispatch(undefined,
+    const operation = this._stageProviderHookDispatch({ start: attempt.lease },
       () => this.#hooks.workspaceStartCurrent(attempt.lease, false) && (!this.#dockerContinuationView || this.dockerContinuationViewCurrent),
-      attempt.beforeDispatch && (() => attempt.beforeDispatch?.() ?? false),
-      viewerOnly ? 'viewer' : 'provider', attempt.lease);
+      attempt.beforeDispatch && (() => attempt.beforeDispatch?.() ?? false));
     attempt.operation = operation;
     return operation;
   }
@@ -1345,7 +1344,9 @@ export class Session extends EventEmitter {
     const controls = nativeOffice().officeCreateSessionControls({
       docker: !!config.docker,
       remote: !!config.remote,
-      workerSocket: Boolean(process.env.REVERIE_WORKER_SOCKET),
+      workerSocket: process.env.REVERIE_WORKER_SOCKET,
+      resourceLaunch: !!config.workerResourceLaunch,
+      remoteViewer: config.remote?.owned === false,
       discovered: config.discoveredMuxSession === true,
       dockerContinuation: !!config.docker?.continuation,
       restoredHold: config.viewerInputHeld === true,
@@ -3897,7 +3898,7 @@ export class Session extends EventEmitter {
     const options = await this._buildRespawnPaneOptionsWithResumePin();
     if (!originalCurrent() || !admitted()) return false;
     this.#hooks.retainWorkspacePreparation();
-    const dispatch = this._stageProviderHookDispatch({preparation}, current, admitted, this._remote?.owned === false ? 'viewer' : 'provider');
+    const dispatch = this._stageProviderHookDispatch({preparation}, current, admitted);
     Object.assign(options, this._muxDispatchOptions(dispatch));
     const removals = this.#environment.captureRemovals();
     options.unsetEnvKeys = removals.keys ?? undefined;
@@ -5410,9 +5411,7 @@ export class Session extends EventEmitter {
   }
 
   async #runClaimedPrompt(prompt: string, model: string | undefined, launch: PromptLaunch) {
-    this.#hooks.retainWorkspacePreparation();
-    this._invalidateWorkspaceHooks();
-    const dispatch = this._stageProviderHookDispatch('opted-out', launch.current, () => !this.ptyProcess, 'prompt');
+    const dispatch = this._stageProviderHookDispatch('prompt', launch.current, () => !this.ptyProcess);
     const args = nativeOffice().officeDirectClaudeArguments(JSON.stringify({
       kind: 'prompt', prompt, model, claudeMode: this._claudeMode, allowedTools: this._allowedTools,
     }));

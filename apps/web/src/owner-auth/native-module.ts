@@ -502,7 +502,9 @@ export type NativeOwedHandoffEvidence =
 interface SessionPlacement {
   docker: boolean;
   remote: boolean;
-  workerSocket: boolean;
+  workerSocket?: string;
+  remoteViewer: boolean;
+  resourceLaunch: boolean;
   discovered: boolean;
   dockerContinuation: boolean;
   restoredHold: boolean;
@@ -1935,8 +1937,16 @@ export interface NativeWorkspaceCompletion {
 }
 
 declare const nativeHookDispatch: unique symbol;
+interface HookStartObservation {
+  multiplexed: boolean;
+  dockerLaunch: boolean;
+  workerSocket?: string;
+}
+
 export interface NativeHookDispatch {
   readonly [nativeHookDispatch]: never;
+  readonly transport?: import('../provider-launch-publication.js').ProviderLaunchTransport | null;
+  readonly workerPaneRequired: boolean;
   readonly generation?: string | null;
   readonly staged: boolean;
   readonly dispatched: boolean;
@@ -2047,10 +2057,10 @@ export interface NativeHookAuthority {
     publication?: NativeProviderLaunch): NativeWorkspaceStartFailure;
   workspaceStartRetirementCurrent(start?: NativeWorkspaceStart): boolean;
   retireWorkspaceStart(start: NativeWorkspaceStart): boolean;
-  stage(configuration: HookConfiguration | undefined, viewerOnly: boolean, exportable: boolean, workerPaneRequired: boolean,
-    start?: NativeWorkspaceStart): NativeHookDispatch;
+  stage(start: NativeWorkspaceStart, observed: HookStartObservation): NativeHookDispatch;
+  stagePrompt(socket?: string): NativeHookDispatch;
   stagePreparedWorkspace(workspace: string, preparation: NativeWorkspaceHookPreparation | undefined,
-    viewerOnly: boolean, exportable: boolean, workerPaneRequired: boolean): NativeHookDispatch;
+    observed: HookStartObservation): NativeHookDispatch;
   current(ticket: NativeHookDispatch): boolean;
   begin(ticket: NativeHookDispatch, publication?: NativeProviderLaunch): boolean | null | undefined;
   prepare(ticket: NativeHookDispatch): boolean;

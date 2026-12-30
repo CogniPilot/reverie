@@ -9,6 +9,7 @@ use napi::{
     threadsafe_function::ThreadsafeFunction,
 };
 use napi_derive::napi;
+use reverie_core::provider_launch::{LaunchPath, LaunchPlacement, LaunchRequest};
 use reverie_core::{
     live_sessions::effects::{Driver, Turn},
     provider_hooks::{
@@ -55,6 +56,14 @@ impl OfficeHookCredential {
 #[napi]
 pub struct OfficeHookAuthority {
     pub(super) authority: Authority,
+    pub(super) placement: LaunchPlacement,
+}
+
+#[napi(object, object_to_js = false)]
+pub struct OfficeHookStart {
+    pub multiplexed: bool,
+    pub docker_launch: bool,
+    pub worker_socket: Option<String>,
 }
 
 #[napi]
@@ -607,27 +616,25 @@ impl OfficeHookAuthority {
     #[napi]
     pub fn stage(
         &self,
-        configuration: Option<String>,
-        viewer_only: bool,
-        exportable: bool,
-        worker_pane_required: bool,
-        start: Option<ClassInstance<'_, OfficeWorkspaceStart>>,
+        start: &OfficeWorkspaceStart,
+        observed: OfficeHookStart,
     ) -> napi::Result<OfficeHookDispatch> {
-        let configuration = match (start.as_deref(), configuration) {
-            (Some(start), None) => self
-                .authority
-                .workspace_start_configuration(&start.0)
-                .ok_or_else(|| Error::from_reason("Session launch generation changed"))?,
-            (None, Some(configuration)) => parse_configuration(&configuration)?,
-            _ => return Err(Error::from_reason("Original hook configuration required")),
-        };
-        self.stage_dispatch(
-            configuration,
-            viewer_only,
-            exportable,
-            worker_pane_required,
-            start.as_deref().map(|start| &start.0),
-        )
+        let configuration = self
+            .authority
+            .workspace_start_configuration(&start.0)
+            .ok_or_else(|| Error::from_reason("Session launch generation changed"))?;
+        self.stage_dispatch(configuration, self.start_path(observed)?, Some(&start.0))
+    }
+
+    #[napi]
+    pub fn stage_prompt(&mut self, socket: Option<String>) -> napi::Result<OfficeHookDispatch> {
+        let path = self
+            .placement
+            .select(LaunchRequest::Prompt, socket.as_deref())
+            .ok_or_else(placement_changed)?;
+        self.authority.retain_workspace_preparation(None);
+        self.authority.fence();
+        self.stage_dispatch(Configuration::OptedOut, path, None)
     }
 
     #[napi]
@@ -635,20 +642,13 @@ impl OfficeHookAuthority {
         &self,
         workspace: Utf16String,
         preparation: Option<&OfficeWorkspaceHookPreparation>,
-        viewer_only: bool,
-        exportable: bool,
-        worker_pane_required: bool,
+        observed: OfficeHookStart,
     ) -> napi::Result<OfficeHookDispatch> {
+        let path = self.start_path(observed)?;
         let configuration = preparation.map_or(Configuration::Unknown, |receipt| {
             receipt.0.consume(&workspace)
         });
-        self.stage_dispatch(
-            configuration,
-            viewer_only,
-            exportable,
-            worker_pane_required,
-            None,
-        )
+        self.stage_dispatch(configuration, path, None)
     }
 
     #[napi]
@@ -731,25 +731,31 @@ impl OfficeHookAuthority {
     }
 }
 
+fn placement_changed() -> Error {
+    Error::from_reason("Original provider placement changed")
+}
+
 impl OfficeHookAuthority {
+    fn start_path(&self, observed: OfficeHookStart) -> napi::Result<LaunchPath> {
+        let request = LaunchRequest::Start {
+            multiplexed: observed.multiplexed,
+            docker_launch: observed.docker_launch,
+        };
+        self.placement
+            .select(request, observed.worker_socket.as_deref())
+            .ok_or_else(placement_changed)
+    }
+
     fn stage_dispatch(
         &self,
         configuration: Configuration,
-        viewer_only: bool,
-        exportable: bool,
-        worker_pane_required: bool,
+        path: LaunchPath,
         start: Option<&WorkspaceStart>,
     ) -> napi::Result<OfficeHookDispatch> {
-        let generation = (configuration == Configuration::Prepared && !viewer_only && exportable)
+        let generation = (configuration == Configuration::Prepared && path.exports_generation())
             .then(random_generation)
             .transpose()?;
-        let mut dispatch = Dispatch::new(
-            &self.authority,
-            configuration,
-            viewer_only,
-            generation,
-            worker_pane_required,
-        );
+        let mut dispatch = Dispatch::new(&self.authority, configuration, path, generation);
         if start.is_some_and(|start| !dispatch.bind_workspace_start(&self.authority, start)) {
             return Err(Error::from_reason("Session launch generation changed"));
         }
@@ -764,7 +770,21 @@ impl OfficeHookDispatch {
         &mut self,
         mut publication: ClassInstance<'_, OfficeProviderLaunch>,
     ) -> bool {
-        self.dispatch.bind_publication(&mut publication.publication)
+        publication.scope.matches_path(self.dispatch.path())
+            && self.dispatch.bind_publication(&mut publication.publication)
+    }
+
+    #[napi(getter)]
+    pub fn transport(&self) -> Option<String> {
+        self.dispatch
+            .path()
+            .transport()
+            .map(|transport| transport.label().to_owned())
+    }
+
+    #[napi(getter)]
+    pub fn worker_pane_required(&self) -> bool {
+        self.dispatch.path().needs_pane()
     }
 
     #[napi(getter)]
