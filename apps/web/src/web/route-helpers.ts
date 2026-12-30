@@ -350,6 +350,30 @@ export function findSessionOrFail(ctx: SessionPort, sessionId: string, req?: Fas
   return session;
 }
 
+/** Keep the original Rust registration and owner assignment through every
+ * await or output batch. Restoring the same Session object cannot revive it. */
+export function terminalAccess(ctx: SessionPort, id: string, req: FastifyRequest) {
+  const read = ctx.sessionReads.terminal(id, getAuthUser(req));
+  if (!read) return;
+  const { session } = read;
+  const owner = session.owner;
+  const authorized = () => session.id === id && session.owner === owner && canAccessOwned(getAuthUser(req), owner);
+  const current = () => read.current() && authorized();
+  // Closing panes remain readable. Effects require a separate live registration.
+  const captureWrite = () => {
+    if (!current()) return () => false;
+    const registered = ctx.captureSessionRegistration(session);
+    return () => registered() && authorized();
+  };
+  return { session, current, captureWrite };
+}
+
+export function terminalAccessOrFail(ctx: SessionPort, id: string, req: FastifyRequest) {
+  const access = terminalAccess(ctx, id, req);
+  if (!access) throw sessionNotFoundError(id);
+  return access;
+}
+
 /** Shortest prefix accepted for a parent session id (see resolveParentSessionId). */
 const PARENT_SESSION_ID_MIN_PREFIX = 8;
 

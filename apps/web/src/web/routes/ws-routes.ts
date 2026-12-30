@@ -46,7 +46,7 @@ import { isAllowedRequestHost, isAllowedRequestOrigin, type HostPolicy } from '.
 import { nativeOffice } from '../../owner-auth/native-module.js';
 import { terminalReadsInFront } from '../../rust-front/terminal-reads.js';
 import { terminalConnections } from '../../rust-front/terminal-connections.js';
-import { canAccessOwned, getAuthUser } from '../route-helpers.js';
+import { terminalAccess } from '../route-helpers.js';
 import { browserInputNeedsReload, INPUT_PROTOCOL_QUERY, INPUT_RELOAD_MESSAGE } from '../browser-input-protocol.js';
 
 /** How often to ping each WebSocket client (ms). Detects stale connections that
@@ -86,23 +86,14 @@ export function registerWsRoutes(app: FastifyInstance, ctx: SessionPort & Pick<E
       }
 
       const { id } = req.params;
-      const session = ctx.sessions.get(id);
-
-      if (!session) {
-        socket.close(4004, 'Session not found');
+      const access = terminalAccess(ctx, id, req);
+      if (!access) {
+        if (ctx.sessions.has(id)) socket.close(4003, 'Forbidden');
+        else socket.close(4004, 'Session not found');
         return;
       }
-
-      // Multi-user owner gate: writing to this socket injects keystrokes into the
-      // agent, so a non-admin may only attach to their OWN session. The global auth
-      // hook already ran on the upgrade request and decorated req.authUser (an
-      // unauthenticated upgrade never reaches here — the hook 401s the handshake).
-      // findSessionOrFail throws an HTTP-shaped error, so the check is inlined here
-      // as a 4003 close. No-op in single-user mode (canAccessOwned returns true).
-      if (!canAccessOwned(getAuthUser(req), session.owner)) {
-        socket.close(4003, 'Forbidden');
-        return;
-      }
+      const { session, current: currentSession } = access;
+      const writable = access.captureWrite();
 
       // Structured transport logging — surfaces WS open/close/timeout churn so the
       // tunnel-flap behavior (COD-134) is observable in the server logs. Fastify is
@@ -153,11 +144,8 @@ export function registerWsRoutes(app: FastifyInstance, ctx: SessionPort & Pick<E
         sockets.delete(admission.id);
         session.releaseDesktopSizing(admission.id);
       };
-      const originalOwner = session.owner;
-      const currentSession = () => ctx.sessions.get(id) === session && session.owner === originalOwner
-        && canAccessOwned(getAuthUser(req), originalOwner);
       const canSendOutput = () => socket.readyState === 1 && currentSession();
-      const currentInput = () => inputActive && canSendOutput();
+      const currentInput = () => inputActive && socket.readyState === 1 && writable();
       socket.on('error', () => {
         inputActive = false;
         unregister();
@@ -239,7 +227,7 @@ export function registerWsRoutes(app: FastifyInstance, ctx: SessionPort & Pick<E
             };
             const capacityAvailable = () => !inputTail || (queuedInputSlots < MAX_WS_INPUT_QUEUE_SLOTS && queuedInputBytes + bytes <= MAX_WS_INPUT_QUEUE_BYTES);
             const admission = ctx.terminalInput.begin(session, {input: data, clientId, seq, useMux}, currentInput, capacityAvailable,
-              () => ctx.sessions.get(id) === session && session.id === id && session.owner === originalOwner && canAccessOwned(getAuthUser(req), originalOwner));
+              currentSession);
             if (admission.state === 'duplicate') {answer('confirmed'); return;}
             if (admission.state === 'pending') {
               if (socket.readyState === 1) {try {socket.send(JSON.stringify({t: 'ip', ...(seq === undefined ? {} : {seq})}));} catch { /* original receipt remains pending */ }}

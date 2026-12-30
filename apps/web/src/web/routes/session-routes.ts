@@ -109,6 +109,7 @@ import {
   auditActor,
   sessionCapacityMessage,
   sessionNotFoundError,
+  terminalAccessOrFail,
   SETTINGS_PATH,
   validatePathWithinBase,
 } from '../route-helpers.js';
@@ -1920,7 +1921,8 @@ export function registerSessionRoutes(
   app.post('/api/sessions/:id/input', async (req, reply) => {
     const { id } = req.params as { id: string };
     const { input, useMux, seq, clientId, wait, waitTimeout, ifIdle } = parseBody(SessionInputWithLimitSchema, req.body);
-    const session = findSessionOrFail(ctx, id, req);
+    const { session, captureWrite } = terminalAccessOrFail(ctx, id, req);
+    const currentSession = captureWrite();
     if (session.remote) return retiredRemoteSession(reply);
     if (browserInputNeedsReload(req, req.headers[INPUT_PROTOCOL_HEADER]))
       return reply.code(409).send({
@@ -1928,7 +1930,6 @@ export function registerSessionRoutes(
         reloadRequired: true,
         recoveryRequired: true,
       });
-    const currentSession = () => ctx.sessions.get(id) === session && canAccessOwned(getAuthUser(req), session.owner);
     let currentInput = currentSession;
     const providerInputHeld = () => session.providerInputHeld !== false;
     if (providerInputHeld()) {
@@ -2452,7 +2453,8 @@ export function registerSessionRoutes(
       return createErrorResponse(ApiErrorCode.INVALID_INPUT, `Key not allowed: ${key}`);
     }
 
-    const session = findSessionOrFail(ctx, id, req);
+    const { session, captureWrite } = terminalAccessOrFail(ctx, id, req);
+    const currentSession = captureWrite();
     if (session.remote) return retiredRemoteSession(reply);
     if (!session.muxName) {
       return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'No tmux session');
@@ -2460,7 +2462,7 @@ export function registerSessionRoutes(
 
     const parent = req.headers['x-reverie-parent-session'];
     const agent = typeof parent === 'string' && parent !== '';
-    const current = () => ctx.sessions.get(id) === session
+    const current = () => currentSession()
       && session.providerInputHeld === false && !session.terminalInputHeld && !session.viewerInputHeld
       && (!agent || !session.composerHeldByMove);
     const admitted = session.captureInputAdmission(current);
@@ -2484,7 +2486,7 @@ export function registerSessionRoutes(
       let persistenceUnconfirmed = false;
       if (!native) {
         session.holdUnconfirmedInput();
-        if (ctx.sessions.get(id) === session) {
+        if (currentSession()) {
           try { ctx.persistSessionStateNow(session); } catch { persistenceUnconfirmed = true; }
         }
       }
@@ -2704,9 +2706,10 @@ export function registerSessionRoutes(
   // same session authorization as a replay, including revocation.
   app.get('/api/sessions/:id/terminal/stream', async (req, reply) => {
     const { id } = req.params as { id: string };
-    const session = findSessionOrFail(ctx, id, req);
+    const { session, current } = terminalAccessOrFail(ctx, id, req);
     const recording = req.headers['x-reverie-terminal-view'] === '1'
       ? session.frontTerminalStreamHandle() : undefined;
+    if (!current()) throw sessionNotFoundError(id);
     if (recording === undefined) return reply.code(503).send({
       success: false, error: 'Terminal stream is unavailable', errorCode: 'SERVICE_UNAVAILABLE',
     });
@@ -2724,10 +2727,12 @@ export function registerSessionRoutes(
     const routeStartedAt = performance.now();
     const { id } = req.params as { id: string };
     const query = req.query as { tail?: string; full?: string; lines?: string; alt?: string };
-    const session = findSessionOrFail(ctx, id, req);
+    const { session, current: sessionIsCurrent } = terminalAccessOrFail(ctx, id, req);
+    const deleted = () => reply.code(404).send(createErrorResponse(ApiErrorCode.NOT_FOUND, 'Session not found'));
 
     const settingsStartedAt = performance.now();
     const { tmuxHistoryLimit, terminalBufferMaxBytes } = await ctx.getTerminalHistoryConfig();
+    if (!sessionIsCurrent()) return deleted();
     const settingsMs = performance.now() - settingsStartedAt;
     const replayQuery = {
       full: typeof query.full === 'string' ? query.full : undefined,
@@ -2737,13 +2742,10 @@ export function registerSessionRoutes(
     };
     const replay = new (nativeOffice().OfficeTerminalReplay)(replayQuery, tmuxHistoryLimit, terminalBufferMaxBytes);
     const muxName = session.muxName;
-    const owner = session.owner;
     const pane = ctx.mux.getSession(id);
     const registeredPane = pane?.discovered ? undefined : pane ?? undefined;
     const panePid = pane?.pid;
     const sessionPid = session.pid;
-    const sessionIsCurrent = () =>
-      findSessionOrFail(ctx, id, req) === session && session.owner === owner;
     const paneIsCurrent = () =>
       session.muxName === muxName && session.pid === sessionPid &&
       ctx.mux.getSession(id) === pane && pane?.pid === panePid;
@@ -2763,7 +2765,6 @@ export function registerSessionRoutes(
       liveBuffer = await capture(captureOpts);
     }
     const captureFinishedAt = performance.now();
-    const deleted = () => reply.code(404).send(createErrorResponse(ApiErrorCode.NOT_FOUND, 'Session not found'));
     const replayInput = (text: string | null) => {
       const capabilities = getCli(session.mode)?.capabilities;
       return {

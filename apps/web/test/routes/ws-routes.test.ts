@@ -16,6 +16,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyWebsocket from '@fastify/websocket';
 import fastifyCookie from '@fastify/cookie';
 import {Session} from '../../src/session.js';
+import { LiveSessionMap } from '../../src/rust-front/live-session-map.js';
 import {TerminalInputReceipts} from '../../src/terminal-input-outcome.js';
 import {TerminalInputService} from '../../src/web/terminal-input-service.js';
 import {registerSessionRoutes} from '../../src/web/routes/session-routes.js';
@@ -247,6 +248,116 @@ describe('ws-routes', () => {
     }
     const postInput = (payload: Record<string, unknown>) => app.inject({method: 'POST', url: '/api/sessions/ws-test-session/input', payload});
     const frame = (d = 'same input', cid = 'shared-client', seq = 1) => ({t: 'i', d, cid, seq});
+
+    function changeRegistration(session: Session, change: 'owner' | 'registration') {
+      if (change === 'owner') {
+        const owner = session.owner;
+        session.owner = 'temporary';
+        session.owner = owner;
+      } else {
+        ctx.sessions.set(session.id, ctx._session);
+        ctx.sessions.set(session.id, session as never);
+      }
+    }
+
+    describe.each(['owner', 'registration'] as const)('after changing and restoring the %s', change => {
+      beforeEach(() => {
+        Object.assign(ctx, createMockRouteContext({ sessionId: 'ws-test-session' }, new LiveSessionMap()));
+      });
+
+      it('revokes the old socket while allowing a fresh connection', async () => {
+        const write = vi.fn();
+        const session = installRealSession(write, 'original');
+        const ws = await connectWs('/ws/sessions/ws-test-session/terminal');
+        try {
+          const frames: string[] = [];
+          ws.on('message', raw => { if (JSON.parse(String(raw)).t === 'o') frames.push(String(raw)); });
+          session.emit('terminal', 'queued output');
+          changeRegistration(session, change);
+          session.emit('terminal', 'unrelated output');
+          const rejected = await inputReply(ws, frame());
+          const fresh = await connectWs('/ws/sessions/ws-test-session/terminal');
+          try {
+            const visible = nextMessage(fresh);
+            session.emit('terminal', 'current output');
+            expect(await visible).toMatchObject({ t: 'o', d: expect.stringContaining('current output') });
+            expect(frames).toEqual([]);
+            expect(rejected).toEqual({ t: 'ia', seq: 1, held: true });
+            expect(write).not.toHaveBeenCalled();
+            expect(await inputReply(fresh, frame('fresh input', 'current-client'))).toEqual({ t: 'ia', seq: 1, confirmed: true });
+            expect(write).toHaveBeenCalledExactlyOnceWith('fresh input');
+          } finally { fresh.close(); }
+        } finally { ws.close(); await session.stop(false); }
+      });
+
+      it('drops a replay when access changes during history settings', async () => {
+        const session = installRealSession(vi.fn(), 'original');
+        try {
+          const config = await ctx.getTerminalHistoryConfig();
+          const prepare = vi.spyOn(session, 'prepareTerminalReplay');
+          ctx.getTerminalHistoryConfig.mockImplementationOnce(async () => {
+            changeRegistration(session, change);
+            return config;
+          });
+          const replay = () => app.inject({ method: 'GET', url: '/api/sessions/ws-test-session/terminal' });
+          const stale = await replay();
+          expect(stale.statusCode).toBe(404);
+          expect(prepare).not.toHaveBeenCalled();
+          expect((await replay()).statusCode).toBe(200);
+          expect(prepare).toHaveBeenCalledOnce();
+        } finally { await session.stop(false); }
+      });
+
+      it('refuses input across a provider check before reserving the tag', async () => {
+        const write = vi.fn();
+        const session = installRealSession(write, 'original');
+        try {
+          vi.spyOn(session, 'providerInputHeld', 'get').mockReturnValueOnce(true);
+          vi.spyOn(session, 'reconcileProviderHold').mockImplementationOnce(async () => {
+            changeRegistration(session, change);
+            return { outcome: 'confirmed', source: 'screen', evidence: 'composer' };
+          });
+          const payload = { input: 'fresh', clientId: 'after-check', seq: 1, useMux: false };
+          const stale = await postInput(payload);
+          expect(stale.statusCode).toBe(409);
+          expect(stale.json().error).toMatch(/session changed/i);
+          expect(write).not.toHaveBeenCalled();
+          expect((await postInput(payload)).statusCode).toBe(200);
+          expect(write).toHaveBeenCalledExactlyOnceWith('fresh');
+        } finally { await session.stop(false); }
+      });
+
+      it('refuses a queued newline before submission', async () => {
+        const session = installRealSession(vi.fn(), 'original');
+        try {
+          vi.spyOn(session, 'muxName', 'get').mockReturnValue('session-pane');
+          const tracked = vi.spyOn(session, 'trackUserInput');
+          ctx.mux.sendNewline.mockImplementationOnce(async (_id, _chord, admitted) => {
+            changeRegistration(session, change);
+            return admitted() ? 'applied' : 'refused';
+          });
+          const send = () => app.inject({ method: 'POST', url: '/api/sessions/ws-test-session/send-key', payload: { key: 'C-Enter' } });
+          expect((await send()).json().errorCode).toBe('SESSION_BUSY');
+          expect(tracked).not.toHaveBeenCalled();
+          expect((await send()).statusCode).toBe(200);
+          expect(tracked).toHaveBeenCalledExactlyOnceWith('\n');
+        } finally { await session.stop(false); }
+      });
+
+      it('withholds a receipt when access changes while inspecting it', async () => {
+        const session = installRealSession(vi.fn(), 'original');
+        try {
+          vi.spyOn(ctx.terminalInput, 'inspect').mockImplementationOnce(async () => {
+            changeRegistration(session, change);
+            return 'confirmed' as const;
+          });
+          const inspect = () => app.inject({ url: '/api/sessions/ws-test-session/input-receipt',
+            query: { clientId: 'page', seq: 1, fingerprint: '0'.repeat(64) } });
+          expect((await inspect()).statusCode).toBe(404);
+          expect((await inspect()).json().data.state).toBe('unknown');
+        } finally { await session.stop(false); }
+      });
+    });
 
     it('reports known missing-PTY refusal without submit bookkeeping and retries the exact original tag after attachment', async () => {
       const writes: string[] = [];

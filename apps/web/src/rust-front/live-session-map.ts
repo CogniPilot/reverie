@@ -3,7 +3,7 @@ import { nativeOffice, type NativeSessionEdit, type NativeSessionSource, type Na
 import type { Session } from '../session.js';
 import type { RebootAdmission, RebootRestoreEntry } from '../reboot-restore.js';
 import { sessionFileLocations, type SessionFileLocations } from '../session-files.js';
-import { sessionCaller, type CodexPane, type SessionReadObservation, type SessionResponseRead } from './session-reads.js';
+import { sessionCaller, type CodexPane, type SessionRead, type SessionReadObservation, type SessionResponseRead } from './session-reads.js';
 import type { AuthUser } from '../types/user.js';
 import type { NativeSavedPaneRestore, NativeSavedSessions, NativeUsageHistory } from '../state-store.js';
 import { runSessionEffects, type NativeEffectDriver, type NativeEffectTurn, type SessionEffects } from './session-effects.js';
@@ -312,11 +312,17 @@ export class LiveSessionMap implements Map<string, Session> {
     return session;
   }
 
-  readSession<T>(id: string, user: AuthUser, observe: (session: Session) => T): T | undefined {
+  captureRead(id: string, user: AuthUser): SessionRead | undefined {
     const read = this.records.selectSessionRead(id, sessionCaller(user));
     if (!read) return;
-    const row = observe(this.projection(read.slot));
-    return this.records.sessionReadCurrent(read) ? row : undefined;
+    return { session: this.projection(read.slot), current: () => this.records.sessionReadCurrent(read) };
+  }
+
+  readSession<T>(id: string, user: AuthUser, observe: (session: Session) => T): T | undefined {
+    const read = this.captureRead(id, user);
+    if (!read) return;
+    const row = observe(read.session);
+    return read.current() ? row : undefined;
   }
 
   selectSetting(id: string, user: AuthUser, setting: string): SettingTarget {
