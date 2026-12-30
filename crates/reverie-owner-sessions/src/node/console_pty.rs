@@ -32,6 +32,37 @@ enum ConsoleExit {
     Direct(Arc<Observation>),
 }
 
+/// The child and its one output observer belong to the same native launch.
+/// Retain both through a stop, including an exit that clears the client slot.
+#[derive(Clone)]
+pub(super) struct DirectExit {
+    child: Arc<ConsolePty>,
+    observer: Arc<Observation>,
+}
+
+impl DirectExit {
+    pub(super) fn matches(&self, original: &OfficeConsolePty) -> bool {
+        Arc::ptr_eq(&self.child, &original.child)
+            && matches!(&original.exit, ConsoleExit::Direct(exit) if Arc::ptr_eq(&self.observer, exit))
+    }
+
+    pub(super) fn confirmed(&self) -> bool {
+        self.observer.delivered() && self.child.reaped()
+    }
+}
+
+impl OfficeConsolePty {
+    pub(super) fn direct_exit(&self) -> Option<DirectExit> {
+        let ConsoleExit::Direct(observer) = &self.exit else {
+            return None;
+        };
+        Some(DirectExit {
+            child: Arc::clone(&self.child),
+            observer: Arc::clone(observer),
+        })
+    }
+}
+
 impl ConsoleExit {
     fn observation(&self) -> &Observation {
         match self {
@@ -82,7 +113,11 @@ impl OfficeConsolePty {
         let observed = require_exit
             .unwrap_or(false)
             .then(|| self.exit.observation().confirm());
-        stop_console_child(&self.child, &admit, observed).await
+        let drain = match self.exit {
+            ConsoleExit::Legacy(_) => std::time::Duration::ZERO,
+            ConsoleExit::Direct(_) => reverie_host::terminal_pty::DIRECT_EXIT_DRAIN,
+        };
+        stop_console_child(&self.child, &admit, observed, drain).await
     }
 }
 

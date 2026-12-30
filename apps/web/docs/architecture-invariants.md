@@ -1079,7 +1079,7 @@ Target: 20 sessions, 50 agent windows at 60fps. Limits in `src/config/`: termina
 
 ⚠️ It lives in its own module because as a private method of `tmux-manager.ts` the regression test had to keep its own COPY of the algorithm, which is a test that passes while the shipped code rots.
 
-**Terminal shutdown stops waiting when the pinned process exits.** The Rust PTY stop grants the original client 100 ms. The native tmux pane stop bounds the waits for its descendants at 200 ms, process group at 100 ms, and final verification at 2 s. Native process reads recognize zombie and dead states. The direct PTY delivers its pending terminal output before publishing exit, and guarded cleanup verifies that the Office handled that exit for the original client.
+**Terminal shutdown verifies the original process.** The Rust PTY stop grants the original client 100 ms. The native tmux pane stop bounds the waits for its descendants at 200 ms, process group at 100 ms, and final verification at 2 s. Native process reads recognize zombie and dead states. A direct PTY can drain pending output for 200 ms, followed by 100 ms for its exit callback. Rust requires the original child to be reaped and the original callback to finish before a stop can drop the client or its child links. Detaching keeps its separate behavior and sends no signal.
 
 ⚠️ Truncation is reported through `onTruncated` rather than silently, with BOTH caps named: a silent depth cap hides a deep tree exactly as effectively as a silent node cap hides a wide one.
 

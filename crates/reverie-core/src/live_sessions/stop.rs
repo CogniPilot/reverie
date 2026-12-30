@@ -86,6 +86,10 @@ impl SessionStop {
         self.target.candidate_client().is_some()
     }
 
+    pub fn killing(&self) -> bool {
+        self.target.killing()
+    }
+
     pub fn current(&self, terminal: &SessionTerminal) -> bool {
         self.original.current()
             && (!self.is_candidate() || terminal.owns_candidate_transport())

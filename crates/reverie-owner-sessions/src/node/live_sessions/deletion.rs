@@ -88,7 +88,7 @@ impl OfficeLiveSessions {
         let (claim, stop) = selection.claim(&mut self.0, &terminal.terminal)?;
         Some(OfficeClaimedDeletion {
             cleanup: OfficeSessionCleanup { claim },
-            stop: OfficeSessionStop(stop),
+            stop: OfficeSessionStop::from(stop),
             killing: intent.killing(),
             reason: intent.reason().into(),
         })

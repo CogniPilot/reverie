@@ -1,7 +1,10 @@
 //! Node transport for the live session's native terminal state.
 use super::{
-    input_identity::OfficeInputIdentity, input_receipts::OfficeInputSubject,
-    session_identity::OfficeSessionSource, session_runtime::OfficeSessionRuntime,
+    console_pty::{DirectExit, OfficeConsolePty},
+    input_identity::OfficeInputIdentity,
+    input_receipts::OfficeInputSubject,
+    session_identity::OfficeSessionSource,
+    session_runtime::OfficeSessionRuntime,
     terminal_panes::OfficePaneExit,
 };
 use napi::bindgen_prelude::Utf16String;
@@ -92,6 +95,7 @@ pub struct OfficeSessionPlacement {
 pub struct OfficeSessionTerminal {
     pub(super) subject: SessionSubject,
     pub(super) terminal: SessionTerminal,
+    direct_exit: Option<DirectExit>,
     pub(super) employee_recovery: reverie_core::employee_recovery::SessionRecovery,
     pty_size: Dimensions,
     launch_timer: Option<watch::Sender<()>>,
@@ -267,6 +271,7 @@ pub fn office_create_session_controls(
     let terminal = OfficeSessionTerminal {
         subject,
         terminal,
+        direct_exit: None,
         employee_recovery: reverie_core::employee_recovery::SessionRecovery::default(),
         pty_size: Dimensions {
             cols: 120,
@@ -293,11 +298,24 @@ impl OfficeSessionTerminal {
         &mut self,
         kind: OfficeTerminalClientKind,
     ) -> OfficeTerminalClientObservation {
+        self.direct_exit = None;
         OfficeTerminalClientObservation(self.terminal.bind_client(kind.into()))
     }
 
     #[napi]
+    pub fn bind_direct_client(
+        &mut self,
+        kind: OfficeTerminalClientKind,
+        original: Option<&OfficeConsolePty>,
+    ) -> OfficeTerminalClientObservation {
+        let observation = self.bind_client(kind);
+        self.direct_exit = original.and_then(OfficeConsolePty::direct_exit);
+        observation
+    }
+
+    #[napi]
     pub fn clear_client(&mut self) {
+        self.direct_exit = None;
         self.terminal.clear_client();
     }
 

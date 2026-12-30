@@ -15,7 +15,8 @@ use tokio::{
 
 const WRITE_SLOTS: usize = 64;
 const WRITE_BYTES: usize = 1024 * 1024;
-const EXIT_DRAIN: Duration = Duration::from_millis(200);
+/// A client waiting for the exit callback must allow the final reads to finish.
+pub const DIRECT_EXIT_DRAIN: Duration = Duration::from_millis(200);
 
 /// The already admitted direct launch recipe. It conveys no owner permission.
 pub struct DirectPtyLaunch {
@@ -99,7 +100,7 @@ impl DirectPty {
                 }
             },
         };
-        let deadline = exited.at + EXIT_DRAIN;
+        let deadline = exited.at + DIRECT_EXIT_DRAIN;
         if Instant::now() >= deadline {
             return Ok(0);
         }

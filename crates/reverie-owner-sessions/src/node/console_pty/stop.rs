@@ -15,15 +15,19 @@ pub(super) async fn stop_console_child<F: Future<Output = Result<()>>>(
     child: &Arc<ConsolePty>,
     admit: &StopAdmission,
     exit_callback: Option<F>,
+    drain: Duration,
 ) -> Result<bool> {
     let subject = Arc::clone(child);
-    let Some(stop) = admitted_step(admit, move || subject.begin_stop()).await? else {
+    if let Some(stop) = admitted_step(admit, move || subject.begin_stop()).await? {
+        child.wait_for_exit().await;
+        admitted_step(admit, move || stop.force()).await?;
+    } else if exit_callback.is_none() {
         return Ok(false);
-    };
-    child.wait_for_exit().await;
-    admitted_step(admit, move || stop.force()).await?;
+    }
+    // A natural exit can win the race with TERM. It still needs the same
+    // observer and reaping proof, without acquiring a new signal target.
     if let Some(exit_callback) = exit_callback {
-        confirm_exit(child, admit, exit_callback).await?;
+        confirm_exit(child, admit, exit_callback, drain).await?;
     }
     Ok(true)
 }
@@ -32,10 +36,11 @@ async fn confirm_exit(
     child: &Arc<ConsolePty>,
     admit: &StopAdmission,
     exit_callback: impl Future<Output = Result<()>>,
+    drain: Duration,
 ) -> Result<()> {
     child.wait_for_exit().await;
     admitted_step(admit, || ()).await?;
-    timeout(EXIT_CALLBACK_GRACE, exit_callback)
+    timeout(drain + EXIT_CALLBACK_GRACE, exit_callback)
         .await
         .map_err(|_| {
             Error::from_reason("Candidate cleanup required: original PTY callback is pending")

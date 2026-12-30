@@ -91,7 +91,7 @@ impl OfficeCandidateStop {
                 observed.mux(),
                 client,
             )
-            .map(OfficeSessionStop)
+            .map(OfficeSessionStop::from)
             .map_err(|error| {
                 let reason = match error {
                     CandidateError::Unavailable => {

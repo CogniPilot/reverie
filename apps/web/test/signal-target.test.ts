@@ -21,6 +21,8 @@ describe('native console PTY custody', () => {
       expect(await exit).toEqual([null, 'SIGTERM']);
       expect(pty!.exitConfirmed()).toBe(true);
       expect(await pty!.stop(() => true)).toBe(false);
+      expect(await pty!.stop(() => true, true)).toBe(true);
+      await expect(pty!.stop(() => false, true)).rejects.toThrow('Direct terminal stop authority changed');
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       await exit;

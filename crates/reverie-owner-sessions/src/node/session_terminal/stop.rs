@@ -1,5 +1,6 @@
 //! Project the native session stop to the console's transport callbacks.
 use super::OfficeSessionTerminal;
+use crate::node::console_pty::{DirectExit, OfficeConsolePty};
 use crate::node::provider_hooks::OfficeHookAuthority;
 use napi::{Error, Result};
 use napi_derive::napi;
@@ -13,6 +14,7 @@ pub enum OfficeStopClient {
     Absent,
     Viewer,
     Console,
+    Direct,
 }
 
 #[napi(string_enum = "kebab-case")]
@@ -41,9 +43,45 @@ pub enum OfficeMuxEndReply {
 }
 
 #[napi]
-pub struct OfficeSessionStop(pub(in crate::node) SessionStop);
+pub struct OfficeSessionStop {
+    plan: SessionStop,
+    direct: Option<DirectExit>,
+}
+
+impl From<SessionStop> for OfficeSessionStop {
+    fn from(plan: SessionStop) -> Self {
+        Self { plan, direct: None }
+    }
+}
 
 impl OfficeSessionStop {
+    fn direct_error(&self) -> Error {
+        Error::from_reason(format!(
+            "{}: original PTY exit was not confirmed",
+            self.failure()
+        ))
+    }
+
+    fn select_exit(
+        &self,
+        terminal: &OfficeSessionTerminal,
+        client: &OfficeStopClient,
+        original: Option<&OfficeConsolePty>,
+    ) -> Result<Option<DirectExit>> {
+        if !self.plan.killing() {
+            return Ok(None);
+        }
+        match (client, &terminal.direct_exit, original) {
+            (OfficeStopClient::Direct, Some(exit), Some(child)) if exit.matches(child) => {
+                Ok(Some(exit.clone()))
+            }
+            (OfficeStopClient::Direct, _, _) | (_, Some(_), _) | (_, _, Some(_)) => {
+                Err(self.direct_error())
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn error(&self, error: StopError) -> Error {
         let reason = match error {
             StopError::SessionChanged => "original session changed",
@@ -60,7 +98,7 @@ impl OfficeSessionStop {
 impl OfficeSessionStop {
     #[napi(constructor)]
     pub fn new(terminal: &OfficeSessionTerminal, killing: bool, multiplexed: bool) -> Self {
-        Self(SessionStop::capture(
+        Self::from(SessionStop::capture(
             &terminal.subject,
             &terminal.terminal,
             killing,
@@ -70,7 +108,7 @@ impl OfficeSessionStop {
 
     #[napi(getter)]
     pub fn failure(&self) -> String {
-        if self.0.is_candidate() {
+        if self.plan.is_candidate() {
             "Candidate cleanup required".into()
         } else {
             "Session stop required".into()
@@ -79,7 +117,7 @@ impl OfficeSessionStop {
 
     #[napi]
     pub fn current(&self, terminal: &OfficeSessionTerminal) -> bool {
-        self.0.current(&terminal.terminal)
+        self.plan.current(&terminal.terminal)
     }
 
     #[napi]
@@ -88,15 +126,18 @@ impl OfficeSessionStop {
         terminal: &mut OfficeSessionTerminal,
         hooks: &mut OfficeHookAuthority,
         client: OfficeStopClient,
+        original: Option<&OfficeConsolePty>,
     ) -> Result<()> {
+        let direct = self.select_exit(terminal, &client, original)?;
         let client = match client {
             OfficeStopClient::Absent => StopClient::Absent,
             OfficeStopClient::Viewer => StopClient::Viewer,
-            OfficeStopClient::Console => StopClient::Console,
+            OfficeStopClient::Console | OfficeStopClient::Direct => StopClient::Console,
         };
-        self.0
+        self.plan
             .begin(&mut terminal.terminal, &mut hooks.authority, client)
             .map_err(|error| self.error(error))?;
+        self.direct = direct;
         terminal.launch_timer = None;
         terminal.compaction_timer = None;
         Ok(())
@@ -108,14 +149,18 @@ impl OfficeSessionStop {
         terminal: &mut OfficeSessionTerminal,
     ) -> Result<OfficeStopClientEffect> {
         let effect = self
-            .0
+            .plan
             .take_client(&mut terminal.terminal)
             .map_err(|error| self.error(error))?;
         Ok(match effect {
             StopClientEffect::None => OfficeStopClientEffect::None,
             StopClientEffect::EndViewer => OfficeStopClientEffect::EndViewer,
-            StopClientEffect::StopConsole => OfficeStopClientEffect::StopConsole,
-            StopClientEffect::RequireConsoleExit => OfficeStopClientEffect::RequireConsoleExit,
+            StopClientEffect::StopConsole if self.direct.is_none() => {
+                OfficeStopClientEffect::StopConsole
+            }
+            StopClientEffect::StopConsole | StopClientEffect::RequireConsoleExit => {
+                OfficeStopClientEffect::RequireConsoleExit
+            }
             StopClientEffect::DetachConsole => OfficeStopClientEffect::DetachConsole,
         })
     }
@@ -125,8 +170,11 @@ impl OfficeSessionStop {
         &self,
         terminal: &mut OfficeSessionTerminal,
     ) -> Result<OfficeStopMuxEffect> {
+        if self.direct.as_ref().is_some_and(|exit| !exit.confirmed()) {
+            return Err(self.direct_error());
+        }
         let effect = self
-            .0
+            .plan
             .settle_client(&mut terminal.terminal)
             .map_err(|error| self.error(error))?;
         Ok(match effect {
@@ -150,13 +198,13 @@ impl OfficeSessionStop {
             OfficeMuxEndReply::Acknowledged => StopMuxObservation::Acknowledged { registered },
             OfficeMuxEndReply::Refused => StopMuxObservation::Refused,
         };
-        self.0
+        self.plan
             .settle_mux(&mut terminal.terminal, observation)
             .map_err(|error| self.error(error))
     }
 
     #[napi]
     pub fn finish(&mut self, terminal: &mut OfficeSessionTerminal) -> bool {
-        self.0.finish(&mut terminal.terminal)
+        self.plan.finish(&mut terminal.terminal)
     }
 }

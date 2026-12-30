@@ -20,6 +20,10 @@ pub(crate) enum StopTarget {
 }
 
 impl StopTarget {
+    pub(crate) fn killing(self) -> bool {
+        !matches!(self, Self::Detach)
+    }
+
     pub(crate) fn candidate_client(self) -> Option<StopClient> {
         match self {
             Self::CandidateDirect(client)
@@ -78,7 +82,7 @@ pub(super) struct StopPlan {
 impl From<StopRequest> for StopPlan {
     fn from(request: StopRequest) -> Self {
         let target = request.target;
-        let kill_pane = !matches!(target, StopTarget::Detach);
+        let kill_pane = target.killing();
         let client = match request.client {
             StopClient::Absent => StopClientEffect::None,
             StopClient::Viewer => StopClientEffect::EndViewer,

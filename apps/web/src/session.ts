@@ -6609,7 +6609,9 @@ export class Session extends EventEmitter {
     onExit: (code: number, breakerCount?: number | null) => void
   ): void {
     if (this.ptyProcess !== client) return;
-    const claim = this.terminalState.bindClient(kind);
+    const claim = client instanceof DirectConsolePty
+      ? this.terminalState.bindDirectClient(kind, client.stopAuthority)
+      : this.terminalState.bindClient(kind);
     const current = () => this.terminalState.clientOutputCurrent(claim);
     const draining = () => this.terminalState.clientExitCurrent(claim);
     const publish = (data: string, live: () => boolean, display?: AttachmentDisplay) => {
@@ -6737,10 +6739,12 @@ export class Session extends EventEmitter {
     if ((expected && !expected.transportCurrent()) || ((expected || originalPty) && originalPty !== pty))
       throw new Error(`${failure}: original transport changed`);
     if (endMux && !endMux.current()) throw new Error(`${failure}: original mux record changed`);
-    const client = originalPty instanceof FrontAttachment ? 'viewer' : originalPty ? 'console' : 'absent';
-    plan.beginWithProvider(this.terminalState, this.#hooks, client);
+    const child = this.#stopAuthority(originalPty);
+    const client = originalPty instanceof FrontAttachment ? 'viewer'
+      : originalPty instanceof DirectConsolePty ? 'direct' : originalPty ? 'console' : 'absent';
+    plan.beginWithProvider(this.terminalState, this.#hooks, client, client === 'direct' ? child : undefined);
     try {
-      await this.stopClaimed(plan, originalPty, current, endMux, expected);
+      await this.stopClaimed(plan, originalPty, child, current, endMux, expected);
     } finally {
       plan.finish(this.terminalState);
     }
@@ -6756,10 +6760,9 @@ export class Session extends EventEmitter {
   }
 
   private async stopClaimed(
-    plan: NativeSessionStop, originalPty: SessionClient | null, current: () => boolean,
+    plan: NativeSessionStop, originalPty: SessionClient | null, directPty: NativeConsolePty | undefined, current: () => boolean,
     endMux: SelectedMuxEnd | undefined, expected: CandidateStop | undefined
   ): Promise<void> {
-    const directPty = this.#stopAuthority(originalPty);
     const { failure } = plan;
     const assertTransport = () => {
       if (!current()) throw new Error(`${failure}: original session changed`);
@@ -6809,9 +6812,9 @@ export class Session extends EventEmitter {
       }
 
       assertTransport();
-      this.ptyProcess = null;
     }
     const muxEffect = plan.settleClient(this.terminalState);
+    if (originalPty && clientEffect !== 'none') this.ptyProcess = null;
     await this.applyMuxStop(plan, muxEffect, current, endMux, expected);
   }
 

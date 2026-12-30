@@ -28,6 +28,7 @@ import { Session } from '../src/session.js';
 import { TmuxManager } from '../src/tmux-manager.js';
 import { SINGLE_USER_LAYOUT_OWNER, type TabLayoutWebviewRecord } from '../src/tab-layout-persistence.js';
 import { StateStore } from '../src/state-store.js';
+import { DirectConsolePty } from '../src/rust-front/direct-pty.js';
 import { nativeOffice } from '../src/owner-auth/native-module.js';
 import type { LiveSessionMap } from '../src/rust-front/live-session-map.js';
 import type { RunSummaries } from '../src/run-summary.js';
@@ -569,9 +570,11 @@ describe('discarding a session whose pane never started', () => {
     }
   });
 
-  it.skipIf(process.platform !== 'linux')(
-    'joins the real exit callback and verifies reaping of the original direct PTY',
-    async () => {
+  it.skipIf(process.platform !== 'linux').each([
+    'candidate', 'ordinary', 'missing receipt', 'same PID', 'false acknowledgement',
+  ])(
+    'joins the real exit callback and verifies reaping of the original direct PTY for %s stops',
+    async scenario => {
       vi.stubEnv('REVERIE_WORKER_SOCKET', '');
       // Node's REPL is the disposable shell: no user shell startup files or model
       // provider is run. The actual Session/Store/PTY and exit callback are used.
@@ -586,6 +589,7 @@ describe('discarding a session whose pane never started', () => {
       });
       const exited = vi.fn();
       session.on('exit', exited);
+      let dispose: (() => Promise<void>) | undefined;
       try {
         await session.startShell();
         const pid = session.pid;
@@ -593,15 +597,46 @@ describe('discarding a session whose pane never started', () => {
         const original = nativeOffice().officeCaptureConsolePty(pid!);
         expect(original?.current()).toBe(true);
 
-        await expect(session.captureCleanupStop(() => true).stop()).resolves.toBeUndefined();
+        const client = session['ptyProcess'];
+        if (!(client instanceof DirectConsolePty) || !client.stopAuthority) throw Error('Missing original shell');
+        const child = client.stopAuthority;
+        dispose = async () => {
+          if (child.current()) await child.stop(() => true, true);
+        };
+        if (scenario !== 'candidate' && scenario !== 'ordinary') {
+          session.addChildAgentId('retained');
+          const intercept = scenario === 'false acknowledgement';
+          const subject = intercept ? child : client;
+          const key = intercept ? 'stop' : 'stopAuthority';
+          const originalDescriptor = Object.getOwnPropertyDescriptor(subject, key);
+          // A second capture can point to the same live PID but owns no exit callback.
+          const value = intercept ? async () => true : scenario === 'same PID' ? original : undefined;
+          try {
+            Object.defineProperty(subject, key, { value, configurable: true });
+            await expect(session.stop()).rejects.toThrow(/original PTY/);
+            expect(original?.current()).toBe(true);
+            expect(session['ptyProcess']).toBe(client);
+            expect(session.childAgentIds).toEqual(['retained']);
+            expect(exited).not.toHaveBeenCalled();
+          } finally {
+            if (originalDescriptor) Object.defineProperty(subject, key, originalDescriptor);
+            else Reflect.deleteProperty(subject, key);
+          }
+        }
+        const stop = scenario === 'candidate' ? session.captureCleanupStop(() => true).stop : () => session.stop();
+        await expect(stop()).resolves.toBeUndefined();
 
         expect(original?.reaped()).toBe(true);
         expect(exited).toHaveBeenCalledOnce();
         expect(session.pid).toBeNull();
       } finally {
-        await session.stop(true);
-        await publicationStore.saveNowAsync();
-        vi.unstubAllEnvs();
+        try {
+          await dispose?.();
+          await session.stop(true);
+          await publicationStore.saveNowAsync();
+        } finally {
+          vi.unstubAllEnvs();
+        }
       }
     }
   );

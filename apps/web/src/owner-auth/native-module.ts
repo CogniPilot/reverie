@@ -970,7 +970,8 @@ export type NativeMuxEndReply = 'not-issued' | 'acknowledged' | 'refused';
 export interface NativeSessionStop {
   readonly failure: string;
   current(terminal: NativeSessionTerminal): boolean;
-  beginWithProvider(terminal: NativeSessionTerminal, hooks: NativeHookAuthority, client: 'absent' | 'viewer' | 'console'): void;
+  beginWithProvider(terminal: NativeSessionTerminal, hooks: NativeHookAuthority,
+    client: 'absent' | 'viewer' | 'console' | 'direct', original?: NativeConsolePty): void;
   takeClient(terminal: NativeSessionTerminal): 'none' | 'end-viewer' | 'stop-console' | 'require-console-exit' | 'detach-console';
   settleClient(terminal: NativeSessionTerminal): NativeStopMuxEffect;
   settleRegistration(terminal: NativeSessionTerminal, reply: NativeMuxEndReply, registered: boolean): void;
@@ -1117,6 +1118,7 @@ export interface NativeSessionTerminal {
   directPtyVacancy(): NativeDirectPtyVacancy | null | undefined;
   directPtyVacancyCurrent(vacancy: NativeDirectPtyVacancy): boolean;
   bindClient(kind: NativeTerminalClientKind): NativeTerminalClientObservation;
+  bindDirectClient(kind: NativeTerminalClientKind, original?: NativeConsolePty): NativeTerminalClientObservation;
   clearClient(): void;
   armStartupClear(): NativeStartupClear | null | undefined;
   finishStartupClear(ticket: NativeStartupClear, ready: boolean): boolean | null | undefined;
@@ -3463,7 +3465,7 @@ export function nativeOffice(): OfficeModule {
   }
   requireNativeMethods(candidate.OfficeSessionTerminal, [
     'takeMuxStartupDelivery', 'directPtyVacancy', 'directPtyVacancyCurrent',
-    'bindClient', 'platformOutput', 'clientOutputCurrent', 'beginClientExit', 'clientExitCurrent', 'finishClientExit',
+    'bindClient', 'bindDirectClient', 'platformOutput', 'clientOutputCurrent', 'beginClientExit', 'clientExitCurrent', 'finishClientExit',
   ]);
   requireNativeMethods(candidate.OfficeSaveWake, ['listen', 'consume']);
   requireNativeMethods(candidate.OfficeMainStatePublication, [

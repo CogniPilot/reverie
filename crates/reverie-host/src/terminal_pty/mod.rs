@@ -5,7 +5,7 @@ mod direct;
 mod native;
 mod window;
 pub use attachment::{AttachClient, AttachedTerminal, TerminalIo};
-pub use direct::{DirectPty, DirectPtyLaunch};
+pub use direct::{DIRECT_EXIT_DRAIN, DirectPty, DirectPtyLaunch};
 pub use window::resize_console_client;
 #[cfg(test)]
 mod test_hooks;
