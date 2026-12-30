@@ -5,16 +5,14 @@ use std::sync::Arc;
 
 const PROVIDER_SETTLE_MS: u32 = 3000;
 const SHELL_SETTLE_MS: u32 = 500;
-const SHELL_CLEAR_MS: u32 = 100;
 
 enum Readiness {
     Provider { armed_at: f64, refresh: bool },
-    Shell { clear: bool },
+    Shell,
 }
 
 pub(super) struct ArmedLaunch {
     identity: Arc<()>,
-    clear_pending: bool,
 }
 
 pub struct LaunchSettle {
@@ -27,12 +25,8 @@ impl LaunchSettle {
     pub fn delay_ms(&self) -> u32 {
         match self.readiness {
             Readiness::Provider { .. } => PROVIDER_SETTLE_MS,
-            Readiness::Shell { .. } => SHELL_SETTLE_MS,
+            Readiness::Shell => SHELL_SETTLE_MS,
         }
-    }
-
-    pub fn clear_delay_ms(&self) -> Option<u32> {
-        matches!(self.readiness, Readiness::Shell { clear: true }).then_some(SHELL_CLEAR_MS)
     }
 }
 
@@ -65,8 +59,8 @@ impl SessionTerminal {
         )
     }
 
-    pub fn arm_shell_settle(&mut self, monotonic: f64, clear: bool) -> Option<LaunchSettle> {
-        self.arm_ready(Readiness::Shell { clear }, monotonic)
+    pub fn arm_shell_settle(&mut self, monotonic: f64) -> Option<LaunchSettle> {
+        self.arm_ready(Readiness::Shell, monotonic)
     }
 
     fn arm_ready(&mut self, readiness: Readiness, monotonic: f64) -> Option<LaunchSettle> {
@@ -77,7 +71,6 @@ impl SessionTerminal {
         let identity = Arc::new(());
         self.launch_settle = Some(ArmedLaunch {
             identity: Arc::clone(&identity),
-            clear_pending: matches!(readiness, Readiness::Shell { clear: true }),
         });
         Some(LaunchSettle {
             identity,
@@ -88,24 +81,6 @@ impl SessionTerminal {
 
     pub fn cancel_launch_settle(&mut self) {
         self.launch_settle = None;
-    }
-
-    pub fn take_shell_clear(
-        &mut self,
-        attempt: &LaunchSettle,
-        original: bool,
-        monotonic: f64,
-    ) -> Option<&'static str> {
-        let delay = attempt.clear_delay_ms()?;
-        if !valid_time(monotonic) || monotonic - attempt.monotonic < f64::from(delay) {
-            return None;
-        }
-        let allowed = original && !self.stopped() && !self.closing() && !self.input_effect_held();
-        let current = self.launch_settle.as_mut()?;
-        if !Arc::ptr_eq(&current.identity, &attempt.identity) {
-            return None;
-        }
-        (std::mem::take(&mut current.clear_pending) && allowed).then_some("clear\n")
     }
 
     pub fn finish_launch_settle(
@@ -133,7 +108,7 @@ impl SessionTerminal {
                     refresh,
                 }
             }
-            Readiness::Shell { .. } => LaunchSettleOutcome {
+            Readiness::Shell => LaunchSettleOutcome {
                 announce_idle: true,
                 refresh: false,
             },
@@ -230,7 +205,7 @@ mod tests {
     #[test]
     fn the_shell_settles_once_and_an_exit_retires_the_original_deadline() {
         let mut terminal = SessionTerminal::new(PanePlacement::Local, false, false, false);
-        let exited = terminal.arm_shell_settle(10., false).unwrap();
+        let exited = terminal.arm_shell_settle(10.).unwrap();
         assert_eq!(exited.delay_ms(), 500);
         assert!(
             terminal
@@ -243,7 +218,7 @@ mod tests {
                 .finish_launch_settle(&exited, false, false, false, 510.)
                 .is_none()
         );
-        let current = terminal.arm_shell_settle(1000., false).unwrap();
+        let current = terminal.arm_shell_settle(1000.).unwrap();
         assert_eq!(
             terminal.finish_launch_settle(&current, false, false, false, 1500.),
             Some(LaunchSettleOutcome {
@@ -259,24 +234,28 @@ mod tests {
     }
 
     #[test]
-    fn only_the_original_new_shell_can_take_one_ready_clear() {
+    fn a_stale_shell_cannot_consume_the_current_readiness_observation() {
         let mut terminal = SessionTerminal::new(PanePlacement::Local, false, false, false);
-        let attached = terminal.arm_shell_settle(1., false).unwrap();
-        assert_eq!(terminal.take_shell_clear(&attached, true, 101.), None);
-        let stale = terminal.arm_shell_settle(200., true).unwrap();
-        let current = terminal.arm_shell_settle(300., true).unwrap();
-        assert_eq!(terminal.take_shell_clear(&stale, true, 400.), None);
-        assert_eq!(terminal.take_shell_clear(&current, true, 399.), None);
-        assert_eq!(
-            terminal.take_shell_clear(&current, true, 400.),
-            Some("clear\n")
+        let stale = terminal.arm_shell_settle(10.).unwrap();
+        let current = terminal.arm_shell_settle(15.).unwrap();
+        assert!(
+            terminal
+                .finish_launch_settle(&stale, false, false, false, 515.)
+                .is_none()
         );
-        assert_eq!(terminal.take_shell_clear(&current, true, 401.), None);
-        let replaced = terminal.arm_shell_settle(500., true).unwrap();
-        assert_eq!(terminal.take_shell_clear(&replaced, false, 600.), None);
-        assert_eq!(terminal.take_shell_clear(&replaced, true, 601.), None);
-        let stopping = terminal.arm_shell_settle(700., true).unwrap();
+        assert_eq!(
+            terminal.finish_launch_settle(&current, false, false, false, 515.),
+            Some(LaunchSettleOutcome {
+                announce_idle: true,
+                refresh: false
+            })
+        );
+        let stopping = terminal.arm_shell_settle(700.).unwrap();
         terminal.mark_stopped();
-        assert_eq!(terminal.take_shell_clear(&stopping, true, 800.), None);
+        assert!(
+            terminal
+                .finish_launch_settle(&stopping, false, false, false, 1200.)
+                .is_none()
+        );
     }
 }

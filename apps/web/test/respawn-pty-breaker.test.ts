@@ -91,14 +91,10 @@ describe('interactive PTY recovery', () => {
 
   it('rejects a retired shell readiness receipt and accepts the replacement once', async () => {
     const terminal = sessionTerminal(new Session({ workingDir: '/tmp', mode: 'shell' }));
-    const retired = terminal.armShellSettle(performance.now(), true)!;
-    const current = terminal.armShellSettle(performance.now(), true)!;
+    const retired = terminal.armShellSettle(performance.now())!;
+    const current = terminal.armShellSettle(performance.now())!;
     await expect(retired.wait()).resolves.toBe(false);
-    await expect(retired.waitForShellClear()).resolves.toBe(false);
     expect(terminal.finishLaunchSettle(retired, false, false, false, performance.now())).toBeFalsy();
-    await expect(current.waitForShellClear()).resolves.toBe(true);
-    expect(terminal.takeShellClear(current, true, performance.now())).toBe('clear\n');
-    expect(terminal.takeShellClear(current, true, performance.now())).toBeFalsy();
     await expect(current.wait()).resolves.toBe(true);
     const finished = terminal.finishLaunchSettle(current, false, false, false, performance.now());
     expect(finished).toEqual({ announceIdle: true, refresh: false });

@@ -37,13 +37,6 @@ impl Deadline {
         self.while_live(sleep_until(self.at)).await.is_some()
     }
 
-    pub(super) fn earlier_by(&self, offset: Duration) -> Option<Self> {
-        Some(Self {
-            at: self.at.checked_sub(offset)?,
-            canceled: self.canceled.clone(),
-        })
-    }
-
     pub(super) fn active(&self) -> bool {
         self.canceled.has_changed().is_ok()
     }

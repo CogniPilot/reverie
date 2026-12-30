@@ -987,7 +987,6 @@ declare const launchSettle: unique symbol;
 export interface NativeLaunchSettle {
   readonly [launchSettle]: true;
   wait(): Promise<boolean>;
-  waitForShellClear(): Promise<boolean>;
 }
 
 declare const compactionExpiry: unique symbol;
@@ -1138,8 +1137,7 @@ export interface NativeSessionTerminal {
   submissionSettling(monotonic: number): boolean;
   armLaunchSettle(restored: boolean, external: boolean, detectsWork: boolean,
     now: number, monotonic: number): NativeLaunchSettle | null | undefined;
-  armShellSettle(monotonic: number, clear?: boolean): NativeLaunchSettle | null | undefined;
-  takeShellClear(attempt: NativeLaunchSettle, original: boolean, monotonic: number): string | null | undefined;
+  armShellSettle(monotonic: number): NativeLaunchSettle | null | undefined;
   cancelLaunchSettle(): void;
   finishLaunchSettle(attempt: NativeLaunchSettle, busy: boolean, working: boolean, detectsWork: boolean,
     monotonic: number): { announceIdle: boolean; refresh: boolean } | null | undefined;

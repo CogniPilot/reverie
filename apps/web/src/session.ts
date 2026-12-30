@@ -2,7 +2,7 @@ import type { CapturedDeletion, DeletionIntent, DeletionTransport, NativeLiveSes
 import { sameCopyStep, type CrossAccountCopyDecision } from './cross-account-decision.js';
 import { nativeOffice, type ConversationChange, type HookAdmission, type NativeHookAuthority, type NativeHookDispatch, type NativeManagedPollLease, type NativeCompactionReport, type NativeConsolePty, type NativeInputIdentity, type NativeMuxRestartKind, type NativeMuxStartup, type NativeMuxStartupPane, type NativeMuxStartupRefusal, type NativeMuxWrite, type NativePaneDeadline, type NativePaneOperation, type NativeProviderCheck, type NativeReplayInput, type NativeRuntimeThread, type NativeSessionClock, type NativeSessionIdentity, type NativeSessionContextReset, type NativeSessionConversation, type NativeSessionTab, type NativeSessionTerminal, type NativeTerminalReplay, type NativeTerminalClientKind, type NativeViewerProbe, type NativeWorkspaceStart } from './owner-auth/native-module.js';
 import type { NativeProviderLaunch, NativeSessionStop, NativePromptLine, NativeSessionRuntime, NativeStopMuxEffect, NativeMuxEndReply, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
-import type { NativeLaunchSettle, NativeProviderPreparation, NativeProviderPreparationTurn } from './owner-auth/native-module.js';
+import type { NativeProviderPreparation, NativeProviderPreparationTurn } from './owner-auth/native-module.js';
 import type { NativeSessionStartKind, NativeSessionStartRoute, NativeStoppedHookPublication, PaneEndResult, PaneInspectionResult, NativeWorkspaceCompletion, NativeWorkspaceCompletionTurn } from './owner-auth/native-module.js';
 import type { CapacityObservation, NativeCapacityRetry, NativeComposerHold } from './owner-auth/native-module.js';
 import type { MaintenanceMode, NativeAutomationTurn, NativeResumeSchedule } from './owner-auth/native-module.js';
@@ -5234,10 +5234,9 @@ export class Session extends EventEmitter {
       shell + (useMux ? ` (with ${this._mux!.backend})` : '')
     );
 
-    let clearNewPane = false;
     // If mux wrapping is enabled, create or attach to a mux session
     if (useMux) {
-      const startup = await this._setupOrAttachMuxSession({
+      await this._setupOrAttachMuxSession({
         admitted,
         createSessionOptions: {
           workerAttachOnly: this.#identity.workerAttachOnly,
@@ -5256,7 +5255,6 @@ export class Session extends EventEmitter {
       });
 
       assertAdmission();
-      clearNewPane = !!startup && !startup.isRestored && !this.#identity.workerAttachOnly;
     }
 
     // Fallback to direct PTY if mux is not used
@@ -5289,9 +5287,9 @@ export class Session extends EventEmitter {
       this.emit('exit', exitCode);
     });
 
-    const settle = this.terminalState.armShellSettle(performance.now(), clearNewPane);
+    // Readiness is observational. The user can already be editing the first line.
+    const settle = this.terminalState.armShellSettle(performance.now());
     if (settle) {
-      if (clearNewPane) this._clearNewShell(settle);
       void settle.wait().then((elapsed) => {
         if (!elapsed || this.ptyProcess !== client) return;
         const outcome = this.terminalState.finishLaunchSettle(settle, false, false, false, performance.now());
@@ -5301,22 +5299,6 @@ export class Session extends EventEmitter {
         this.emit('idle');
       }).catch((error) => console.error('[terminal] Could not settle shell startup:', error));
     }
-  }
-
-  private _clearNewShell(settle: NativeLaunchSettle): void {
-    const client = this.ptyProcess;
-    const pane = this._muxSession;
-    const panePid = pane?.pid;
-    if (!client || !pane) return;
-    void settle.waitForShellClear().then((elapsed) => {
-      if (!elapsed) return;
-      const original = this.ptyProcess === client && this._muxSession === pane && pane.pid === panePid &&
-        !this._inputHeldForRecovery() && !this.viewerInputHeld;
-      const command = this.terminalState.takeShellClear(settle, original, performance.now());
-      if (!command) return;
-      this._terminalBuffer.clear();
-      client.write(command);
-    }).catch((error) => console.error('[terminal] Could not initialize the new shell display:', error));
   }
 
   #captureMuxDetach(): (() => void) | undefined {

@@ -567,18 +567,21 @@ it.each(['vanished','live-client-dead'] as const)('an attach-only %s mux preserv
   expect((session as unknown as {_muxSession:MuxSession})._muxSession).toBe(record);expect(client.kill).not.toHaveBeenCalled();
 });
 
-it('an attach-only shell may attach its existing provider without automatically typing clear', async () => {
+it.each([true, false])('shell startup leaves terminal input untouched (attach only %s)', async workerAttachOnly => {
   vi.stubEnv('REVERIE_WORKER_SOCKET','/synthetic/worker.sock');
   const id = '33333333-3333-4333-8333-333333333333';
   const record: MuxSession = {sessionId:id,muxName:'reverie-33333333',pid:999_999_995,workingDir:workspace,
     mode:'shell',createdAt:Date.now(),attached:false};
   const mux = {isAvailable:()=>true,muxSessionExists:()=>true,isPaneDead:()=>false,getSession:()=>record,setAttached:vi.fn(),
+    readPaneLiveness: async () => ({state: 'live' as const, pid: record.pid}),
     createSession:vi.fn(async options=>{await acknowledgeMuxFixture(options);return record;}),clearPaneExit:vi.fn()};
-  const session = new Session({id,workingDir:workspace,mode:'shell',useMux:true,mux:mux as never,workerAttachOnly:true,
+  const session = new Session({id,workingDir:workspace,mode:'shell',useMux:true,mux:mux as never,workerAttachOnly,
     publicationStore: new StateStore(join(workspace, 'state.json'))});sessions.push(session);
   vi.mocked(spawnPty).mockClear();
-  await session.startShell();await new Promise(resolve=>setTimeout(resolve,150));
-  expect(mux.createSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({workerAttachOnly:true}));
+  const ready = new Promise<void>(resolve => session.once('idle', () => resolve()));
+  await session.startShell();
+  await ready;
+  expect(mux.createSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({workerAttachOnly}));
   expect(spawnPty).toHaveBeenCalledOnce();expect(transport.writes).toEqual([]);
 });
 

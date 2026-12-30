@@ -427,28 +427,10 @@ impl OfficeSessionTerminal {
     }
 
     #[napi]
-    pub fn arm_shell_settle(
-        &mut self,
-        monotonic: f64,
-        clear: Option<bool>,
-    ) -> Option<OfficeLaunchSettle> {
+    pub fn arm_shell_settle(&mut self, monotonic: f64) -> Option<OfficeLaunchSettle> {
         self.launch_timer = None;
-        let attempt = self
-            .terminal
-            .arm_shell_settle(monotonic, clear.unwrap_or(false))?;
+        let attempt = self.terminal.arm_shell_settle(monotonic)?;
         Some(self.schedule_launch_settle(attempt))
-    }
-
-    #[napi]
-    pub fn take_shell_clear(
-        &mut self,
-        settle: &OfficeLaunchSettle,
-        original: bool,
-        monotonic: f64,
-    ) -> Option<String> {
-        self.terminal
-            .take_shell_clear(&settle.attempt, original, monotonic)
-            .map(str::to_owned)
     }
 
     fn schedule_launch_settle(&mut self, attempt: LaunchSettle) -> OfficeLaunchSettle {
