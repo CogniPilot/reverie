@@ -40,21 +40,36 @@ describe('terminal Ctrl+C smart copy', () => {
     const context = await browser.newContext({ permissions: ['clipboard-read', 'clipboard-write'] });
     page = await context.newPage();
     shellId = await openDebugShell(page, baseUrl);
-    await page.waitForFunction(() => (window as any).app?.terminal, null, { timeout: 30000 });
-    // The first write after load can be dropped while the app finishes wiring
-    // its render pipeline, so poll until one really lands in the buffer.
+    // A local xterm write can land before the first replay, which then erases the selection.
+    // Wait for this shell to render a marker that is absent from the echoed command.
+    await page.evaluate(async (id) => {
+      const input = await fetch('/api/sessions/' + id + '/input', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-reverie-input-protocol': '2' },
+        body: JSON.stringify({ input: "printf 'COPY_%s\\n' READY\r", useMux: false }),
+      });
+      if (!input.ok) throw new Error('Shell input failed: ' + (await input.text()));
+    }, shellId);
     await page.waitForFunction(
-      async () => {
-        const term = (window as any).app.terminal;
-        await new Promise((r) => term.write('\r\nWARMUP\r\n', r));
-        const buf = term.buffer.active;
-        for (let i = 0; i < buf.length; i++) {
-          if (buf.getLine(i)?.translateToString(true).includes('WARMUP')) return true;
+      (id) => {
+        const app = (window as any).app;
+        if (
+          app.activeSessionId !== id ||
+          !app._wsReady ||
+          app._wsSessionId !== id ||
+          app._isLoadingBuffer ||
+          app._restoringFlushedState ||
+          app._terminalRefreshOwner
+        )
+          return false;
+        const buffer = app.terminal.buffer.active;
+        for (let i = 0; i < buffer.length; i++) {
+          if (buffer.getLine(i)?.translateToString(true).includes('COPY_READY')) return true;
         }
         return false;
       },
-      null,
-      { timeout: 20000, polling: 500 }
+      shellId,
+      { timeout: 5000 }
     );
   }, 90000);
 
@@ -81,6 +96,9 @@ describe('terminal Ctrl+C smart copy', () => {
           term.onData((d: string) => (window as any).__data.push(d));
           (window as any).__dataHooked = true;
         }
+        term.focus();
+        if (document.activeElement !== term.textarea) throw new Error('The terminal did not receive keyboard focus');
+        await navigator.clipboard.writeText('SENTINEL');
         await new Promise((r) => term.write('\r\n' + line + '\r\n', r));
         term.clearSelection();
         if (select) {
@@ -91,11 +109,8 @@ describe('terminal Ctrl+C smart copy', () => {
           }
           if (row === -1) throw new Error('marker line not found in buffer');
           term.select(0, row, line.length);
-          if (!(term.getSelection() || '').trim()) throw new Error('selection is empty');
+          if (term.getSelection() !== line) throw new Error('The requested marker was not selected');
         }
-        term.focus();
-        if (document.activeElement !== term.textarea) throw new Error('The terminal did not receive keyboard focus');
-        await navigator.clipboard.writeText('SENTINEL');
       },
       { line, select, overrides }
     );
