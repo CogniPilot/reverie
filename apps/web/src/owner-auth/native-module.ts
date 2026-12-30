@@ -9,6 +9,7 @@ import type {
 } from '../assignment-goal-policy.js';
 import type { AssignmentCard } from '../board-types.js';
 import type { BoardPermissionFlags, EffectiveBoardPermissions } from '../board-permissions.js';
+import type { DockerAbsentSessionScope } from '../docker-absent-reprovision-proof.js';
 import type { FullAccessCheck } from '../full-access-default.js';
 import type { NativePendingDeliveries } from '../chatroom-pending-delivery.js';
 import type { ActiveBashTool, BackgroundTask, BackgroundTaskStats } from '../types/tools.js';
@@ -2145,7 +2146,7 @@ export interface NativeMainStatePublication {
   submitLaunch(write: NativeProviderWrite, base: string, id: string, snapshot: string, previous?: string): NativeProjectedSubmission;
   submitUnused(launch: NativeProviderLaunch, base: string, id: string, expectedPrior?: string): NativeProjectedSubmission;
   submitStopped(recovery: NativeStoppedRevision, base: string, snapshot: string, launch?: NativeProviderLaunch): NativeProjectedSubmission;
-  submitAbsent(base: string, scope: import('../docker-absent-reprovision-proof.js').DockerAbsentSessionScope):
+  submitAbsent(base: string, scope: DockerAbsentSessionScope):
     { readonly submission: NativeProjectedSubmission; readonly saved: string };
   confirmBoxed(ticket: NativeStateSubmission): boolean;
   acknowledge(ticket: NativeStateSubmission): boolean;
