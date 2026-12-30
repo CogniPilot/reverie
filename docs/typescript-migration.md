@@ -1317,6 +1317,14 @@ the uncertain outcome against the same selection. Publishing it still requires
 current access. Once launch and save have succeeded, a failed browser update
 cannot undo the restart. The caller can refresh status without replaying it.
 
+When a runtime change fails, Rust consumes that attempt before it orders
+restoration of the recipe, pin and mux mode. It chooses cleanup of a partial
+launch or a single restart of the original provider from the original claim.
+Every step checks the selection again. A replacement transport or new work
+prevents an old stop or restart from taking effect. The console reports an
+unconfirmed recovery if the original launch fails. It retains the running
+intent until the Office can confirm a safe rollback.
+
 Rust binds each console listener set to one live session registration. Replacing
 the Session object revokes its listeners even when the tab keeps its insertion
 slot. The console keeps the callback references for detaching and checks the

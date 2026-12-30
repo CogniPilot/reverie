@@ -3608,6 +3608,20 @@ export class Session extends EventEmitter {
     return this.captureLifecyclePublication(false);
   }
 
+  /** Rollback may update mode while the original client and pane stay bound. */
+  captureRollbackTransport(): () => boolean {
+    const { ptyProcess, _pid, _mux, _muxSession } = this;
+    const client = () => !this._closing && this.ptyProcess === ptyProcess && this._pid === _pid &&
+      this._mux === _mux && this._muxSession === _muxSession;
+    if (!this._muxSession) return client;
+    const pane = this._captureMuxSessionIdentity();
+    if (!pane) return () => false;
+    const { pid, createdAt } = pane.subject;
+    const registered = pane.mux.capturePaneRegistration?.(this.id, pane.subject);
+    return () => client() && pane.current() && pane.subject.pid === pid && pane.subject.createdAt === createdAt &&
+      (!pane.mux.capturePaneRegistration || registered?.() === true);
+  }
+
   /** Keep observations on the original website-side pane and provider epoch. */
   private _captureMuxPaneObservation(stillCurrent: () => boolean = () => true) {
     const { _mux: mux, _muxSession: subject, owner, id } = this;

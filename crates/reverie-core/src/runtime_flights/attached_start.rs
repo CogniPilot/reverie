@@ -1,7 +1,10 @@
 //! Serialize attached starts with runtime changes for the same session.
 use super::{
     RuntimeFlights,
-    change::{RecipeChange, RecipeLaunch, RecoveryEvidence, RuntimeAction, RuntimeChangeEffect},
+    change::{
+        RecipeChange, RecipeLaunch, RecoveryEvidence, RollbackEvidence, RuntimeAction,
+        RuntimeChangeEffect,
+    },
 };
 use crate::live_sessions::effects::{Driver, Sequence, Turn};
 
@@ -133,6 +136,15 @@ impl SessionRuntimeFlights {
         generation: u32,
     ) -> Option<Driver<RuntimeChangeEffect>> {
         self.recipe_mut(id, generation)?.reserve_driver()
+    }
+
+    pub fn rollback_recipe(
+        &mut self,
+        id: &[u16],
+        generation: u32,
+        evidence: &RollbackEvidence,
+    ) -> Option<Driver<RuntimeChangeEffect>> {
+        self.recipe_mut(id, generation)?.rollback(evidence)
     }
 
     pub fn retain_recipe_dispatch(

@@ -9,7 +9,9 @@ use napi::{
 use napi_derive::napi;
 use reverie_core::{
     live_sessions::effects::{Driver, Turn},
-    runtime_flights::change::{RecipeLaunch, RecoveryEvidence, RuntimeAction, RuntimeChangeEffect},
+    runtime_flights::change::{
+        RecipeLaunch, RecoveryEvidence, RollbackEvidence, RuntimeAction, RuntimeChangeEffect,
+    },
 };
 
 #[napi(string_enum = "kebab-case")]
@@ -44,6 +46,14 @@ impl From<OfficePaneRecoveryEvidence> for RecoveryEvidence {
             stop_pending: value.stop_pending,
         }
     }
+}
+
+#[napi(object, object_to_js = false)]
+pub struct OfficeRecipeRollbackEvidence {
+    pub published: bool,
+    pub originally_stopped: bool,
+    pub current: bool,
+    pub preserve_recipe: bool,
 }
 
 #[napi]
@@ -85,6 +95,11 @@ pub enum OfficeRecipeEffect {
     SaveRuntime,
     Project,
     Notify,
+    RestoreRecipe,
+    RestorePin,
+    StopLaunch,
+    DiscardLaunch,
+    RestartOriginal,
     Complete,
 }
 
@@ -127,6 +142,11 @@ impl OfficeRecipeTurn {
             RuntimeChangeEffect::SaveRuntime => OfficeRecipeEffect::SaveRuntime,
             RuntimeChangeEffect::Project => OfficeRecipeEffect::Project,
             RuntimeChangeEffect::Notify => OfficeRecipeEffect::Notify,
+            RuntimeChangeEffect::RestoreRecipe => OfficeRecipeEffect::RestoreRecipe,
+            RuntimeChangeEffect::RestorePin => OfficeRecipeEffect::RestorePin,
+            RuntimeChangeEffect::StopLaunch => OfficeRecipeEffect::StopLaunch,
+            RuntimeChangeEffect::DiscardLaunch => OfficeRecipeEffect::DiscardLaunch,
+            RuntimeChangeEffect::RestartOriginal => OfficeRecipeEffect::RestartOriginal,
             RuntimeChangeEffect::Complete => OfficeRecipeEffect::Complete,
         }
     }
@@ -152,6 +172,27 @@ impl OfficeRuntimeFlights {
     ) -> Option<OfficeRecipeDriver> {
         self.0
             .reserve_recipe_driver(&id, generation)
+            .map(OfficeRecipeDriver)
+    }
+
+    #[napi]
+    pub fn rollback_recipe(
+        &mut self,
+        id: Utf16String,
+        generation: u32,
+        evidence: OfficeRecipeRollbackEvidence,
+    ) -> Option<OfficeRecipeDriver> {
+        self.0
+            .rollback_recipe(
+                &id,
+                generation,
+                &RollbackEvidence {
+                    published: evidence.published,
+                    originally_stopped: evidence.originally_stopped,
+                    current: evidence.current,
+                    preserve_recipe: evidence.preserve_recipe,
+                },
+            )
             .map(OfficeRecipeDriver)
     }
 

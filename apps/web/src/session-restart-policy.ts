@@ -24,8 +24,9 @@ export interface NativeRuntimeFlights {
     readonly generation: RecipeGeneration<A>; readonly launched: boolean; readonly committed: boolean;
   } | null | undefined;
   reserveRecipeDriver<A extends RuntimeAction>(id: string, generation: RecipeGeneration<A>): NativeEffectDriver<RuntimeChangeEffect<A>> | null | undefined;
+  rollbackRecipe<A extends RuntimeAction>(id: string, generation: RecipeGeneration<A>, evidence: RollbackEvidence): NativeEffectDriver<RollbackEffect> | null | undefined;
   retainRecipeDispatch<A extends RuntimeAction>(id: string, generation: RecipeGeneration<A>): NativeEffectDriver<RetainedEffect> | null | undefined;
-  authorizeRecipeTurn<A extends RuntimeAction>(id: string, generation: RecipeGeneration<A>, turn: NativeEffectTurn<RuntimeChangeEffect<A>>, current: boolean, recovery?: RecoveryEvidence): boolean;
+  authorizeRecipeTurn<A extends RuntimeAction>(id: string, generation: RecipeGeneration<A>, turn: NativeEffectTurn<RuntimeChangeEffect<A> | RollbackEffect>, current: boolean, recovery?: RecoveryEvidence): boolean;
 }
 
 interface RecoveryEvidence {
@@ -33,6 +34,14 @@ interface RecoveryEvidence {
   runningTasks: boolean;
   stopPending: boolean;
 }
+interface RollbackEvidence {
+  published: boolean;
+  originallyStopped: boolean;
+  current: boolean;
+  preserveRecipe: boolean;
+}
+type RollbackEffect = 'restore-recipe' | 'restore-pin' | 'set-mux-mode'
+  | 'stop-launch' | 'discard-launch' | 'restart-original' | 'persist';
 type RuntimeAction = 'start-detached' | 'restart-attached' | 'recover-dead';
 declare const recipeAction: unique symbol;
 type RecipeGeneration<A extends RuntimeAction> = number & { readonly [recipeAction]: A };
@@ -89,13 +98,16 @@ export const runtimeSwitches = {
     const { generation } = claim;
     return {
       current: () => owner.current(id) === generation,
-      launched: () => claim.launched,
       committed: () => claim.committed,
       run: (current: () => boolean, effects: SessionEffects<RuntimeChangeEffect<A>>) =>
         runSessionEffects(owner.reserveRecipeDriver(id, generation), turn => {
           const evidence = !claim.launched ? observe?.() : undefined;
           return owner.authorizeRecipeTurn(id, generation, turn, current(), evidence);
         }, effects),
+      rollback: (evidence: A extends 'recover-dead' ? never : RollbackEvidence,
+        admitted: (effect: RollbackEffect | 'complete') => boolean, effects: SessionEffects<RollbackEffect>) =>
+        runSessionEffects(owner.rollbackRecipe(id, generation, evidence),
+          turn => owner.authorizeRecipeTurn(id, generation, turn, admitted(turn.effect)), effects),
       // Preserve the attempted launch even if the request lost permission.
       // Publishing the hold still needs the full, current authorization.
       retain: (selected: () => boolean, current: () => boolean, effects: SessionEffects<RetainedEffect>) =>

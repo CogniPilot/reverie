@@ -507,6 +507,75 @@ describe('owner runtime transaction', () => {
     } finally { await app.close(); }
   });
 
+  it.each(['refused', 'failed', 'unconfirmed'])('reports the original launch as %s during rollback without another attempt', async failure => {
+    const { app, ctx, session } = await harness();
+    try {
+      const restart = vi.spyOn(session, 'restartCli').mockResolvedValueOnce(false).mockImplementationOnce(async () => {
+        if (failure === 'refused') return false;
+        throw failure === 'unconfirmed' ? new ProviderDispatchUnconfirmedError() : new Error('fixture failure');
+      });
+      const response = await app.inject({ method: 'POST', url: '/api/sessions/expert-id/runtime', headers, payload });
+      expect(response.statusCode, response.body).toBe(409);
+      expect(response.json().error).toMatch(/unconfirmed|could not confirm/i);
+      expect(response.json().error).not.toContain('previous settings were restored');
+      expect(restart).toHaveBeenCalledTimes(2);
+      expect(session.mode).toBe('opencode');
+      expect(ctx.persistSessionStateNow).toHaveBeenCalledExactlyOnceWith(session);
+      expect(ctx.discardPartiallyBuiltSession).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
+  it.each(['task', 'submit', 'dialog'])('never relaunches over new %s evidence during rollback', async change => {
+    const { app, session } = await harness();
+    try {
+      const restart = vi.spyOn(session, 'restartCli').mockImplementationOnce(async () => {
+        if (change === 'task') vi.spyOn(session, 'runningTaskCount', 'get').mockReturnValue(1);
+        if (change === 'submit') vi.spyOn(session, 'lastSubmitAt', 'get').mockReturnValue(Date.now());
+        if (change === 'dialog') vi.spyOn(session, 'paneDialog', 'get').mockReturnValue('permission');
+        return false;
+      }).mockResolvedValue(true);
+      const stop = vi.spyOn(session, 'stop').mockResolvedValue();
+      const response = await app.inject({ method: 'POST', url: '/api/sessions/expert-id/runtime', headers, payload });
+      expect(restart).toHaveBeenCalledOnce();
+      expect(stop).not.toHaveBeenCalled();
+      expect(response.statusCode, response.body).toBe(409);
+    } finally { await app.close(); }
+  });
+
+  it.each(['registration', 'selection', 'pane'])('refuses further rollback effects after the pin update changes the %s', async change => {
+    const { app, ctx, session } = await harness();
+    try {
+      const mux = { updateSessionMode: vi.fn() };
+      Object.assign(ctx, { mux });
+      const pane: MuxSession = { sessionId: session.id, owner: session.owner, muxName: 'runtime-rollback', pid: 41,
+        createdAt: Date.now(), workingDir: session.workingDir, mode: session.mode, attached: false };
+      if (change === 'pane') Object.assign(session, {
+        _useMux: true, _muxSession: pane, _mux: { getSession: () => pane },
+      });
+      const pin = session.setPinned.bind(session);
+      const changed = vi.fn();
+      const restart = vi.spyOn(session, 'restartCli').mockImplementationOnce(async () => {
+        vi.spyOn(session, 'setPinned').mockImplementationOnce(value => {
+          pin(value);
+          changed();
+          if (change === 'selection') session.setMode('opencode');
+          else if (change === 'pane') pane.pid = 42;
+          else {
+            ctx.sessions.delete(session.id);
+            ctx.sessions.set(session.id, session);
+          }
+        });
+        return false;
+      }).mockResolvedValue(true);
+      const response = await app.inject({ method: 'POST', url: '/api/sessions/expert-id/runtime', headers, payload });
+      expect(response.statusCode, response.body).toBe(409);
+      expect(mux.updateSessionMode).toHaveBeenCalledExactlyOnceWith(session.id, 'codex');
+      expect(changed).toHaveBeenCalledOnce();
+      expect(restart).toHaveBeenCalledOnce();
+      expect(ctx.persistSessionStateNow).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
   it('moves an OpenCode expert on a local model to Claude Code on the same model', async () => {
     const { app, session } = await harness();
     session.setCustomModel({ endpointId: 'qwen-box', modelId: 'qwen3.8-27b', label: 'Qwen box',
@@ -888,6 +957,48 @@ describe('owner restart across the durable laptop boundary', () => {
       expect(f.stop).toHaveBeenCalledOnce();
       expect(f.readEmployee().desiredRunning).toBe(false);
       expect(f.ctx.broadcast).not.toHaveBeenCalled();
+    } finally { await f.close(); }
+  });
+
+  it.each([true, false])('never stops a registration that replaced the partial launch during rollback (detached=%s)', async detached => {
+    const f = await fixture(detached);
+    try {
+      vi.spyOn(f.session, 'startInteractive').mockResolvedValue();
+      vi.spyOn(f.session, 'restartCli').mockResolvedValue(true);
+      f.hooks.saved = async () => {
+        const pin = f.session.setPinned.bind(f.session);
+        vi.spyOn(f.session, 'setPinned').mockImplementationOnce(value => {
+          pin(value);
+          f.sessions.delete(f.session.id);
+          f.sessions.set(f.session.id, f.session);
+        });
+        throw new Error('synthetic save failure');
+      };
+      const response = await f.request();
+      expect(response.statusCode, response.body).toBe(409);
+      expect(f.stop).not.toHaveBeenCalled();
+      expect(f.ctx.discardPartiallyBuiltSession).not.toHaveBeenCalled();
+      expect(f.sessions.get(f.session.id)).toBe(f.session);
+      expect(f.ctx.persistSessionStateNow).toHaveBeenCalledOnce();
+      expect(f.readEmployee().desiredRunning).toBe(true);
+    } finally { await f.close(); }
+  });
+
+  it.each([true, false])('preserves new work and running intent after a failed save (detached=%s)', async detached => {
+    const f = await fixture(detached);
+    try {
+      vi.spyOn(f.session, 'startInteractive').mockResolvedValue();
+      vi.spyOn(f.session, 'restartCli').mockResolvedValue(true);
+      f.hooks.saved = async () => {
+        vi.spyOn(f.session, 'runningTaskCount', 'get').mockReturnValue(1);
+        throw new Error('synthetic save failure');
+      };
+      const response = await f.request();
+      expect(response.statusCode, response.body).toBe(409);
+      expect(f.stop).not.toHaveBeenCalled();
+      expect(f.ctx.discardPartiallyBuiltSession).not.toHaveBeenCalled();
+      expect(f.sessions.get(f.session.id)).toBe(f.session);
+      expect(f.readEmployee().desiredRunning).toBe(true);
     } finally { await f.close(); }
   });
 

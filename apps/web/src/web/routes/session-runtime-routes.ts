@@ -296,6 +296,11 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
     const selected = () => registered() && runtimeCurrent();
     const original = () => flight.current() && selected() && authorized();
     const current = () => original() && (!intent || intent.current());
+    const updateMuxMode = () => { ctx.mux?.updateSessionMode(id, session.mode); };
+    const updates = publication(session, current, preserveRecipe, detached);
+    const held = detached ? publication(session, current, preserveRecipe, false) : updates;
+    const idle = () => !workBlocked() && !session.providerDispatchHeld && !session.terminalInputHeld && !ownerStopPending(id);
+    const canLaunch = () => idle() && current();
     try {
       intent = company?.prepareRuntimeRestart?.(id, ownerFor(req), original);
       const requireIntent = () => {
@@ -337,16 +342,16 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
           }, current);
           runtimeCurrent = session.captureRuntimeSelection();
         },
-        'set-mux-mode': () => { ctx.mux?.updateSessionMode(id, session.mode); },
+        'set-mux-mode': updateMuxMode,
         pin: () => { session.setPinned(true); },
         'start-detached': async () => { await session.startInteractive(current); },
         register: async () => { await ctx.addSession(session, undefined, current, vacancy); },
         'prepare-listeners': async () => { await ctx.setupSessionListeners(session); },
         'restart-attached': async () => {
-          if (!await session.restartCli(current, () => current() && !workBlocked()))
+          if (!await session.restartCli(current, canLaunch))
             throw new Error('The selected runtime did not start');
         },
-        ...publication(session, current, preserveRecipe, detached),
+        ...updates,
       });
       if (!complete) throw new CompanyError('This expert changed or stopped during restart', 409);
       return { success: true, data: runtimeView(session) };
@@ -355,30 +360,49 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
       if (error instanceof ProviderDispatchUnconfirmedError) {
         // Keep the attempted recipe and desired intent. Never replay a launch,
         // roll its metadata back, or stop an unknown old/new provider here.
-        await flight.retain(selected, current, publication(session, current, preserveRecipe, false));
+        await flight.retain(selected, current, held);
         return fail(409, error.message);
       }
-      const originalCurrent = registered();
-      const selectionCurrent = runtimeCurrent();
-      const restored = originalCurrent && selectionCurrent && rollback?.();
-      if (restored) {
-        const launchAttempted = flight.launched();
-        runtimeCurrent = session.captureRuntimeSelection();
-        session.setPinned(wasPinned);
-        ctx.mux?.updateSessionMode(id, session.mode);
-        // Restore the previous account environment in the pane as well as in memory.
-        if (launchAttempted && detached) {
-          // A failed start may have created a pane before registration; discard cannot see it yet.
-          if (vacancy?.published()) await ctx.discardPartiallyBuiltSession(id, 'current').catch(() => undefined);
-          else await session.stop().catch(() => undefined);
-        } else if (launchAttempted && (!authorized() || intent?.originallyStopped || (intent && !intent.current()))) {
-          await session.stop().catch(() => undefined);
-        } else if (!preserveRecipe && launchAttempted) await session.restartCli(selected).catch(() => false);
-        if (selected()) ctx.persistSessionStateNow(session);
+      const restore = rollback;
+      let confirmed = !restore;
+      if (restore && selected()) {
+        try {
+          const originalTransport = session.captureRollbackTransport();
+          let provider = session.captureRuntimePublicationCurrent();
+          confirmed = await flight.rollback({
+            published: vacancy?.published() ?? false, originallyStopped: intent?.originallyStopped ?? false,
+            current: current(), preserveRecipe,
+          }, effect => {
+            // The original process can legitimately change during the selected stop or restart.
+            if (effect === 'persist' || effect === 'complete') return selected();
+            return idle() && originalTransport() && provider() && (effect === 'restart-original' ? current() : selected());
+          }, {
+            'restore-recipe': () => {
+              if (!restore()) throw new CompanyError('The original runtime selection changed', 409);
+              // The restored recipe changes the provider binding, never the physical client or pane.
+              provider = session.captureRuntimePublicationCurrent();
+              runtimeCurrent = session.captureRuntimeSelection();
+            },
+            'restore-pin': () => session.setPinned(wasPinned),
+            'set-mux-mode': updateMuxMode,
+            'stop-launch': () => session.captureStop(true, selected)(),
+            'discard-launch': () => ctx.discardPartiallyBuiltSession(id, 'current'),
+            'restart-original': async () => {
+              if (!await session.restartCli(current, canLaunch)) throw new Error('Previous runtime did not restart');
+            },
+            persist: updates.persist,
+          });
+        } catch {
+          // Only a failed original launch can admit this final save. Never submit it again.
+          await flight.retain(selected, current, held);
+        }
       }
-      await intent?.rollback();
+      // Restoring a stopped intent for an unresolved launch could cause the
+      // supervisor to stop the replacement or work that arrived during cleanup.
+      if (confirmed) await intent?.rollback();
       if (!registered()) return fail(409, 'The original session registration changed');
-      if (!runtimeCurrent() || (rollback && !restored)) return fail(409, 'The original runtime selection changed');
+      if (!runtimeCurrent()) return fail(409, 'The original runtime selection changed');
+      if (!confirmed) return fail(409, 'Recovery is unconfirmed. Check the current runtime before another change.');
       if (configDir && session.getCustomModelForPersist()?.configDir !== configDir) removeConfigDir(id, configDir);
       if (error instanceof CompanyError) return fail(error.status, error.message);
       return preserveRecipe
