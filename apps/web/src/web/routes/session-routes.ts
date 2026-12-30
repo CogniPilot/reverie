@@ -674,6 +674,12 @@ function waitSubject(req: FastifyRequest, session: Session, timeoutMs: number) {
   };
 }
 
+/** Follow the admitted caller and the native runtime through asynchronous effects. */
+function captureRuntimeAccess({ session, writable }: SessionAccess) {
+  const selected = session.captureRuntimeSelection();
+  return () => writable() && selected();
+}
+
 /** A cancelled wait can report its own end even after the pane name is reused. */
 function directWaitStatus(id: string, access: SessionAccess) {
   const observe = () => ({ status: access.session.status, limitPaused: access.session.isLimitPaused });
@@ -860,20 +866,20 @@ export function registerSessionRoutes(
    * runtime route (CompanyService.prepareRuntimeRestart): intent is claimed BEFORE the launch, an owner Stop or vacation
    * that lands mid-start cancels it and wins, a failed start rolls it back. Non-owner callers and every automatic path
    * (UI re-attach, respawn, cron, wake, observation) get no transaction and only fill missing intent. */
-  const ownerRestart = async (req: FastifyRequest, session: Session, start: (stillCurrent: () => boolean, admitted: () => boolean) => Promise<boolean>): Promise<boolean> => {
-    const registrationCurrent = ctx.captureSessionRegistration(session);
-    const intent =
-      options.company && (options.verifiedOwner ?? NO_OWNER)(req)
-        ? options.company.prepareRuntimeRestart(session.id, ownerFor(req))
-        : undefined;
-    const current = () => registrationCurrent() && (!intent || intent.current());
-    const admitted = () => current() && !session.isBusy();
+  const ownerRestart = async (req: FastifyRequest, session: Session, original: () => boolean): Promise<boolean> => {
+    if (!original()) return false;
+    const verified = () => (options.verifiedOwner ?? NO_OWNER)(req);
+    const intent = options.company && verified()
+      ? options.company.prepareRuntimeRestart(session.id, ownerFor(req), () => verified() && original())
+      : undefined;
+    const current = () => (!intent || intent.current()) && original();
+    const admitted = () => !session.isBusy() && current();
     try {
       return await runOwnerRestart({
         'claim-intent': () => intent?.claim(),
-        launch: async () => admitted() && (await start(current, admitted)),
+        launch: async () => admitted() && (await session.restartCli(current, admitted)),
         rollback: () => intent?.rollback(),
-        'preserve-unconfirmed': () => { if (registrationCurrent()) ctx.persistSessionStateNow(session); },
+        'preserve-unconfirmed': () => { if (original()) ctx.persistSessionStateNow(session); },
       });
     } finally {
       intent?.finish();
@@ -1585,7 +1591,9 @@ export function registerSessionRoutes(
   app.post('/api/sessions/:id/custom-model', async (req, reply) => {
     const { id } = req.params as { id: string };
     const body = parseBody(CustomModelSelectionSchema, req.body, 'Invalid request body');
-    const session = findSessionOrFail(ctx, id, req);
+    const access = sessionAccessOrFail(ctx, id, req);
+    const { session } = access;
+    const original = captureRuntimeAccess(access);
     if (!session.remote && !session.docker) session.assertRestartCliPreflight();
     if (session.providerDispatchHeld) throw new ProviderDispatchUnconfirmedError();
     if (session.terminalInputHeld) throw new TerminalInputUnconfirmedError();
@@ -1600,12 +1608,36 @@ export function registerSessionRoutes(
       return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'Session is busy');
     }
 
+    const changedModel = () => reply.code(409).send(createErrorResponse(
+      ApiErrorCode.CONFLICT, 'The session or its model changed. Check the current configuration before another switch.'
+    ));
+
+    // Endpoint reads can take seconds. Only serialize the actual configuration edit
+    // and restart, and reject an old read even if the same model was reselected.
+    const configure = async (apply: () => void, modelSwapInProgress?: boolean) => {
+      const release = runtimeSwitches.claim(id);
+      if (!release) return changedModel();
+      try {
+        if (!original()) return changedModel();
+        session.assertRestartCliPreflight();
+        if (session.isBusy()) return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'Session is busy');
+        if (!original()) return changedModel();
+        apply();
+        const current = captureRuntimeAccess(access);
+        const restarted = await ownerRestart(req, session, current);
+        persistAndBroadcastSession(ctx, session, current);
+        const customModel = session.customModel;
+        return current() ? { customModel, restarted, modelSwapInProgress } : changedModel();
+      } finally {
+        release();
+      }
+    };
+
     if ('clear' in body) {
-      const { previousConfigDir } = session.setCustomModel(undefined);
-      removeConfigDir(session.id, previousConfigDir);
-      const restarted = await ownerRestart(req, session, (stillCurrent, admitted) => session.restartCli(stillCurrent, admitted)); // Bug 11: guarded owner intent
-      persistAndBroadcastSession(ctx, session);
-      return { customModel: session.customModel, restarted };
+      return configure(() => {
+        const { previousConfigDir } = session.setCustomModel(undefined);
+        removeConfigDir(session.id, previousConfigDir);
+      });
     }
 
     const entry = getCli(session.mode);
@@ -1616,8 +1648,8 @@ export function registerSessionRoutes(
       return createErrorResponse(ApiErrorCode.OPERATION_FAILED, `${session.mode} has no known custom-model mechanism`);
     }
 
-    const registered = ctx.captureSessionRegistration(session);
     const hosts = await readCustomModelHosts(getDataDir());
+    if (!original()) return changedModel();
     const endpoint = hosts.find((h) => h.id === body.endpointId);
     if (!endpoint) {
       return createErrorResponse(ApiErrorCode.NOT_FOUND, 'Model endpoint not found');
@@ -1648,6 +1680,7 @@ export function registerSessionRoutes(
     // backend. Feature-detected via llama-swap's own `GET /running` (a plain llama.cpp
     // server has no such endpoint and reads as `isLlamaSwap: false` — nothing to check).
     const swapStatus = await getLlamaSwapStatus(endpoint);
+    if (!original()) return changedModel();
     const currentlyLoaded = swapStatus.running.find((r) => r.state === 'ready')?.model ?? swapStatus.running[0]?.model;
     // Distinct from targetReady below: this is ONLY about whether proceeding would evict a
     // model another session is actively using — true even if nothing is loaded at all yet
@@ -1686,8 +1719,6 @@ export function registerSessionRoutes(
       }
     }
 
-    if (!registered()) return reply.code(409).send(createErrorResponse(ApiErrorCode.CONFLICT, 'The original session registration changed'));
-    session.assertRestartCliPreflight();
     const plan = prepareCustomModelInjection(entry, endpoint, body.modelId, contextLength);
     if (plan.kind === 'unsupported') {
       return createErrorResponse(ApiErrorCode.OPERATION_FAILED, `${session.mode} has no known custom-model mechanism`);
@@ -1698,35 +1729,26 @@ export function registerSessionRoutes(
         `Model id ${JSON.stringify(body.modelId)} cannot be passed to ${session.mode} on its command line`
       );
     }
-    const applied = plan.apply(session.id, session.workingDir);
-    const { previousConfigDir } = session.setCustomModel(
-      {
-        endpointId: endpoint.id,
-        modelId: body.modelId,
-        label: endpoint.label,
-        envKeys: applied.envKeys,
-        configDir: applied.configDir,
-        launchModel: applied.launchModel,
-      },
-      applied.envOverrides
-    );
-    // Clean up the OLD config dir on disk, unless the new one happens to reuse the same
-    // path (same session, configDir kind again) — never delete the dir we just wrote.
-    if (previousConfigDir && previousConfigDir !== applied.configDir) {
-      removeConfigDir(session.id, previousConfigDir);
-    }
-
-    // Actually kick off llama-swap's load now, rather than waiting on the restarted CLI's
-    // own first prompt to do it — confirmed live that applying a selection alone never
-    // reached the llama-swap server at all (nothing in its own logs), since llama-swap has
-    // no "switch model" admin call, only a real inference request naming the model.
-    if (swapStatus.isLlamaSwap && !targetReady) {
-      triggerLlamaSwapLoad(endpoint, body.modelId);
-    }
-
-    const restarted = await ownerRestart(req, session, (stillCurrent, admitted) => session.restartCli(stillCurrent, admitted)); // Bug 11: guarded owner intent
-    persistAndBroadcastSession(ctx, session);
-    return { customModel: session.customModel, restarted, modelSwapInProgress: swapStatus.isLlamaSwap && !targetReady };
+    const load = swapStatus.isLlamaSwap && !targetReady;
+    return configure(() => {
+      const applied = plan.apply(session.id, session.workingDir);
+      const { previousConfigDir } = session.setCustomModel(
+        {
+          endpointId: endpoint.id,
+          modelId: body.modelId,
+          label: endpoint.label,
+          envKeys: applied.envKeys,
+          configDir: applied.configDir,
+          launchModel: applied.launchModel,
+        },
+        applied.envOverrides
+      );
+      if (previousConfigDir && previousConfigDir !== applied.configDir) {
+        removeConfigDir(session.id, previousConfigDir);
+      }
+      // A selection alone does not reach llama-swap. Warm the model explicitly.
+      if (load) triggerLlamaSwapLoad(endpoint, body.modelId);
+    }, load);
   });
 
   // ========== Delete Sessions ==========
@@ -1834,12 +1856,16 @@ export function registerSessionRoutes(
   // Session Execution (run prompt, interactive mode, shell mode)
   // ═══════════════════════════════════════════════════════════════
 
+  const registrationChanged = () => createErrorResponse(ApiErrorCode.CONFLICT, 'The original session registration changed');
+
   // ========== Run Prompt ==========
 
   app.post('/api/sessions/:id/run', async (req, reply) => {
     const { id } = req.params as { id: string };
     const { prompt } = parseBody(RunPromptSchema, req.body);
-    const session = findSessionOrFail(ctx, id, req);
+    const access = sessionAccessOrFail(ctx, id, req);
+    const { session } = access;
+    const admitted = captureRuntimeAccess(access);
     if (session.remote) return retiredRemoteSession(reply);
     if (session.providerDispatchHeld) return createErrorResponse(ApiErrorCode.CONFLICT, new ProviderDispatchUnconfirmedError().message);
     if (session.terminalInputHeld) return createErrorResponse(ApiErrorCode.CONFLICT, new TerminalInputUnconfirmedError().message);
@@ -1858,16 +1884,15 @@ export function registerSessionRoutes(
       });
     }
 
-    const originalOwner = session.owner;
-    const registrationCurrent = ctx.captureSessionRegistration(session);
-    const admitted = () => registrationCurrent() && session.owner === originalOwner;
-    if (!admitted()) return createErrorResponse(ApiErrorCode.CONFLICT, 'The original session registration changed');
+    if (!admitted()) return registrationChanged();
     // Run async, don't wait
     session.runPrompt(prompt, { admitted }).catch((err) => {
       if (admitted()) ctx.broadcast(SseEvent.SessionError, { id, error: err.message });
     });
 
-    ctx.broadcast(SseEvent.SessionRunning, { id, prompt });
+    // A synchronous launch callback can replace the registration. Keep the accepted
+    // response without announcing the old prompt to a new owner or inviting a retry.
+    if (admitted()) ctx.broadcast(SseEvent.SessionRunning, { id, prompt });
     return {};
   });
 
@@ -1878,25 +1903,27 @@ export function registerSessionRoutes(
       ApiErrorCode.FORBIDDEN,
       dispatched ? 'The delegated start outcome requires inspection' : 'The delegated start authorization changed'
     );
-    return createErrorResponse(ApiErrorCode.CONFLICT, 'The original session registration changed');
+    if (dispatched) return createErrorResponse(
+      ApiErrorCode.CONFLICT, 'The session changed after launch. Inspect the terminal before starting it again.'
+    );
+    return registrationChanged();
   };
 
   const startAttached = async (
     req: FastifyRequest, reply: FastifyReply, kind: 'interactive' | 'shell', clearBreaker: boolean
   ) => {
     const { id } = req.params as { id: string };
-    const session = findSessionOrFail(ctx, id, req);
+    const access = sessionAccessOrFail(ctx, id, req);
+    const { session } = access;
+    const registered = captureRuntimeAccess(access);
     if (session.remote) return retiredRemoteSession(reply);
-    const registration = ctx.captureSessionRegistration(session);
-    const owner = session.owner;
     const mode = session.mode;
-    const registered = () => registration() && session.owner === owner && session.mode === mode;
     const delegatedStart = kind === 'interactive' ? delegatedSessionStartAdmission(req) : undefined;
     const start = runtimeSwitches.claimStart(id, () => ({
-      registered: registered(),
       stopped: ownerStopped(id),
       authorized: !delegatedStart || delegatedStart(),
       busy: session.isBusy(),
+      registered: registered(),
     }));
     if (!start.run) return startRefusal(start.refusal, false);
     try {
@@ -1909,16 +1936,19 @@ export function registerSessionRoutes(
           if (kind === 'interactive') await session.startInteractive(admitted);
           else await session.startShell(admitted);
         },
-        publish: () => {
+        record: () => {
           getLifecycleLog().log({ event: 'started', sessionId: id, name: session.name, mode: kind === 'shell' ? 'shell' : mode });
-          // The new process retracts the saved pane exit before the next watcher observation.
-          ctx.persistSessionState(session);
-          ctx.broadcast(SseEvent.SessionInteractive, kind === 'shell' ? { id, mode: 'shell' } : { id });
-          ctx.broadcast(SseEvent.SessionUpdated, { session: ctx.getSessionStateWithRespawn(session) });
+        },
+        // The new process retracts the saved pane exit before the next watcher observation.
+        persist: () => ctx.persistSessionState(session),
+        announce: () => ctx.broadcast(SseEvent.SessionInteractive, kind === 'shell' ? { id, mode: 'shell' } : { id }),
+        publish: () => {
+          const state = ctx.getSessionStateWithRespawn(session);
+          if (start.current() === 'ready') ctx.broadcast(SseEvent.SessionUpdated, { session: state });
         },
       });
-      if (!completed) {
-        const outcome = start.outcome();
+      const outcome = start.outcome();
+      if (!completed || outcome?.status !== 'ready') {
         return startRefusal(outcome?.status ?? 'changed', outcome?.dispatched ?? false);
       }
       return {};
@@ -2540,16 +2570,19 @@ export function registerSessionRoutes(
   app.post('/api/sessions/:id/resize', async (req, reply) => {
     const { id } = req.params as { id: string };
     const { cols, rows, viewportType, force } = parseBody(ResizeSchema, req.body);
-    const session = findSessionOrFail(ctx, id, req);
+    const { session, writable } = sessionAccessOrFail(ctx, id, req);
 
     if (req.headers['x-reverie-terminal-resize'] === '1') {
       const scope = session.frontTerminalResizeScope?.();
       if (scope) {
         const viewport = viewportType === 'desktop' ? 'desktop' : viewportType ? 'small' : 'unspecified';
-        reply.header('x-reverie-terminal-resize', JSON.stringify({ ...scope, cols, rows, viewport, force: force ?? false }));
+        const handoff = JSON.stringify({ ...scope, cols, rows, viewport, force: force ?? false });
+        if (!writable()) return registrationChanged();
+        reply.header('x-reverie-terminal-resize', handoff);
         return {};
       }
     }
+    if (!writable()) return registrationChanged();
     session.resize(cols, rows, { viewportType, force });
     // Answer with the geometry the PTY ACTUALLY holds, which is not always the
     // one asked for: `Session.resize` declines small-viewport requests while a
@@ -2557,7 +2590,8 @@ export function registerSessionRoutes(
     // at a shape the PTY refused renders garbled output, not merely wrong-sized
     // output, so the client adopts this (issue #464). A session with no pane
     // reports nothing rather than the constructor defaults — see `ptyGeometry`.
-    return session.ptyGeometry ?? {};
+    const geometry = session.ptyGeometry ?? {};
+    return writable() ? geometry : registrationChanged();
   });
 
   // ========== Get Last Response (from transcript JSONL) ==========
@@ -2930,7 +2964,7 @@ export function registerSessionRoutes(
     }
     const mode = nativeOffice().officeSessionMode(JSON.stringify(req.body) ?? '');
     if (!mode) return reply.code(400).send(createErrorResponse(ApiErrorCode.INVALID_INPUT, 'Invalid request body'));
-    const session = findSessionOrFail(ctx, id, req);
+    const { session, writable } = sessionAccessOrFail(ctx, id, req);
     const refuse = (code: number, err: ApiErrorCode, msg: string) =>
       reply.code(code).send(createErrorResponse(err, msg));
     const stale = () => refuse(409, ApiErrorCode.CONFLICT, 'The original session or pane changed during the CLI switch');
@@ -2960,16 +2994,15 @@ export function registerSessionRoutes(
     if (!release) return refuse(409, ApiErrorCode.CONFLICT, 'A switch of this session is already running');
     try {
       const from = change.original;
-      const owner = session.owner;
-      const registered = ctx.captureSessionRegistration(session);
-      const original = () => registered() && ctx.mux.getSession(id) === muxRecord && session.owner === owner;
+      const original = () => ctx.mux.getSession(id) === muxRecord && writable();
       const current = () => original() && change.current();
       const oldPid = muxRecord.pid ?? null;
       // `respawn-pane -k` replaces the command, but a CLI that ignores SIGHUP/SIGTERM can outlive it, detached from
       // the pane. Only reported: nothing is signalled for it.
       const oldTree = await ctx.mux.paneTree(oldPid);
       const canSelect = () => original() && Boolean(session.pinned) && (muxRecord.pid ?? null) === oldPid;
-      const begin = change.begin(canSelect(), session.isBusy());
+      const busy = session.isBusy();
+      const begin = change.begin(canSelect(), busy);
       if (begin === 'stale') return stale();
       if (begin === 'busy') return refuse(409, ApiErrorCode.SESSION_BUSY, 'Session is busy');
       getLifecycleLog().log({
@@ -2980,15 +3013,14 @@ export function registerSessionRoutes(
         reason: 'requested',
         extra: { from, to: mode, by: 'owner', oldPid },
       });
-      if (!selection.select(() => canSelect() && !session.isBusy())) return stale();
+      if (!selection.select(() => !session.isBusy() && canSelect())) return stale();
       ctx.mux.updateSessionMode(id, mode);
       let restarted = false;
       try {
-        restarted = await ownerRestart(req, session, (stillCurrent, admitted) =>
-          session.restartCli(() => current() && stillCurrent(), () => current() && admitted()));
+        restarted = await ownerRestart(req, session, current);
       } catch (err) {
         if (err instanceof ProviderDispatchUnconfirmedError) {
-          if (change.settle(original(), 'unconfirmed') === 'hold') persistAndBroadcastSession(ctx, session);
+          if (change.settle(original(), 'unconfirmed') === 'hold') persistAndBroadcastSession(ctx, session, original);
           return refuse(409, ApiErrorCode.CONFLICT, err.message);
         }
         console.error('[mode] restart failed:', getErrorMessage(err));
@@ -2998,7 +3030,8 @@ export function registerSessionRoutes(
       if (settlement === 'restore') {
         if (!selection.restore(original)) return stale();
         ctx.mux.updateSessionMode(id, from);
-        persistAndBroadcastSession(ctx, session);
+        persistAndBroadcastSession(ctx, session, original);
+        if (!original()) return stale();
         getLifecycleLog().log({
           event: 'mode_set',
           sessionId: id,
@@ -3010,7 +3043,8 @@ export function registerSessionRoutes(
         return refuse(500, ApiErrorCode.OPERATION_FAILED, 'The pane did not restart; the session keeps its CLI');
       }
       if (settlement !== 'publish') return stale();
-      persistAndBroadcastSession(ctx, session);
+      persistAndBroadcastSession(ctx, session, current);
+      if (!current()) return stale();
       const newPid = muxRecord.pid ?? null;
       const leftover = (await ctx.mux.survivors(oldTree)).map((p) => p.pid);
       if (!current()) return stale();

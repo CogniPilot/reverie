@@ -499,16 +499,16 @@ describe('private delegated session-create authority', () => {
     const registration: any = new Proxy({}, { get: (_target, method) => (url: string, ...args: any[]) => {
       if (method === 'post') routes.set(url, args.at(-1));
     } });
-    const startInteractive = vi.fn(async () => {
+    const session = new Session({ id: other, workingDir: '/synthetic/project', mode: 'codex' });
+    const startInteractive = vi.spyOn(session, 'startInteractive').mockImplementation(async () => {
       if (phase === 'prepare') throw new Error('provider start must not be reached');
       await Promise.resolve();
       authorized = false;
     });
     const persistSessionState = vi.fn();
     const broadcast = vi.fn();
-    const session = { id: other, owner: undefined, mode: 'codex', isBusy: () => false, startInteractive };
     const context: any = {
-      ...liveSessionFixture(session as unknown as Session),
+      ...liveSessionFixture(session),
       store: { getConfig: () => ({}) }, mux: {},
       setupSessionListeners: async () => { await Promise.resolve(); if (phase === 'prepare') authorized = false; },
       persistSessionState, broadcast,

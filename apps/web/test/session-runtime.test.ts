@@ -100,6 +100,62 @@ describe('owner runtime transaction', () => {
     expect(session.getEnvOverridesForPersist()?.CODEX_HOME).toBe('/accounts/second');
   });
 
+  it('leaves a model reselection made during runtime preparation intact', () => {
+    const session = makeSession();
+    session.once('workspaceHookGenerationChanged', () => session.setCustomModel(undefined));
+    expect(() => session.configureRuntime({
+      mode: 'codex', sourceKey: 'subscription:second',
+      selection: { id: 'second', label: 'Second', provider: 'openai' }, env: {},
+    })).toThrow('The original runtime selection changed');
+    expect(session.mode).toBe('opencode');
+    expect(session.subscriptionProfile?.id).toBe('first');
+  });
+
+  it('cannot roll back over a newer model selection on the same CLI', () => {
+    const session = makeSession();
+    const rollback = session.configureRuntime({
+      mode: 'codex', sourceKey: 'subscription:second',
+      selection: { id: 'second', label: 'Second', provider: 'openai' }, env: {},
+    });
+    session.setCustomModel({ endpointId: 'next', modelId: 'trusted', label: 'Next', envKeys: [] });
+    expect(rollback()).toBe(false);
+    expect(session.customModel?.endpointId).toBe('next');
+    expect(session.mode).toBe('codex');
+    expect(session.subscriptionProfile?.id).toBe('second');
+  });
+
+  it('commits the endpoint and CLI together and can restore them together', () => {
+    const session = makeSession();
+    const local = { endpointId: 'box', modelId: 'selected', label: 'Fixture', envKeys: ['CLAUDE_CONFIG_DIR', 'LOCAL_URL'] };
+    const rollback = session.configureRuntime({
+      mode: 'claude', sourceKey: 'local:box', env: { CLAUDE_CONFIG_DIR: '/fixture/box', LOCAL_URL: 'fixture' }, customModel: local,
+    });
+    expect(session.getCustomModelForPersist()).toEqual(local);
+    expect(session.subscriptionProfile).toBeUndefined();
+    expect(session.getEnvOverridesForPersist()?.CLAUDE_CONFIG_DIR).toBe('/fixture/box');
+    expect(session.getEnvOverridesForPersist()?.LOCAL_URL).toBeUndefined();
+    expect(rollback()).toBe(true);
+    expect(session.customModel).toBeUndefined();
+    expect(session.mode).toBe('opencode');
+    expect(session.subscriptionProfile?.id).toBe('first');
+    expect(session.getEnvOverridesForPersist()?.CLAUDE_CONFIG_DIR).toBeUndefined();
+  });
+
+  it('rejects a mixed or mismatched local source before changing the runtime', () => {
+    const session = makeSession();
+    const local = { endpointId: 'box', modelId: 'selected', label: 'Fixture', envKeys: [] };
+    for (const candidate of [
+      { sourceKey: 'local:other', customModel: local },
+      { sourceKey: 'local:box', selection: session.subscriptionProfile, customModel: local },
+      { sourceKey: 'local:box' },
+    ]) {
+      expect(() => session.configureRuntime({ mode: 'claude', env: {}, ...candidate })).toThrow();
+      expect(session.mode).toBe('opencode');
+      expect(session.subscriptionProfile?.id).toBe('first');
+      expect(session.toState().openCodeConfig?.continueSession).toBe('ses_exact');
+    }
+  });
+
   it('keeps a credential refresh observed during runtime preparation', () => {
     const session = makeSession();
     session.once('workspaceHookGenerationChanged', () => {

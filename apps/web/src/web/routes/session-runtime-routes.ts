@@ -16,7 +16,7 @@ import { getDataDir } from '../../config/instance.js';
 import { findSessionOrFail, invalidBody, ownerFor, resolveParentSessionId } from '../route-helpers.js';
 import { hireEffort } from './company-hire-routes.js';
 import { nativeOffice, type NativeOwnerStopReply, type NativeRuntimeRequest } from '../../owner-auth/native-module.js';
-import type { SessionMode } from '../../types.js';
+import type { CustomModelBookkeeping, SessionMode } from '../../types.js';
 import { restartEligibility, runtimeSwitches } from '../../session-restart-policy.js';
 export { runtimeSwitches } from '../../session-restart-policy.js';
 
@@ -287,7 +287,7 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
       };
       let selection: typeof session.subscriptionProfile;
       let env: Record<string, string> = {};
-      let custom: { endpointId: string; modelId: string; label: string; envKeys: string[]; configDir?: string; launchModel?: string } | undefined;
+      let custom: CustomModelBookkeeping | undefined;
       let model = body.model;
       if (body.source.kind === 'subscription') {
         const account = await selectedSubscription(body.source.profileId, body.mode);
@@ -316,12 +316,11 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
         'claim-intent': async () => { await intent?.claim(); },
         'configure': () => {
           rollback = session.configureRuntime({
-            mode: body.mode as SessionMode, selection, env, sourceKey, model,
+            mode: body.mode as SessionMode, selection, env, sourceKey, model, customModel: custom,
             effort: body.effort, effortField: effort.field, preserveRecipe,
           }, current);
           runtimeCurrent = session.captureRuntimeSelection();
           ctx.mux?.updateSessionMode(id, session.mode);
-          if (custom && !preserveRecipe) session.setCustomModel(custom, env);
           session.setPinned(true);
         },
         'start-detached': async () => {

@@ -49,6 +49,9 @@ enum RuntimeOperation {
 pub enum AttachedStartEffect {
     PrepareListeners,
     Launch,
+    Record,
+    Persist,
+    Announce,
     Publish,
 }
 
@@ -67,7 +70,10 @@ impl AttachedStart {
     fn new() -> Self {
         use AttachedStartEffect::*;
         Self {
-            effects: Sequence::new([PrepareListeners, Launch, Publish].into()),
+            // Persistence and broadcasts can each change the original registration.
+            effects: Sequence::new(
+                [PrepareListeners, Launch, Record, Persist, Announce, Publish].into(),
+            ),
             outcome: StartOutcome {
                 status: StartStatus::Ready,
                 dispatched: false,

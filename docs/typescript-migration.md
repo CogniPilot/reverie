@@ -1297,6 +1297,14 @@ discoveries. The console's filesystem observer supplies newly added paths
 after writes stabilize, then forwards native image and attachment events to
 the existing history and SSE handlers.
 
+For an attached start, Rust checks the original session and its runtime before
+preparing listeners, launching, recording the start, persisting state and
+publishing each event. A lost grant after launch calls for inspection. The
+Office does not issue a second launch. The console supplies caller access
+and the effect handles. Rust also commits a local model and its CLI selection
+together. Replacing either one invalidates an outstanding endpoint lookup
+or rollback, even when the visible choice is unchanged.
+
 Rust binds each console listener set to one live session registration. Replacing
 the Session object revokes its listeners even when the tab keeps its insertion
 slot. The console keeps the callback references for detaching and checks the

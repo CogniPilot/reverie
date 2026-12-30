@@ -9,7 +9,7 @@ use napi::{Error, Result, bindgen_prelude::Utf16String};
 use napi_derive::napi;
 use reverie_core::{
     session_environment::EnvironmentRollback,
-    session_terminal::runtime::{Runtime, RuntimeGeneration, RuntimeSnapshot},
+    session_terminal::runtime::{Runtime, RuntimeSelection, RuntimeSnapshot},
 };
 
 pub mod recipe;
@@ -24,11 +24,11 @@ pub struct OfficeRuntimeChange {
 
 enum Stage {
     Captured {
-        runtime: RuntimeGeneration,
+        runtime: RuntimeSelection,
         environment: OfficeEnvironmentLaunchCheck,
     },
     Selected {
-        runtime: RuntimeGeneration,
+        runtime: RuntimeSelection,
         environment: EnvironmentRollback,
     },
     RolledBack,
@@ -55,7 +55,7 @@ impl OfficeSessionRuntime {
             before: runtime.snapshot(),
             conversation: conversation.capture(),
             stage: Stage::Captured {
-                runtime: runtime.generation(),
+                runtime: runtime.capture_selection(),
                 environment: environment.capture_launch(Vec::new().into()),
             },
         }
@@ -84,7 +84,7 @@ impl OfficeRuntimeChange {
         let rollback = environment.capture_rollback();
         prepared.commit(&mut runtime, environment, conversation);
         self.stage = Stage::Selected {
-            runtime: runtime.generation(),
+            runtime: runtime.capture_selection(),
             environment: rollback,
         };
         Ok(())
@@ -106,7 +106,7 @@ impl OfficeRuntimeChange {
         let rollback = environment.capture_rollback();
         environment.select_account(request.environment);
         self.stage = Stage::Selected {
-            runtime: runtime.generation(),
+            runtime: runtime.capture_selection(),
             environment: rollback,
         };
         Ok(())
@@ -126,7 +126,7 @@ impl OfficeRuntimeChange {
         else {
             return false;
         };
-        if !runtime.runtime.borrow().generation_current(selected)
+        if !runtime.runtime.borrow().selection_current(selected)
             || !conversation.same_session(&self.conversation)
             || !environment.restore_rollback(rollback)
         {
@@ -146,10 +146,10 @@ impl OfficeRuntimeChange {
         environment: &OfficeSessionEnvironment,
     ) -> Result<()> {
         if let Stage::Captured {
-            runtime: generation,
+            runtime: selected,
             environment: scope,
         } = &self.stage
-            && runtime.generation_current(generation)
+            && runtime.selection_current(selected)
             && environment.launch_current(scope, Vec::new().into())
         {
             return Ok(());

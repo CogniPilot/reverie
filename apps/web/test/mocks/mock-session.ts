@@ -377,11 +377,23 @@ export class MockSession extends EventEmitter {
 
   /** Mirrors Session.setMode (POST /api/sessions/:id/mode). */
   private modeRuntime?: import('../../src/owner-auth/native-module.js').NativeSessionRuntime;
-  prepareModeSwitch(target: SessionMode) {
+  private runtimeForSelection() {
     if (this.modeRuntime?.mode !== this.mode) {
       this.modeRuntime = new (nativeOffice().OfficeSessionRuntime)(this.mode as SessionMode, this.mode !== 'shell');
     }
-    const change = this.modeRuntime.modeSwitch(target);
+    return this.modeRuntime;
+  }
+
+  captureRuntimeSelection() {
+    const runtime = this.runtimeForSelection();
+    const generation = runtime.generation();
+    const modelWrites = this.setCustomModel.mock.calls.length;
+    return () => this.mode === runtime.mode && runtime === this.modeRuntime && runtime.generationCurrent(generation)
+      && modelWrites === this.setCustomModel.mock.calls.length;
+  }
+
+  prepareModeSwitch(target: SessionMode) {
+    const change = this.runtimeForSelection().modeSwitch(target);
     return {
       change,
       select: (current: () => boolean) => {

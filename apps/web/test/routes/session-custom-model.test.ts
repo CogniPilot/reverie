@@ -253,6 +253,66 @@ describe('POST /api/sessions/:id/custom-model', () => {
     expect(readFileSync(marker, 'utf8')).toBe('keep');
   });
 
+  it.each(['owner', 'cli', 'model', 'busy'] as const)('refuses a stale model lookup after a change to %s', async (change) => {
+    const { app, ctx } = await setup();
+    const session = ctx._session;
+    session.mode = 'claude';
+    fetchMock.mockImplementationOnce(async () => {
+      if (change === 'owner') session.owner = 'next-owner';
+      if (change === 'busy') session.isBusy.mockReturnValue(true);
+      if (change === 'cli') {
+        session.setMode('shell');
+        session.setMode('claude');
+      }
+      if (change === 'model') session.setCustomModel(undefined);
+      return new Response('not found', { status: 404 });
+    });
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sessions/test-session-1/custom-model',
+      payload: { endpointId: 'ep1', modelId: 'qwen3' },
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(res.json().errorCode).toBe(change === 'busy' ? 'SESSION_BUSY' : 'CONFLICT');
+    expect(session.setCustomModel).toHaveBeenCalledTimes(change === 'model' ? 1 : 0);
+    expect(session.restartCli).not.toHaveBeenCalled();
+    expect(ctx.persistSessionState).not.toHaveBeenCalled();
+    expect(ctx.broadcast).not.toHaveBeenCalled();
+  });
+
+  it.each(['apply', 'clear'] as const)('does not publish a model %s after the restart loses its owner', async (action) => {
+    const { app, ctx } = await setup();
+    const session = ctx._session;
+    session.mode = 'claude';
+    session.restartCli.mockImplementationOnce(async () => {
+      session.owner = 'next-owner';
+      return true;
+    });
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/sessions/test-session-1/custom-model',
+      payload: action === 'clear' ? { clear: true } : { endpointId: 'ep1', modelId: 'qwen3' },
+    });
+    expect(session.restartCli).toHaveBeenCalledOnce();
+    expect(res.statusCode).toBe(409);
+    expect(res.json()).not.toHaveProperty('customModel');
+    expect(ctx.persistSessionState).not.toHaveBeenCalled();
+    expect(ctx.broadcast).not.toHaveBeenCalled();
+  });
+
+  it('stops an old model result at the persistence callback and releases the runtime claim', async () => {
+    const { app, ctx } = await setup();
+    const session = ctx._session;
+    session.mode = 'claude';
+    ctx.persistSessionState.mockImplementationOnce(() => { session.setCustomModel(undefined); });
+    const clear = () => app.inject({ method: 'POST', url: '/api/sessions/test-session-1/custom-model', payload: { clear: true } });
+    expect((await clear()).statusCode).toBe(409);
+    expect(ctx.persistSessionState).toHaveBeenCalledOnce();
+    expect(ctx.broadcast).not.toHaveBeenCalled();
+    expect((await clear()).statusCode).toBe(200);
+    expect(ctx.broadcast).toHaveBeenCalledOnce();
+  });
+
   it('keeps a replacement session intact if the endpoint lookup outlives its registration', async () => {
     const { app, ctx } = await setup();
     const original = ctx.sessions.get('test-session-1')!;

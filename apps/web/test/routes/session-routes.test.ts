@@ -131,6 +131,148 @@ async function createEnvelopeHarness(
   return { app, ctx };
 }
 
+describe('effects on the originally selected live session', () => {
+  let registry: LiveSessionMap;
+  let guarded: LocalHarness;
+
+  beforeEach(async () => {
+    registry = new LiveSessionMap();
+    guarded = await createEnvelopeHarness(
+      (app, ctx) => registerSessionRoutes(app, ctx, { verifiedOwner: trustedFixtureOwner }),
+      registry,
+    );
+  });
+
+  afterEach(async () => { await guarded.app.close(); });
+
+  // The same JS object, owner, mode and public ID can return under a new registration.
+  function rebind() {
+    const { sessions, _session: session } = guarded.ctx;
+    expect(sessions.delete(session.id)).toBe(true);
+    sessions.set(session.id, session);
+  }
+
+  it('refuses a prompt when provider preflight reselects the same CLI', async () => {
+    const { _session: session, broadcast } = guarded.ctx;
+    session.assertProviderLaunchAdmission.mockImplementationOnce(() => {
+      const previous = session.mode;
+      session.setMode('shell');
+      session.setMode(previous);
+    });
+    const res = await guarded.app.inject({
+      method: 'POST', url: `/api/sessions/${session.id}/run`, payload: { prompt: 'observe' },
+    });
+    expect(res.statusCode).toBe(409);
+    expect(session.runPrompt).not.toHaveBeenCalled();
+    expect(broadcast).not.toHaveBeenCalled();
+  });
+
+  it.each(['cli', 'model'])('refuses an interactive launch after listener setup replaces the %s', async change => {
+    const { _session: session, setupSessionListeners, broadcast } = guarded.ctx;
+    setupSessionListeners.mockImplementationOnce(() => {
+      if (change === 'model') session.setCustomModel(undefined);
+      else {
+        const previous = session.mode;
+        session.setMode('shell');
+        session.setMode(previous);
+      }
+    });
+    const res = await guarded.app.inject({ method: 'POST', url: `/api/sessions/${session.id}/interactive` });
+    expect(res.statusCode).toBe(409);
+    expect(session.startInteractive).not.toHaveBeenCalled();
+    expect(broadcast).not.toHaveBeenCalled();
+  });
+
+  it('refuses a run if provider preflight replaces the original registration', async () => {
+    const { _session: session, broadcast } = guarded.ctx;
+    session.assertProviderLaunchAdmission.mockImplementationOnce(rebind);
+    const res = await guarded.app.inject({
+      method: 'POST', url: `/api/sessions/${session.id}/run`, payload: { prompt: 'observe' },
+    });
+    expect(res.statusCode).toBe(409);
+    expect(session.runPrompt).not.toHaveBeenCalled();
+    expect(broadcast).not.toHaveBeenCalled();
+  });
+
+  it('does not announce an accepted prompt on a successor session', async () => {
+    const { _session: session, broadcast } = guarded.ctx;
+    session.runPrompt.mockImplementationOnce(async () => rebind());
+    const res = await guarded.app.inject({
+      method: 'POST', url: `/api/sessions/${session.id}/run`, payload: { prompt: 'observe' },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(session.runPrompt).toHaveBeenCalledOnce();
+    expect(broadcast).not.toHaveBeenCalled();
+  });
+
+  it.each(['interactive', 'shell'])('refuses %s if the placement check sees a new registration', async kind => {
+    const { _session: session, setupSessionListeners } = guarded.ctx;
+    Object.defineProperty(session, 'remote', {
+      configurable: true,
+      get() {
+        Object.defineProperty(session, 'remote', { configurable: true, value: undefined });
+        rebind();
+        return undefined;
+      },
+    });
+    const res = await guarded.app.inject({ method: 'POST', url: `/api/sessions/${session.id}/${kind}` });
+    expect(res.statusCode).toBe(409);
+    expect(setupSessionListeners).not.toHaveBeenCalled();
+    expect(session.startInteractive).not.toHaveBeenCalled();
+    expect(session.startShell).not.toHaveBeenCalled();
+  });
+
+  it('stops publication after persistence changes the registration', async () => {
+    const { _session: session, broadcast, persistSessionState } = guarded.ctx;
+    persistSessionState.mockImplementationOnce(rebind);
+    const res = await guarded.app.inject({ method: 'POST', url: `/api/sessions/${session.id}/interactive` });
+    expect(res.statusCode).toBe(409);
+    expect(session.startInteractive).toHaveBeenCalledOnce();
+    expect(persistSessionState).toHaveBeenCalledOnce();
+    expect(broadcast).not.toHaveBeenCalled();
+  });
+
+  it('ends publication when an interactive notification replaces the original registration', async () => {
+    const { _session: session, broadcast, getSessionStateWithRespawn } = guarded.ctx;
+    broadcast.mockImplementationOnce(rebind);
+    const res = await guarded.app.inject({ method: 'POST', url: `/api/sessions/${session.id}/shell` });
+    expect(res.statusCode).toBe(409);
+    expect(session.startShell).toHaveBeenCalledOnce();
+    expect(broadcast).toHaveBeenCalledOnce();
+    expect(getSessionStateWithRespawn).not.toHaveBeenCalled();
+  });
+
+  it('keeps a closing terminal read-only until a new resize request after cleanup', async () => {
+    const { _session: session } = guarded.ctx;
+    const cleanup = registry.claimCleanup(session.id, false)!;
+    const resize = () => guarded.app.inject({
+      method: 'POST', url: `/api/sessions/${session.id}/resize`, payload: { cols: 100, rows: 32 },
+    });
+    expect((await resize()).statusCode).toBe(409);
+    expect(session.resize).not.toHaveBeenCalled();
+    expect(cleanup.release()).toBe(true);
+    expect((await resize()).statusCode).toBe(200);
+    expect(session.resize).toHaveBeenCalledOnce();
+  });
+
+  it('withholds the private resize handoff when the view is replaced during selection', async () => {
+    const { _session: session } = guarded.ctx;
+    Object.assign(session, {
+      frontTerminalResizeScope: () => {
+        rebind();
+        return { handle: 7, view: 2 };
+      },
+    });
+    const res = await guarded.app.inject({
+      method: 'POST', url: `/api/sessions/${session.id}/resize`, payload: { cols: 100, rows: 32 },
+      headers: { 'x-reverie-terminal-resize': '1' },
+    });
+    expect(res.statusCode).toBe(409);
+    expect(res.headers['x-reverie-terminal-resize']).toBeUndefined();
+    expect(session.resize).not.toHaveBeenCalled();
+  });
+});
+
 describe('session-routes', () => {
   let harness: LocalHarness;
 

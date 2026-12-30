@@ -82,6 +82,22 @@ impl LaunchSettings {
         previous
     }
 
+    /// Replace endpoint bookkeeping and account overrides in one synchronous edit.
+    pub fn replace_source(
+        &mut self,
+        environment: &mut SessionEnvironment,
+        source: source::RecipeSource,
+        assign: Vec<EnvEntry>,
+    ) {
+        let (model, subscription) = match source {
+            source::RecipeSource::Account(account) => (None, account),
+            source::RecipeSource::Local(model) => (Some(model), None),
+        };
+        self.replace_custom_model(environment, model, Vec::new());
+        environment.select_account(assign);
+        self.set_subscription(subscription);
+    }
+
     pub fn custom_model_revision(&self) -> CustomModelRevision {
         CustomModelRevision(Arc::clone(&self.custom_model_revision))
     }

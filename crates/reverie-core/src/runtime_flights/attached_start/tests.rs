@@ -24,7 +24,7 @@ fn a_start_excludes_changes_and_dispatches_once() {
     let turns: Vec<_> = driver.take_turns().unwrap().collect();
     assert_eq!(
         turns.iter().map(Turn::effect).collect::<Vec<_>>(),
-        [PrepareListeners, Launch, Publish]
+        [PrepareListeners, Launch, Record, Persist, Announce, Publish]
     );
     assert!(flights.reserve_start_driver(&id, first).is_none());
     assert!(!flights.authorize_start_turn(&id, first, &turns[1], &ready()));
@@ -36,12 +36,45 @@ fn a_start_excludes_changes_and_dispatches_once() {
         ..ready()
     };
     assert_eq!(flights.observe_start(&id, first, &busy), StartStatus::Ready);
-    assert!(flights.authorize_start_turn(&id, first, &turns[2], &busy));
+    for turn in &turns[2..] {
+        assert!(flights.authorize_start_turn(&id, first, turn, &busy));
+        assert!(!flights.authorize_start_turn(&id, first, turn, &busy));
+    }
     assert!(flights.release(&id, first));
     let second = flights.claim_change(id.clone()).unwrap();
     assert!(!flights.authorize_start_turn(&id, second, &turns[2], &ready()));
     assert!(!flights.release(&id, first));
     assert_eq!(flights.current(&id), Some(second));
+}
+
+#[test]
+fn losing_registration_after_dispatch_blocks_every_remaining_publication() {
+    let id = vec![13];
+    for boundary in 2..6 {
+        let mut flights = SessionRuntimeFlights::default();
+        let claim = flights.claim_start(id.clone(), &ready()).unwrap();
+        let driver = flights.reserve_start_driver(&id, claim).unwrap();
+        let turns: Vec<_> = driver.take_turns().unwrap().collect();
+        for turn in &turns[..boundary] {
+            assert!(flights.authorize_start_turn(&id, claim, turn, &ready()));
+        }
+        let changed = StartEvidence {
+            registered: false,
+            ..ready()
+        };
+        assert!(!flights.authorize_start_turn(&id, claim, &turns[boundary], &changed));
+        for turn in &turns[boundary..] {
+            assert!(!flights.authorize_start_turn(&id, claim, turn, &ready()));
+        }
+        assert_eq!(
+            flights.start_outcome(&id, claim),
+            Some(StartOutcome {
+                status: StartStatus::Changed,
+                dispatched: true
+            })
+        );
+        assert!(flights.release(&id, claim));
+    }
 }
 
 #[test]

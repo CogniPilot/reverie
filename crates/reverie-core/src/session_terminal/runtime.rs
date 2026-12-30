@@ -86,6 +86,13 @@ impl RuntimeGeneration {
     }
 }
 
+/// The CLI and endpoint that an asynchronous configuration read belongs to.
+/// Clearing a model or reselecting the same CLI also invalidates the read.
+pub struct RuntimeSelection {
+    generation: RuntimeGeneration,
+    model: launch::CustomModelRevision,
+}
+
 pub struct VersionProbe(RuntimeGeneration);
 
 impl Runtime {
@@ -177,6 +184,18 @@ impl Runtime {
         self.generation.same(&generation.0)
     }
 
+    pub fn capture_selection(&self) -> RuntimeSelection {
+        RuntimeSelection {
+            generation: self.generation(),
+            model: self.launch().custom_model_revision(),
+        }
+    }
+
+    pub fn selection_current(&self, selection: &RuntimeSelection) -> bool {
+        self.generation_current(&selection.generation)
+            && self.launch().custom_model_current(&selection.model)
+    }
+
     pub fn version_probe(&self) -> Option<VersionProbe> {
         self.version()
             .is_none()
@@ -224,6 +243,27 @@ mod tests {
 
     fn units(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()
+    }
+
+    #[test]
+    fn selection_binds_both_the_cli_and_model_revision() {
+        let mut runtime = Runtime::new(units("claude"), true, None);
+        let mut environment = crate::session_environment::SessionEnvironment::default();
+        let before_clear = runtime.capture_selection();
+        let version = runtime.version_probe().unwrap();
+        assert!(runtime.selection_current(&before_clear));
+        runtime
+            .launch_mut()
+            .replace_custom_model(&mut environment, None, Vec::new());
+        assert!(!runtime.selection_current(&before_clear));
+        assert!(runtime.version_probe_current(&version));
+
+        let after_clear = runtime.capture_selection();
+        assert!(runtime.selection_current(&after_clear));
+        runtime.select(units("shell"), false);
+        runtime.select(units("claude"), true);
+        assert!(!runtime.selection_current(&after_clear));
+        assert!(!runtime.selection_current(&before_clear));
     }
 
     #[test]

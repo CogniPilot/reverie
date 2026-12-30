@@ -3,7 +3,7 @@ use super::deadline::{Deadline, DeadlineListener};
 use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
 use reverie_core::session_terminal::runtime::{
-    Priority, PriorityUpdate, Runtime, RuntimeGeneration, RuntimeSnapshot, VersionProbe,
+    Priority, PriorityUpdate, Runtime, RuntimeSelection, RuntimeSnapshot, VersionProbe,
 };
 use std::{cell::RefCell, rc::Rc, time::Duration};
 use tokio::sync::watch;
@@ -28,7 +28,7 @@ pub struct OfficeSessionRuntime {
 }
 
 #[napi]
-pub struct OfficeRuntimeGeneration(RuntimeGeneration);
+pub struct OfficeRuntimeGeneration(RuntimeSelection);
 
 #[napi(object, object_from_js = false)]
 pub struct OfficeCliBanner {
@@ -169,12 +169,12 @@ impl OfficeSessionRuntime {
 
     #[napi]
     pub fn generation(&self) -> OfficeRuntimeGeneration {
-        OfficeRuntimeGeneration(self.runtime.borrow().generation())
+        OfficeRuntimeGeneration(self.runtime.borrow().capture_selection())
     }
 
     #[napi]
     pub fn generation_current(&self, generation: &OfficeRuntimeGeneration) -> bool {
-        self.runtime.borrow().generation_current(&generation.0)
+        self.runtime.borrow().selection_current(&generation.0)
     }
 
     #[napi(getter)]

@@ -54,6 +54,15 @@ function session(extra: Partial<ConstructorParameters<typeof Session>[0]> = {}) 
     ...extra,
   });
 }
+it('invalidates an earlier runtime selection even when clearing an already clear model', () => {
+  const original = session();
+  const selected = original.captureRuntimeSelection();
+  expect(selected()).toBe(true);
+  original.setCustomModel(undefined);
+  expect(selected()).toBe(false);
+  expect(original.captureRuntimeSelection()()).toBe(true);
+});
+
 async function acknowledge(original: Session, transport: 'native-ordinary' | 'local-mux' = 'native-ordinary') {
   const operation = store.stageProviderLaunch(original, {
     transport,

@@ -7,7 +7,7 @@ use reverie_core::{
     session_tab::SessionTab,
     session_terminal::{
         RestoreTarget, RestoreTransport, SessionTerminal,
-        runtime::{Runtime, RuntimeGeneration, launch::CustomModelRevision},
+        runtime::{Runtime, RuntimeSelection},
     },
 };
 use reverie_store::office_sessions::restore::{
@@ -20,9 +20,8 @@ pub struct SettingsRestore {
     effects: RestoreEffects,
     tab: Rc<RefCell<SessionTab>>,
     runtime: Rc<RefCell<Runtime>>,
-    generation: RuntimeGeneration,
+    selection: RuntimeSelection,
     transport: RestoreTransport,
-    model: CustomModelRevision,
     environment: EnvironmentLaunchCheck,
 }
 
@@ -39,8 +38,7 @@ impl SettingsRestore {
         // invalidate an outstanding endpoint read.
         let effects = RestoreEffects::new(saved, matches!(target, RestoreTarget::SurvivingPane))?;
         let (claim, runtime) = session.reserve_restore();
-        let generation = runtime.borrow().generation();
-        let model = runtime.borrow().launch().custom_model_revision();
+        let selection = runtime.borrow().capture_selection();
         let transport = terminal.restore_transport(target);
         let environment = environment.capture_launch(environment_recipe());
         Ok(Self {
@@ -48,18 +46,14 @@ impl SettingsRestore {
             effects,
             tab,
             runtime,
-            generation,
-            model,
+            selection,
             transport,
             environment,
         })
     }
 
     fn binding_current(&self) -> bool {
-        let runtime = self.runtime.borrow();
-        self.claim.current()
-            && runtime.generation_current(&self.generation)
-            && runtime.launch().custom_model_current(&self.model)
+        self.claim.current() && self.runtime.borrow().selection_current(&self.selection)
     }
 
     /// A model rebuild can write configuration before returning its environment.
@@ -106,7 +100,8 @@ impl SettingsRestore {
         ) {
             return false;
         }
-        self.model = runtime.launch().custom_model_revision();
+        // Only this restore can replace the model during the exclusive borrow.
+        self.selection = runtime.capture_selection();
         true
     }
 

@@ -26,7 +26,7 @@ export interface NativeRuntimeFlights {
 }
 
 type RuntimeChangeEffect = 'claim-intent' | 'configure' | 'start-detached' | 'restart-attached' | 'persist' | 'notify';
-type AttachedStartEffect = 'prepare-listeners' | 'launch' | 'publish';
+type AttachedStartEffect = 'prepare-listeners' | 'launch' | 'record' | 'persist' | 'announce' | 'publish';
 
 export type StartStatus = 'ready' | 'changed' | 'stopped' | 'forbidden' | 'busy';
 

@@ -1,8 +1,8 @@
 //! Prepare and commit the native account, conversation and provider recipe.
-use super::super::launch::decode_subscription;
+use super::super::launch::{decode_local_model, decode_subscription};
 use crate::node::{
     session_conversation::OfficeSessionConversation,
-    session_environment::{OfficeEnvEntry, OfficeSessionEnvironment},
+    session_environment::{OfficeEnvEntry, OfficeSessionEnvironment, entries},
 };
 use napi::{Error, Result, bindgen_prelude::Utf16String};
 use napi_derive::napi;
@@ -11,7 +11,7 @@ use reverie_core::session_terminal::{
     conversation::{RuntimeScope, RuntimeSwitch},
     runtime::{
         Runtime, RuntimeSnapshot,
-        launch::{LaunchText, source::Subscription},
+        launch::{LaunchText, source::RecipeSource},
     },
 };
 use std::sync::Arc;
@@ -25,6 +25,7 @@ pub struct OfficeRuntimeRecipe {
     pub previous_legacy_field: Option<Utf16String>,
     pub legacy: Option<OfficeLegacyRecipe>,
     pub subscription: Option<String>,
+    pub custom_model: Option<String>,
     pub model: Option<Utf16String>,
     pub effort: Option<Utf16String>,
     pub effort_field: Option<Utf16String>,
@@ -56,7 +57,7 @@ pub(super) struct PreparedRecipe {
     conversation: OfficeSessionConversation,
     mode: Vec<u16>,
     accepts_prompts: bool,
-    subscription: Option<Subscription>,
+    source: RecipeSource,
     model: Option<Vec<u16>>,
     effort: Option<Vec<u16>>,
     resume: Option<Vec<u16>>,
@@ -73,7 +74,12 @@ impl PreparedRecipe {
         recipe: OfficeRuntimeRecipe,
     ) -> Result<Self> {
         let change = conversation_change(before, &recipe)?;
-        let subscription = recipe.subscription.map(decode_subscription).transpose()?;
+        let source = RecipeSource::select(
+            &recipe.source,
+            recipe.subscription.map(decode_subscription).transpose()?,
+            recipe.custom_model.map(decode_local_model).transpose()?,
+        )
+        .ok_or_else(invalid)?;
         let mut next = conversation.capture();
         let thread = next.switch_runtime(previous_conversation, change)?;
         let model = recipe.model.map(|value| value.to_vec());
@@ -100,7 +106,7 @@ impl PreparedRecipe {
             conversation: next,
             mode: recipe.mode.to_vec(),
             accepts_prompts: recipe.accepts_prompts,
-            subscription,
+            source,
             model,
             effort,
             resume,
@@ -117,9 +123,11 @@ impl PreparedRecipe {
     ) {
         runtime.select(self.mode, self.accepts_prompts);
         let launch = runtime.launch_mut();
-        launch.replace_custom_model(environment.state_mut(), None, Vec::new());
-        environment.select_account(self.environment);
-        launch.set_subscription(self.subscription);
+        launch.replace_source(
+            environment.state_mut(),
+            self.source,
+            entries(self.environment),
+        );
         launch.set_text(LaunchText::Model, self.model);
         launch.set_text(LaunchText::Effort, self.effort);
         if let Some((field, wire)) = self.legacy {

@@ -4,7 +4,10 @@ use crate::node::session_environment::{OfficeEnvEntry, OfficeSessionEnvironment,
 use napi::{Error, Result, bindgen_prelude::Utf16String};
 use napi_derive::napi;
 use reverie_contracts::{cli_launch::project_session_launch_options, js_json};
-use reverie_core::session_terminal::runtime::launch::{LaunchText, source::Subscription};
+use reverie_core::session_terminal::runtime::launch::{
+    LaunchText,
+    source::{LocalModel, Subscription},
+};
 use reverie_store::office_sessions::launch_source;
 use std::sync::Arc;
 
@@ -100,9 +103,7 @@ impl OfficeSessionRuntime {
         json: Option<String>,
         assign: Vec<OfficeEnvEntry>,
     ) -> Result<OfficeCustomModelRemoval> {
-        let value = json
-            .map(|json| launch_source::local_model(json).ok_or_else(invalid))
-            .transpose()?;
+        let value = json.map(decode_local_model).transpose()?;
         let previous = self.runtime.borrow_mut().launch_mut().replace_custom_model(
             environment.state_mut(),
             value,
@@ -142,6 +143,10 @@ impl OfficeSessionRuntime {
             .set_subscription(subscription);
         Ok(())
     }
+}
+
+pub(super) fn decode_local_model(json: String) -> Result<LocalModel> {
+    launch_source::local_model(json).ok_or_else(invalid)
 }
 
 pub(super) fn decode_subscription(json: String) -> Result<Subscription> {

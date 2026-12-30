@@ -702,6 +702,7 @@ interface NativeRuntimeChange {
     previousLegacyField?: string;
     legacy?: { field: string; threadKey: 'continue-session' | 'resume-session-id' };
     subscription?: string;
+    customModel?: string;
     model?: string;
     effort?: string;
     effortField?: string;

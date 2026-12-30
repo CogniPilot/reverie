@@ -2474,6 +2474,7 @@ export class Session extends EventEmitter {
   /** Stage an owner-selected runtime. The returned rollback never serializes private environment values. */
   configureRuntime(options: {
     mode: SessionMode; selection?: SessionState['subscriptionProfile']; env: Record<string, string>;
+    customModel?: CustomModelBookkeeping;
     sourceKey: string; model?: string; effort?: string; effortField?: string; preserveRecipe?: boolean;
   }, originalCurrent: () => boolean = () => true): () => boolean {
     this._assertProviderEffectAdmission();
@@ -2512,6 +2513,7 @@ export class Session extends EventEmitter {
             threadKey: legacySubscriptionThreadKey(options.mode) === 'continueSession' ? 'continue-session' : 'resume-session-id',
           } : undefined,
           subscription: selection,
+          customModel: JSON.stringify(options.customModel),
           model: options.model,
           effort: options.effort,
           effortField: options.effortField,

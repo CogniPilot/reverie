@@ -149,6 +149,18 @@ describe('POST /api/sessions/:id/mode', () => {
     untouched();
   });
 
+  it('does not publish a switched mode to a session reinserted during persistence', async () => {
+    h.ctx.persistSessionState.mockImplementationOnce(() => {
+      const session = h.ctx._session;
+      h.ctx.sessions.delete(session.id);
+      h.ctx.sessions.set(session.id, session);
+    });
+    expect((await post({ mode: 'claude' })).statusCode).toBe(409);
+    expect(h.ctx._session.restartCli).toHaveBeenCalledOnce();
+    expect(h.ctx.broadcast).not.toHaveBeenCalled();
+    expect(tree.left).not.toHaveBeenCalled();
+  });
+
   it('refuses an inspected mode that was replaced and selected again before dispatch', async () => {
     tree.snapshot.mockImplementationOnce(() => {
       h.ctx._session.setMode('shell');

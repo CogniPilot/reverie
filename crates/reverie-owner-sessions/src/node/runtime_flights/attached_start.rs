@@ -16,6 +16,9 @@ use reverie_core::{
 pub enum OfficeAttachedStartEffect {
     PrepareListeners,
     Launch,
+    Record,
+    Persist,
+    Announce,
     Publish,
 }
 
@@ -55,6 +58,9 @@ impl OfficeAttachedStartTurn {
         match self.0.effect() {
             AttachedStartEffect::PrepareListeners => OfficeAttachedStartEffect::PrepareListeners,
             AttachedStartEffect::Launch => OfficeAttachedStartEffect::Launch,
+            AttachedStartEffect::Record => OfficeAttachedStartEffect::Record,
+            AttachedStartEffect::Persist => OfficeAttachedStartEffect::Persist,
+            AttachedStartEffect::Announce => OfficeAttachedStartEffect::Announce,
             AttachedStartEffect::Publish => OfficeAttachedStartEffect::Publish,
         }
     }
