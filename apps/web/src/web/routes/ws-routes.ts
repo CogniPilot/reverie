@@ -46,7 +46,7 @@ import { isAllowedRequestHost, isAllowedRequestOrigin, type HostPolicy } from '.
 import { nativeOffice } from '../../owner-auth/native-module.js';
 import { terminalReadsInFront } from '../../rust-front/terminal-reads.js';
 import { terminalConnections } from '../../rust-front/terminal-connections.js';
-import { terminalAccess } from '../route-helpers.js';
+import { sessionAccess } from '../route-helpers.js';
 import { browserInputNeedsReload, INPUT_PROTOCOL_QUERY, INPUT_RELOAD_MESSAGE } from '../browser-input-protocol.js';
 
 /** How often to ping each WebSocket client (ms). Detects stale connections that
@@ -86,14 +86,13 @@ export function registerWsRoutes(app: FastifyInstance, ctx: SessionPort & Pick<E
       }
 
       const { id } = req.params;
-      const access = terminalAccess(ctx, id, req);
+      const access = sessionAccess(ctx, id, req);
       if (!access) {
         if (ctx.sessions.has(id)) socket.close(4003, 'Forbidden');
         else socket.close(4004, 'Session not found');
         return;
       }
-      const { session, current: currentSession } = access;
-      const writable = access.captureWrite();
+      const { session, current: currentSession, writable } = access;
 
       // Structured transport logging — surfaces WS open/close/timeout churn so the
       // tunnel-flap behavior (COD-134) is observable in the server logs. Fastify is

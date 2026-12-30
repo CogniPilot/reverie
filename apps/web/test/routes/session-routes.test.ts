@@ -785,6 +785,7 @@ describe('session-routes', () => {
         for (const session of [visible, hidden]) registry.set(session.id, session);
         ctx.sessionReads = {
           list: user => registry.readList(user, observe),
+          access: (id, user) => registry.captureRead(id, user),
           response: (id, user) => registry.readResponse(id, user),
           detail: (id, user) => registry.readSession(id, user, one),
         };

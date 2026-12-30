@@ -1053,7 +1053,7 @@ export class WebServer extends EventEmitter {
       sessions: this.sessions as ReadonlyMap<string, Session>,
       sessionReads: {
         list: user => this.readSessionList(user),
-        terminal: (id, user) => this.sessions.captureRead(id, user),
+        access: (id, user) => this.sessions.captureRead(id, user),
         response: (id, user) => this.sessions.readResponse(id, user),
         detail: (id, user, paired) => this.sessions.readSession(id, user,
           session => paired ? this.observeSessionRead(session) : this.getSessionStateWithRespawn(session)),

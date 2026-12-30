@@ -7,6 +7,7 @@
  * (`providerDispatchHeld`) is asserted unchanged throughout: only input is reconciled.
  */
 import Fastify from 'fastify';
+import { liveSessionFixture } from './helpers/live-session-fixture.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -268,7 +269,7 @@ describe('POST /api/sessions/:id/provider-hold', () => {
     const f = await heldSession();
     f.pane.screen = BARE_SHELL; // Unobservable: only the owner can settle it.
     const ctx = {
-      sessions: new Map([[f.session.id, f.session]]),
+      ...liveSessionFixture(f.session),
       getSessionStateWithRespawn: (session: Session) => session.toState(),
       broadcast: vi.fn(),
     };

@@ -14,9 +14,9 @@ export type SessionReadObservation = ReturnType<Session['lightReadSnapshot']> & 
 
 export interface SessionReads {
   list(user: AuthUser): string;
-  terminal(id: string, user: AuthUser): SessionRead | undefined;
+  access(id: string, user: () => AuthUser): SessionAccess | undefined;
   detail(id: string, user: AuthUser, paired: boolean): SessionReadObservation | ReturnType<Session['toState']> | undefined;
-  response(id: string, user: AuthUser): SessionResponseRead | undefined;
+  response(id: string, user: () => AuthUser): SessionResponseRead | undefined;
 }
 
 export interface CodexPane {
@@ -29,6 +29,11 @@ export interface CodexPane {
 export interface SessionRead {
   readonly session: Session;
   current(): boolean;
+}
+
+export interface SessionAccess extends SessionRead {
+  writable(): boolean;
+  waitRegistration(): number | undefined;
 }
 
 export interface SessionResponseRead extends SessionRead {

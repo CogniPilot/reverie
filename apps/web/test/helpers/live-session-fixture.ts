@@ -6,6 +6,7 @@ export function liveSessionFixture(...initial: Session[]) {
   for (const session of initial) sessions.set(session.id, session);
   return {
     sessions,
+    sessionReads: { access: sessions.captureRead.bind(sessions) },
     captureSessionRegistration: (session: Session) => sessions.captureRegistration(session),
     claimSessionVacancy: (id: string) => sessions.claimVacancy(id),
     addSession: async (session: Session, _placement?: unknown, admitted?: () => boolean, vacancy?: LiveSessionVacancy) => {

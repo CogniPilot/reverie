@@ -232,6 +232,19 @@ describe('GET /api/sessions/:id/wait', () => {
     expect(body.data.wait.immediate).toBe(false);
   });
 
+  it('withholds a signal delivered after the session was replaced', async () => {
+    const { app, ctx } = await harness();
+    const pending = app.inject({ method: 'GET', url: `/api/sessions/${SESSION_ID}/wait?until=stop` });
+    await vi.waitFor(() => expect(sessionWaits.signalWaiterCount(SESSION_ID)).toBe(1));
+    ctx.sessions.set(SESSION_ID, createMockRouteContext({ sessionId: SESSION_ID })._session);
+    sessionWaits.notifySignal(SESSION_ID, 'stop');
+
+    const response = await pending;
+    expect(response.statusCode).toBe(404);
+    expect(response.json().data).toBeUndefined();
+    expect(sessionWaits.signalWaiterCount(SESSION_ID)).toBe(0);
+  });
+
   it('resolves with ended when the session goes away mid-wait', async () => {
     const { app } = await harness();
     const pending = app.inject({ method: 'GET', url: `/api/sessions/${SESSION_ID}/wait?until=stop` });
@@ -783,12 +796,17 @@ describe('GET /api/sessions/:id/wait: a dead tmux worker', () => {
     await vi.waitFor(() => expect(_paneDeathWatcherCount()).toBe(1), { timeout: 2_000 });
 
     const replacement = createMockSession(SESSION_ID);
-    expect(replacement.muxName).toBe(ctx.sessions.get(SESSION_ID)!.muxName);
+    const original = ctx.sessions.get(SESSION_ID)!;
+    expect(replacement.muxName).toBe(original.muxName);
     ctx.sessions.set(SESSION_ID, replacement);
+    original.status = 'busy';
+    original.isLimitPaused = true;
     const next = app.inject({ method: 'GET', url });
     await vi.waitFor(() => expect(_paneDeathWatcherCount()).toBe(2), { timeout: 2_000 });
 
-    expect((await old).json().data.wait).toMatchObject({ ended: true, signal: null });
+    expect((await old).json().data).toMatchObject({
+      status: 'idle', limitPaused: false, wait: { ended: true, signal: null },
+    });
     expect(sessionWaits.signalWaiterCount(SESSION_ID)).toBe(1);
     expect(probe).toHaveBeenCalled();
     sessionWaits.notifySignal(SESSION_ID, 'exit');

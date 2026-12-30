@@ -188,6 +188,35 @@ describe('GET /api/sessions/:id/wait-output', () => {
     expect(body.data.wait.snippet).toBeNull();
   });
 
+  it('withholds a match from another session that reused the ID', async () => {
+    const { app, ctx } = await harness();
+    const pending = app.inject({ method: 'GET', url: `${URL}?match=ready` });
+    await vi.waitFor(() => expect(sessionWaits.outputWaiterCount(SESSION_ID)).toBe(1));
+    ctx.sessions.set(SESSION_ID, createMockRouteContext({ sessionId: SESSION_ID })._session);
+    sessionWaits.notifyOutput(SESSION_ID, 'successor output ready');
+
+    const response = await pending;
+    expect(response.statusCode).toBe(404);
+    expect(response.body).not.toContain('successor output');
+    expect(sessionWaits.outputWaiterCount(SESSION_ID)).toBe(0);
+  });
+
+  it('reports cancellation with the original status when the registration changes', async () => {
+    const { app, ctx } = await harness();
+    const original = ctx.sessions.get(SESSION_ID)!;
+    const pending = app.inject({ method: 'GET', url: `${URL}?match=never` });
+    await vi.waitFor(() => expect(sessionWaits.outputWaiterCount(SESSION_ID)).toBe(1));
+
+    ctx.sessions.set(SESSION_ID, createMockRouteContext({ sessionId: SESSION_ID })._session);
+    original.status = 'busy';
+    original.isLimitPaused = true;
+    sessionWaits.cancelAll(SESSION_ID);
+
+    expect((await pending).json().data).toMatchObject({
+      status: 'idle', limitPaused: false, wait: { ended: true, matched: false, snippet: null },
+    });
+  });
+
   it('resolves with ended when the session goes away mid-wait', async () => {
     const { app } = await harness();
     const pending = app.inject({ method: 'GET', url: `${URL}?match=never` });

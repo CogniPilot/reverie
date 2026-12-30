@@ -8,7 +8,9 @@ use napi::{
 use napi_derive::napi;
 use reverie_application::office_sessions::transcripts::codex_selection::CodexRollouts;
 use reverie_contracts::session_read::SessionList;
-use reverie_core::live_sessions::{SessionAccess, SessionListRead, SessionRead};
+use reverie_core::live_sessions::{
+    SessionAccess, SessionCaller, SessionGrant, SessionListRead, SessionRequest,
+};
 use std::{
     path::Path,
     sync::Arc,
@@ -30,6 +32,16 @@ impl OfficeSessionCaller {
     }
 }
 
+impl From<OfficeSessionCaller> for SessionCaller {
+    fn from(caller: OfficeSessionCaller) -> Self {
+        Self {
+            username: caller.username.to_vec(),
+            multi_user: caller.multi_user,
+            admin: caller.admin,
+        }
+    }
+}
+
 /// Apply the live session ownership rule to a resource outside the registry.
 /// The route has already authenticated the caller and resolved the resource.
 #[napi]
@@ -38,7 +50,7 @@ pub fn office_allows_owned(caller: OfficeSessionCaller, owner: Option<Utf16Strin
 }
 
 #[napi]
-pub struct OfficeSessionRead(SessionRead);
+pub struct OfficeSessionRead(SessionRequest);
 
 #[napi]
 impl OfficeSessionRead {
@@ -89,19 +101,40 @@ pub enum OfficeListRequest {
 #[napi]
 impl OfficeLiveSessions {
     #[napi]
-    pub fn select_session_read(
+    pub fn select_session_request(
         &self,
         id: Utf16String,
         caller: OfficeSessionCaller,
     ) -> Option<OfficeSessionRead> {
         self.0
-            .read_session(id.to_vec(), &caller.access())
+            .select_request(id.to_vec(), caller.into())
             .map(OfficeSessionRead)
     }
 
     #[napi]
-    pub fn session_read_current(&self, read: &OfficeSessionRead) -> bool {
-        read.0.current(&self.0)
+    pub fn session_request_current(
+        &self,
+        read: &mut OfficeSessionRead,
+        caller: OfficeSessionCaller,
+        id: Utf16String,
+        write: bool,
+        owner: Option<Utf16String>,
+    ) -> bool {
+        match read
+            .0
+            .review(&self.0, &caller.into(), &id, owner.as_deref())
+        {
+            SessionGrant::ReadWrite => true,
+            SessionGrant::ReadOnly => !write,
+            SessionGrant::Revoked => false,
+        }
+    }
+
+    #[napi]
+    pub fn wait_registration(&mut self, read: &OfficeSessionRead) -> Option<u32> {
+        self.0
+            .wait_registration(&read.0)
+            .map(std::num::NonZeroU32::get)
     }
 
     #[napi]
@@ -112,7 +145,7 @@ impl OfficeLiveSessions {
         submitted: f64,
     ) -> Option<String> {
         self.0
-            .response_pins(&read.0)?
+            .response_pins(read.0.read()?)?
             .claude
             .known(Path::new(&projects), submitted)
     }
@@ -125,7 +158,7 @@ impl OfficeLiveSessions {
         submitted: f64,
         conversation: String,
     ) -> bool {
-        let Some(pins) = self.0.response_pins(&read.0) else {
+        let Some(pins) = read.0.read().and_then(|row| self.0.response_pins(row)) else {
             return false;
         };
         pins.claude
@@ -141,11 +174,10 @@ impl OfficeLiveSessions {
         pane: OfficeCodexPane,
         full: bool,
     ) -> Result<AsyncTask<ReadCodexRollout>> {
-        let pins = self
-            .0
-            .response_pins(&read.0)
-            .ok_or_else(|| Error::from_reason("Session changed during transcript selection"))?;
-        let id = String::from_utf16(read.0.id())
+        let changed = || Error::from_reason("Session changed during transcript selection");
+        let original = read.0.read().ok_or_else(changed)?;
+        let pins = self.0.response_pins(original).ok_or_else(changed)?;
+        let id = String::from_utf16(original.id())
             .map_err(|_| Error::from_reason("Invalid transcript session ID"))?;
         Ok(ReadCodexRollout::select(
             self.3.rollouts.clone(),

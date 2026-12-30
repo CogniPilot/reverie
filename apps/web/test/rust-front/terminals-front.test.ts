@@ -179,6 +179,43 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('process statistics 
     }
   });
 
+  it.each(['re-registration', 'ownership round trip'])(
+    'rejects the old wait after %s even with the original session and recording',
+    async (change) => {
+      const session = new Session({ workingDir: '/tmp', mode: 'shell', useMux: false });
+      const { sessions } = server as unknown as { sessions: Map<string, Session> };
+      const url = `${baseUrl}/api/sessions/${session.id}/wait?until=working&fresh=1&timeout=10000`;
+      const waiting = () => fetch(url, { headers: owner });
+      sessions.set(session.id, session);
+      try {
+        const stale = waiting();
+        await vi.waitFor(() => expect(sessionWaits.signalWaiterCount(session.id)).toBe(1));
+        if (change === 're-registration') {
+          sessions.delete(session.id);
+          sessions.set(session.id, session);
+        } else {
+          const original = session.owner;
+          session.owner = 'temporary-owner';
+          session.owner = original;
+        }
+        expect(sessionWaits.notifySignal(session.id, 'working')).toBe(1);
+        const refused = await stale;
+        expect(refused.status).toBe(409);
+        expect(await refused.json()).toMatchObject({ success: false, errorCode: 'CONFLICT' });
+
+        const fresh = waiting();
+        await vi.waitFor(() => expect(sessionWaits.signalWaiterCount(session.id)).toBe(1));
+        expect(sessionWaits.notifySignal(session.id, 'working')).toBe(1);
+        const confirmed = await fresh;
+        expect(confirmed.status).toBe(200);
+        expect((await confirmed.json()).data.wait.signal).toBe('working');
+      } finally {
+        sessionWaits.endSession(session.id);
+        sessions.delete(session.id);
+      }
+    },
+  );
+
   it('admits the first direct signal wait in Rust and rejects a replacement session on renewal', async () => {
     const session = new Session({ workingDir: '/tmp', mode: 'shell', useMux: false });
     const { sessions } = server as unknown as { sessions: Map<string, Session> };

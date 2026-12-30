@@ -8,6 +8,7 @@ mod listeners;
 mod pane_adoption;
 mod reads;
 mod removal;
+mod request;
 mod response_pins;
 mod selection;
 mod settings;
@@ -20,6 +21,7 @@ pub use listeners::{ListenerSetup, SessionListeners};
 pub use pane_adoption::{AdoptionEffect, PaneAdoption};
 pub use reads::{SessionListRead, SessionRead};
 pub use removal::RemovalEffect;
+pub use request::{SessionCaller, SessionGrant, SessionRequest};
 pub use response_pins::{ConversationPin, ResponsePins};
 pub use selection::SessionSubject;
 pub(crate) use selection::{Revision, SessionSelection};
@@ -43,6 +45,7 @@ pub struct LiveSessions {
     indices: HashMap<Id, Registered>,
     entries: BTreeMap<u32, Id>,
     sequence: u32,
+    wait_sequence: u32,
     origin: Arc<()>,
     cleanup: RuntimeFlights<Cleanup>,
     vacancies: RuntimeFlights<VacancyPhase>,
@@ -58,6 +61,7 @@ struct Registered {
     session: Rc<SessionIdentity>,
     proof: Arc<()>,
     responses: Option<ResponsePins>,
+    wait_registration: Option<(SessionRegistration, std::num::NonZeroU32)>,
 }
 
 impl Registered {
@@ -67,6 +71,7 @@ impl Registered {
             session,
             proof: Arc::new(()),
             responses: None,
+            wait_registration: None,
         }
     }
 }

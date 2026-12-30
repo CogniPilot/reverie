@@ -31,6 +31,7 @@ type WireReply =
   | { ready: { result: WireResult } };
 
 export interface AttachedInputWait {
+  registration: number;
   attachment: number;
   recording: number;
   wait: { session: string; owner: string | null; timeoutMs: number; aborted: boolean };
@@ -42,6 +43,7 @@ export interface AttachedInputWait {
 export type WaitReservation =
   | { reserveInputWait: { id: number; scope: AttachedInputWait } }
   | { reserveReadWait: { id: number; grant: {
+      registration: number;
       attachment: number | null;
       recording: number;
       wait: AttachedInputWait['wait'];

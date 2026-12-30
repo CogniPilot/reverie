@@ -91,6 +91,7 @@ import {
   type WaitSignal,
   type WaitPaneProbe,
   type SignalWaitResult,
+  type OutputWaitResult,
 } from '../session-wait-registry.js';
 import { clampWaitMs, MAX_BUFFER_SCAN_BYTES } from '../../config/agent-wait.js';
 import {
@@ -109,7 +110,7 @@ import {
   auditActor,
   sessionCapacityMessage,
   sessionNotFoundError,
-  terminalAccessOrFail,
+  sessionAccessOrFail,
   SETTINGS_PATH,
   validatePathWithinBase,
 } from '../route-helpers.js';
@@ -134,7 +135,7 @@ import { resolveCliLaunchError } from '../../utils/cli-launcher.js';
 import { applyLaunchDefaults } from '../launch-defaults.js';
 import { legacyConfigForMode } from '../../session-cli-registry-bridge.js';
 import { isMultiUserMode } from '../../config/multiuser.js';
-import { PAIRED_SESSION_READ, sessionCaller, type SessionResponseRead } from '../../rust-front/session-reads.js';
+import { PAIRED_SESSION_READ, sessionCaller, type SessionAccess, type SessionResponseRead } from '../../rust-front/session-reads.js';
 import { AUTH_COOKIE_NAME } from '../middleware/auth.js';
 import {
   updateCaseModel,
@@ -673,33 +674,57 @@ function waitSubject(req: FastifyRequest, session: Session, timeoutMs: number) {
   };
 }
 
-function waitStatus(session: Session, paneDead: boolean) {
-  return { status: session.status, limitPaused: session.isLimitPaused, hookEpoch: session.workspaceHookEpoch, paneDead };
+/** A cancelled wait can report its own end even after the pane name is reused. */
+function directWaitStatus(id: string, access: SessionAccess) {
+  const observe = () => ({ status: access.session.status, limitPaused: access.session.isLimitPaused });
+  const initial = observe();
+  if (!access.current()) throw sessionNotFoundError(id);
+
+  return (result: SignalWaitResult | OutputWaitResult) => {
+    if (access.current()) {
+      const latest = observe();
+      if (access.current()) return latest;
+    }
+    // Never return a new observation, signal or snippet from a different registration.
+    const empty = 'signal' in result ? result.signal === null : !result.matched && result.snippet === null;
+    if (result.ended && !result.timedOut && empty) return initial;
+    throw sessionNotFoundError(id);
+  };
+}
+
+function waitStatus(access: SessionAccess, paneDead: boolean) {
+  const { session } = access;
+  const { status, isLimitPaused: limitPaused, workspaceHookEpoch: hookEpoch } = session;
+  const registration = access.waitRegistration();
+  if (registration === undefined) throw sessionNotFoundError(session.id);
+  return { registration, status, limitPaused, hookEpoch, paneDead };
 }
 
 function pairedInputWait(
-  req: FastifyRequest, session: Session, timeoutMs: number, paneDead: boolean,
+  req: FastifyRequest, access: SessionAccess, timeoutMs: number, paneDead: boolean,
   intent: Extract<PairedWaitIntent, { kind: 'signal' }>,
 ) {
   if (!sessionWaits.frontOwnsWaits) return;
+  const { session } = access;
   const id = waitReservationId(req.headers[INPUT_WAIT_HANDOFF]);
   const attachment = session.frontWaitAttachment();
   const recording = session.terminalWaitRecording();
   if (id === undefined || attachment === undefined || recording === undefined) return;
   const wait = waitSubject(req, session, timeoutMs);
-  return { id, grant: { attachment, recording, wait, intent, ...waitStatus(session, paneDead) } };
+  return { id, grant: { attachment, recording, wait, intent, ...waitStatus(access, paneDead) } };
 }
 
 /** The front supplies this header only on the private console connection. */
 function sendPairedWaitGrant(
   req: FastifyRequest,
   reply: FastifyReply,
-  session: Session,
+  access: SessionAccess,
   timeoutMs: number,
   paneDead: boolean,
   intent: PairedWaitIntent,
 ): FastifyReply | undefined {
   if (!sessionWaits.frontOwnsWaits) return;
+  const { session } = access;
   const handoff = req.headers[SELECT_TERMINAL_WAIT];
   const id = waitReservationId(handoff);
   if (id === undefined && handoff !== 'renew') return;
@@ -719,7 +744,7 @@ function sendPairedWaitGrant(
       nocase: intent.nocase,
       historyUnits: intent.fromBuffer ? MAX_BUFFER_SCAN_BYTES : 0,
     },
-    ...waitStatus(session, paneDead),
+    ...waitStatus(access, paneDead),
   };
   if (id !== undefined) {
     try {
@@ -1921,8 +1946,8 @@ export function registerSessionRoutes(
   app.post('/api/sessions/:id/input', async (req, reply) => {
     const { id } = req.params as { id: string };
     const { input, useMux, seq, clientId, wait, waitTimeout, ifIdle } = parseBody(SessionInputWithLimitSchema, req.body);
-    const { session, captureWrite } = terminalAccessOrFail(ctx, id, req);
-    const currentSession = captureWrite();
+    const access = sessionAccessOrFail(ctx, id, req);
+    const { session, writable: currentSession } = access;
     if (session.remote) return retiredRemoteSession(reply);
     if (browserInputNeedsReload(req, req.headers[INPUT_PROTOCOL_HEADER]))
       return reply.code(409).send({
@@ -2032,7 +2057,13 @@ export function registerSessionRoutes(
       kind: 'signal' as const, until, fresh: !duplicate,
       current: duplicate ? currentSignalFor(session, workerDead) : null,
     };
-    const paired = wantsWait ? pairedInputWait(req, session, timeoutMs, workerDead, intent) : undefined;
+    let paired: ReturnType<typeof pairedInputWait>;
+    try {
+      if (wantsWait) paired = pairedInputWait(req, access, timeoutMs, workerDead, intent);
+    } catch (error) {
+      receipt?.refuse();
+      throw error;
+    }
     // Same slot leak as the GET routes: a client that gives up mid-wait would
     // otherwise hold a waiter for the full timeout. Response-side, always — see
     // abortOnClientHangUp: on THIS route a request-side listener fires the moment the
@@ -2043,9 +2074,9 @@ export function registerSessionRoutes(
     if (wantsWait) {
       try {
         if (paired) {
-          const { attachment, recording, wait } = paired.grant;
+          const { registration, attachment, recording, wait } = paired.grant;
           sessionWaits.reserveFrontWait({ reserveInputWait: { id: paired.id, scope: {
-            attachment, recording, wait, until, current: intent.current, fresh: intent.fresh,
+            registration, attachment, recording, wait, until, current: intent.current, fresh: intent.fresh,
           } } });
         } else waitPromise = sessionWaits.waitForSignal(id, {
           until,
@@ -2237,6 +2268,7 @@ export function registerSessionRoutes(
       const selfReleased = !delivered && !duplicate;
       if (selfReleased) abort.abort();
 
+      if (!selfReleased && !currentSession()) return unconfirmedInput();
       if (terminalScope && !delivered && !duplicate) return unconfirmedInput();
       if (paired) {
         return reply.header(INPUT_WAIT_HANDOFF, 'authorized').type('application/json').send(Buffer.from(JSON.stringify({
@@ -2245,6 +2277,10 @@ export function registerSessionRoutes(
       }
 
       const result = await waitPromise!;
+      if (!access.current()) {
+        if (selfReleased) throw sessionNotFoundError(id);
+        return unconfirmedInput();
+      }
       if (terminalScope && (result.signal === 'exit' || result.ended)) {
         return createErrorResponse(
           ApiErrorCode.OPERATION_FAILED,
@@ -2294,7 +2330,8 @@ export function registerSessionRoutes(
   app.get('/api/sessions/:id/wait', async (req, reply) => {
     const { id } = req.params as { id: string };
     const query = parseWaitQuery(SessionWaitQuerySchema, req.query, 'wait');
-    const session = findSessionOrFail(ctx, id, req);
+    const access = sessionAccessOrFail(ctx, id, req);
+    const { session } = access;
 
     // An agent polls this URL in a loop with identical parameters. Any intermediary
     // applying heuristic freshness to the 200 would serve the stored `timedOut:true`
@@ -2305,7 +2342,7 @@ export function registerSessionRoutes(
     const fresh = query.fresh === '1' || query.fresh === 'true';
     if (req.headers[SELECT_TERMINAL_WAIT] === 'renew') {
       const dead = workerIsDead(ctx, session);
-      const probe = sendPairedWaitGrant(req, reply, session, timeoutMs, dead, {
+      const probe = sendPairedWaitGrant(req, reply, access, timeoutMs, dead, {
         kind: 'signal', until: [], current: currentSignalFor(session, dead), fresh,
       });
       if (probe) return probe;
@@ -2321,7 +2358,7 @@ export function registerSessionRoutes(
     // from a wedged worker, and would kill a session that was working fine.
     const dead = workerIsDead(ctx, session);
     const currentSignal = currentSignalFor(session, dead);
-    const native = sendPairedWaitGrant(req, reply, session, timeoutMs, dead, {
+    const native = sendPairedWaitGrant(req, reply, access, timeoutMs, dead, {
       kind: 'signal', until, current: currentSignal, fresh,
     });
     if (native) return native;
@@ -2332,6 +2369,7 @@ export function registerSessionRoutes(
     const hookFence = fenceHookWait(session, until, abort);
 
     try {
+      const finishStatus = directWaitStatus(id, access);
       const result = await sessionWaits.waitForSignal(id, {
         until,
         timeoutMs,
@@ -2347,11 +2385,8 @@ export function registerSessionRoutes(
         success: true,
         data: {
           sessionId: id,
-          // Post-wait status, so a caller that timed out still learns where things stand.
-          status: session.status,
-          // A session paused on a usage limit emits nothing until its reset, so a
-          // timeout here is expected rather than a stall worth retrying hard.
-          limitPaused: session.isLimitPaused,
+          // Distinguish a usage-limit pause from a stall after a timeout.
+          ...finishStatus(result),
           // One shape across all three endpoints, so a single `is_done(resp)` helper
           // works against any of them. `result.timeoutMs` is the value actually
           // applied after clamping, which is what makes the clamp observable.
@@ -2389,7 +2424,8 @@ export function registerSessionRoutes(
     }
 
     const query = parseWaitQuery(SessionWaitOutputQuerySchema, req.query, 'wait-output');
-    const session = findSessionOrFail(ctx, id, req);
+    const access = sessionAccessOrFail(ctx, id, req);
+    const { session } = access;
 
     // Same reason as /wait: this URL is polled in a loop with identical parameters.
     reply.header('Cache-Control', 'no-store');
@@ -2397,7 +2433,7 @@ export function registerSessionRoutes(
     const timeoutMs = clampWaitMs(query.timeout);
     const owner = ownerFor(req);
     if (req.headers[SELECT_TERMINAL_WAIT] !== undefined) {
-      const native = sendPairedWaitGrant(req, reply, session, timeoutMs, workerIsDead(ctx, session), {
+      const native = sendPairedWaitGrant(req, reply, access, timeoutMs, workerIsDead(ctx, session), {
         kind: 'output', match: query.match, nocase: query.nocase === '1' || query.nocase === 'true',
         fromBuffer: query.from === 'buffer',
       });
@@ -2415,6 +2451,7 @@ export function registerSessionRoutes(
       if (fromBuffer && paired && recording === undefined)
         throw new TerminalLaneFault(503, 'Terminal wait history is unavailable');
 
+      const finishStatus = directWaitStatus(id, access);
       const result = await sessionWaits.waitForOutput(id, {
         match: query.match,
         nocase: query.nocase === '1' || query.nocase === 'true',
@@ -2430,8 +2467,7 @@ export function registerSessionRoutes(
         success: true,
         data: {
           sessionId: id,
-          status: session.status,
-          limitPaused: session.isLimitPaused,
+          ...finishStatus(result),
           // Same envelope as /wait; this one carries `matched`/`snippet`/`match`
           // where the signal wait carries `signal`/`until`.
           wait: { ...result, match: query.match },
@@ -2453,8 +2489,7 @@ export function registerSessionRoutes(
       return createErrorResponse(ApiErrorCode.INVALID_INPUT, `Key not allowed: ${key}`);
     }
 
-    const { session, captureWrite } = terminalAccessOrFail(ctx, id, req);
-    const currentSession = captureWrite();
+    const { session, writable: currentSession } = sessionAccessOrFail(ctx, id, req);
     if (session.remote) return retiredRemoteSession(reply);
     if (!session.muxName) {
       return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'No tmux session');
@@ -2560,7 +2595,7 @@ export function registerSessionRoutes(
 
   app.get('/api/sessions/:id/last-response', async (req) => {
     const { id } = req.params as { id: string };
-    const read = ctx.sessionReads.response(id, getAuthUser(req));
+    const read = ctx.sessionReads.response(id, () => getAuthUser(req));
     if (!read) throw sessionNotFoundError(id);
     const { session, current } = read;
     const query = req.query as { context?: string };
@@ -2706,7 +2741,7 @@ export function registerSessionRoutes(
   // same session authorization as a replay, including revocation.
   app.get('/api/sessions/:id/terminal/stream', async (req, reply) => {
     const { id } = req.params as { id: string };
-    const { session, current } = terminalAccessOrFail(ctx, id, req);
+    const { session, current } = sessionAccessOrFail(ctx, id, req);
     const recording = req.headers['x-reverie-terminal-view'] === '1'
       ? session.frontTerminalStreamHandle() : undefined;
     if (!current()) throw sessionNotFoundError(id);
@@ -2727,7 +2762,7 @@ export function registerSessionRoutes(
     const routeStartedAt = performance.now();
     const { id } = req.params as { id: string };
     const query = req.query as { tail?: string; full?: string; lines?: string; alt?: string };
-    const { session, current: sessionIsCurrent } = terminalAccessOrFail(ctx, id, req);
+    const { session, current: sessionIsCurrent } = sessionAccessOrFail(ctx, id, req);
     const deleted = () => reply.code(404).send(createErrorResponse(ApiErrorCode.NOT_FOUND, 'Session not found'));
 
     const settingsStartedAt = performance.now();

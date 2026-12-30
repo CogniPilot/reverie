@@ -22,7 +22,7 @@ import { OWNER_COOKIE } from '../src/owner-auth/policy.js';
 import { CompanyStore } from '../src/company-store.js';
 import { CompanyService } from '../src/company-service.js';
 import { Session } from '../src/session.js';
-import { LiveSessionMap } from '../src/rust-front/live-session-map.js';
+import { liveSessionFixture } from './helpers/live-session-fixture.js';
 import { WebServer } from '../src/web/server.js';
 import { CASES_DIR } from '../src/web/route-helpers.js';
 import { registerSubscriptionProfileRoutes } from '../src/web/routes/subscription-profile-routes.js';
@@ -507,10 +507,8 @@ describe('private delegated session-create authority', () => {
     const persistSessionState = vi.fn();
     const broadcast = vi.fn();
     const session = { id: other, owner: undefined, mode: 'codex', isBusy: () => false, startInteractive };
-    const sessions = new LiveSessionMap();
-    sessions.set(other, session as unknown as Session);
     const context: any = {
-      sessions, captureSessionRegistration: sessions.captureRegistration.bind(sessions),
+      ...liveSessionFixture(session as unknown as Session),
       store: { getConfig: () => ({}) }, mux: {},
       setupSessionListeners: async () => { await Promise.resolve(); if (phase === 'prepare') authorized = false; },
       persistSessionState, broadcast,

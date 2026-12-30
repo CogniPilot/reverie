@@ -51,11 +51,17 @@ export function createMockRouteContext(options?: MockRouteOptions, nativeSession
       return JSON.stringify(rows.filter(row => row !== undefined));
     },
     detail: (id, user) => registrations().readSession(id, user, row => row.toState()),
-    terminal(id, user) {
+    access(id, user) {
       const read = registrations().captureRead(id, user);
       if (!read || nativeSessions) return read;
       // Plain Maps use a snapshot for selection. Also track removal from the original Map.
-      return { session: read.session, current: () => read.current() && sessions.get(id) === (read.session as unknown as MockSession) };
+      const same = () => sessions.get(id) === (read.session as unknown as MockSession);
+      return {
+        session: read.session,
+        current: () => same() && read.current(),
+        writable: () => same() && read.writable(),
+        waitRegistration: () => same() ? read.waitRegistration() : undefined,
+      };
     },
     response: (id, user) => registrations().readResponse(id, user),
   };

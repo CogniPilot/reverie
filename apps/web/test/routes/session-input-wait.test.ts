@@ -153,6 +153,22 @@ describe('POST /api/sessions/:id/input with wait', () => {
     expect(body.data.wait.timedOut).toBe(false);
   });
 
+  it('cannot confirm a dispatched input with a successor signal', async () => {
+    const { app, ctx } = await harness();
+    const pending = send(app, { input: 'x', useMux: false, wait: 'stop' });
+    await vi.waitFor(() => expect(ctx._session.writeBuffer).toEqual(['x']));
+    expect(sessionWaits.signalWaiterCount(SESSION_ID)).toBe(1);
+    const next = createMockRouteContext({ sessionId: SESSION_ID })._session;
+    ctx.sessions.set(SESSION_ID, next);
+    sessionWaits.notifySignal(SESSION_ID, 'stop');
+
+    const response = await pending;
+    expect(response.json()).toMatchObject({ success: false, recoveryRequired: true });
+    expect(response.json().data).toBeUndefined();
+    expect(next.writeBuffer).toEqual([]);
+    expect(sessionWaits.signalWaiterCount(SESSION_ID)).toBe(0);
+  });
+
   it('uses the same data.wait envelope as the two GET endpoints', async () => {
     const { app } = await harness();
     const pending = send(app, { input: 'x', wait: 'stop' });

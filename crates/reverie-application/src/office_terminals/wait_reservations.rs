@@ -121,6 +121,7 @@ mod tests {
 
     fn scope(timeout_ms: u32) -> AttachedSignalWait {
         AttachedSignalWait {
+            registration: std::num::NonZeroU32::new(3).unwrap(),
             attachment: RequestId::try_new(1).unwrap(),
             recording: RequestId::try_new(2).unwrap(),
             wait: WaitRequest {

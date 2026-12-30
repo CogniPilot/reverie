@@ -8,6 +8,7 @@ import { StateStore } from '../src/state-store.js';
 import { PROVIDER_LAUNCH_DISK_KEY } from '../src/provider-launch-publication.js';
 import { registerSessionRoutes } from '../src/web/routes/session-routes.js';
 import Fastify from 'fastify';
+import { liveSessionFixture } from './helpers/live-session-fixture.js';
 import { installRouteErrorHandler } from '../src/web/route-error-handler.js';
 import { trustedFixtureOwner } from './helpers/trusted-owner-fixture.js';
 import { webviewFetch } from '../src/web/webview-egress.js';
@@ -124,7 +125,7 @@ it.each([
     // Only this endpoint is exercised; real Session and Store own all state.
     type RouteContext = Parameters<typeof registerSessionRoutes>[1];
     const ctx: Pick<RouteContext, 'sessions' | 'store' | 'persistSessionState' | 'persistSessionStateNow'> = {
-      sessions: new Map([[original.id, original]]),
+      ...liveSessionFixture(original),
       store,
       persistSessionState: vi.fn(),
       persistSessionStateNow: vi.fn(),

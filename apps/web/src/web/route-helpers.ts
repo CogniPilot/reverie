@@ -336,31 +336,16 @@ export function sessionNotFoundError(sessionId: string): Error & { statusCode: n
 
 /** Requests for absent and inaccessible sessions receive the same 404. */
 export function findSessionOrFail(ctx: SessionPort, sessionId: string, req: FastifyRequest): Session {
-  const session = ctx.sessions.get(sessionId);
-  if (!req || !session || !canAccessOwned(getAuthUser(req), session.owner)) throw sessionNotFoundError(sessionId);
-  return session;
+  return sessionAccessOrFail(ctx, sessionId, req).session;
 }
 
-/** Keep the original Rust registration and owner assignment through every
- * await or output batch. Restoring the same Session object cannot revive it. */
-export function terminalAccess(ctx: SessionPort, id: string, req: FastifyRequest) {
-  const read = ctx.sessionReads.terminal(id, getAuthUser(req));
-  if (!read) return;
-  const { session } = read;
-  const owner = session.owner;
-  const authorized = () => session.id === id && session.owner === owner && canAccessOwned(getAuthUser(req), owner);
-  const current = () => read.current() && authorized();
-  // Closing panes remain readable. Effects require a separate live registration.
-  const captureWrite = () => {
-    if (!current()) return () => false;
-    const registered = ctx.captureSessionRegistration(session);
-    return () => registered() && authorized();
-  };
-  return { session, current, captureWrite };
+/** The registry binds the authenticated caller and the original registration. */
+export function sessionAccess(ctx: SessionPort, id: string, req: FastifyRequest) {
+  return req ? ctx.sessionReads.access(id, () => getAuthUser(req)) : undefined;
 }
 
-export function terminalAccessOrFail(ctx: SessionPort, id: string, req: FastifyRequest) {
-  const access = terminalAccess(ctx, id, req);
+export function sessionAccessOrFail(ctx: SessionPort, id: string, req: FastifyRequest) {
+  const access = sessionAccess(ctx, id, req);
   if (!access) throw sessionNotFoundError(id);
   return access;
 }

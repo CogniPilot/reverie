@@ -13,7 +13,9 @@ import path from 'node:path';
 import { WebServer } from '../src/web/server.js';
 import { TmuxManager } from '../src/tmux-manager.js';
 import { createUser, invalidateUsersCache } from '../src/user-store.js';
-import { canAccessOwned, findSessionOrFail, sessionCapacityState } from '../src/web/route-helpers.js';
+import { LiveSessionMap } from '../src/rust-front/live-session-map.js';
+import { createMockRouteContext } from './mocks/mock-route-context.js';
+import { canAccessOwned, findSessionOrFail, sessionCapacityState, sessionAccess } from '../src/web/route-helpers.js';
 
 import { startBehindFront } from './helpers/front.js';
 vi.spyOn(TmuxManager, 'isTmuxAvailable').mockReturnValue(true);
@@ -137,8 +139,13 @@ describe('session creation gates', () => {
 // real session spawning is no-op'd in test mode and does not durably populate the
 // live map. These are the exact functions every session route uses.
 describe('session-scoping helpers (multi-user)', () => {
-  const fakeSession = (owner?: string) => ({ owner }) as unknown as import('../src/session.js').Session;
-  const ctxWith = (map: Map<string, unknown>) => ({ sessions: map }) as never;
+  const fakeSession = (owner?: string) => ({ owner, id: 's1' }) as unknown as import('../src/session.js').Session;
+  const ctxWith = (map: Map<string, unknown>) => {
+    const registry = new LiveSessionMap();
+    const ctx = createMockRouteContext({ sessionId: 's1' }, registry);
+    for (const [id, session] of map) registry.set(id, session as import('../src/session.js').Session);
+    return ctx as never;
+  };
   const reqAs = (username: string, role: 'admin' | 'user') => ({ authUser: { username, role } }) as never;
 
   it('canAccessOwned isolates non-admins to their own', () => {
@@ -176,6 +183,62 @@ describe('session-scoping helpers (multi-user)', () => {
     expect(canAccessOwned(caller, 'employee-🚀')).toBe(true);
     expect(canAccessOwned(caller, 'employee-🚁')).toBe(false);
     expect(canAccessOwned({ ...caller, username: '' }, '')).toBe(false);
+  });
+
+  it('rejects a projection that disagrees with the registered owner', () => {
+    const projection = fakeSession('alice');
+    const ctx = ctxWith(new Map([['s1', projection]]));
+    projection.owner = 'bob';
+    expect(() => findSessionOrFail(ctx, 's1', reqAs('bob', 'user'))).toThrow(
+      expect.objectContaining({ statusCode: 404 })
+    );
+    expect(() => findSessionOrFail(ctx, 's1', reqAs('alice', 'user'))).toThrow(
+      expect.objectContaining({ statusCode: 404 })
+    );
+  });
+
+  it('does not transfer an open terminal to another authorized principal', () => {
+    const ctx = ctxWith(new Map([['s1', fakeSession('alice')]]));
+    const owner = { username: 'alice', role: 'user' };
+    const req = { authUser: owner };
+    const access = sessionAccess(ctx, 's1', req as never)!;
+    const { writable } = access;
+    expect(writable()).toBe(true);
+    req.authUser = { username: 'root', role: 'admin' };
+    expect(access.current()).toBe(false);
+    req.authUser = owner;
+    expect(writable()).toBe(false);
+    expect(sessionAccess(ctx, 's1', req as never)!.current()).toBe(true);
+  });
+
+  it('rechecks registration after observing the current principal', () => {
+    const registry = new LiveSessionMap();
+    const ctx = createMockRouteContext({ sessionId: 's1' }, registry);
+    registry.set('s1', fakeSession('alice'));
+    let replace = false;
+    const req = {
+      get authUser() {
+        if (replace) registry.set('s1', fakeSession('alice'));
+        return { username: 'alice', role: 'user' };
+      },
+    };
+    const access = sessionAccess(ctx as never, 's1', req as never)!;
+    expect(access.current()).toBe(true);
+    replace = true;
+    expect(access.current()).toBe(false);
+  });
+
+  it('keeps a terminal opened during cleanup read-only after release', () => {
+    const registry = new LiveSessionMap();
+    const ctx = createMockRouteContext({ sessionId: 's1' }, registry);
+    registry.set('s1', fakeSession('alice'));
+    const cleanup = registry.claimCleanup('s1', false)!;
+    const caller = reqAs('alice', 'user');
+    const closing = sessionAccess(ctx as never, 's1', caller)!;
+    expect(closing.current()).toBe(true);
+    expect(cleanup.release()).toBe(true);
+    expect(closing.writable()).toBe(false);
+    expect(sessionAccess(ctx as never, 's1', caller)!.writable()).toBe(true);
   });
 
   it('per-user session cap counts only the owner sessions', () => {

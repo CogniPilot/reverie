@@ -3,7 +3,7 @@ import { nativeOffice, type NativeSessionEdit, type NativeSessionSource, type Na
 import type { Session } from '../session.js';
 import type { RebootAdmission, RebootRestoreEntry } from '../reboot-restore.js';
 import { sessionFileLocations, type SessionFileLocations } from '../session-files.js';
-import { sessionCaller, type CodexPane, type SessionRead, type SessionReadObservation, type SessionResponseRead } from './session-reads.js';
+import { sessionCaller, type CodexPane, type SessionAccess, type SessionReadObservation, type SessionResponseRead } from './session-reads.js';
 import type { AuthUser } from '../types/user.js';
 import type { NativeSavedPaneRestore, NativeSavedSessions, NativeUsageHistory } from '../state-store.js';
 import { runSessionEffects, type NativeEffectDriver, type NativeEffectTurn, type SessionEffects } from './session-effects.js';
@@ -151,10 +151,13 @@ interface SessionRetirement {
 export interface NativeLiveSessions {
   readonly size: number;
   get(id: string): number | null | undefined;
-  selectSessionRead(id: string, caller: SessionCaller): NativeSessionRead | null | undefined;
+  selectSessionRequest(id: string, caller: SessionCaller): NativeSessionRead | null | undefined;
   selectSessionSetting(id: string, caller: SessionCaller, setting: string): SettingSelection;
   allowsStoppedPin(pin: NativeStoppedPin, owner?: string): boolean;
-  sessionReadCurrent(read: NativeSessionRead): boolean;
+  sessionRequestCurrent(
+    read: NativeSessionRead, caller: SessionCaller, id: string, write: boolean, owner?: string,
+  ): boolean;
+  waitRegistration(read: NativeSessionRead): number | null | undefined;
   knownClaudeResponse(read: NativeSessionRead, projects: string, submitted: number): string | null | undefined;
   rememberClaudeResponse(read: NativeSessionRead, projects: string, submitted: number, conversation: string): boolean;
   readCodexResponse(read: NativeSessionRead, home: string, pane: CodexPane, full: boolean): Promise<string | null | undefined>;
@@ -312,14 +315,29 @@ export class LiveSessionMap implements Map<string, Session> {
     return session;
   }
 
-  captureRead(id: string, user: AuthUser): SessionRead | undefined {
-    const read = this.records.selectSessionRead(id, sessionCaller(user));
+  private selectRequest(id: string, user: () => AuthUser) {
+    const read = this.records.selectSessionRequest(id, sessionCaller(user()));
     if (!read) return;
-    return { session: this.projection(read.slot), current: () => this.records.sessionReadCurrent(read) };
+    const session = this.projection(read.slot);
+    // All observations run before Rust checks the registration for this turn.
+    const check = (write: boolean) =>
+      this.records.sessionRequestCurrent(read, sessionCaller(user()), session.id, write, session.owner);
+    if (!check(false)) return;
+    return { read, session, current: () => check(false), writable: () => check(true) };
+  }
+
+  captureRead(id: string, user: () => AuthUser): SessionAccess | undefined {
+    const selected = this.selectRequest(id, user);
+    if (!selected) return;
+    const { session, current, writable, read } = selected;
+    return {
+      session, current, writable,
+      waitRegistration: () => current() ? this.records.waitRegistration(read) ?? undefined : undefined,
+    };
   }
 
   readSession<T>(id: string, user: AuthUser, observe: (session: Session) => T): T | undefined {
-    const read = this.captureRead(id, user);
+    const read = this.captureRead(id, () => user);
     if (!read) return;
     const row = observe(read.session);
     return read.current() ? row : undefined;
@@ -334,22 +352,21 @@ export class LiveSessionMap implements Map<string, Session> {
     }
   }
 
-  readResponse(id: string, user: AuthUser): SessionResponseRead | undefined {
-    const read = this.records.selectSessionRead(id, sessionCaller(user));
-    if (!read) return;
-    const session = this.projection(read.slot);
+  readResponse(id: string, user: () => AuthUser): SessionResponseRead | undefined {
+    const selected = this.selectRequest(id, user);
+    if (!selected) return;
+    const { session, read } = selected;
     const { mode, lastSubmitAt, workingDir } = session;
     const resumeId = session.codexConfig?.resumeSessionId;
-    const current = () => this.records.sessionReadCurrent(read) && session.mode === mode &&
-      session.lastSubmitAt === lastSubmitAt && session.workingDir === workingDir &&
-      session.codexConfig?.resumeSessionId === resumeId;
+    const current = () => session.mode === mode && session.lastSubmitAt === lastSubmitAt &&
+      session.workingDir === workingDir && session.codexConfig?.resumeSessionId === resumeId && selected.current();
     return {
       session,
       current,
-      known: (projects, submitted) => this.records.knownClaudeResponse(read, projects, submitted),
+      known: (projects, submitted) => current() ? this.records.knownClaudeResponse(read, projects, submitted) : undefined,
       remember: (projects, submitted, conversation) =>
         current() && this.records.rememberClaudeResponse(read, projects, submitted, conversation),
-      codex: (home, pane, full) => this.records.readCodexResponse(read, home, pane, full),
+      codex: (home, pane, full) => current() ? this.records.readCodexResponse(read, home, pane, full) : Promise.resolve(undefined),
     };
   }
 

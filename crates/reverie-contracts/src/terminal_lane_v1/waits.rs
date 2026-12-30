@@ -34,6 +34,7 @@ pub struct WaitHistory {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AttachedSignalWait {
+    pub registration: std::num::NonZeroU32,
     pub attachment: RequestId,
     pub recording: RequestId,
     pub wait: WaitRequest,
@@ -46,6 +47,7 @@ pub struct AttachedSignalWait {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HttpWaitGrant {
+    pub registration: std::num::NonZeroU32,
     pub attachment: Option<RequestId>,
     pub recording: RequestId,
     pub wait: WaitRequest,

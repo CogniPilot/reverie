@@ -80,6 +80,7 @@ fn signal_scope(grant: &Grant) -> Option<AttachedSignalWait> {
         return None;
     };
     Some(AttachedSignalWait {
+        registration: grant.registration,
         attachment: grant.attachment?,
         recording: grant.recording,
         wait: grant.wait.clone(),
@@ -90,7 +91,8 @@ fn signal_scope(grant: &Grant) -> Option<AttachedSignalWait> {
 }
 
 fn same_session(original: &Grant, current: &Grant) -> bool {
-    original.wait.session == current.wait.session
+    original.registration == current.registration
+        && original.wait.session == current.wait.session
         && original.wait.owner == current.wait.owner
         && original.recording == current.recording
 }

@@ -3455,7 +3455,7 @@ export function nativeOffice(): OfficeModule {
   requireNativeMethods(candidate.OfficeLiveSessions, [
     'admitRebuildWorkspace', 'rebuildWorkspaceCurrent',
     'inspectSessionFiles', 'retireSessionFiles',
-    'selectSessionRead', 'sessionReadCurrent', 'selectSessionList', 'publishSessionList', 'clearSessionList',
+    'selectSessionRequest', 'sessionRequestCurrent', 'waitRegistration', 'selectSessionList', 'publishSessionList', 'clearSessionList',
     'selectSessionSetting', 'allowsStoppedPin',
     'knownClaudeResponse', 'rememberClaudeResponse', 'readCodexResponse',
     'settleRebuild', 'finishRebuildDiscard', 'reviewSessionDeletion', 'retireSavedDeletion', 'reviewBulkDeletion', 'bindDeletion',
