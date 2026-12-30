@@ -93,6 +93,21 @@ mod tests {
     }
 
     #[test]
+    fn ownership_is_exact_for_users_and_unrestricted_for_admin_or_single_user() {
+        let name = [0xd83d, 0xde80];
+        let user = SessionAccess::for_user(true, false, name.to_vec());
+        let empty = SessionAccess::for_user(true, false, vec![]);
+        let admin = SessionAccess::for_user(true, true, vec![]);
+        let single = SessionAccess::for_user(false, false, vec![]);
+        for owner in [None, Some(&[][..]), Some(&[0xd83d, 0xde81]), Some(&name)] {
+            assert_eq!(user.allows(owner), owner == Some(&name[..]));
+            assert!(!empty.allows(owner));
+            assert!(admin.allows(owner));
+            assert!(single.allows(owner));
+        }
+    }
+
+    #[test]
     fn restricted_reads_are_private_and_do_not_grant_mutation_during_cleanup() {
         let mut live = LiveSessions::default();
         let session = test_session(vec![1]);

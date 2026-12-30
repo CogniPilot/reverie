@@ -2518,6 +2518,7 @@ interface OfficeModule {
     Promise<{ restarted: boolean; failed?: OwnerRestartEffect | null }>;
   OfficeLiveSessions: new () => NativeLiveSessions;
   OfficeRunSummaries: new () => NativeRunSummaries;
+  officeAllowsOwned(caller: ReturnType<typeof import('../rust-front/session-reads.js').sessionCaller>, owner?: string): boolean;
   officeLightSessionRead<State extends object, Observation extends SessionReadObservation>(
     state: State, observation: Observation, buffers: SessionReadBuffers
   ): State & Observation & {
@@ -3343,7 +3344,7 @@ export function nativeOffice(): OfficeModule {
     'officeBoxedProviderEnvironment', 'officeBoxedProviderArguments', 'officeBoxedContainerIncarnation', 'officeBoxedRecoveryPending',
     'officeBoxedRecoveryAdoption', 'officeProjectBoxedRecoveryAdoption',
     'officeBoxedProviderExitLines', 'officeRedactBoxedProviderOutput',
-    'OfficeLiveSessions', 'OfficeRunSummaries', 'officeLightSessionRead',
+    'OfficeLiveSessions', 'OfficeRunSummaries', 'officeLightSessionRead', 'officeAllowsOwned',
     'OfficeRuntimeFlights', 'OfficeCreationAdmission', 'OfficeLaunchFlights', 'OfficeEmployeeRuntimeFlights', 'OfficeWakeDispatch', 'officeEmployeeWakePlan', 'officeEmployeeWakeAttempt',
     'officeRestartEligibility', 'OfficeViewerRepairs', 'OfficeStartupViewerRestore',
     'OfficeSubagentSources', 'officeSubagentFile', 'officeDiscoverSubagentDirectories', 'officeReadSubagentTranscript',

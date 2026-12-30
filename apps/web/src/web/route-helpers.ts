@@ -36,6 +36,7 @@ import { isMultiUserMode, userCasesDir } from '../config/multiuser.js';
 import { SYNTHETIC_ADMIN, findUser } from '../user-store.js';
 import { AGENT_ORIGIN_SPAWNED_BY_SESSION, normalizeAgentOrigin } from '../agent-case-marker.js';
 import { nativeOffice } from '../owner-auth/native-module.js';
+import { sessionCaller } from '../rust-front/session-reads.js';
 
 // Shared path constants used across route modules. CASES_DIR (project folders)
 // stays shared across instances; SETTINGS_PATH is per-instance runtime state.
@@ -185,9 +186,7 @@ export function getAuthUser(req: FastifyRequest): AuthUser {
  * their own (an absent owner is legacy/unassigned = admin-only).
  */
 export function canAccessOwned(user: AuthUser, owner: string | undefined): boolean {
-  if (!isMultiUserMode()) return true;
-  if (user.role === 'admin') return true;
-  return !!owner && owner === user.username;
+  return nativeOffice().officeAllowsOwned(sessionCaller(user), owner);
 }
 
 /**
@@ -335,18 +334,10 @@ export function sessionNotFoundError(sessionId: string): Error & { statusCode: n
   });
 }
 
-/**
- * Look up a session by ID or throw a structured error.
- * Replaces the pattern: `const session = sessions.get(id); if (!session) return createErrorResponse(...)`.
- *
- * When `req` is passed in multi-user mode, a session the caller does not own is
- * reported as NOT_FOUND (never 403), so existence of other users' sessions is not
- * leaked. Single-user / admin callers are unaffected.
- */
-export function findSessionOrFail(ctx: SessionPort, sessionId: string, req?: FastifyRequest): Session {
+/** Requests for absent and inaccessible sessions receive the same 404. */
+export function findSessionOrFail(ctx: SessionPort, sessionId: string, req: FastifyRequest): Session {
   const session = ctx.sessions.get(sessionId);
-  if (!session) throw sessionNotFoundError(sessionId);
-  if (req && !canAccessOwned(getAuthUser(req), session.owner)) throw sessionNotFoundError(sessionId);
+  if (!req || !session || !canAccessOwned(getAuthUser(req), session.owner)) throw sessionNotFoundError(sessionId);
   return session;
 }
 

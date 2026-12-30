@@ -155,6 +155,29 @@ describe('session-scoping helpers (multi-user)', () => {
     expect(findSessionOrFail(ctxWith(map), 's1', reqAs('root', 'admin'))).toBeDefined();
   });
 
+  it('hides an existing session from calls missing the request', () => {
+    const ctx = ctxWith(new Map([['s1', fakeSession('alice')]]));
+    expect(() => findSessionOrFail(ctx, 's1', undefined as never)).toThrow(
+      expect.objectContaining({ statusCode: 404, message: 'Session s1 not found' })
+    );
+  });
+
+  it.each([undefined, '', 'other'])('requires admin access to a session owned by %j for an unrelated user', owner => {
+    const session = fakeSession(owner);
+    const ctx = ctxWith(new Map([['s1', session]]));
+    expect(() => findSessionOrFail(ctx, 's1', reqAs('reader', 'user'))).toThrow(
+      expect.objectContaining({ statusCode: 404, message: 'Session s1 not found' })
+    );
+    expect(findSessionOrFail(ctx, 's1', reqAs('root', 'admin'))).toBe(session);
+  });
+
+  it('compares nonempty ownership names exactly, including supplementary characters', () => {
+    const caller = { username: 'employee-🚀', role: 'user' } as const;
+    expect(canAccessOwned(caller, 'employee-🚀')).toBe(true);
+    expect(canAccessOwned(caller, 'employee-🚁')).toBe(false);
+    expect(canAccessOwned({ ...caller, username: '' }, '')).toBe(false);
+  });
+
   it('per-user session cap counts only the owner sessions', () => {
     const map = new Map<string, unknown>([
       ['a', fakeSession('alice')],

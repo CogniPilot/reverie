@@ -30,6 +30,13 @@ impl OfficeSessionCaller {
     }
 }
 
+/// Apply the live session ownership rule to a resource outside the registry.
+/// The route has already authenticated the caller and resolved the resource.
+#[napi]
+pub fn office_allows_owned(caller: OfficeSessionCaller, owner: Option<Utf16String>) -> bool {
+    caller.access().allows(owner.as_deref())
+}
+
 #[napi]
 pub struct OfficeSessionRead(SessionRead);
 
