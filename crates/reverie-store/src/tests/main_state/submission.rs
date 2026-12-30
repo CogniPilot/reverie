@@ -30,7 +30,7 @@ fn scope() -> LaunchScope {
 
 fn launch(owner: &MainStatePublication) -> (Publication, LaunchWrite) {
     let scope = scope();
-    let mut operation = Publication::default();
+    let mut operation = Publication::standalone_shell();
     operation.prepare([42; 32]).unwrap();
     let admitted = operation.admit_writer(true, true).unwrap();
     let write = owner.bind_launch(admitted, &scope, ATTEMPT).unwrap();

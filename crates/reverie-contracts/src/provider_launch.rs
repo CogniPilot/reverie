@@ -8,6 +8,7 @@ use crate::{
 pub mod direct_pty;
 pub mod shell;
 pub mod state_edit;
+use reverie_core::live_sessions::SessionSubject;
 use sha2::{Digest, Sha256};
 
 pub const STATE_KEY: &str = "__providerLaunchIntentsV1";
@@ -228,20 +229,39 @@ impl LaunchScope {
         let Value::Object(mut row) = js_json::parse(wire, 2).ok()? else {
             return None;
         };
-        let session = bounded_units(&row, "sessionId")?.to_vec();
-        let mode = bounded_units(&row, "mode")?.to_vec();
-        let owner = row.remove_named("owner")?;
-        if !valid_owner(Some(&owner)) {
-            return None;
-        }
-        Some(Self {
-            session,
-            owner,
-            mode,
+        Self {
+            session: units(&row, "sessionId")?.to_vec(),
+            owner: row.remove_named("owner")?,
+            mode: units(&row, "mode")?.to_vec(),
             directory: units(&row, "workingDir")?.to_vec(),
             transport: Transport::parse(&text(&row, "transport")?)?,
             broker_socket: text(&row, "brokerSocket"),
-        })
+        }
+        .checked()
+    }
+
+    /// Read the recipe fields from the live terminal that owns the selection.
+    pub fn for_session(
+        subject: &SessionSubject,
+        transport: &str,
+        broker_socket: Option<String>,
+    ) -> Option<Self> {
+        Self {
+            session: subject.id().to_vec(),
+            owner: subject.owner().map_or(Value::Null, Value::String),
+            mode: subject.mode(),
+            directory: subject.working_dir().unwrap_or_default().to_vec(),
+            transport: Transport::parse(transport)?,
+            broker_socket,
+        }
+        .checked()
+    }
+
+    fn checked(self) -> Option<Self> {
+        ((1..=128).contains(&self.session.len())
+            && (1..=128).contains(&self.mode.len())
+            && valid_owner(Some(&self.owner)))
+        .then_some(self)
     }
 
     pub fn matches_execution(&self, wire: &str) -> bool {
@@ -305,10 +325,6 @@ pub fn fingerprint(wire: &str) -> [u8; 32] {
 
 fn string(text: &str) -> Value {
     Value::String(text.encode_utf16().collect())
-}
-
-fn bounded_units<'a>(record: &'a Object, key: &str) -> Option<&'a [u16]> {
-    units(record, key).filter(|value| (1..=128).contains(&value.len()))
 }
 
 fn units<'a>(record: &'a Object, key: &str) -> Option<&'a [u16]> {

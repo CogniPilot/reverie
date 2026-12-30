@@ -52,7 +52,7 @@ function launchMethods(session: Session) {
 
 afterEach(async () => { useRealSubmitTimers(); vi.unstubAllEnvs(); vi.restoreAllMocks();
   for (const clean of cleanups.splice(0).reverse()) await clean(); });
-async function fixture() {
+async function fixture(mode: 'codex' | 'opencode' = 'codex') {
   vi.stubEnv('REVERIE_WORKER_SOCKET', '/run/fixture/worker.sock');
   const dir = await mkdtemp(join(tmpdir(), 'viewer-'));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
@@ -64,7 +64,7 @@ async function fixture() {
     respawnPane: vi.fn(async (_options: RespawnPaneOptions) => { dead = false; return 42; }), clearPaneExit: vi.fn(),
     capturePaneText: vi.fn(() => '›\nGPT-6.1-Sol high · /work\n? for shortcuts'), sendInput: vi.fn(), setAttached: vi.fn() };
   const id = randomUUID(), subject = {muxName:'reverie-owned',sessionId:id,pid:41} as MuxSession;
-  const session = new Session({id, workingDir: dir, mode: 'codex', useMux: true, mux: mux as never,
+  const session = new Session({id, workingDir: dir, mode, useMux: true, mux: mux as never,
     muxSession: subject });
   registered.set(id,subject);
   Object.assign(session, { ptyProcess: { pid: 123 }, _pid: 123 });
@@ -590,8 +590,8 @@ it.each(['off', 'vacation', 'generation', 'owner', 'recipe', 'move', 'drain', 'm
   expect(f.mux.respawnPane).not.toHaveBeenCalled(); expect(f.deps.publish).not.toHaveBeenCalled();
 });
 
-it('does not leave a failed viewer reconnect in attach-only mode when the owner really restarts', async () => {
-  const f = await fixture(); f.mux.respawnPane.mockResolvedValueOnce(null as never);
+async function failedViewerRestart(mode: 'codex' | 'opencode') {
+  const f = await fixture(mode); f.mux.respawnPane.mockResolvedValueOnce(null as never);
   expect(await f.controller.reconnect(f.employee.id, f.expected, undefined)).toBe('unavailable');
   const methods = launchMethods(f.session);
   vi.spyOn(methods, 'applyFullAccessDefault').mockResolvedValue(false);
@@ -599,8 +599,6 @@ it('does not leave a failed viewer reconnect in attach-only mode when the owner 
   for (const key of ['_prepareSelectedClaudeProfile', '_prepareManagedCodexTrust'] as const)
     vi.spyOn(methods, key).mockResolvedValue(undefined);
   vi.spyOn(methods, '_buildRespawnPaneOptionsWithResumePin').mockResolvedValue({ sessionId: f.session.id, workingDir: f.dir, mode: 'opencode' });
-  // Avoid the Codex hook installer: the saved runtime is unchanged by reconnect.
-  vi.spyOn(f.session, 'mode', 'get').mockReturnValue('opencode');
   f.mux.respawnPane.mockImplementationOnce(async options => {
     await acknowledgeMuxFixture(options);
     // The successful physical fixture advances its own original registry row
@@ -609,6 +607,21 @@ it('does not leave a failed viewer reconnect in attach-only mode when the owner 
     f.mux.readPaneLiveness.mockResolvedValue({state:'live',pid:42});
     return 42;
   });
+  return f;
+}
+
+it('rejects a restart that presents a different provider through the public getter', async () => {
+  const f = await failedViewerRestart('codex');
+  vi.spyOn(f.session, 'mode', 'get').mockReturnValue('opencode');
+  await expect(f.session.restartDeadCli(() => true)).rejects.toMatchObject({
+    cause: { message: 'Provider execution does not belong to the original Session' },
+  });
+  expect(f.mux.getSession(f.session.id)?.pid).toBe(41);
+  expect(f.mux.sendInput).not.toHaveBeenCalled();
+});
+
+it('does not leave a failed viewer reconnect in attach-only mode when the owner really restarts', async () => {
+  const f = await failedViewerRestart('opencode');
   expect(await f.session.restartDeadCli(() => true)).toBe(true);
   expect(f.mux.respawnPane.mock.calls[1][0]).not.toHaveProperty('workerAttachOnly');
   expect(f.session.paneExit).toBeUndefined(); expect(f.session.canAcceptChatInput()).toBe(true);

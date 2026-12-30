@@ -1,8 +1,9 @@
 /** Private continuation of one actual Session's acknowledged launch intent.
  * The persisted row is a denial after restart, never an execution permit.
  */
+import type { Session } from './session.js';
 import { verifyProviderLaunchAcknowledgement, type NativeSavedSessions, type NativeTabLayouts, type NativeUsageHistory, type ProviderWriterCheck } from './state-store.js';
-import { nativeOffice, type NativeDirectPtyDispatch, type NativeHookAuthority, type NativeHookDispatch, type NativeWorkspaceCompletionTurn, type NativeWorkspaceStart, type NativeMainStatePublication, type NativeProviderWrite, type NativeStoppedRevision } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeProviderLaunch, type NativeDirectPtyDispatch, type NativeHookAuthority, type NativeHookDispatch, type NativeWorkspaceCompletionTurn, type NativeWorkspaceStart, type NativeMainStatePublication, type NativeProviderWrite, type NativeStoppedRevision } from './owner-auth/native-module.js';
 
 export const PROVIDER_LAUNCH_DISK_KEY = '__providerLaunchIntentsV1';
 export type ProviderLaunchTransport =
@@ -24,11 +25,7 @@ export interface ProviderLaunchIntent {
 }
 
 export interface ProviderLaunchSource {
-  readonly subject: object;
-  readonly sessionId: string;
-  readonly owner: string | null;
-  readonly mode: string;
-  readonly workingDir: string;
+  readonly subject: Session;
   readonly transport: ProviderLaunchTransport;
   readonly brokerSocket?: string;
   current(): boolean;
@@ -59,7 +56,7 @@ const operations = new WeakSet<object>();
 export class ProviderLaunchPublication {
   readonly #source: ProviderLaunchSource;
   readonly #write: (operation: ProviderLaunchPublication, row: ProviderLaunchIntent) => Promise<unknown>;
-  readonly #native: InstanceType<ReturnType<typeof nativeOffice>['OfficeProviderLaunch']>;
+  readonly #native: NativeProviderLaunch;
   #row?: ProviderLaunchIntent;
   #acknowledgement?: unknown;
 
@@ -71,10 +68,8 @@ export class ProviderLaunchPublication {
     if (token !== MINT) throw new Error('Original provider launch publication required');
     this.#source = Object.freeze({ ...source });
     this.#write = write;
-    const { sessionId, owner, mode, workingDir, transport, brokerSocket } = this.#source;
-    this.#native = new (nativeOffice().OfficeProviderLaunch)(
-      JSON.stringify({ sessionId, owner, mode, workingDir, transport, brokerSocket })
-    );
+    const { subject, transport, brokerSocket } = this.#source;
+    this.#native = subject.createProviderLaunch(transport, brokerSocket);
     operations.add(this);
   }
 
@@ -220,7 +215,7 @@ export class ProviderLaunchPublication {
   }
   submitUnused(writer: NativeMainStatePublication, base: string, prior?: ProviderLaunchIntent) {
     return nativeOffice().OfficeMainStatePublication.prototype.submitUnused.call(
-      writer, this.#native, base, this.#source.sessionId, JSON.stringify(prior)
+      writer, this.#native, base, this.#source.subject.id, JSON.stringify(prior)
     );
   }
   static submitStopped(writer: NativeMainStatePublication, recovery: NativeStoppedRevision,

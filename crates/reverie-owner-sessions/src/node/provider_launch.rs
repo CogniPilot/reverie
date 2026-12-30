@@ -1,4 +1,5 @@
 use super::main_state::publication::{OfficeMainStatePublication, OfficeProviderWrite};
+use super::session_terminal::OfficeSessionTerminal;
 use super::worker_execution::{self, OfficeWorkerSettings};
 use napi::{Error, Result, bindgen_prelude::Utf16String};
 use napi_derive::napi;
@@ -153,9 +154,16 @@ pub struct OfficeDirectPtyRecipe {
 #[napi]
 impl OfficeProviderLaunch {
     #[napi(constructor)]
-    pub fn new(wire: String) -> Result<Self> {
-        let scope = LaunchScope::from_json(&wire)
+    pub fn new(
+        terminal: &OfficeSessionTerminal,
+        transport: String,
+        broker_socket: Option<String>,
+    ) -> Result<Self> {
+        // Read and bind the original native terminal in one synchronous turn.
+        let subject = &terminal.subject;
+        let scope = LaunchScope::for_session(subject, &transport, broker_socket)
             .ok_or_else(|| Error::from_reason("Invalid provider launch scope"))?;
+        let publication = Publication::for_session(subject);
         let mut bytes = [0; 16];
         getrandom::getrandom(&mut bytes)
             .map_err(|_| Error::from_reason("Provider launch identity unavailable"))?;
@@ -164,7 +172,7 @@ impl OfficeProviderLaunch {
             attempt: uuid::Builder::from_random_bytes(bytes)
                 .into_uuid()
                 .to_string(),
-            publication: Publication::default(),
+            publication,
         })
     }
 

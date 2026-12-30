@@ -425,11 +425,10 @@ export class StateStore {
   }
 
   /** Only the actual live Session is bound; saved IDs and false fields are never receipts. */
-  stageProviderLaunch(session: Session, source: Omit<ProviderLaunchSource, 'subject' | 'sessionId' | 'owner' | 'mode' | 'workingDir'>): ProviderLaunchPublication {
+  stageProviderLaunch(session: Session, source: Omit<ProviderLaunchSource, 'subject'>): ProviderLaunchPublication {
     if (!Session.usesProviderLaunchStore(session, this)) throw new Error('Original Session state-store custody required');
-    const owner = session.owner, mode = session.mode;
-    const publication = stageProviderLaunch({ ...source, subject: session, sessionId: session.id, owner: owner ?? null, mode, workingDir: session.workingDir,
-      current: () => !this.statePublicationHeld && this.#providerLaunchHistory.observed && session.owner === owner && session.mode === mode && source.current() },
+    const publication = stageProviderLaunch({ ...source, subject: session,
+      current: () => !this.statePublicationHeld && this.#providerLaunchHistory.observed && source.current() },
     (operation, row) => this.commitProviderLaunch(session, operation, row));
     this.#providerLaunchStaged.set(publication, session);
     Session.retainProviderLaunchPublication(session, this, publication);

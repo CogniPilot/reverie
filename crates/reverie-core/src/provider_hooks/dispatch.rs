@@ -137,7 +137,7 @@ impl Dispatch {
         if self.viewer_only || !self.staged() || self.publication_key.is_some() {
             return false;
         }
-        self.publication_key = publication.bind_hook_dispatch();
+        self.publication_key = publication.bind_hook_dispatch(&self.binding.selection);
         self.publication_key.is_some()
     }
 

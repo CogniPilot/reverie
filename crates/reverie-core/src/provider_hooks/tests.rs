@@ -11,8 +11,8 @@ fn dispatch(authority: &Authority, generation: &str) -> Dispatch {
     )
 }
 
-fn claimed_publication(ticket: &mut Dispatch) -> Publication {
-    let mut launch = Publication::default();
+fn claimed_publication(authority: &Authority, ticket: &mut Dispatch) -> Publication {
+    let mut launch = Publication::for_session(&authority.subject);
     assert!(ticket.bind_publication(&mut launch));
     launch.prepare([19; 32]).unwrap();
     launch.admit_writer(true, true).unwrap().committed();
@@ -22,10 +22,23 @@ fn claimed_publication(ticket: &mut Dispatch) -> Publication {
 }
 
 #[test]
+fn a_hook_cannot_bind_a_different_launch_with_identical_session_fields() {
+    let original = Authority::default();
+    let other = Authority::default();
+    let mut publication = Publication::for_session(&original.subject);
+    let mut foreign = dispatch(&other, "same");
+    let mut own = dispatch(&original, "same");
+    assert!(!own.bind_publication(&mut Publication::standalone_shell()));
+    assert!(!foreign.bind_publication(&mut publication));
+    assert!(own.bind_publication(&mut publication));
+    assert!(!foreign.bind_publication(&mut publication));
+}
+
+#[test]
 fn only_a_settled_current_start_can_signal_completion() {
     let mut authority = Authority::default();
     let mut original = dispatch(&authority, "original");
-    let mut launch = claimed_publication(&mut original);
+    let mut launch = claimed_publication(&authority, &mut original);
     assert_eq!(
         authority.admit(true, Capability::Always, Some("original")),
         Admission::Refused
@@ -61,9 +74,9 @@ fn only_a_settled_current_start_can_signal_completion() {
 fn a_stale_dispatch_cannot_revoke_a_successor_or_adopt_another_session() {
     let mut authority = Authority::default();
     let mut old = dispatch(&authority, "old");
-    let mut old_launch = claimed_publication(&mut old);
+    let mut old_launch = claimed_publication(&authority, &mut old);
     let mut never_dispatched = dispatch(&authority, "never-dispatched");
-    let mut unused_launch = Publication::default();
+    let mut unused_launch = Publication::for_session(&authority.subject);
     assert!(never_dispatched.bind_publication(&mut unused_launch));
     assert!(matches!(
         old.begin(&mut authority, Some(&old_launch)),
@@ -71,7 +84,7 @@ fn a_stale_dispatch_cannot_revoke_a_successor_or_adopt_another_session() {
     ));
     assert!(old.prepare(&mut authority));
     let mut next = dispatch(&authority, "next");
-    let mut next_launch = claimed_publication(&mut next);
+    let mut next_launch = claimed_publication(&authority, &mut next);
     assert!(matches!(
         next.begin(&mut authority, Some(&next_launch)),
         Begin::Dispatched { .. }
@@ -143,8 +156,8 @@ fn provider_settlement_requires_the_original_claim_and_current_configuration() {
     let mut authority = Authority::default();
     let mut original = dispatch(&authority, "original");
     let mut foreign = dispatch(&authority, "foreign");
-    let mut other = claimed_publication(&mut foreign);
-    let mut launch = claimed_publication(&mut original);
+    let mut other = claimed_publication(&authority, &mut foreign);
+    let mut launch = claimed_publication(&authority, &mut original);
     assert!(!foreign.bind_publication(&mut launch));
     assert!(matches!(
         original.begin(&mut authority, Some(&other)),
@@ -181,7 +194,7 @@ fn provider_settlement_requires_the_original_claim_and_current_configuration() {
 fn withdrawal_after_return_keeps_the_current_hook_and_publication_fenced() {
     let mut authority = Authority::default();
     let mut original = dispatch(&authority, "original");
-    let mut launch = claimed_publication(&mut original);
+    let mut launch = claimed_publication(&authority, &mut original);
     assert!(matches!(
         original.begin(&mut authority, Some(&launch)),
         Begin::Dispatched { .. }
@@ -218,7 +231,7 @@ fn worker_dispatch() -> (Authority, Dispatch, Publication) {
         Generation::parse("worker".into()),
         true,
     );
-    let launch = claimed_publication(&mut ticket);
+    let launch = claimed_publication(&authority, &mut ticket);
     assert!(matches!(
         ticket.begin(&mut authority, Some(&launch)),
         Begin::Dispatched { .. }
@@ -348,7 +361,7 @@ fn the_original_workspace_start_remains_required_through_dispatch_settlement() {
     let mut ticket = dispatch(&office, "starting");
     assert!(ticket.bind_workspace_start(&office, &start));
     assert!(!ticket.bind_workspace_start(&office, &start));
-    let mut launch = claimed_publication(&mut ticket);
+    let mut launch = claimed_publication(&office, &mut ticket);
     assert!(matches!(
         ticket.begin(&mut office, Some(&launch)),
         Begin::Dispatched { fenced: true }
@@ -373,10 +386,10 @@ fn workspace_start_completion_requires_its_worker_observation_and_durable_public
     let mut start = office.begin_workspace_start(false).unwrap();
     let mut unrelated = dispatch(&office, "unrelated");
     assert!(unrelated.bind_workspace_start(&office, &start));
-    let other_publication = claimed_publication(&mut unrelated);
+    let other_publication = claimed_publication(&office, &mut unrelated);
     let mut ticket = Dispatch::new(&office, Configuration::OptedOut, false, None, true);
     assert!(ticket.bind_workspace_start(&office, &start));
-    let mut launch = claimed_publication(&mut ticket);
+    let mut launch = claimed_publication(&office, &mut ticket);
     assert!(matches!(
         ticket.begin(&mut office, Some(&launch)),
         Begin::Dispatched { .. }
@@ -444,7 +457,7 @@ fn workspace_start_abandonment_keeps_a_claimed_provider_held_until_original_reti
     let mut start = office.begin_workspace_start(false).unwrap();
     let mut ticket = dispatch(&office, "original");
     assert!(ticket.bind_workspace_start(&office, &start));
-    let launch = claimed_publication(&mut ticket);
+    let launch = claimed_publication(&office, &mut ticket);
     assert!(matches!(
         ticket.begin(&mut office, Some(&launch)),
         Begin::Dispatched { .. }
@@ -483,7 +496,7 @@ fn a_missing_pane_observation_closes_the_completion_driver() {
     let mut start = office.begin_workspace_start(false).unwrap();
     let mut ticket = Dispatch::new(&office, Configuration::OptedOut, false, None, true);
     assert!(ticket.bind_workspace_start(&office, &start));
-    let launch = claimed_publication(&mut ticket);
+    let launch = claimed_publication(&office, &mut ticket);
     assert!(matches!(
         ticket.begin(&mut office, Some(&launch)),
         Begin::Dispatched { .. }
@@ -538,7 +551,7 @@ fn confirmed_workspace_provider_settlement_completes_the_initial_admission() {
         let start = office.begin_workspace_start(false).unwrap();
         let mut ticket = dispatch(&office, "workspace");
         assert!(ticket.bind_workspace_start(&office, &start));
-        let mut launch = claimed_publication(&mut ticket);
+        let mut launch = claimed_publication(&office, &mut ticket);
         assert!(matches!(
             ticket.begin(&mut office, Some(&launch)),
             Begin::Dispatched { .. }

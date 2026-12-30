@@ -78,7 +78,19 @@ impl SessionSubject {
         (self.session.reserve_restore(), Rc::clone(&self.runtime))
     }
 
-    pub(crate) fn owner(&self) -> Option<Vec<u16>> {
+    pub fn id(&self) -> &[u16] {
+        self.session.id()
+    }
+
+    pub fn working_dir(&self) -> Option<&[u16]> {
+        self.session.origin().working_dir.as_deref()
+    }
+
+    pub fn mode(&self) -> Vec<u16> {
+        self.runtime.borrow().mode().to_vec()
+    }
+
+    pub fn owner(&self) -> Option<Vec<u16>> {
         self.session.owner()
     }
 
@@ -118,6 +130,82 @@ mod tests {
         },
         session_terminal::{PanePlacement, SessionTerminal},
     };
+
+    fn replace_selection(subject: &SessionSubject, owner: bool) {
+        if owner {
+            let original = subject.owner();
+            subject.session.set_owner(Some(vec![2]));
+            subject.session.set_owner(original);
+        } else {
+            let original = subject.runtime.borrow().snapshot();
+            subject.runtime.borrow_mut().select(vec![2], false);
+            assert!(subject.runtime.borrow_mut().restore(&original));
+        }
+    }
+
+    #[test]
+    fn withdrawn_launch_selection_denies_unpublished_work_without_creating_a_hold() {
+        use crate::provider_launch::{Denial, Publication};
+        for owner in [true, false] {
+            let subject = SessionSubject::fixture();
+            let mut staged = Publication::for_session(&subject);
+            let mut queued = Publication::for_session(&subject);
+            queued.prepare([1; 32]).unwrap();
+            replace_selection(&subject, owner);
+            assert_eq!(staged.prepare([1; 32]), Err(Denial::Changed));
+            assert!(!staged.fenced());
+            assert_eq!(
+                queued.admit_writer(true, true).map(drop),
+                Err(Denial::Changed)
+            );
+            queued.fail_preparation();
+            assert!(!queued.fenced());
+            Publication::for_session(&subject).prepare([1; 32]).unwrap();
+        }
+    }
+
+    #[test]
+    fn saved_launch_retains_recovery_evidence_but_cannot_dispatch_on_a_replacement() {
+        use crate::provider_launch::{Denial, Publication};
+        for owner in [true, false] {
+            let subject = SessionSubject::fixture();
+            let recipe = [3; 32];
+            let stage = || {
+                let mut launch = Publication::for_session(&subject);
+                launch.prepare(recipe).unwrap();
+                launch.admit_writer(true, true).unwrap().committed();
+                launch
+            };
+            let mut writing = stage();
+            let arm = || {
+                let mut launch = stage();
+                launch.acknowledge(true).unwrap();
+                launch
+            };
+            let mut armed = arm();
+            let mut direct = arm();
+            let reservation = direct.reserve_direct_pty(recipe).unwrap();
+            direct.claim(true).unwrap();
+            let mut mux = arm();
+            mux.claim(true).unwrap();
+            replace_selection(&subject, owner);
+            assert_eq!(writing.acknowledge(true), Err(Denial::WriterProof));
+            assert!(writing.fenced());
+            assert_eq!(armed.claim(true), Err(Denial::Changed));
+            assert!(armed.acknowledged_unused());
+            assert_eq!(
+                direct.take_reserved_direct_pty(recipe, &reservation),
+                Err(Denial::Changed)
+            );
+            assert_eq!(mux.take_mux(recipe), Err(Denial::Changed));
+            for launch in [&mut direct, &mut mux] {
+                launch.settle(true);
+                assert!(launch.fenced());
+                assert!(!launch.returned());
+                assert!(!launch.acknowledged_unused());
+            }
+        }
+    }
 
     #[test]
     fn provider_observations_cannot_follow_an_assignment_or_runtime_round_trip() {

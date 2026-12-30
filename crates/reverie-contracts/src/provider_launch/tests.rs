@@ -82,11 +82,20 @@ fn publication_keeps_javascript_recipe_bytes_and_saved_intent_fields() {
         r#"{"sessionId":"__proto__","owner":"\ud800","mode":"x\ud800","workingDir":"/work","transport":"native-ordinary","brokerSocket":"/tmp/launch.sock"}"#,
     )
     .unwrap();
+    let live = session_with_original_fields();
+    let captured =
+        LaunchScope::for_session(&live, "native-ordinary", Some("/tmp/launch.sock".into()))
+            .unwrap();
+    assert!(LaunchScope::for_session(&live, "other", None).is_none());
     let recipe = r#"{"kind":"mux","sessionId":"__proto__","owner":"\ud800","mode":"x\ud800","command":"cmd","cwd":"/work","environment":{"FOO":"💡"}}"#;
     assert!(scope.matches_execution(recipe));
+    assert!(captured.matches_execution(recipe));
+    assert_eq!(captured.native_socket(), scope.native_socket());
     assert!(!scope.matches_execution(&recipe.replace(r#""\ud800""#, "null")));
     assert!(!scope.matches_execution(&recipe.replace("/work", "/elsewhere")));
-    let row = scope.intent("12121212-1212-1212-1212-121212121212", &fingerprint(recipe));
+    let attempt = "12121212-1212-1212-1212-121212121212";
+    let row = scope.intent(attempt, &fingerprint(recipe));
+    assert_eq!(captured.intent(attempt, &fingerprint(recipe)), row);
     assert_eq!(
         row,
         r#"{"version":1,"phase":"dispatch-intent","attemptId":"12121212-1212-1212-1212-121212121212","sessionId":"__proto__","owner":"\ud800","mode":"x\ud800","transport":"native-ordinary","configurationDigest":"6bd13f9e7dcf75ac0f6fa0fb97379b39755695d9264752386a23614f8caa162f"}"#
@@ -97,4 +106,22 @@ fn publication_keeps_javascript_recipe_bytes_and_saved_intent_fields() {
         saved
     );
     assert_eq!(scope.native_socket(), Some("/tmp/launch.sock"));
+}
+
+fn session_with_original_fields() -> SessionSubject {
+    use reverie_core::live_sessions::{RegisteredUsage, SessionIdentity, SessionOrigin};
+    use reverie_core::session_terminal::runtime::Runtime;
+    use std::{cell::RefCell, rc::Rc};
+
+    let identity = SessionIdentity::new(
+        "__proto__".encode_utf16().collect(),
+        SessionOrigin {
+            working_dir: Some("/work".encode_utf16().collect()),
+            ..SessionOrigin::default()
+        },
+        Some(vec![0xd800]),
+        RegisteredUsage::default(),
+    );
+    let runtime = Runtime::new(vec![u16::from(b'x'), 0xd800], false, None);
+    SessionSubject::new(identity, Rc::new(RefCell::new(runtime)))
 }

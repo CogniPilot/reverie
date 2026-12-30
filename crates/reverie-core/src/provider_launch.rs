@@ -6,6 +6,7 @@ mod writer;
 pub use writer::{Retirement, WriterAdmission};
 use writer::{Retirements, Writer};
 
+use crate::live_sessions::{SessionSelection, SessionSubject};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -66,8 +67,13 @@ impl Denial {
     }
 }
 
-#[derive(Default)]
+enum Origin {
+    StandaloneShell,
+    Session(SessionSelection),
+}
+
 pub struct Publication {
+    origin: Origin,
     phase: Phase,
     writer: Writer,
     retirements: Retirements,
@@ -81,7 +87,45 @@ pub struct Publication {
 pub struct DirectPtyReservation(Arc<()>);
 
 impl Publication {
+    /// Standalone shells have their own pane mutation claim and no Office hooks.
+    pub fn standalone_shell() -> Self {
+        Self::new(Origin::StandaloneShell)
+    }
+
+    pub fn for_session(subject: &SessionSubject) -> Self {
+        Self::new(Origin::Session(subject.select()))
+    }
+
+    fn new(origin: Origin) -> Self {
+        Self {
+            origin,
+            phase: Phase::Staged,
+            writer: Writer::default(),
+            retirements: Retirements::default(),
+            recipe: None,
+            execution_issued: false,
+            direct_pty_reservation: None,
+            hook_dispatch: None,
+        }
+    }
+
+    fn selected(&self) -> bool {
+        match &self.origin {
+            Origin::StandaloneShell => true,
+            Origin::Session(selection) => selection.current(),
+        }
+    }
+
+    fn check_selection(&self) -> Result<(), Denial> {
+        self.selected().then_some(()).ok_or(Denial::Changed)
+    }
+
     pub fn check_open(&self) -> Result<(), Denial> {
+        self.check_phase()?;
+        self.check_selection()
+    }
+
+    fn check_phase(&self) -> Result<(), Denial> {
         self.retirements.check_open()?;
         match self.phase {
             Phase::Refused => Err(Denial::Refused),
@@ -111,6 +155,7 @@ impl Publication {
     }
 
     pub fn check_staged(&self) -> Result<(), Denial> {
+        self.check_selection()?;
         (self.phase == Phase::Staged)
             .then_some(())
             .ok_or(Denial::PreparationAttempted)
@@ -125,12 +170,12 @@ impl Publication {
 
     /// Give the original queued writer its only turn to publish the prepared intent.
     pub fn admit_writer(&mut self, bound: bool, current: bool) -> Result<WriterAdmission, Denial> {
-        self.check_open()?;
+        self.check_phase()?;
         if self.phase != Phase::Preparing {
             return Err(Denial::WriterAdmission);
         }
         self.check_binding(bound)?;
-        if !current {
+        if !current || !self.selected() {
             self.phase = Phase::Refused;
             return Err(Denial::Changed);
         }
@@ -142,7 +187,11 @@ impl Publication {
     /// The adapter observes the current owner. Only this launch's writer can
     /// report the durable commit, including when two recipes are identical.
     pub fn acknowledge(&mut self, current: bool) -> Result<(), Denial> {
-        if self.phase != Phase::Writing || !current || !self.writer.acknowledge() {
+        if self.phase != Phase::Writing
+            || !current
+            || !self.selected()
+            || !self.writer.acknowledge()
+        {
             self.fail_preparation();
             return Err(Denial::WriterProof);
         }
@@ -157,6 +206,7 @@ impl Publication {
     }
 
     pub fn check_armed(&self) -> Result<(), Denial> {
+        self.check_selection()?;
         (self.phase == Phase::Armed)
             .then_some(())
             .ok_or(Denial::MissingAcknowledgement)
@@ -174,6 +224,7 @@ impl Publication {
     }
 
     pub fn require_claimed(&self, recipe: [u8; 32]) -> Result<(), Denial> {
+        self.check_selection()?;
         self.check_recipe(recipe)?;
         (self.phase == Phase::Claimed)
             .then_some(())
@@ -238,7 +289,7 @@ impl Publication {
     }
 
     pub fn claimed(&self) -> bool {
-        self.phase == Phase::Claimed
+        self.phase == Phase::Claimed && self.selected()
     }
 
     pub fn fenced(&self) -> bool {
@@ -255,8 +306,12 @@ impl Publication {
         }
     }
 
-    pub(crate) fn bind_hook_dispatch(&mut self) -> Option<Arc<()>> {
-        if self.phase != Phase::Staged || self.hook_dispatch.is_some() {
+    pub(crate) fn bind_hook_dispatch(&mut self, selection: &SessionSelection) -> Option<Arc<()>> {
+        let Origin::Session(original) = &self.origin else {
+            return None;
+        };
+        if self.check_staged().is_err() || self.hook_dispatch.is_some() || !original.same(selection)
+        {
             return None;
         }
         let key = Arc::new(());
@@ -279,7 +334,7 @@ impl Publication {
     fn finish(&mut self, returned: bool) {
         self.phase = match self.phase {
             Phase::Staged | Phase::Refused => Phase::Refused,
-            Phase::Claimed if returned => Phase::Returned,
+            Phase::Claimed if returned && self.selected() => Phase::Returned,
             _ => Phase::Held,
         };
     }
@@ -296,7 +351,7 @@ mod tests {
 
     #[test]
     fn launch_claim_requires_one_acknowledgement_and_the_original_recipe() {
-        let mut publication = Publication::default();
+        let mut publication = Publication::standalone_shell();
         let recipe = [42; 32];
         assert_eq!(publication.claim(true), Err(Denial::MissingAcknowledgement));
         publication.prepare(recipe).unwrap();
@@ -333,8 +388,8 @@ mod tests {
 
     #[test]
     fn only_the_original_native_commit_can_arm_a_launch() {
-        let mut one = Publication::default();
-        let mut two = Publication::default();
+        let mut one = Publication::standalone_shell();
+        let mut two = Publication::standalone_shell();
         for publication in [&mut one, &mut two] {
             publication.prepare([42; 32]).unwrap();
         }
@@ -356,7 +411,7 @@ mod tests {
 
     #[test]
     fn direct_pty_uses_the_original_claim_once() {
-        let mut publication = Publication::default();
+        let mut publication = Publication::standalone_shell();
         let recipe = [42; 32];
         publication.prepare(recipe).unwrap();
         publication.admit_writer(true, true).unwrap().committed();
@@ -383,8 +438,8 @@ mod tests {
     #[test]
     fn reserved_direct_dispatch_requires_its_original_publication_and_claim() {
         let recipe = [42; 32];
-        let mut original = Publication::default();
-        let mut other = Publication::default();
+        let mut original = Publication::standalone_shell();
+        let mut other = Publication::standalone_shell();
         for publication in [&mut original, &mut other] {
             publication.prepare(recipe).unwrap();
             publication.admit_writer(true, true).unwrap().committed();
@@ -425,7 +480,7 @@ mod tests {
 
     #[test]
     fn stale_preparation_keeps_a_fence_and_can_retire_only_with_original_proof() {
-        let mut publication = Publication::default();
+        let mut publication = Publication::standalone_shell();
         publication.prepare([42; 32]).unwrap();
         publication.admit_writer(true, true).unwrap().committed();
         publication.acknowledge(true).unwrap();
@@ -452,7 +507,7 @@ mod tests {
 
     #[test]
     fn stopped_retirement_fences_execution_and_settles_only_the_original_claim() {
-        let mut launch = Publication::default();
+        let mut launch = Publication::standalone_shell();
         launch.prepare([7; 32]).unwrap();
         launch.admit_writer(true, true).unwrap().committed();
         launch.acknowledge(true).unwrap();
@@ -472,7 +527,7 @@ mod tests {
 
     #[test]
     fn refusal_before_preparation_never_fences_or_becomes_reusable() {
-        let mut publication = Publication::default();
+        let mut publication = Publication::standalone_shell();
         assert_eq!(publication.check_current(false), Err(Denial::Changed));
         publication.settle(true);
         assert!(!publication.fenced());
@@ -485,7 +540,7 @@ mod tests {
 
     #[test]
     fn a_queued_refusal_stays_clear_but_lost_writer_authority_stays_fenced() {
-        let mut queued = Publication::default();
+        let mut queued = Publication::standalone_shell();
         queued.prepare([42; 32]).unwrap();
         assert_eq!(
             queued.admit_writer(true, false).map(drop),
@@ -500,7 +555,7 @@ mod tests {
         );
         assert_eq!(queued.claim(true), Err(Denial::MissingAcknowledgement));
 
-        let mut writing = Publication::default();
+        let mut writing = Publication::standalone_shell();
         writing.prepare([42; 32]).unwrap();
         let _admission = writing.admit_writer(true, true).unwrap();
         assert_eq!(writing.check_current(false), Err(Denial::Changed));
@@ -511,7 +566,7 @@ mod tests {
             Err(Denial::Changed)
         );
 
-        let mut unadmitted = Publication::default();
+        let mut unadmitted = Publication::standalone_shell();
         unadmitted.prepare([42; 32]).unwrap();
         assert_eq!(unadmitted.acknowledge(true), Err(Denial::WriterProof));
         assert!(unadmitted.fenced());

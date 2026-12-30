@@ -383,10 +383,6 @@ it('keeps observing the original prompt child when the broker changes during spa
 function plan(original: Session) {
   return {
     subject: original,
-    sessionId: original.id,
-    owner: original.owner ?? null,
-    mode: original.mode,
-    workingDir: root,
     transport: 'local-pty' as const,
     current: () => true,
     snapshot: () => original.toPersistedState(),
@@ -424,10 +420,7 @@ it.each(['acknowledge', 'retireUnused', 'retireStopped'] as const)(
   'a writer admission and a bare boolean cannot %s a provider launch',
   (method) => {
     const original = session();
-    const { sessionId, owner, mode, workingDir, transport } = plan(original);
-    const launch = new (nativeOffice().OfficeProviderLaunch)(
-      JSON.stringify({ sessionId, owner, mode, workingDir, transport })
-    );
+    const launch = original.createProviderLaunch('local-pty');
     const wire = JSON.stringify(execution(original));
     launch.checkPrepare(true, wire);
     launch.prepare(true, wire);
@@ -445,12 +438,12 @@ it.each(['acknowledge', 'retireUnused', 'retireStopped'] as const)(
 );
 function publishedLaunch(transport: 'local-pty' | 'native-ordinary' = 'local-pty') {
   const original = session();
-  const { sessionId, owner, mode, workingDir } = plan(original);
+  const sessionId = original.id;
   const native = nativeOffice();
   const publication = new native.OfficeMainStatePublication(file);
   const base = '{"sessions":{}}';
   publication.open(base);
-  const launch = new native.OfficeProviderLaunch(JSON.stringify({ sessionId, owner, mode, workingDir, transport }));
+  const launch = original.createProviderLaunch(transport);
   const intent = launch.prepare(true, JSON.stringify(execution(original)));
   const admission = launch.admitWriter(true, true, publication);
   const snapshot = JSON.stringify(original.toPersistedState());
@@ -637,14 +630,14 @@ it('a lost stopped reply stays bound to the original session and retirement tick
 
 it('a provider write cannot be replayed through a second writer for the same file', () => {
   const original = session();
-  const { sessionId, owner, mode, workingDir, transport } = plan(original);
+  const sessionId = original.id;
   const native = nativeOffice();
   const first = new native.OfficeMainStatePublication(file);
   const second = new native.OfficeMainStatePublication(file);
   const base = '{"sessions":{}}';
   first.open(base);
   second.open(base);
-  const operation = new native.OfficeProviderLaunch(JSON.stringify({ sessionId, owner, mode, workingDir, transport }));
+  const operation = original.createProviderLaunch('local-pty');
   operation.prepare(true, JSON.stringify(execution(original)));
   const admission = operation.admitWriter(true, true, first);
   const snapshot = JSON.stringify(original.toPersistedState());
@@ -684,6 +677,62 @@ it('a genuine acknowledgement cannot be borrowed by another operation or consume
   expect(() => first.claim()).toThrow();
   expect(spawn).not.toHaveBeenCalled();
 });
+it.each(['owner', 'runtime'] as const)('revokes provider execution after restoring the original %s', async (change) => {
+  const original = session();
+  const source = { transport: 'local-pty' as const, current: () => true, snapshot: () => original.toPersistedState() };
+  const pending = store.stageProviderLaunch(original, source);
+  await pending.prepare(original, execution(original));
+  const before = disk()[PROVIDER_LAUNCH_DISK_KEY];
+  replaceSelection(original, change);
+  expect(() => pending.claim()).toThrow(/authority changed/);
+  expect(pending.fenced).toBe(true);
+  expect(pending.acknowledgedNeverClaimed(original)).toBe(true);
+  expect(disk()[PROVIDER_LAUNCH_DISK_KEY]).toEqual(before);
+  expect(spawn).not.toHaveBeenCalled();
+});
+
+function replaceSelection(original: Session, change: 'owner' | 'runtime'): void {
+  if (change === 'owner') {
+    const owner = original.owner;
+    original.owner = 'temporary-owner';
+    original.owner = owner;
+  } else {
+    const mode = original.mode;
+    original.setMode('claude');
+    original.setMode(mode);
+  }
+}
+
+it.each(['owner', 'runtime'] as const)('revokes provider preparation after restoring the original %s', async (change) => {
+  const original = session();
+  const source = { transport: 'local-pty' as const, current: () => true, snapshot: () => original.toPersistedState() };
+  const stale = store.stageProviderLaunch(original, source);
+  replaceSelection(original, change);
+  await expect(stale.prepare(original, execution(original))).rejects.toThrow(/authority changed/);
+  expect(stale.fenced).toBe(false);
+  expect(fs.existsSync(file)).toBe(false);
+  const fresh = store.stageProviderLaunch(original, source);
+  await fresh.prepare(original, execution(original));
+  fresh.claim();
+  fresh.assertClaimed(original, execution(original));
+  expect(spawn).not.toHaveBeenCalled();
+});
+
+it.each(['owner', 'runtime'] as const)('revokes provider dispatch after restoring the original %s', async (change) => {
+  const original = session();
+  const pending = store.stageProviderLaunch(original, {
+    transport: 'local-pty', current: () => true, snapshot: () => original.toPersistedState(),
+  });
+  await pending.prepare(original, execution(original));
+  pending.claim();
+  replaceSelection(original, change);
+  expect(() => pending.assertClaimed(original, execution(original))).toThrow(/authority changed/);
+  pending.settle(true);
+  expect(pending.permitsNextLocal(original)).toBe(false);
+  expect(pending.acknowledgedNeverClaimed(original)).toBe(false);
+  expect(spawn).not.toHaveBeenCalled();
+});
+
 it('keeps a refusal before preparation terminal without inventing uncertain dispatch', async () => {
   const original = session();
   const source = { transport: 'local-pty' as const, current: () => true, snapshot: () => original.toPersistedState() };
@@ -1252,10 +1301,6 @@ it('a public staging factory cannot replace the original Session pending slot', 
   const forged = stageProviderLaunch(
     {
       subject: original,
-      sessionId: original.id,
-      owner: original.owner ?? null,
-      mode: original.mode,
-      workingDir: root,
       transport: 'native-ordinary',
       current: () => true,
       snapshot: () => original.toPersistedState(),

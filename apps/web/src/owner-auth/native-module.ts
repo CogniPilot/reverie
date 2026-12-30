@@ -2206,7 +2206,7 @@ export interface NativeDirectPtyDispatch {
   readonly [directPtyDispatch]: never;
 }
 
-interface NativeProviderLaunch {
+export interface NativeProviderLaunch {
   readonly fenced: boolean;
   readonly claimed: boolean;
   readonly retiredStopped: boolean;
@@ -2431,7 +2431,7 @@ interface OfficeModule {
     command: PtyWorkerRequest,
     recorded?: { attemptId: string; socket: string }
   ): PtyWorkerCommand;
-  OfficeProviderLaunch: new (wire: string) => NativeProviderLaunch;
+  OfficeProviderLaunch: new (terminal: NativeSessionTerminal, transport: string, brokerSocket?: string) => NativeProviderLaunch;
   OfficeStateSessions: { new (): NativeSavedSessions; readonly prototype: NativeSavedSessions };
   OfficeTabLayouts: new (order: string | undefined, layouts: string | undefined) => NativeTabLayouts;
   officeTabLayoutLimits(): { groups: number; nameUnits: number; refs: number };

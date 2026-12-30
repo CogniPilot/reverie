@@ -234,7 +234,7 @@ impl Office {
         claim: &PaneMutation,
         token: Option<&str>,
     ) -> Result<(), Problem> {
-        let mut publication = Publication::default();
+        let mut publication = Publication::standalone_shell();
         publication.prepare(plan.recipe).map_err(|_| HELD)?;
         let Plan {
             command,
