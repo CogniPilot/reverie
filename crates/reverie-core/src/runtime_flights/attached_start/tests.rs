@@ -397,15 +397,17 @@ fn a_failed_or_missing_save_cannot_commit_or_reach_observers() {
         let driver = flights.reserve_recipe_driver(&[55], claim).unwrap();
         for turn in driver.take_turns().unwrap() {
             let allowed = flights.authorize_recipe_turn(&[55], claim, &turn, true, None);
-            match turn.effect() {
-                SaveRuntime => {
-                    assert!(allowed);
-                    if let Some(value) = reply {
-                        assert!(turn.acknowledge(value));
-                    }
+            let expected = match turn.effect() {
+                SaveRuntime => reply,
+                Project | Notify | Complete => {
+                    assert!(!allowed && !launch.committed());
+                    continue;
                 }
-                Project | Notify | Complete => assert!(!allowed),
-                _ => assert!(allowed && turn.acknowledge(true)),
+                _ => Some(true),
+            };
+            assert!(allowed);
+            if let Some(value) = expected {
+                assert!(turn.acknowledge(value));
             }
             assert!(!launch.committed());
         }
