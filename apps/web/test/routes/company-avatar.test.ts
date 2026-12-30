@@ -16,6 +16,8 @@ import { ChatroomService } from '../../src/chatroom-service.js';
 import { ChatroomChanged } from '../../src/web/sse-events.js';
 import { AvatarStore, MAX_AVATAR_BYTES, sniffImage } from '../../src/agent-avatars.js';
 import { createMockSession } from '../mocks/index.js';
+import { liveSessionFixture } from '../helpers/live-session-fixture.js';
+import type { Session } from '../../src/session.js';
 import type { SessionPort } from '../../src/web/ports/session-port.js';
 import { installRouteErrorHandler } from '../../src/web/route-error-handler.js';
 import { agentProfile, type AgentDeps, type ApiResponse, type RequestOptions } from '../../src/cli-agent.js';
@@ -35,35 +37,42 @@ describe('profile images', () => {
   let events: Array<{ event: string; data: { roomId?: string } }>;
   let showSelfProfile: ReturnType<typeof vi.fn>;
   let rooms: string[];
-  let sessions: Map<string, ReturnType<typeof createMockSession>>;
+  let sessions: Map<string, Session>;
 
   beforeEach(async () => {
     directory = await mkdtemp(join(tmpdir(), 'reverie-company-avatar-'));
     const store = new CompanyStore(join(directory, 'company.json'));
     await store.init();
-    sessions = new Map(
-      [ALPHA, BETA].map((id) => {
-        const session = createMockSession(id);
-        session.name = id.split('-')[0];
-        return [id, session] as const;
-      })
-    );
+    const agents = [ALPHA, BETA].map((id) => {
+      const session = createMockSession(id);
+      session.name = id.split('-')[0];
+      return session as unknown as Session;
+    });
+    const fixture = liveSessionFixture(...agents);
+    sessions = fixture.sessions;
     events = [];
     chatrooms = new ChatroomService({
       file: join(directory, 'chatrooms.json'),
-      getSession: (id) => sessions.get(id) as never,
+      getSession: (id) => sessions.get(id),
       broadcast: (event, data) => events.push({ event, data: data as { roomId?: string } }),
     });
     await chatrooms.init();
     showSelfProfile = vi.fn();
     service = new CompanyService(store, {
-      getSession: (id) => sessions.get(id) as never,
+      getSession: (id) => sessions.get(id),
       chatrooms,
       research: { start: vi.fn(), inspect: vi.fn(), stop: vi.fn() },
       showSelfProfile,
     });
     app = Fastify();
-    registerCompanyRoutes(app, { sessions } as unknown as SessionPort, service, new AvatarStore(join(directory, 'agent-avatars')), undefined, undefined, { verifiedOwner: trustedFixtureOwner }
+    registerCompanyRoutes(
+      app,
+      fixture as unknown as SessionPort,
+      service,
+      new AvatarStore(join(directory, 'agent-avatars')),
+      undefined,
+      undefined,
+      { verifiedOwner: trustedFixtureOwner }
     );
     installRouteErrorHandler(app);
     await app.ready();

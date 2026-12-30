@@ -10,6 +10,7 @@ import {OwnerAuthService} from '../src/owner-auth/service.js';
 import {registerOwnerPolicy,OWNER_COOKIE} from '../src/owner-auth/policy.js';
 import {registerOwnerRoutes} from '../src/owner-auth/routes.js';
 import {registerConsoleSignIn} from './helpers/console-sign-in.js';
+import {liveSessionFixture} from './helpers/live-session-fixture.js';
 import {ownerVerifier} from '../src/owner-auth/marks.js';
 import {registerAuthMiddleware,isCapabilityRequest} from '../src/web/middleware/auth.js';
 import {ChatroomService} from '../src/chatroom-service.js';
@@ -33,7 +34,7 @@ describe('fixed browser job canonical evidence',()=>{
   const recipe={mode:'codex',workingDir:join(dir,'project'),model:'fixture-model',configs:{}};
   session={id:SID,owner:undefined,name:'Synthetic member',mode:'codex',workingDir:recipe.workingDir,pid:null,subscriptionProfile:undefined,
    toState:()=>({model:'fixture-model'}),getCustomModelForPersist:()=>undefined}as unknown as Session;
-  const sessions=new Map([[SID,session]]),ctx={sessions}as unknown as SessionPort;
+  const fixture=liveSessionFixture(session),{sessions}=fixture,ctx=fixture as unknown as SessionPort;
   app=Fastify();await app.register(cookie);owner=new OwnerAuthService({store:new OwnerAuthStore(join(dir,'owner.json')),auditFile:join(dir,'audit.jsonl'),setupEnabled:true});
   registerAuthMiddleware(app,false,'',owner);registerOwnerPolicy(app,{service:owner,ctx,isCapabilityRequest:req=>isCapabilityRequest(req,''),relations:{known:id=>sessions.has(id),related:(a,b)=>a===b,coordinated:()=>false,upward:()=>false,keeper:()=>false,admin:()=>false}});registerOwnerRoutes(app,owner);registerConsoleSignIn(app,owner,false);
   chat=new ChatroomService({file:join(dir,'chat.json'),getSession:id=>sessions.get(id),broadcast:()=>{},deferDeliveryRecovery:true});await chat.init();
