@@ -87,8 +87,16 @@ impl OfficeInputReservation {
     }
 
     #[napi]
-    pub fn can_start(&self, via_mux: bool) -> bool {
-        self.delivery.can_start(path(via_mux))
+    pub fn attachment_held(&mut self, via_mux: bool, current: bool) -> napi::Result<()> {
+        let end = self
+            .delivery
+            .attachment_held(path(via_mux), current)
+            .ok_or_else(|| Error::from_reason("Original attachment input dispatch required"))?;
+        self.receipts
+            .lock()
+            .map_err(unavailable)?
+            .close(&self.id, end);
+        Ok(())
     }
 
     #[napi]
@@ -137,10 +145,14 @@ impl OfficeInputReservation {
 
     #[napi]
     pub fn refuse(&mut self, authorized: bool) -> napi::Result<bool> {
-        if !self.delivery.refuse(authorized) {
+        let Some(end) = self.delivery.refuse(authorized) else {
             return Ok(false);
-        }
-        Ok(self.receipts.lock().map_err(unavailable)?.release(&self.id))
+        };
+        Ok(self
+            .receipts
+            .lock()
+            .map_err(unavailable)?
+            .close(&self.id, end))
     }
 }
 

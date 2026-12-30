@@ -112,6 +112,90 @@ it.each(['session', 'provider', 'owner'] as const)(
   }
 );
 
+it.each(['never-issued', 'raw', 'mux'] as const)(
+  'retires only the original tag after a %s handoff ends on a replaced attachment',
+  async kind => {
+    register();
+    const intent = { ...input, useMux: kind === 'mux' };
+    const operation = begin(intent);
+    const native = vi.spyOn(session, 'rawInputHasNativeOutcome', 'get').mockReturnValue(true);
+    let end!: (outcome: 'held') => void;
+    const result = new Promise<'held'>(resolve => { end = resolve; });
+    const raw = vi.spyOn(session, 'writeWithOutcome').mockReturnValue(result);
+    const mux = vi.spyOn(session, 'beginPairedMuxInput').mockReturnValue(result);
+    const waiting = kind === 'raw' ? operation.writeRaw() : kind === 'mux' ? operation.writeMux() : undefined;
+    const successor = vi.fn();
+    Object.assign(session, { ptyProcess: { write: successor } });
+    native.mockRestore();
+    const later = { ...input, seq: 1 };
+    expect((await probe(tag(later))).json().data.state).toBe('held');
+    if (kind === 'never-issued') operation.refuse();
+    else {
+      end('held');
+      expect(await waiting).toBe(false);
+    }
+    expect(operation.held).toBe(true);
+    expect(operation.notIssued).toBe(false);
+    expect(operation.writeRaw()).toBe(false);
+    expect((await probe(tag(intent))).json().data.state).toBe('held');
+    expect(ctx.terminalInput.begin(session, intent, () => true).state).toBe('held');
+    expect((await probe(tag(later))).json().data.state).toBe('unknown');
+    expect(begin(later).writeRaw()).toBe(true);
+    expect(successor).toHaveBeenCalledExactlyOnceWith(input.input);
+    expect(raw).toHaveBeenCalledTimes(kind === 'raw' ? 1 : 0);
+    expect(mux).toHaveBeenCalledTimes(kind === 'mux' ? 1 : 0);
+    expect(write).not.toHaveBeenCalled();
+  }
+);
+
+it.each(['refused', 'unconfirmed'] as const)(
+  'retires a stale mux ticket after %s cancellation without spending a new sequence',
+  async outcome => {
+    register();
+    const intent = { ...input, useMux: true };
+    const operation = begin(intent);
+    const native = vi.spyOn(session, 'rawInputHasNativeOutcome', 'get').mockReturnValue(true);
+    const finish = vi.fn(async () => outcome);
+    vi.spyOn(session, 'beginPairedMuxInput').mockResolvedValue({
+      finish, key: vi.fn(), newline: vi.fn(), copyDecision: vi.fn(), retry: vi.fn(),
+    });
+    const send = vi.spyOn(session, 'writeViaMuxWithReceipt');
+    const waiting = operation.writeMux();
+    const successor = vi.fn();
+    Object.assign(session, { ptyProcess: { write: successor } });
+    native.mockRestore();
+    expect(await waiting).toBe(false);
+    expect(operation.held).toBe(true);
+    expect(finish).toHaveBeenCalledExactlyOnceWith('refused');
+    expect(send).not.toHaveBeenCalled();
+    expect(session.inputSeqSpent(input.clientId!, 0)).toBe(false);
+    expect((await probe(tag(intent))).json().data.state).toBe('held');
+    expect(begin({ ...input, seq: 1 }).writeRaw()).toBe(true);
+    expect(successor).toHaveBeenCalledExactlyOnceWith(input.input);
+    expect(write).not.toHaveBeenCalled();
+  }
+);
+
+it('excludes raw fallback and a second claim while the original native mux ticket is opening', async () => {
+  register();
+  vi.spyOn(session, 'rawInputHasNativeOutcome', 'get').mockReturnValue(true);
+  let close!: (outcome: 'held') => void;
+  const opening = new Promise<'held'>(resolve => { close = resolve; });
+  const claim = vi.spyOn(session, 'beginPairedMuxInput').mockReturnValue(opening);
+  const raw = vi.spyOn(session, 'writeWithOutcome').mockReturnValue(true);
+  const operation = begin({ ...input, useMux: true });
+  const first = operation.writeMux();
+  const second = operation.writeMux();
+  const fallback = operation.writeRaw();
+  close('held');
+  expect(await Promise.all([first, second, fallback])).toEqual([false, false, false]);
+  expect(claim).toHaveBeenCalledOnce();
+  expect(raw).not.toHaveBeenCalled();
+  expect(operation.held).toBe(true);
+  expect(operation.notIssued).toBe(false);
+  expect(write).not.toHaveBeenCalled();
+});
+
 it('holds a physically uncertain attempt and never lets a later read write again', async () => {
   register();
   write.mockImplementation(() => {
@@ -119,6 +203,8 @@ it('holds a physically uncertain attempt and never lets a later read write again
   });
   expect(() => begin().writeRaw()).toThrow();
   for (let count = 0; count < 3; count++) expect((await probe()).json().data.state).toBe('held');
+  const later = { ...input, seq: 1 };
+  expect(ctx.terminalInput.begin(session, later, () => true).state).toBe('held');
   expect(write).toHaveBeenCalledOnce();
 });
 

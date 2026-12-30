@@ -1207,8 +1207,13 @@ The installed session uses the Rust input subject to bind receipts and
 queued writes to the live terminal. It incorporates the native mux
 registration, owner, workspace lifecycle and CLI input protocol. Republishing
 a pane invalidates old input even when its JavaScript object and PID are the
-same. The standalone writer still needs to publish and enforce the live
-provider and recovery holds.
+same. The Rust delivery reserves the mux path before the console asks the
+front for a ticket. Only a definite refusal allows raw fallback. A stale
+reservation that never dispatched, or whose recovery belongs to the front,
+keeps the old tag blocked without leaving an active write on the successor
+pane. An uncertain local effect still fences the session. The standalone
+writer still needs to publish and enforce the live provider and recovery
+holds.
 
 The installed Office now uses the native stop journal to persist an input
 hold before dispatch and to check it after restart. It keeps the existing

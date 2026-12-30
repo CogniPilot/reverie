@@ -10,7 +10,7 @@ import {
 import { SseEvent } from './sse-events.js';
 import { isPlainPromptInput } from './route-helpers.js';
 import { nativeOffice } from '../owner-auth/native-module.js';
-import type { MuxInputTicket, RawInputOutcome } from '../rust-front/terminal-attachments.js';
+import type { RawInputOutcome } from '../rust-front/terminal-attachments.js';
 
 export interface TerminalInputIntent {
   input: string;
@@ -109,7 +109,6 @@ export class TerminalInputService {
     if (!receipt) return { state: 'capacity' };
 
     let claimed = false,
-      durableHeld = false,
       uncertainty: TerminalInputUnconfirmedError | undefined;
     const eligible = () => session.id === sid && original();
     const stable = () => session.id === sid && identity();
@@ -122,11 +121,7 @@ export class TerminalInputService {
         claimed = true;
       }
     };
-    const start = (viaMux: boolean) => {
-      if (durableHeld || !receipt.canStart(viaMux) || !eligible()) return false;
-      claim();
-      return receipt.start(viaMux);
-    };
+    const start = (viaMux: boolean) => eligible() && receipt.start(viaMux);
     const uncertain = (cause: unknown) => {
       receipt.unconfirmed();
       if (!uncertainty) {
@@ -152,18 +147,25 @@ export class TerminalInputService {
       }
     };
     const settleNativeHold = (viaMux: boolean): false => {
-      durableHeld = true;
-      settle(viaMux, false);
-      // The front is the authority for recovery. Release the in-process
-      // reservation without refunding the original tag's watermark.
-      receipt.refuse(stable());
+      receipt.attachmentHeld(viaMux, stable());
       return false;
     };
-    const writeMux = async (options: SessionWriteOptions, native?: MuxInputTicket) => {
-      if (!start(true)) {
-        if (native && await native.finish('refused') !== 'refused') durableHeld = true;
+    const writeMux = async (options: SessionWriteOptions = {}) => {
+      // Reserve this path before opening the ticket. Spend the sequence only
+      // after the front accepts and the original subject is still current.
+      if (!start(true)) return false;
+      const native = session.rawInputHasNativeOutcome
+        ? await session.beginPairedMuxInput(input, durableTag).catch(() => 'held' as const)
+        : undefined;
+      if (native === 'held') return settleNativeHold(true);
+      if (native === 'refused' || (native && !eligible())) {
+        if (native !== 'refused' && await native.finish('refused').catch(() => 'unconfirmed') !== 'refused')
+          return settleNativeHold(true);
+        settle(true, false);
+        operation.refuse();
         return false;
       }
+      claim();
       const authorized = {
         ...options,
         admitted: () => admitted() && (!options.admitted || options.admitted()),
@@ -205,17 +207,18 @@ export class TerminalInputService {
         return session.rawInputHasNativeOutcome;
       },
       get held() {
-        return durableHeld || receipt.deliveryState() === 'held';
+        return receipt.deliveryState() === 'held';
       },
       get pending() {
         return receipt.pending();
       },
       get notIssued() {
-        return !durableHeld && receipt.deliveryState() === 'released';
+        return receipt.deliveryState() === 'released';
       },
       writeRaw: (options = {}) => {
         if (!start(false)) return false;
         try {
+          claim();
           const guarded = {
             ...options,
             admitted: () => admitted() && (!options.admitted || options.admitted()),
@@ -236,17 +239,7 @@ export class TerminalInputService {
           throw uncertain(cause);
         }
       },
-      writeMux: async (options = {}) => {
-        if (!receipt.canStart(true) || !eligible()) return false;
-        if (session.rawInputHasNativeOutcome) {
-          const native = await session.beginPairedMuxInput(input, durableTag);
-          if (typeof native !== 'string') return writeMux(options, native);
-          durableHeld = native === 'held';
-          operation.refuse();
-          return false;
-        }
-        return writeMux(options);
-      },
+      writeMux,
       dispatch: (report) => {
         const state = receipt.deliveryState();
         if (state === 'confirmed' && stable()) return 'confirmed';

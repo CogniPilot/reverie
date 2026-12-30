@@ -1824,7 +1824,7 @@ export interface NativeInputReservation {
     'confirmed' | 'typed-unsent' | 'unconfirmed';
   admitted(): boolean;
   pending(): boolean;
-  canStart(viaMux: boolean): boolean;
+  attachmentHeld(viaMux: boolean, current: boolean): void;
   start(viaMux: boolean): boolean;
   needsConfirmation(viaMux: boolean, delivered: boolean, typedUnsent: boolean): boolean;
   settle(viaMux: boolean, delivered: boolean, typedUnsent: boolean, authorized: boolean):

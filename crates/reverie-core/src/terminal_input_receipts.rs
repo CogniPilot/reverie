@@ -66,7 +66,7 @@ struct Entry {
     key: Vec<u16>,
     subject: InputSubject,
     fingerprint: String,
-    effect: Option<InputEffect>,
+    receipt: InputReceipt,
 }
 
 impl Entry {
@@ -75,23 +75,23 @@ impl Entry {
     }
 
     fn fences(&self, intent: &InputIntent<'_>) -> bool {
-        self.effect == Some(InputEffect::Unconfirmed)
-            || (self.effect.is_none() && self.subject != *intent.subject)
+        self.receipt == InputReceipt::Recorded(InputEffect::Unconfirmed)
+            || (self.receipt == InputReceipt::Pending && self.subject != *intent.subject)
     }
 
     fn receipt(&self, intent: &InputIntent<'_>) -> InputReceipt {
         if !self.matches_subject(intent) {
             return InputReceipt::Held;
         }
-        self.effect
-            .map_or(InputReceipt::Pending, InputReceipt::Recorded)
+        self.receipt
     }
 
     fn record(&mut self, next: InputEffect) {
-        match self.effect {
-            Some(InputEffect::Unconfirmed | InputEffect::TypedUnsent) => {}
-            Some(InputEffect::Confirmed) if next != InputEffect::Unconfirmed => {}
-            _ => self.effect = Some(next),
+        match self.receipt {
+            InputReceipt::Held
+            | InputReceipt::Recorded(InputEffect::Unconfirmed | InputEffect::TypedUnsent) => {}
+            InputReceipt::Recorded(InputEffect::Confirmed) if next != InputEffect::Unconfirmed => {}
+            _ => self.receipt = InputReceipt::Recorded(next),
         }
     }
 }
@@ -125,7 +125,7 @@ impl InputReceipts {
                 return Some(InputReceipt::Held);
             }
             Some(entry)
-                if entry.effect == Some(InputEffect::Confirmed)
+                if entry.receipt == InputReceipt::Recorded(InputEffect::Confirmed)
                     && entry.matches_subject(intent) =>
             {
                 return Some(InputReceipt::Recorded(InputEffect::Confirmed));
@@ -151,7 +151,7 @@ impl InputReceipts {
             key: intent.key.into(),
             subject: intent.subject.clone(),
             fingerprint: intent.fingerprint.into(),
-            effect: None,
+            receipt: InputReceipt::Pending,
         });
         Some(id)
     }
@@ -165,7 +165,7 @@ impl InputReceipts {
             >= self.per_owner.get();
         if owner_full || self.entries.len() >= self.total.get() {
             let disposable = self.entries.iter().position(|entry| {
-                entry.effect == Some(InputEffect::Confirmed)
+                entry.receipt == InputReceipt::Recorded(InputEffect::Confirmed)
                     && (!owner_full || entry.owner.as_deref() == owner)
             })?;
             self.entries.remove(disposable);
@@ -183,12 +183,22 @@ impl InputReceipts {
         }
     }
 
-    pub fn release(&mut self, id: &InputReceiptId) -> bool {
-        self.entries
-            .iter()
-            .position(|entry| entry.effect.is_none() && Arc::ptr_eq(&entry.id.0, &id.0))
-            .and_then(|index| self.entries.remove(index))
-            .is_some()
+    /// A retired reservation protects its original tag. It has no remaining
+    /// dispatch and must not look like an active write on a successor pane.
+    /// Only a released reservation allows the issuer to refund its watermark.
+    pub fn close(&mut self, id: &InputReceiptId, end: delivery::ReservationEnd) -> bool {
+        let Some(index) = self.entries.iter().position(|entry| {
+            entry.receipt == InputReceipt::Pending && Arc::ptr_eq(&entry.id.0, &id.0)
+        }) else {
+            return false;
+        };
+        match end {
+            delivery::ReservationEnd::Release => self.entries.remove(index).is_some(),
+            delivery::ReservationEnd::Retire => {
+                self.entries[index].receipt = InputReceipt::Held;
+                false
+            }
+        }
     }
 }
 
@@ -215,12 +225,53 @@ mod tests {
         let mut second = ledger();
         let local = second.reserve(&request).unwrap();
         second.record(&handle, InputEffect::Confirmed);
-        assert!(!second.release(&handle));
+        assert!(!second.close(&handle, delivery::ReservationEnd::Release));
         assert_eq!(second.lookup(&request), Some(InputReceipt::Pending));
-        assert!(second.release(&local));
+        assert!(second.close(&local, delivery::ReservationEnd::Release));
         assert!(second.reserve(&request).is_some());
         second.record(&local, InputEffect::Confirmed);
         assert_eq!(second.lookup(&request), Some(InputReceipt::Pending));
+    }
+
+    #[test]
+    fn stale_refusal_retires_just_the_original_tag_and_cannot_be_reversed() {
+        use delivery::ReservationEnd;
+        let first = InputSubject::default();
+        let second = InputSubject::default();
+        let original = InputIntent {
+            owner: None,
+            session: &[1],
+            key: &[2],
+            subject: &first,
+            fingerprint: "original",
+        };
+        let next = InputIntent {
+            subject: &second,
+            key: &[3],
+            ..original
+        };
+        let mut receipts = ledger();
+        let id = receipts.reserve(&original).unwrap();
+        assert_eq!(receipts.lookup(&next), Some(InputReceipt::Held));
+        assert!(!receipts.close(&id, ReservationEnd::Retire));
+        assert!(!receipts.close(&id, ReservationEnd::Release));
+        receipts.record(&id, InputEffect::Confirmed);
+        assert_eq!(receipts.lookup(&original), Some(InputReceipt::Held));
+        assert_eq!(
+            receipts.lookup(&InputIntent {
+                subject: &second,
+                ..original
+            }),
+            Some(InputReceipt::Held)
+        );
+        assert_eq!(receipts.lookup(&next), None);
+        let current = receipts.reserve(&next).unwrap();
+        receipts.record(&current, InputEffect::Unconfirmed);
+        assert!(!receipts.close(&current, ReservationEnd::Retire));
+        assert_eq!(
+            receipts.lookup(&InputIntent { key: &[4], ..next }),
+            Some(InputReceipt::Held)
+        );
     }
 
     #[test]

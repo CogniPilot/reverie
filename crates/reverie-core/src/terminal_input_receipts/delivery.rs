@@ -37,6 +37,18 @@ pub enum WriteFault {
     AuthorityChanged,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReservationEnd {
+    Release,
+    Retire,
+}
+
+impl ReservationEnd {
+    fn for_subject(current: bool) -> Self {
+        if current { Self::Release } else { Self::Retire }
+    }
+}
+
 /// A single original input reservation. Only a definite mux refusal permits a raw fallback.
 #[derive(Default)]
 pub struct InputDelivery {
@@ -68,7 +80,7 @@ impl InputDelivery {
         matches!(self.phase, Phase::Reserved | Phase::InFlight(_))
     }
 
-    pub fn can_start(&self, path: InputPath) -> bool {
+    fn can_start(&self, path: InputPath) -> bool {
         matches!(self.phase, Phase::Reserved)
             || (path == InputPath::Raw && self.phase == Phase::Refused(InputPath::Mux))
     }
@@ -129,17 +141,27 @@ impl InputDelivery {
         matches!(self.phase, Phase::Reserved | Phase::Refused(_))
     }
 
-    /// Returns whether the caller may release the reservation and undo its watermark.
-    pub fn refuse(&mut self, authorized: bool) -> bool {
+    /// Only a definite refusal on the original subject may refund its watermark.
+    pub fn refuse(&mut self, current: bool) -> Option<ReservationEnd> {
         if !self.can_refuse() {
-            return false;
+            return None;
         }
-        self.phase = if authorized {
+        self.phase = if current {
             Phase::Released
         } else {
             Phase::Held
         };
-        authorized
+        Some(ReservationEnd::for_subject(current))
+    }
+
+    /// The attached terminal owns recovery. Never permit a raw fallback or
+    /// refund a sequence when the original dispatch may have taken effect.
+    pub fn attachment_held(&mut self, path: InputPath, current: bool) -> Option<ReservationEnd> {
+        if self.phase != Phase::InFlight(path) {
+            return None;
+        }
+        self.phase = Phase::Held;
+        Some(ReservationEnd::for_subject(current))
     }
 
     pub fn effect(&self) -> Option<InputEffect> {
@@ -159,7 +181,7 @@ mod tests {
         let mut delivery = InputDelivery::default();
         assert!(delivery.start(InputPath::Mux));
         assert!(!delivery.start(InputPath::Raw));
-        assert!(!delivery.refuse(true));
+        assert_eq!(delivery.refuse(true), None);
         assert_eq!(
             delivery.settle(InputPath::Mux, false, false, false),
             Ok(false)
@@ -175,6 +197,32 @@ mod tests {
     }
 
     #[test]
+    fn only_the_original_native_path_can_hand_off_recovery() {
+        for (current, expected) in [
+            (false, ReservationEnd::Retire),
+            (true, ReservationEnd::Release),
+        ] {
+            let mut delivery = InputDelivery::default();
+            assert_eq!(delivery.attachment_held(InputPath::Mux, current), None);
+            assert!(delivery.start(InputPath::Mux));
+            assert!(!delivery.start(InputPath::Mux));
+            assert!(!delivery.start(InputPath::Raw));
+            assert_eq!(delivery.attachment_held(InputPath::Raw, current), None);
+            assert_eq!(
+                delivery.attachment_held(InputPath::Mux, current),
+                Some(expected)
+            );
+            assert_eq!(delivery.attachment_held(InputPath::Mux, current), None);
+            assert_eq!(delivery.state(), "held");
+            assert!(!delivery.start(InputPath::Raw));
+            assert_eq!(delivery.refuse(true), None);
+            let mut unsent = InputDelivery::default();
+            assert_eq!(unsent.refuse(current), Some(expected));
+            assert_eq!(unsent.refuse(true), None);
+        }
+    }
+
+    #[test]
     fn typed_unsent_never_confirms_or_reopens_delivery() {
         let mut delivery = InputDelivery::default();
         assert!(delivery.start(InputPath::Mux));
@@ -184,6 +232,6 @@ mod tests {
             Ok(false)
         );
         assert_eq!(delivery.effect(), Some(InputEffect::TypedUnsent));
-        assert!(!delivery.refuse(true));
+        assert_eq!(delivery.refuse(true), None);
     }
 }
