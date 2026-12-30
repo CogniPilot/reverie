@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { MEMORY_LIMIT } from './worker-isolation-workload.mjs';
 
 const image = process.argv[2];
 assert.match(image ?? '', /^sha256:[0-9a-f]{64}$/);
@@ -55,9 +56,11 @@ disposable('tasks', ['--interactive', '--memory=128m', '--pids-limit=32'], (id) 
   console.log('PASS task limit and child reaping');
 });
 
-disposable('memory', ['--memory=128m', '--memory-swap=128m', '--pids-limit=32'], (id) => {
-  docker(['start', id]);
-  assert.equal(docker(['wait', id]), '137');
-  assert.equal(docker(['inspect', '--format={{.State.OOMKilled}}', id]), 'true');
+disposable('memory', [
+  '--cgroupns=private', `--memory=${MEMORY_LIMIT}`, `--memory-swap=${MEMORY_LIMIT}`, '--pids-limit=32',
+], (id) => {
+  const output = docker(['start', '--attach', id]);
+  assert.equal(docker(['inspect', '--format={{.State.ExitCode}}', id]), '0');
+  assert.equal(output, 'MEMORY_LIMIT_REACHED');
   console.log('PASS kernel memory limit');
 });

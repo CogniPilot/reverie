@@ -1,10 +1,13 @@
 /** Fixed synthetic workloads for the disposable worker isolation test. */
-import { spawn } from 'node:child_process';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
 
 const MIB = 1024 * 1024;
+export const MEMORY_LIMIT = 128 * MIB;
 
 function serve() {
   const server = createServer((request, response) => {
@@ -55,7 +58,39 @@ async function exhaustTasks() {
   }
 }
 
+function memoryFile(name) {
+  return readFileSync('/sys/fs/cgroup/memory.' + name, 'utf8').trim();
+}
+
+function counter(events, name) {
+  const row = events.split('\n').find(line => line.startsWith(name + ' '));
+  assert.ok(row, 'Missing memory.events.local counter ' + name);
+  const value = row.slice(name.length + 1);
+  assert.match(value, /^[0-9]+$/);
+  return BigInt(value);
+}
+
+export function requireMemoryKill(signal, before, after) {
+  assert.equal(signal, 'SIGKILL');
+  for (const name of ['max', 'oom']) {
+    assert.ok(counter(after, name) > counter(before, name), 'No local memory ' + name + ' event');
+  }
+  assert.equal(counter(after, 'oom_kill') - counter(before, 'oom_kill'), 1n);
+}
+
+// Observe the child in the same private cgroup while its counters still exist.
+// The container's final exit status alone cannot distinguish an external kill.
+function verifyMemoryLimit() {
+  const before = memoryFile('events.local');
+  const child = spawnSync(process.execPath, [process.argv[1], 'allocate'], { stdio: 'inherit' });
+  if (child.error) throw child.error;
+  requireMemoryKill(child.signal, before, memoryFile('events.local'));
+  console.log('MEMORY_LIMIT_REACHED');
+}
+
 function exhaustMemory() {
+  assert.equal(memoryFile('max'), String(MEMORY_LIMIT));
+  assert.equal(memoryFile('swap.max'), '0');
   const retained = [];
   for (let attempt = 0; attempt < 24; attempt++) {
     // A nonzero fill touches the pages. An untouched reservation would not
@@ -65,16 +100,21 @@ function exhaustMemory() {
   throw new Error(`Worker survived ${retained.length * 32} MiB of resident allocations`);
 }
 
-switch (process.argv[2]) {
-  case 'http':
-    serve();
-    break;
-  case 'tasks':
-    await exhaustTasks();
-    break;
-  case 'memory':
-    exhaustMemory();
-    break;
-  default:
-    throw new Error('Expected http, tasks, or memory workload');
+if (import.meta.main) {
+  switch (process.argv[2]) {
+    case 'http':
+      serve();
+      break;
+    case 'tasks':
+      await exhaustTasks();
+      break;
+    case 'memory':
+      verifyMemoryLimit();
+      break;
+    case 'allocate':
+      exhaustMemory();
+      break;
+    default:
+      throw new Error('Expected http, tasks, or memory workload');
+  }
 }
