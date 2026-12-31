@@ -428,6 +428,16 @@ interface HookProviderDispatch {
   };
 }
 
+/** Only the launch that completed preparation may add these arguments. */
+interface LaunchTrust {
+  readonly codexTrustWorkspace: string;
+  readonly codexHookTrust?: string;
+}
+
+interface PreparedProvider {
+  readonly trust?: LaunchTrust;
+}
+
 interface PreparedDirectPty {
   readonly dispatch: HookProviderDispatch;
   readonly execution: DirectPtyExecution;
@@ -556,9 +566,6 @@ export class Session extends EventEmitter {
   private _muxSession: MuxSession | null = null;
   private _useMux: boolean = false;
   private readonly terminalState: NativeSessionTerminal;
-  private _codexTrustWorkspace?: string;
-  /** Launch-only --config value trusting Reverie's own handlers in the workspace's Codex hooks.json. */
-  private _codexHookTrust?: string;
 
   // Ephemeral env overrides (e.g., CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS). Exported by tmux
   // at spawn, preserved across respawns via persisted state. Not written to .claude/settings.local.json.
@@ -1188,7 +1195,7 @@ export class Session extends EventEmitter {
         ? this.#hooks.configurePreparedWorkspaceStart(lease, this.workingDir)
         : this.#hooks.configureWorkspaceStart(lease, configuration);
       if (!configured) {
-        throw new Error('Session launch authorization changed');
+        throw new Error(launchRefusals.changed);
       }
       attempt = { lease, beforeDispatch };
       this.#hookStartAttempt = attempt;
@@ -1198,7 +1205,7 @@ export class Session extends EventEmitter {
       if (step === 'provider-unconfirmed') throw new ProviderDispatchUnconfirmedError();
       if (step === 'attachment-unconfirmed')
         throw new Error('Terminal attachment outcome is unconfirmed');
-      if (step !== 'complete') throw new Error('Session launch authorization changed');
+      if (step !== 'complete') throw new Error(launchRefusals.changed);
     } catch (error) {
       if (!attempt) throw error;
       const operation = attempt.operation;
@@ -2267,8 +2274,10 @@ export class Session extends EventEmitter {
     if (this._remote || this._docker) return false;
     const field = this.#fullAccessConfigField();
     if (!field) return false;
+    const current = this.captureRuntimePublicationCurrent();
+    const original = this.#runtime.providerOptions(field);
     const next = await withFullAccessDefault(this.mode, this.#providerOptions(field), this.owner);
-    if (!next) return false;
+    if (!next || !current() || this.#runtime.providerOptions(field) !== original) return false;
     this.#runtime.setProviderOptions(field, JSON.stringify(next));
     console.log(`[Session] ${this.id}: full-access default applied to ${field}`);
     return true;
@@ -3135,6 +3144,7 @@ export class Session extends EventEmitter {
    */
   private async _setupOrAttachMuxSession(options: {
     createSessionOptions: import('./mux-interface.js').CreateSessionOptions;
+    trust?: LaunchTrust;
     spawnErrLabel: string;
     admitted?: () => boolean;
   }): Promise<() => MuxStartupResult> {
@@ -3170,7 +3180,7 @@ export class Session extends EventEmitter {
       let createdPane: { pane: MuxSession; registration?: () => boolean } | undefined;
       const create = async (recreating: boolean) => {
         requireCurrent(originalCurrent);
-        const launch = { ...options.createSessionOptions };
+        const launch = { ...options.createSessionOptions, ...options.trust };
         const pinned = recreating ? await this._buildRespawnPaneOptionsWithResumePin() : undefined;
         requireCurrent(originalCurrent);
         const replacement = recreating && original ? await this._observeMuxStartupPane(mux, original.muxName) : undefined;
@@ -3230,7 +3240,7 @@ export class Session extends EventEmitter {
           }
           case 'respawn':
             requireCurrent(originalCurrent);
-            respawn = await this._respawnMuxStartup(plan, mux, originalCurrent, current);
+            respawn = await this._respawnMuxStartup(plan, mux, originalCurrent, current, options.trust);
             break;
           case 'create':
           case 'recreate':
@@ -3336,7 +3346,7 @@ export class Session extends EventEmitter {
   }
 
   private async _respawnMuxStartup(plan: NativeMuxStartup, mux: TerminalMultiplexer,
-    originalCurrent: () => boolean, current: () => boolean): Promise<MuxStartupRespawn | undefined> {
+    originalCurrent: () => boolean, current: () => boolean, trust?: LaunchTrust): Promise<MuxStartupRespawn | undefined> {
     const original = this._muxSession!;
     this._requireMuxStartupProcess();
     this._pinOmpRespawnId();
@@ -3349,12 +3359,12 @@ export class Session extends EventEmitter {
     Object.assign(options, this._muxDispatchOptions(dispatch));
     const removals = this.#environment.captureRemovals();
     options.unsetEnvKeys = removals.keys ?? undefined;
-    const pid = await mux.respawnPane({ ...options, onlyIfDead: true, admitted: () =>
+    const pid = await mux.respawnPane({ ...options, ...trust, onlyIfDead: true, admitted: () =>
       originalCurrent() && !ownerStopPending(this.id) && (!options.admitted || options.admitted()) });
     const attempted = dispatch.attempted();
     const confirmed = this.terminalState.settleMuxStartupRespawn(plan, pid ?? undefined, attempted);
     if (confirmed == null || this._muxSession !== original) throw new MuxMutationRefusedError('changed');
-    if (!current()) throw new Error('Session launch authorization changed');
+    if (!current()) throw new Error(launchRefusals.changed);
     if (pid == null && !attempted) dispatch.settle(false);
     if (!confirmed) return undefined;
     const registration = mux.capturePaneRegistration?.(this.id, original);
@@ -3925,7 +3935,7 @@ export class Session extends EventEmitter {
       },
     );
     if (!prepared) return false;
-    const options = await this._buildRespawnPaneOptionsWithResumePin();
+    const options = { ...await this._buildRespawnPaneOptionsWithResumePin(), ...prepared.trust };
     if (!originalCurrent() || !admitted()) return false;
     this.#hooks.retainWorkspacePreparation();
     const dispatch = this._stageProviderHookDispatch({preparation}, current, admitted);
@@ -4007,8 +4017,6 @@ export class Session extends EventEmitter {
     return {
       ...this._providerLaunchOptions(true),
       ...(this.#identity.workerAttachOnly ? {workerAttachOnly:true,onlyIfDead:true} : {}),
-      codexTrustWorkspace: this._codexTrustWorkspace,
-      codexHookTrust: this._codexHookTrust,
       sessionId: this.id,
       workingDir: this.workingDir,
       mode: this.mode,
@@ -4066,17 +4074,19 @@ export class Session extends EventEmitter {
     return this.#environment.get('CLAUDE_CONFIG_DIR')?.trim() || undefined;
   }
 
-  private _prepareProviderLaunch(
+  private async _prepareProviderLaunch(
     driver: NativeProviderPreparation | null | undefined,
     authorize: (turn: NativeProviderPreparationTurn) => boolean,
-  ): Promise<boolean> {
-    return runSessionEffects(driver, authorize, {
+  ): Promise<PreparedProvider | undefined> {
+    let trust: LaunchTrust | undefined;
+    const completed = await runSessionEffects(driver, authorize, {
       'full-access-default': async () => { await this.applyFullAccessDefault(); },
       'claude-profile': () => this._prepareSelectedClaudeProfile(),
-      'codex-workspace-trust': () => this._prepareManagedCodexTrust(),
+      'codex-workspace-trust': async () => { trust = await this._prepareManagedCodexTrust(); },
       'workspace-summary-hooks': () => this._prepareWorkspaceSummaryHooks(),
-      'codex-hook-trust': () => this._prepareCodexHookTrust(),
+      'codex-hook-trust': async () => { trust = await this._prepareCodexHookTrust(trust); },
     });
+    return completed ? { trust } : undefined;
   }
 
   private async _prepareSelectedClaudeProfile(): Promise<void> {
@@ -4097,11 +4107,12 @@ export class Session extends EventEmitter {
    * are trusted by content hash so Codex does not stop on "Hooks need review" for them. Read after the write, so the
    * hashes are of the file Codex will load.
    */
-  private async _prepareCodexHookTrust(): Promise<void> {
-    if (this._docker) return;
-    this._codexHookTrust = this._codexTrustWorkspace
-      ? codexHookTrustArgument(await reverieCodexHookTrust(this.workingDir))
-      : undefined;
+  private async _prepareCodexHookTrust(trust?: LaunchTrust): Promise<LaunchTrust | undefined> {
+    if (!trust || this._docker) return trust;
+    const codexHookTrust = codexHookTrustArgument(await reverieCodexHookTrust(this.workingDir));
+    if (!(await managedCodexTrustEligible(this._codexTrustOptions())))
+      throw new Error(launchRefusals.changed);
+    return { ...trust, codexHookTrust };
   }
 
   private async _prepareWorkspaceSummaryHooks(): Promise<void> {
@@ -4109,10 +4120,8 @@ export class Session extends EventEmitter {
     await prepareWorkspaceSummaryHooks(this.mode, this.workingDir);
   }
 
-  private async _prepareManagedCodexTrust(): Promise<void> {
-    this._codexTrustWorkspace = undefined;
-    this._codexHookTrust = undefined;
-    const options = {
+  private _codexTrustOptions() {
+    return {
       mode: this.mode,
       fullAccess: this._codexConfig?.dangerouslyBypassApprovals,
       workingDir: this.workingDir,
@@ -4122,6 +4131,10 @@ export class Session extends EventEmitter {
       customModel: this._customModel,
       discovered: this._muxSession?.discovered,
     };
+  }
+
+  private async _prepareManagedCodexTrust(): Promise<LaunchTrust | undefined> {
+    const options = this._codexTrustOptions();
     if (this._docker) {
       const launch = this._dockerContinuationLaunch;
       if (!launch || !(await managedCodexTrustEligible(options))) return;
@@ -4129,16 +4142,15 @@ export class Session extends EventEmitter {
       // Native filesystem observations do not preserve a privilege revoked while awaiting them.
       if (!(await managedCodexTrustEligible(options))) return;
       DockerEmployeeProviderLaunch.prototype.requireFor.call(launch, this);
-      this._codexTrustWorkspace = workspace.realPath;
-      this._codexHookTrust =
-        workspace.hooksText === null
-          ? undefined
-          : codexHookTrustArgument(
-              reverieCodexHookTrustFromText(workspace.hooksText, [this.workingDir, workspace.realPath])
-            );
-      return;
+      return {
+        codexTrustWorkspace: workspace.realPath,
+        codexHookTrust: workspace.hooksText === null ? undefined : codexHookTrustArgument(
+          reverieCodexHookTrustFromText(workspace.hooksText, [this.workingDir, workspace.realPath])
+        ),
+      };
     }
-    this._codexTrustWorkspace = await managedCodexTrust(options);
+    const codexTrustWorkspace = await managedCodexTrust(options);
+    return codexTrustWorkspace ? { codexTrustWorkspace } : undefined;
   }
 
   private _providerLaunchOptions(respawning: boolean): ProviderLaunchOptions {
@@ -4264,8 +4276,9 @@ export class Session extends EventEmitter {
       ownerStop: kind === 'interactive' && ownerStopPending(this.id),
     });
     const assertAdmission = () => {
-      if (!current() || this._mux !== originalMux) throw new Error('Session launch authorization changed');
+      if (!current() || this._mux !== originalMux) throw new Error(launchRefusals.changed);
     };
+    let prepared: PreparedProvider | undefined;
     const completed = await runSessionEffects(
       workspaceLaunchResult(this.#hooks.reserveTerminalLaunch(lease, this.terminalState, observe())),
       turn => workspaceLaunchResult(this.#hooks.authorizeTerminalLaunch(lease, turn, this.terminalState,
@@ -4273,12 +4286,13 @@ export class Session extends EventEmitter {
       {
         prepare: async () => {
           this._ensurePaneDialogScan();
-          if (!(await this._prepareProviderLaunch(
+          prepared = await this._prepareProviderLaunch(
             this.#hooks.reserveWorkspacePreparation(lease),
             turn => this.#hooks.authorizeWorkspacePreparation(lease, turn, this.terminalState, original()),
-          ))) throw new Error('Session launch authorization changed');
+          );
+          if (!prepared) throw new Error(launchRefusals.changed);
         },
-        mux: () => this.#launchWorkspaceClient(kind, 'mux', assertAdmission, admitted),
+        mux: () => this.#launchWorkspaceClient(kind, 'mux', assertAdmission, admitted, prepared?.trust),
         direct: () => this.#launchWorkspaceClient(kind, 'direct', assertAdmission, admitted),
         'retained-pane': () => this._withPaneLifecycle(async permit => {
           assertAdmission();
@@ -4289,7 +4303,7 @@ export class Session extends EventEmitter {
         }),
       },
     );
-    if (!completed) throw new Error('Session launch authorization changed');
+    if (!completed) throw new Error(launchRefusals.changed);
   }
 
   #workspacePaneOptions(kind: NativeSessionStartKind): import('./mux-interface.js').CreateSessionOptions {
@@ -4309,8 +4323,6 @@ export class Session extends EventEmitter {
     return {
       ...this._providerLaunchOptions(false),
       ...pane,
-      codexTrustWorkspace: this._codexTrustWorkspace,
-      codexHookTrust: this._codexHookTrust,
       workerResourceLaunch: this._workerResourceLaunch,
       mode: this.mode,
       cliName: this.cliPinnedName,
@@ -4342,6 +4354,7 @@ export class Session extends EventEmitter {
     route: 'mux' | 'direct',
     assertAdmission: () => void,
     admitted?: () => boolean,
+    trust?: LaunchTrust,
   ): Promise<void> {
     const interactive = kind === 'interactive';
     assertAdmission();
@@ -4359,6 +4372,7 @@ export class Session extends EventEmitter {
       const deliver = await this._setupOrAttachMuxSession({
         admitted,
         createSessionOptions: this.#workspacePaneOptions(kind),
+        trust: interactive ? trust : undefined,
         spawnErrLabel: interactive ? 'mux attachment' : 'shell mux attachment',
       });
       startup = deliver();

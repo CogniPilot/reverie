@@ -14,7 +14,7 @@ import { spawnSync } from 'node:child_process';
 import { installRecordedDockerViewer } from './helpers/recorded-docker-viewer.js';
 import { tmuxSourceCommands } from '../src/tmux-source-command.js';
 import { managedCodexTrust, codexTrustArgument } from '../src/managed-codex-trust.js';
-import { codexHookTrustArgument, reverieCodexHookTrust } from '../src/codex-hook-trust.js';
+import * as hookTrustReader from '../src/codex-hook-trust.js';
 import { Session } from '../src/session.js';
 import { TmuxManager, buildSpawnCommand } from '../src/tmux-manager.js';
 import * as users from '../src/user-store.js';
@@ -107,7 +107,7 @@ describe('managed Codex workspace trust', () => {
     expect(buildSpawnCommand(options)).toContain('--config ' + codexTrustArgument(cwd));
     expect(buildSpawnCommand(options)).toContain('--dangerously-bypass-approvals-and-sandbox');
     // Reverie's own hooks, just written, are trusted by hash for this launch only.
-    const hookTrust = codexHookTrustArgument(await reverieCodexHookTrust(dir));
+    const hookTrust = hookTrustReader.codexHookTrustArgument(await hookTrustReader.reverieCodexHookTrust(dir));
     expect(hookTrust).toContain('trusted_hash');
     expect(options.codexHookTrust).toBe(hookTrust);
     expect(buildSpawnCommand(options)).toContain('--config ' + hookTrust);
@@ -118,6 +118,41 @@ describe('managed Codex workspace trust', () => {
     expect(hooks.hooks.UserPromptSubmit).toBeInstanceOf(Array);
     expect(JSON.stringify(hooks)).not.toContain('trust_level');
   });
+  it.each(['completed', 'cancelled', 'grant revoked'])(
+    'keeps workspace and hook trust within one launch (%s)',
+    async outcome => {
+      const mux = new TmuxManager();
+      const create = vi.spyOn(mux, 'createSession');
+      const session = new Session({
+        workingDir: dir, mode: 'codex', useMux: true, mux, owner: 'operator',
+        codexConfig: { dangerouslyBypassApprovals: true },
+      });
+      sessions.push(session);
+      let current = true;
+      const read = hookTrustReader.reverieCodexHookTrust;
+      const observed = vi.spyOn(hookTrustReader, 'reverieCodexHookTrust').mockImplementationOnce(async root => {
+        const hooks = await read(root);
+        if (outcome === 'cancelled') current = false;
+        if (outcome === 'grant revoked') vi.mocked(users.canUsernameRunPrivilegedCommands).mockResolvedValue(false);
+        return hooks;
+      });
+      const start = session.startInteractive(() => current);
+      if (outcome === 'completed') {
+        await start;
+        const launched = create.mock.calls[0]![0];
+        expect(launched.codexTrustWorkspace).toBe(await fs.realpath(dir));
+        expect(launched.codexHookTrust).toContain('trusted_hash');
+      } else {
+        await expect(start).rejects.toThrow('authorization changed');
+        expect(create).not.toHaveBeenCalled();
+      }
+      expect(observed).toHaveBeenCalledOnce();
+      // A viewer-only reconnect projects the same pane with no provider preparation.
+      const viewer = session['_buildRespawnPaneOptions']();
+      expect(viewer.codexTrustWorkspace).toBeUndefined();
+      expect(viewer.codexHookTrust).toBeUndefined();
+    }
+  );
   it('preserves an explicit restricted Codex runtime without adding trust or bypass', async () => {
     const mux = new TmuxManager();
     const create = vi.spyOn(mux, 'createSession');

@@ -113,6 +113,12 @@ route becomes available again. Dispatch can install a client. Restarting
 a retained pane publishes its provider once and completes on the original
 session. The console supplies live observations and runs the selected effects.
 
+An asynchronous full-access default can update only its original session
+selection and unchanged provider settings. Workspace and hook trust travel
+with the launch whose preparation completed. A viewer reconnect cannot
+inherit either value. For local managed workspaces, a grant withdrawn during
+the hook read stops that launch before provider dispatch.
+
 The native terminal also owns the employee recovery claim. It checks the
 claim during input delivery, submit verification and failed session cleanup.
 It rechecks local holds after the initial launch policy returns. A hold acquired during

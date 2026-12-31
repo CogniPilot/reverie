@@ -385,6 +385,23 @@ describe('codex sessions launch with full access in the container', () => {
     expect(await relaunched.fullAccessCheck).toEqual([]);
   });
 
+  it.each(['owner', 'owner restored', 'mode restored'])(
+    'discards a pending full-access default after the original selection changes (%s)',
+    async change => {
+      const session = make({ owner: 'alice' });
+      const pending = session.applyFullAccessDefault();
+      if (change === 'mode restored') {
+        session.setMode('shell');
+        session.setMode('codex');
+      } else {
+        session.owner = 'bob';
+        if (change === 'owner restored') session.owner = 'alice';
+      }
+      expect(await pending).toBe(false);
+      expect(session.toState().codexConfig?.dangerouslyBypassApprovals).toBeUndefined();
+    }
+  );
+
   it('a non-granted owner stays clamped, and is not reported', async () => {
     const session = make({ owner: 'bob' });
     await session.startInteractive();
