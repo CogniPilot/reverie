@@ -317,7 +317,10 @@ describe('codex sessions launch with full access in the container', () => {
 
   it('stopping the original session cancels its delayed argv inspection', async () => {
     Session.fullAccessCheckDelayMs = 60_000;
-    const session = make({ muxSession: { sessionId: 'x', muxName: 'reverie-fullaccess', pid: 4242 } as never });
+    const mux = new TmuxManager();
+    const session = make({ mux, muxSession: { sessionId: 'x', muxName: 'reverie-fullaccess', pid: 4242 } as never });
+    const retained = mux.getSession(session.id);
+    expect(retained).toBeDefined();
     vi.spyOn(TmuxManager.prototype, 'observeStartupPane').mockResolvedValue('live');
     vi.spyOn(TmuxManager.prototype, 'respawnPane').mockImplementation(async options => { await acknowledgeMuxFixture(options); return 4343; });
     useTable(table([4343, 1, 'bash']));
@@ -327,6 +330,9 @@ describe('codex sessions launch with full access in the container', () => {
     expect(await session.restartCli()).toBe(true);
     const inspection = session.fullAccessCheck;
     await session.stop(false);
+    // Shutdown detached this session. Teardown no longer owns the retained pane.
+    sessions.splice(sessions.indexOf(session), 1);
+    expect(mux.getSession(session.id)).toBe(retained);
     expect(await inspection).toEqual([]);
     expect(argv).not.toHaveBeenCalled();
     expect(missing).not.toHaveBeenCalled();
