@@ -8,7 +8,7 @@ use reverie_contracts::provider_launch::direct_pty::{
 };
 use reverie_contracts::provider_launch::{LaunchHistory, LaunchScope, Transport, fingerprint};
 use reverie_contracts::worker_launch::office_command::RecordedLaunch;
-use reverie_core::provider_launch::{Denial, DirectPtyReservation, Publication};
+use reverie_core::provider_launch::{Denial, DirectPtyReservation, LaunchRetention, Publication};
 #[cfg(target_os = "linux")]
 use reverie_host::terminal_pty::DirectPtyLaunch;
 
@@ -88,6 +88,46 @@ pub struct OfficeProviderLaunch {
     pub(super) scope: LaunchScope,
     attempt: String,
     pub(super) publication: Publication,
+}
+
+#[napi]
+pub struct OfficeLaunchRetention(LaunchRetention);
+
+#[napi]
+impl OfficeLaunchRetention {
+    #[napi]
+    pub fn current(&self) -> bool {
+        self.0.current()
+    }
+}
+
+#[napi]
+impl OfficeSessionTerminal {
+    #[napi]
+    pub fn capture_launch_retention(&self) -> OfficeLaunchRetention {
+        OfficeLaunchRetention(self.subject.capture_launch_retention())
+    }
+
+    #[napi(getter)]
+    pub fn pending_provider_launch(&self) -> Option<u32> {
+        self.subject.pending_provider_launch()
+    }
+
+    #[napi(getter)]
+    pub fn issued_provider_launch(&self) -> Option<u32> {
+        self.subject.issued_provider_launch()
+    }
+
+    #[napi]
+    pub fn retain_provider_launch(
+        &self,
+        launch: &mut OfficeProviderLaunch,
+        pending_unresolved: bool,
+    ) -> Result<Option<u32>> {
+        self.subject
+            .retain_provider_launch(&mut launch.publication, pending_unresolved)
+            .map_err(deny)
+    }
 }
 
 #[napi]

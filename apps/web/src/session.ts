@@ -3,7 +3,7 @@ import { sameCopyStep, type CrossAccountCopyDecision } from './cross-account-dec
 import { nativeOffice, type ConversationChange, type HookAdmission, type NativeHookAuthority, type NativeHookDispatch, type NativeManagedPollLease, type NativeCompactionReport, type NativeConsolePty, type NativeInputIdentity, type NativeMuxRestartKind, type NativeMuxStartup, type NativeMuxStartupPane, type NativeMuxStartupRefusal, type NativeMuxWrite, type NativePaneDeadline, type NativePaneOperation, type NativeProviderCheck, type NativeReplayInput, type NativeRuntimeThread, type NativeSessionClock, type NativeSessionIdentity, type NativeSessionContextReset, type NativeSessionConversation, type NativeSessionTab, type NativeSessionTerminal, type NativeTerminalReplay, type NativeTerminalClientKind, type NativeViewerProbe, type NativeWorkspaceStart } from './owner-auth/native-module.js';
 import type { NativeProviderLaunch, NativeSessionStop, NativePromptLine, NativeSessionRuntime, NativeStopMuxEffect, NativeMuxEndReply, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
 import type { NativeProviderPreparation, NativeProviderPreparationTurn } from './owner-auth/native-module.js';
-import type { NativeSessionStartKind, NativeSessionStartRefusal, NativeStoppedHookPublication, PaneEndResult, PaneInspectionResult, NativeWorkspaceCompletion, NativeWorkspaceCompletionTurn } from './owner-auth/native-module.js';
+import type { NativeSessionStartKind, NativeSessionStartRefusal, NativeLaunchRetention, NativeStoppedHookPublication, PaneEndResult, PaneInspectionResult, NativeWorkspaceCompletion, NativeWorkspaceCompletionTurn } from './owner-auth/native-module.js';
 import type { CapacityObservation, NativeCapacityRetry, NativeComposerHold } from './owner-auth/native-module.js';
 import type { MaintenanceMode, NativeAutomationTurn, NativeResumeSchedule } from './owner-auth/native-module.js';
 import { runNativeTurns, runSessionEffects } from './rust-front/session-effects.js';
@@ -588,8 +588,7 @@ export class Session extends EventEmitter {
   readonly #stoppedRetirementEvidence = new WeakMap<
     EmployeeRecoveryAttempt,
     {
-      pending: ProviderLaunchPublication | undefined;
-      last: ProviderLaunchPublication | undefined;
+      launch: NativeLaunchRetention;
       start: NativeWorkspaceStart | undefined;
       stoppedPublication?: NativeStoppedHookPublication;
     }
@@ -601,9 +600,9 @@ export class Session extends EventEmitter {
       throw Error('Original stopped recovery claim changed');
     const previous = this.#stoppedRetirementEvidence.get(root);
     if (previous) {
-      if (previous.pending !== this.#pendingProviderLaunch || previous.last !== this.#lastProviderLaunch)
-        throw Error('Original provider retirement changed');
+      if (!previous.launch.current()) throw Error('Original provider retirement changed');
     } else {
+      const launch = this.terminalState.captureLaunchRetention();
       const approval = EmployeeRecoveryAttempt.prototype.stoppedApproval.call(attempt),
         last = this.#lastProviderLaunch;
       if (last) {
@@ -614,9 +613,9 @@ export class Session extends EventEmitter {
       const pending = this.#pendingProviderLaunch;
       if (pending && pending !== last && !this.#providerLaunchStore.unusedProviderIntentRetired(this, pending))
         throw Error('An independent provider preparation remains unresolved');
+      if (!launch.current()) throw Error('Original provider retirement changed');
       this.#stoppedRetirementEvidence.set(root, {
-        pending,
-        last,
+        launch,
         start: this.#hookStartAttempt?.lease,
       });
     }
@@ -635,12 +634,11 @@ export class Session extends EventEmitter {
       store !== this.#providerLaunchStore ||
       !EmployeeRecoveryAttempt.prototype.stoppedSessionRecovery.call(attempt, this, this.terminalState, 'current') ||
       !plan ||
-      plan.pending !== this.#pendingProviderLaunch ||
-      plan.last !== this.#lastProviderLaunch ||
+      !plan.launch.current() ||
       !this.#hooks.workspaceStartRetirementCurrent(plan.start)
     )
       throw Error('Original stopped Session changed');
-    return plan.last;
+    return this.#lastProviderLaunch;
   }
   stoppedEmployeeSnapshot(attempt: EmployeeRecoveryAttempt): import('./types.js').SessionState {
     this.retainedStoppedProviderPublication(attempt, this.#providerLaunchStore);
@@ -698,9 +696,25 @@ export class Session extends EventEmitter {
     return EmployeeRecoveryAttempt.prototype.stoppedSessionRecovery.call(attempt, this, this.terminalState, 'released');
   }
   readonly #providerLaunchStore: StateStore;
-  #lastProviderLaunch?: ProviderLaunchPublication;
-  // Prepared but unused is distinct from the provider that may still be running.
-  #pendingProviderLaunch?: ProviderLaunchPublication;
+  // Rust selects the launch. Keep only the corresponding console callbacks reachable.
+  readonly #launchProjections = new Map<number, ProviderLaunchPublication>();
+  #launchProjection(key: number | null | undefined): ProviderLaunchPublication | undefined {
+    if (key == null) return undefined;
+    const publication = this.#launchProjections.get(key);
+    if (!publication) throw new Error('Original provider launch projection is unavailable');
+    return publication;
+  }
+  get #lastProviderLaunch() {
+    return this.#launchProjection(this.terminalState.issuedProviderLaunch);
+  }
+  get #pendingProviderLaunch() {
+    return this.#launchProjection(this.terminalState.pendingProviderLaunch);
+  }
+  #pruneLaunchProjections(): void {
+    const { pendingProviderLaunch, issuedProviderLaunch } = this.terminalState;
+    for (const key of this.#launchProjections.keys())
+      if (key !== pendingProviderLaunch && key !== issuedProviderLaunch) this.#launchProjections.delete(key);
+  }
   #dockerContinuationView?: DockerEmployeeProviderView;
   #dockerViewerRepair?: DockerViewerRepair;
 
@@ -708,20 +722,20 @@ export class Session extends EventEmitter {
     if (!Session.usesProviderLaunchStore(subject, store) || !store.ownsProviderLaunchStaging(subject, publication) || !publication.owns(subject))
       throw new Error('Original Session publication custody required');
     const pending = subject.#pendingProviderLaunch;
-    if (pending && pending !== subject.#lastProviderLaunch && store.ownsProviderLaunchDenial(subject, pending) &&
-      !pending.permitsNextLocal(subject)) return;
-    subject.#pendingProviderLaunch = publication;
+    const unresolved = !!pending && store.ownsProviderLaunchDenial(subject, pending) && !pending.permitsNextLocal(subject);
+    const key = ProviderLaunchPublication.retain(subject.terminalState, publication, unresolved);
+    if (key == null) return;
+    subject.#launchProjections.set(key, publication);
+    subject.#pruneLaunchProjections();
   }
   static ownsPendingProviderLaunch(subject: Session, store: StateStore, publication: ProviderLaunchPublication): boolean {
     return Session.usesProviderLaunchStore(subject, store) && subject.#pendingProviderLaunch === publication;
   }
   /** Stable retirement selection only: neither execution permission nor native closure. */
   captureEmployeeRecoveryRetention(): () => boolean {
-    const pending = this.#pendingProviderLaunch, last = this.#lastProviderLaunch;
-    const owner = this.owner, mode = this.mode;
+    const retained = this.terminalState.captureLaunchRetention();
     const storeCurrent = this.#providerLaunchStore.captureProviderLaunchRetention(this);
-    return () => this.owner === owner && this.mode === mode &&
-      this.#pendingProviderLaunch === pending && this.#lastProviderLaunch === last && storeCurrent();
+    return () => storeCurrent() && retained.current();
   }
   /** Read-only selector continuity chooses actual live ownership or loaded denial. */
   captureEmployeeRecoveryReadRetention(): () => boolean {
@@ -732,10 +746,9 @@ export class Session extends EventEmitter {
   captureEmployeeRecoveryLoadedRetention(): () => boolean {
     if (this.#pendingProviderLaunch || this.#lastProviderLaunch)
       throw new Error('Loaded observation cannot replace a live provider publication');
-    const owner = this.owner, mode = this.mode;
+    const retained = this.terminalState.captureLaunchRetention();
     const current = this.#providerLaunchStore.captureLoadedProviderLaunchDenial(this);
-    return () => this.owner === owner && this.mode === mode &&
-      !this.#pendingProviderLaunch && !this.#lastProviderLaunch && current();
+    return () => current() && retained.current();
   }
   employeeRecoveryIntentSelector(): string | null {
     return (
@@ -1076,7 +1089,7 @@ export class Session extends EventEmitter {
         if (!ticket.staged) throw new Error('Session launch dispatch was already settled');
         if (!admitEffect()) throw new Error('Session launch generation changed');
         const fenced = hooks ? hooks.claim() : this.#hooks.claimDispatch(ticket, false);
-        if (publication) this.#lastProviderLaunch = publication;
+        if (publication) this.#pruneLaunchProjections();
         if (fenced) this._noticeWorkspaceHookFence();
         const observed = current();
         const prepared = hooks ? hooks.prepare(observed && configurationCurrent())

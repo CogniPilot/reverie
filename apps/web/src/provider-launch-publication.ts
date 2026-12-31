@@ -3,7 +3,7 @@
  */
 import type { Session } from './session.js';
 import { verifyProviderLaunchAcknowledgement, type NativeSavedSessions, type NativeTabLayouts, type NativeUsageHistory, type ProviderWriterCheck } from './state-store.js';
-import { nativeOffice, type NativeProviderLaunch, type NativeDirectPtyDispatch, type NativeHookAuthority, type NativeHookDispatch, type NativeWorkspaceCompletionTurn, type NativeWorkspaceStart, type NativeMainStatePublication, type NativeProviderWrite, type NativeStoppedRevision } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeProviderLaunch, type NativeSessionTerminal, type NativeDirectPtyDispatch, type NativeHookAuthority, type NativeHookDispatch, type NativeWorkspaceCompletionTurn, type NativeWorkspaceStart, type NativeMainStatePublication, type NativeProviderWrite, type NativeStoppedRevision } from './owner-auth/native-module.js';
 
 export const PROVIDER_LAUNCH_DISK_KEY = '__providerLaunchIntentsV1';
 export type ProviderLaunchTransport =
@@ -71,6 +71,10 @@ export class ProviderLaunchPublication {
     const { subject, transport, brokerSocket } = this.#source;
     this.#native = subject.createProviderLaunch(transport, brokerSocket);
     operations.add(this);
+  }
+
+  static retain(terminal: NativeSessionTerminal, publication: ProviderLaunchPublication, unresolved: boolean) {
+    return terminal.retainProviderLaunch(publication.#native, unresolved);
   }
 
   /** Command construction only. The actual effect still requires prepare+claim. */

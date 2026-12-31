@@ -12,6 +12,13 @@ fn dispatch(authority: &Authority, generation: &str) -> Dispatch {
 
 fn armed_publication(authority: &Authority, ticket: &mut Dispatch) -> Publication {
     let mut launch = Publication::for_session(&authority.subject);
+    assert!(
+        authority
+            .subject
+            .retain_provider_launch(&mut launch, false)
+            .unwrap()
+            .is_some()
+    );
     assert!(ticket.bind_publication(&mut launch));
     launch.prepare([19; 32]).unwrap();
     launch.admit_writer(true, true).unwrap().committed();
@@ -69,12 +76,54 @@ fn dispatch_claim_requires_its_own_acknowledgement_and_provider_revision() {
 }
 
 #[test]
+fn only_the_pending_launch_can_replace_the_issued_recovery_selection() {
+    let mut authority = Authority::default();
+    let mut first = dispatch(&authority, "original");
+    let mut launch = armed_publication(&authority, &mut first);
+    let pending = authority.subject.capture_launch_retention();
+    assert_eq!(authority.subject.issued_provider_launch(), None);
+    assert_eq!(
+        first.begin(&mut authority, Some(&mut launch), true),
+        Ok(true)
+    );
+    assert!(!pending.current());
+    let issued = authority.subject.issued_provider_launch();
+    assert!(issued.is_some());
+    assert_eq!(issued, authority.subject.pending_provider_launch());
+
+    let mut stale = dispatch(&authority, "stale");
+    let mut abandoned = armed_publication(&authority, &mut stale);
+    let old = authority.subject.capture_launch_retention();
+    let mut next = dispatch(&authority, "next");
+    let mut replacement = armed_publication(&authority, &mut next);
+    let selected = authority.subject.capture_launch_retention();
+    assert!(!old.current());
+    assert_eq!(
+        stale.begin(&mut authority, Some(&mut abandoned), true),
+        Err(DispatchError::Publication(Denial::Changed))
+    );
+    assert!(abandoned.acknowledged_unused());
+    assert!(selected.current());
+    assert_eq!(authority.subject.issued_provider_launch(), issued);
+    assert_eq!(
+        next.begin(&mut authority, Some(&mut replacement), true),
+        Ok(true)
+    );
+    assert!(!selected.current());
+    assert_ne!(authority.subject.issued_provider_launch(), issued);
+    assert_eq!(
+        authority.subject.pending_provider_launch(),
+        authority.subject.issued_provider_launch()
+    );
+}
+
+#[test]
 fn an_execution_permit_cannot_escape_the_notification_turn() {
     let mut authority = Authority::default();
-    let mut ticket = dispatch(&authority, "original");
-    let mut launch = armed_publication(&authority, &mut ticket);
     let mut other = dispatch(&authority, "other");
     let mut foreign = armed_publication(&authority, &mut other);
+    let mut ticket = dispatch(&authority, "original");
+    let mut launch = armed_publication(&authority, &mut ticket);
     assert_eq!(
         ticket.begin(&mut authority, Some(&mut launch), true),
         Ok(true)

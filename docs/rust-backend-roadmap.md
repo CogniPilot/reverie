@@ -189,8 +189,16 @@ settlement of this write can arm the launch. A claim consumes the unused
 intent once. If execution authority expires first, recovery can still retire
 that unclaimed intent. The same Rust writer restores its original predecessor
 or clears the denial when there was none. Only a confirmed removal retires
-a live launch. Stopped recovery pins the session, intent and submission
-through a lost reply. Recovery without a live launch can clear an existing
+a live launch. Rust tracks the pending preparation separately from the
+launch whose hook dispatch claimed the writer receipt. A new preparation
+does not displace that claim. The old preparation cannot take its place
+again. A recovery selection survives the original terminal exiting. A
+change to the pending or claimed launch, assignment or runtime revokes
+the selection even if the original owner and mode return. The console
+keeps callback objects for the launches Rust selects.
+
+Stopped recovery pins the session, intent and submission through a lost
+reply. Recovery without a live launch can clear an existing
 denial only if the writer read it from the primary file at startup. The
 console checks the live session and row identities.
 

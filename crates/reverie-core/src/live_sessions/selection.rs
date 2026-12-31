@@ -3,6 +3,7 @@
 //! executor boundary carry a read-only observation of each revision.
 use super::{RestoreClaim, SessionIdentity};
 use crate::provider_hooks::Authority;
+use crate::provider_launch::LaunchSlots;
 use crate::session_terminal::runtime::{Runtime, RuntimeGeneration};
 use std::{
     cell::RefCell,
@@ -36,6 +37,7 @@ pub struct SessionSubject {
     pub(super) session: Rc<SessionIdentity>,
     runtime: Rc<RefCell<Runtime>>,
     provider: Rc<RefCell<Revision>>,
+    pub(crate) launches: LaunchSlots,
 }
 
 #[derive(Clone)]
@@ -50,6 +52,7 @@ impl SessionSubject {
             session,
             runtime,
             provider: Rc::default(),
+            launches: LaunchSlots::default(),
         }
     }
 
@@ -148,6 +151,19 @@ mod tests {
             let original = subject.runtime.borrow().snapshot();
             subject.runtime.borrow_mut().select(vec![2], false);
             assert!(subject.runtime.borrow_mut().restore(&original));
+        }
+    }
+
+    #[test]
+    fn restored_names_do_not_restore_recovery_but_terminal_exit_can_retain_it() {
+        for owner in [true, false] {
+            let subject = SessionSubject::fixture();
+            let original = subject.capture_launch_retention();
+            subject.replace_provider();
+            assert!(original.current());
+            replace_selection(&subject, owner);
+            assert!(!original.current());
+            assert!(subject.capture_launch_retention().current());
         }
     }
 

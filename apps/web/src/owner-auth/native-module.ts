@@ -1089,7 +1089,15 @@ interface NativeSessionPersistence {
   anthropicAccount: boolean;
 }
 
+export interface NativeLaunchRetention {
+  current(): boolean;
+}
+
 export interface NativeSessionTerminal {
+  captureLaunchRetention(): NativeLaunchRetention;
+  readonly pendingProviderLaunch?: number | null;
+  readonly issuedProviderLaunch?: number | null;
+  retainProviderLaunch(launch: NativeProviderLaunch, pendingUnresolved: boolean): number | undefined | null;
   readonly inputRecoveryHeld: boolean;
   retainEmployeeRecovery(original: NativeEmployeeRecoveryDispatch): boolean;
   ownsEmployeeRecovery(original: NativeEmployeeRecoveryDispatch): boolean;
@@ -3476,6 +3484,7 @@ export function nativeOffice(): OfficeModule {
     'claimDispatch', 'prepareDispatch',
   ]);
   requireNativeMethods(candidate.OfficeSessionTerminal, [
+    'captureLaunchRetention', 'retainProviderLaunch',
     'takeMuxStartupDelivery', 'directPtyVacancy', 'directPtyVacancyCurrent',
     'bindClient', 'bindDirectClient', 'platformOutput', 'clientOutputCurrent', 'beginClientExit', 'clientExitCurrent', 'finishClientExit',
   ]);

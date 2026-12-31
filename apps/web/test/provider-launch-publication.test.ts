@@ -1386,6 +1386,47 @@ it('stable recovery custody survives the actual original PTY exit callback but n
   expect(retained()).toBe(false);
   expect(spawn).toHaveBeenCalledTimes(2);
 });
+it.each(['owner', 'runtime'] as const)('keeps recovery revoked after restoring the original %s', (change) => {
+  const original = session();
+  const loaded = original.captureEmployeeRecoveryLoadedRetention();
+  const read = original.captureEmployeeRecoveryReadRetention();
+  expect(loaded() && read()).toBe(true);
+  replaceSelection(original, change);
+  expect(loaded()).toBe(false);
+  expect(read()).toBe(false);
+  expect(original.captureEmployeeRecoveryLoadedRetention()()).toBe(true);
+});
+
+it.each(['owner', 'runtime'] as const)('revokes live recovery when the original %s returns', (change) => {
+  const original = session();
+  store.stageProviderLaunch(original, {
+    transport: 'local-pty',
+    current: () => true,
+    snapshot: () => original.toPersistedState(),
+  });
+  const live = original.captureEmployeeRecoveryRetention();
+  const read = original.captureEmployeeRecoveryReadRetention();
+  expect(live() && read()).toBe(true);
+  replaceSelection(original, change);
+  expect(live()).toBe(false);
+  expect(read()).toBe(false);
+  expect(original.captureEmployeeRecoveryRetention()()).toBe(true);
+});
+
+it('cannot restore a superseded stage and revive a stale recovery selection', async () => {
+  const original = session();
+  const source = { transport: 'local-pty' as const, current: () => true, snapshot: () => original.toPersistedState() };
+  const stale = store.stageProviderLaunch(original, source);
+  const retained = original.captureEmployeeRecoveryRetention();
+  const next = store.stageProviderLaunch(original, source);
+  expect(retained()).toBe(false);
+  expect(() => Session.retainProviderLaunchPublication(original, store, stale)).toThrow();
+  expect(retained()).toBe(false);
+  expect(Session.ownsPendingProviderLaunch(original, store, next)).toBe(true);
+  await next.prepare(original, execution(original));
+  expect(next.acknowledgedNeverClaimed(original)).toBe(true);
+});
+
 it('a public staging factory cannot replace the original Session pending slot', () => {
   const original = session();
   const forged = stageProviderLaunch(

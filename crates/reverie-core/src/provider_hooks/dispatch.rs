@@ -202,8 +202,9 @@ impl Dispatch {
         }
         let fenced = match (&self.publication_key, publication) {
             (Some(key), Some(launch)) if launch.owns_hook_dispatch(key) => {
+                let launches = authority.subject.launches.clone();
                 launch
-                    .claim_hook_dispatch(key, acknowledged, || {
+                    .claim_hook_dispatch(key, acknowledged, &launches, || {
                         authority.fence();
                         authority.provider_revision()
                     })

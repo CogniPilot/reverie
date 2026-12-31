@@ -3,8 +3,12 @@
 
 mod placement;
 pub mod preparation;
+mod retention;
 mod writer;
 pub use placement::{LaunchPath, LaunchPlacement, LaunchRequest, Transport};
+pub use retention::LaunchRetention;
+pub(crate) use retention::LaunchSlots;
+use retention::Registration;
 pub use writer::{Retirement, WriterAdmission};
 use writer::{Retirements, Writer};
 
@@ -75,6 +79,7 @@ enum Origin {
     Session {
         selection: SessionSelection,
         provider: Revision,
+        registration: Registration,
     },
 }
 
@@ -137,6 +142,7 @@ impl Publication {
         Self::new(Origin::Session {
             selection: subject.select(),
             provider: subject.provider_revision(),
+            registration: Registration::new(subject),
         })
     }
 
@@ -158,6 +164,7 @@ impl Publication {
             Origin::Session {
                 selection,
                 provider,
+                ..
             } => selection.current() && (self.permit.receipt().is_none() || provider.current()),
         }
     }
@@ -365,6 +372,7 @@ impl Publication {
         let Origin::Session {
             selection: original,
             provider,
+            ..
         } = &self.origin
         else {
             return None;
@@ -394,12 +402,18 @@ impl Publication {
         &mut self,
         key: &Arc<HookReceipt>,
         current: bool,
+        launches: &LaunchSlots,
         advance_provider: impl FnOnce() -> Revision,
     ) -> Result<(), Denial> {
         if !self.owns_hook_dispatch(key) {
             return Err(Denial::Binding);
         }
+        let Origin::Session { registration, .. } = &self.origin else {
+            return Err(Denial::Binding);
+        };
+        let pending = registration.pending(launches)?;
         self.claim_writer(current)?;
+        pending.publish();
         let Origin::Session { provider, .. } = &mut self.origin else {
             return Err(Denial::Binding);
         };
