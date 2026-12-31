@@ -929,26 +929,11 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     if (seed.source.record.version === 3 || accountReplacementProfile(source.mode)?.provider !== seed.target.provider)
       return;
     const account = await this.#sourceAccount(source, () => journal.current());
-    const text = await this.#command.run(['container', 'inspect', seed.source.binding.containerId]);
-    journal.current();
-    const raw = z.array(DockerEmployeeInspect).length(1).parse(JSON.parse(text))[0]!,
-      key = account.provider === 'anthropic' ? 'CLAUDE_CONFIG_DIR' : 'CODEX_HOME',
-      entries = raw.Config.Env.filter((e) => e.startsWith(key + '='));
-    if (entries.length > 1) throw new PlanMoveError('The source account projection is ambiguous', 409);
-    const path = dockerPlanSourceConfigPath(
-      account.provider,
-      entries[0]?.slice(key.length + 1),
-      raw.Mounts,
-      account.id
-    );
-    const external =
-      raw.Mounts.some(
-        (m) =>
-          m.Type === 'bind' &&
-          m.Destination !== '/home/agent' &&
-          (path === m.Destination || path.startsWith(m.Destination + '/'))
-      ) || !path.startsWith('/home/agent/');
-    if (!external) return;
+    if (account.id !== record.fromAccount || account.provider !== seed.target.provider)
+      throw new PlanMoveError('The stopped source account changed', 409);
+    // Use the same host-side location as the history reader. A seat can be
+    // mounted outside /home/agent while its files still belong to the held home.
+    if (await this.#configRelative(record, journal)) return;
     const snapshot = await DockerPlanAccountSnapshot.capture(this.#d.plans, account.id, () => journal.current());
     return { account, snapshot };
   }

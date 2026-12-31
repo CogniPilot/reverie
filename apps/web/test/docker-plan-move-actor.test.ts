@@ -92,14 +92,14 @@ function requestDigest(input: PlanMoveInput): string {
 }
 
 async function fixture(
-  running = true,
+  source: Parameters<typeof dockerPlanSourceFixture>[0] = true,
   retainedAccount = false,
   preparedPool = false,
   owner?: string,
   replacement?: { imageId: string; clientManifestDigest: string }
 ) {
   if (owner !== undefined) vi.spyOn(multiuser, 'isMultiUserMode').mockReturnValue(true);
-  const f = dockerPlanSourceFixture(running),
+  const f = dockerPlanSourceFixture(source),
     directory = fs.mkdtempSync(join(tmpdir(), 'plan-actor-'));
   fs.chmodSync(directory, 0o700);
   cleanup.push(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -1453,8 +1453,8 @@ function syntheticSourceHolder(
 }
 
 describe('a forced move whose old conversation cannot be carried over', () => {
-  it('starts fresh on the new plan instead of being held', async () => {
-    const f = await fixture(false),
+  async function stoppedSource(source: Parameters<typeof fixture>[0]) {
+    const f = await fixture(source),
       home = { source: f.seed.source.record.destination!.home.source, user: '1000:100', dev: '11', ino: '12' };
     expect(f.seed.forceBusy).toBe(true);
     vi.spyOn(f.engine, 'planReplacementHome').mockImplementation(async (_r, current) => {
@@ -1465,9 +1465,25 @@ describe('a forced move whose old conversation cannot be carried over', () => {
     const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
     syntheticSourceHolder(f, home);
     await f.actor.stopSource(f.record, f.journal);
+    return { f, warned };
+  }
+
+  it('still requires a confirmed account snapshot for an external mount', async () => {
+    const { f } = await stoppedSource({ running: false, seat: 'a', external: true });
+    await expect(f.actor.start(f.record, f.journal)).rejects.toThrow('DOCKER_PLAN_SOURCE_ACCOUNT_UNCONFIRMED');
+    expect(f.journal.read().work).toBeUndefined();
+  });
+
+  it.each([
+    { placement: 'default home', source: false },
+    { placement: 'home sign-in seat', source: { running: false, seat: 'a' } },
+  ])('starts fresh instead of being held when history is unreadable in the $placement', async ({ source }) => {
+    const { f, warned } = await stoppedSource(source);
     // The synthetic Engine makes no history readable and starts no laptop: the move gets past the read, then ends.
     const ended = await f.actor.start(f.record, f.journal).catch((error: Error) => error.message);
-    expect(warned).toHaveBeenCalledWith(expect.stringMatching(/could not be carried over \(DOCKER_PLAN_HISTORY_NARROW_/));
+    expect(warned, String(ended)).toHaveBeenCalledWith(
+      expect.stringMatching(/could not be carried over \(DOCKER_PLAN_HISTORY_NARROW_/)
+    );
     expect(f.journal.read().material?.context, String(ended)).toEqual({ source: { kind: 'none' }, roles: [], conversation: null });
     expect(f.journal.read().work?.planReplacement.moveId).toBe(f.record.id);
   });

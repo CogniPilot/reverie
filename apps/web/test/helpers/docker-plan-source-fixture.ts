@@ -14,7 +14,12 @@ export const PLAN_SOURCE_READ_LABEL = 'org.reverie.worker-plan-source-read';
 export const PLAN_INIT_ROLE = 'observe-init';
 export const PLAN_SOURCE_READ_ROLE = 'plan-source-read';
 
-export function dockerPlanSourceFixture(running = true, historicalDns?: null, initProbeVersion: string | null = 'v1') {
+export function dockerPlanSourceFixture(
+  state: boolean | { running: boolean; seat: string; external?: boolean } = true,
+  historicalDns?: null,
+  initProbeVersion: string | null = 'v1'
+) {
+  const running = typeof state === 'boolean' ? state : state.running;
   const box = hex('7'),
     image = 'sha256:' + hex('e'),
     subject = {
@@ -59,6 +64,15 @@ export function dockerPlanSourceFixture(running = true, historicalDns?: null, in
     },
     Mounts: [
       { Type: 'bind', Source: '/synthetic/home', Destination: '/home/agent', RW: true, Propagation: 'rprivate' },
+      ...(typeof state === 'boolean' ? [] : [{
+        Type: 'bind',
+        Source: state.external
+          ? `/synthetic/accounts/${state.seat}`
+          : `/synthetic/home/.reverie/seat-auth/${state.seat}`,
+        Destination: `/instances/default/console/accounts/${state.seat}`,
+        RW: true,
+        Propagation: 'rprivate',
+      }]),
     ],
     HostConfig: {
       Privileged: false,
