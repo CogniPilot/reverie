@@ -96,7 +96,6 @@ pub struct OfficeSessionTerminal {
     pub(super) subject: SessionSubject,
     pub(super) terminal: SessionTerminal,
     direct_exit: Option<DirectExit>,
-    pub(super) employee_recovery: reverie_core::employee_recovery::SessionRecovery,
     pty_size: Dimensions,
     launch_timer: Option<watch::Sender<()>>,
     compaction_timer: Option<watch::Sender<()>>,
@@ -273,7 +272,6 @@ pub fn office_create_session_controls(
         subject,
         terminal,
         direct_exit: None,
-        employee_recovery: reverie_core::employee_recovery::SessionRecovery::default(),
         pty_size: Dimensions {
             cols: 120,
             rows: 40,

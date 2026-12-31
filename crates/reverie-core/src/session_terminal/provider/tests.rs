@@ -235,6 +235,33 @@ fn a_fresh_confirmation_does_not_revive_input_queued_before_withdrawal() {
 }
 
 #[test]
+fn an_employee_recovery_blocks_native_delivery_until_the_original_refusal() {
+    use crate::employee_recovery::DispatchGate;
+    let mut terminal = SessionTerminal::new(PanePlacement::Local, false, false, false);
+    let pane = Pane::new();
+    let original = terminal.capture_input(pane.identity());
+    assert!(terminal.admits_input(&original, pane.identity()));
+
+    let mut gate = DispatchGate::default();
+    assert!(terminal.retain_employee_recovery(&mut gate));
+    assert!(terminal.input_recovery_held());
+    assert!(!terminal.admits_input(&original, pane.identity()));
+    assert!(terminal.reserve_submit_verification().is_none());
+    assert!(terminal.composer_wake_blocked(None, None, false, false));
+    assert!(!terminal.release_refused_employee_recovery(&gate));
+
+    let mut foreign = DispatchGate::default();
+    assert!(foreign.refuse_unissued());
+    assert!(!terminal.release_refused_employee_recovery(&foreign));
+    assert!(!terminal.admits_input(&original, pane.identity()));
+
+    assert!(gate.refuse_unissued());
+    assert!(terminal.release_refused_employee_recovery(&gate));
+    assert!(!terminal.input_recovery_held());
+    assert!(terminal.admits_input(&original, pane.identity()));
+}
+
+#[test]
 fn an_owner_recovery_holds_input_to_the_original_pane_until_its_own_release() {
     let mut terminal = terminal();
     let pane = Pane::new();

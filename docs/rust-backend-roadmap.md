@@ -113,6 +113,12 @@ route becomes available again. Dispatch can install a client. Restarting
 a retained pane publishes its provider once and completes on the original
 session. The console supplies live observations and runs the selected effects.
 
+The native terminal also owns the employee recovery claim. It checks the
+claim during input delivery, submit verification and failed session cleanup.
+It rechecks local holds after the initial launch policy returns. A hold acquired during
+that callback prevents a provider effect. The console reads the boxed
+recovery journal and returns the original diagnostic.
+
 The port branch keeps a session deletion request in Rust from selection
 through the HTTP reply. Rust binds every selected live transport before
 starting a bulk deletion. A stale selection can be skipped before a claim.

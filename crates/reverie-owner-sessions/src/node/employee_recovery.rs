@@ -21,8 +21,8 @@ pub enum OfficeStoppedEmployeeRecovery {
 #[napi]
 impl OfficeSessionTerminal {
     #[napi(getter)]
-    pub fn employee_recovery_held(&self) -> bool {
-        self.employee_recovery.held()
+    pub fn input_recovery_held(&self) -> bool {
+        self.terminal.input_recovery_held()
     }
 
     #[napi]
@@ -30,12 +30,12 @@ impl OfficeSessionTerminal {
         &mut self,
         original: &mut OfficeEmployeeRecoveryDispatch,
     ) -> bool {
-        self.employee_recovery.retain(&mut original.0)
+        self.terminal.retain_employee_recovery(&mut original.0)
     }
 
     #[napi]
     pub fn owns_employee_recovery(&self, original: &OfficeEmployeeRecoveryDispatch) -> bool {
-        self.employee_recovery.owns(&original.0)
+        self.terminal.employee_recovery().owns(&original.0)
     }
 
     #[napi]
@@ -43,7 +43,7 @@ impl OfficeSessionTerminal {
         &mut self,
         original: &OfficeEmployeeRecoveryDispatch,
     ) -> bool {
-        self.employee_recovery.release_refused(&original.0)
+        self.terminal.release_refused_employee_recovery(&original.0)
     }
 
     #[napi]
@@ -54,14 +54,21 @@ impl OfficeSessionTerminal {
     ) -> bool {
         let gate = &mut original.0;
         match action {
-            OfficeStoppedEmployeeRecovery::Capture => self.employee_recovery.capture_stopped(gate),
-            OfficeStoppedEmployeeRecovery::Fence => self.employee_recovery.fence_stopped(gate),
-            OfficeStoppedEmployeeRecovery::CanRelease => {
-                self.employee_recovery.stopped_release_admitted(gate)
+            OfficeStoppedEmployeeRecovery::Capture => {
+                self.terminal.employee_recovery().capture_stopped(gate)
             }
-            OfficeStoppedEmployeeRecovery::Release => self.employee_recovery.release_stopped(gate),
+            OfficeStoppedEmployeeRecovery::Fence => {
+                self.terminal.employee_recovery().fence_stopped(gate)
+            }
+            OfficeStoppedEmployeeRecovery::CanRelease => self
+                .terminal
+                .employee_recovery()
+                .stopped_release_admitted(gate),
+            OfficeStoppedEmployeeRecovery::Release => {
+                self.terminal.release_stopped_employee_recovery(gate)
+            }
             OfficeStoppedEmployeeRecovery::Released => {
-                self.employee_recovery.stopped_released(gate)
+                self.terminal.employee_recovery().stopped_released(gate)
             }
         }
     }

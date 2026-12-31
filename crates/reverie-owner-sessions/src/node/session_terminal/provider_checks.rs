@@ -7,7 +7,9 @@ use napi::{
     bindgen_prelude::{Either, Env, PromiseRaw, Unknown},
 };
 use napi_derive::napi;
-use reverie_core::session_terminal::provider::{Check, Claim, Decision, HeldReason, Step};
+use reverie_core::session_terminal::provider::{
+    Check, Claim, Decision, EffectDenial, HeldReason, Step,
+};
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -53,8 +55,42 @@ pub struct OfficeProviderRead<'env> {
 
 type AutoStep<'env> = Either<OfficeProviderDecision, OfficeProviderRead<'env>>;
 
+#[napi(string_enum = "kebab-case")]
+pub enum OfficeProviderEffect {
+    Admitted,
+    BoxedRecovery,
+    Provider,
+    Input,
+    EmployeeRecovery,
+    InitialLaunch,
+}
+
 #[napi]
 impl OfficeSessionTerminal {
+    #[napi(getter)]
+    pub fn can_check_provider_policy(&self) -> bool {
+        self.terminal.can_check_provider_policy()
+    }
+
+    #[napi]
+    pub fn provider_effect(
+        &self,
+        initial_allowed: bool,
+        boxed_recovery: bool,
+    ) -> OfficeProviderEffect {
+        match self
+            .terminal
+            .check_provider_effect(initial_allowed, boxed_recovery)
+        {
+            Ok(()) => OfficeProviderEffect::Admitted,
+            Err(EffectDenial::BoxedRecovery) => OfficeProviderEffect::BoxedRecovery,
+            Err(EffectDenial::Provider) => OfficeProviderEffect::Provider,
+            Err(EffectDenial::Input) => OfficeProviderEffect::Input,
+            Err(EffectDenial::EmployeeRecovery) => OfficeProviderEffect::EmployeeRecovery,
+            Err(EffectDenial::InitialLaunch) => OfficeProviderEffect::InitialLaunch,
+        }
+    }
+
     #[napi]
     pub fn replace_provider_hold(&mut self, kind: Option<String>) -> Result<()> {
         self.terminal

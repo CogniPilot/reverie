@@ -1,10 +1,12 @@
 //! Admit input to a confirmed existing provider while a launch remains held.
 
 mod decision;
+mod effects;
 use decision::decide;
 pub use decision::{
     Claim, Decision, HeldReason, NotRunning, Presence, ScreenEvidence, screen_evidence,
 };
+pub use effects::EffectDenial;
 
 use super::{SessionTerminal, input::InputIdentity};
 use crate::{terminal_input_receipts::InputSubject, terminal_pane::Liveness};

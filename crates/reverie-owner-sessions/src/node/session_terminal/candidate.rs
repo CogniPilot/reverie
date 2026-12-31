@@ -87,7 +87,7 @@ impl OfficeCandidateStop {
         selected
             .candidate(
                 &terminal.terminal,
-                observed.admitted && !terminal.employee_recovery_held(),
+                observed.admitted,
                 observed.mux(),
                 client,
             )

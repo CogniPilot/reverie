@@ -90,6 +90,27 @@ describe('provider selection continuity', () => {
     })).toThrow(/initial launch protocol changed/i);
   });
 
+  it('denies a provider effect when the policy callback puts input on hold', () => {
+    const session = new Session({ workingDir: '/tmp', mode: 'shell' });
+    const cause = new Error('missing write result');
+    let calls = 0;
+    let diagnostic: Error | undefined;
+    session.bindInitialLaunchAdmission(() => {
+      // The first call binds the policy. The next call runs during preflight.
+      if (++calls === 2) diagnostic = session.holdUnconfirmedInput(cause);
+      return true;
+    });
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let denial: unknown;
+      try { session.assertProviderLaunchAdmission(); } catch (error) { denial = error; }
+      expect(diagnostic).toBeInstanceOf(Error);
+      expect(denial).toBe(diagnostic);
+    }
+    expect(calls).toBe(2);
+    expect(session.terminalInputHeld).toBe(true);
+  });
+
   it('cannot reuse an initial launch after an identical runtime selection', () => {
     const session = new Session({ workingDir: '/tmp', mode: 'shell' });
     session.bindInitialLaunchAdmission(() => true);

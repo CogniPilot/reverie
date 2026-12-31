@@ -125,6 +125,7 @@ pub struct SessionTerminal {
     composer_custody: composer_custody::ComposerCustody,
     office_composer: office_text::OfficeComposerState,
     provider: provider::Recovery,
+    employee_recovery: crate::employee_recovery::SessionRecovery,
     output: LiveTerminalFilter,
     sizing: sizing::TerminalSizing,
     context: context::ContextReset,
@@ -162,6 +163,7 @@ impl SessionTerminal {
             composer_custody: composer_custody::ComposerCustody::default(),
             office_composer: office_text::OfficeComposerState::default(),
             provider: provider::Recovery::default(),
+            employee_recovery: crate::employee_recovery::SessionRecovery::default(),
             output: LiveTerminalFilter::default(),
             sizing: sizing::TerminalSizing::default(),
             context: context::ContextReset::default(),
@@ -304,8 +306,14 @@ impl SessionTerminal {
         true
     }
 
+    pub fn input_recovery_held(&self) -> bool {
+        self.employee_recovery.held()
+            || self.composer_held_for_recovery()
+            || self.unconfirmed_input_held()
+    }
+
     pub fn input_effect_held(&self) -> bool {
-        self.input_held() || self.unconfirmed_input_held() || self.composer_held_for_recovery()
+        self.input_held() || self.input_recovery_held()
     }
 
     pub fn inspection_requested(&self) -> bool {
@@ -419,7 +427,10 @@ impl SessionTerminal {
     }
 
     pub(crate) fn owns_candidate_transport(&self) -> bool {
-        !self.transport_scope() && !self.discovered && !self.unconfirmed_input_held()
+        !self.transport_scope()
+            && !self.discovered
+            && !self.unconfirmed_input_held()
+            && !self.employee_recovery.held()
     }
 
     pub(crate) fn capture_transport(&self) -> TransportCapture {

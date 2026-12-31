@@ -899,17 +899,25 @@ export class Session extends EventEmitter {
     this._replaceProviderHold(error, 'intrinsic');
     return error;
   }
-  /** Canonical deny-only provider-effect admission; viewer attachment is separate. */
+  /** The policy callback can itself put input on hold. Rust decides after the callback. */
+  private _providerEffect(explain: boolean) {
+    const initial = this.terminalState.canCheckProviderPolicy && this.initialLaunchAdmitted();
+    // Only a diagnostic needs the boxed journal when a local hold already denies the effect.
+    return this.terminalState.providerEffect(initial, (initial || explain) && this._boxedRecoveryHeld());
+  }
   private _providerEffectsAdmitted(): boolean {
-    return !this.terminalState.employeeRecoveryHeld && !this.providerDispatchHeld &&
-      !this.terminalInputHeld && this.initialLaunchAdmitted() && !this._boxedRecoveryHeld();
+    return this._providerEffect(false) === 'admitted';
   }
   private _assertProviderEffectAdmission(): void {
-    if (this._providerEffectsAdmitted()) return;
-    if (this._boxedRecoveryHeld()) throw new Error('Boxed provider recovery holds this session until the provider settles');
-    throw this.#providerDispatchUncertainty ?? this.#unconfirmedInputError() ??
-      new Error(this.terminalState.employeeRecoveryHeld?'Employee recovery requires original settlement before another provider start':
-        'Initial launch protocol changed; no new provider was admitted');
+    switch (this._providerEffect(true)) {
+      case 'admitted': return;
+      case 'boxed-recovery': throw new Error('Boxed provider recovery holds this session until the provider settles');
+      case 'provider': throw this.#providerDispatchUncertainty ?? new ProviderDispatchUnconfirmedError();
+      case 'input': throw this.#unconfirmedInputError() ?? new TerminalInputUnconfirmedError();
+      case 'employee-recovery': throw new Error('Employee recovery requires original settlement before another provider start');
+      case 'initial-launch': throw new Error('Initial launch protocol changed; no new provider was admitted');
+      default: throw new Error('Unknown provider admission result');
+    }
   }
   /** Read-only denial before owner configuration or restart preparation. This
    * never retires an intent or grants another provider dispatch. */
@@ -6016,8 +6024,8 @@ export class Session extends EventEmitter {
 
   /** Durable holds follow the session across a new viewer or an Office restart. */
   private _inputHeldForRecovery(): boolean {
-    return this.terminalState.employeeRecoveryHeld || this.terminalState.composerHeldForRecovery || !this._existingProviderObservationAdmitted() ||
-      this.terminalInputHeld || ownerStopPending(this.id) || this._boxedRecoveryHeld();
+    return this.terminalState.inputRecoveryHeld || !this._existingProviderObservationAdmitted() ||
+      ownerStopPending(this.id) || this._boxedRecoveryHeld();
   }
 
   /**

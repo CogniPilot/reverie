@@ -379,6 +379,15 @@ fn only_a_verified_local_candidate_without_a_hold_can_be_discarded() {
         capture(&discovered, true, CandidateClient::Viewer),
         Err(CandidateError::Unavailable)
     ));
+    let mut recovering = terminal();
+    let pending = capture(&recovering, true, CandidateClient::Absent).unwrap();
+    let mut recovery = crate::employee_recovery::DispatchGate::default();
+    assert!(recovering.retain_employee_recovery(&mut recovery));
+    assert!(!pending.current(&recovering));
+    assert!(matches!(
+        capture(&recovering, true, CandidateClient::Absent),
+        Err(CandidateError::Unavailable)
+    ));
     let mut held = terminal();
     let selected = capture(&held, true, CandidateClient::Absent).unwrap();
     held.hold_unconfirmed_input();

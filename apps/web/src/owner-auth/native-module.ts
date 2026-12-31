@@ -1090,7 +1090,7 @@ interface NativeSessionPersistence {
 }
 
 export interface NativeSessionTerminal {
-  readonly employeeRecoveryHeld: boolean;
+  readonly inputRecoveryHeld: boolean;
   retainEmployeeRecovery(original: NativeEmployeeRecoveryDispatch): boolean;
   ownsEmployeeRecovery(original: NativeEmployeeRecoveryDispatch): boolean;
   releaseRefusedEmployeeRecovery(original: NativeEmployeeRecoveryDispatch): boolean;
@@ -1217,6 +1217,9 @@ export interface NativeSessionTerminal {
   readonly startedAt: number;
   readonly mouseTracking: boolean;
   readonly providerHoldKind: 'loaded-intent' | 'intrinsic' | null | undefined;
+  readonly canCheckProviderPolicy: boolean;
+  providerEffect(initialAllowed: boolean, boxedRecovery: boolean):
+    'admitted' | 'boxed-recovery' | 'provider' | 'input' | 'employee-recovery' | 'initial-launch';
   readonly hasProviderPresence: boolean;
   readonly lastProviderCheck: ProviderHoldReconciliation | null | undefined;
   desktopSizingConnected(connection: string, now: number): void;
