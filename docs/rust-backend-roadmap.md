@@ -194,8 +194,11 @@ launch whose hook dispatch claimed the writer receipt. A new preparation
 does not displace that claim. The old preparation cannot take its place
 again. A recovery selection survives the original terminal exiting. A
 change to the pending or claimed launch, assignment or runtime revokes
-the selection even if the original owner and mode return. The console
-keeps callback objects for the launches Rust selects.
+the request even if the original owner and mode return. A newly authorized
+request can inspect the same interrupted operation after that return.
+It must still match the original session, launches and saved record. It
+cannot reuse the old request's permission. The console keeps callback
+objects for the launches Rust selects.
 
 Stopped recovery pins the session, intent and submission through a lost
 reply. Recovery without a live launch can clear an existing

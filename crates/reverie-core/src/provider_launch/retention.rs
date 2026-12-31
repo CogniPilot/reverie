@@ -22,11 +22,21 @@ pub(crate) struct LaunchSlots(Rc<RefCell<Slots>>);
 pub struct LaunchRetention {
     selection: SessionSelection,
     launches: Revision,
+    owner: Option<Vec<u16>>,
+    mode: Vec<u16>,
 }
 
 impl LaunchRetention {
     pub fn current(&self) -> bool {
         self.selection.current() && self.launches.current()
+    }
+
+    /// A newly authorized request can inspect the same operation after
+    /// assignment metadata is restored. This is never a request permit.
+    pub fn same_resource(&self, subject: &SessionSubject) -> bool {
+        self.launches.same(&subject.launches.0.borrow().revision)
+            && self.owner == subject.owner()
+            && self.mode == subject.mode()
     }
 }
 
@@ -35,6 +45,8 @@ impl SessionSubject {
         LaunchRetention {
             selection: self.select(),
             launches: self.launches.0.borrow().revision.clone(),
+            owner: self.owner(),
+            mode: self.mode(),
         }
     }
 
@@ -169,12 +181,15 @@ mod tests {
             Err(Denial::PreparationAttempted)
         );
         assert!(retained.current());
+        assert!(retained.same_resource(&session));
+        assert!(!retained.same_resource(&foreign));
         let mut next = Publication::for_session(&session);
         assert_eq!(
             session.retain_provider_launch(&mut next, false),
             Ok(Some(2))
         );
         assert!(!retained.current());
+        assert!(!retained.same_resource(&session));
         assert_eq!(
             session.retain_provider_launch(&mut first, false),
             Err(Denial::PreparationAttempted)

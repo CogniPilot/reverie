@@ -1091,6 +1091,7 @@ interface NativeSessionPersistence {
 
 export interface NativeLaunchRetention {
   current(): boolean;
+  sameResource(terminal: NativeSessionTerminal): boolean;
 }
 
 export interface NativeSessionTerminal {

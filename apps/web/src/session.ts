@@ -731,11 +731,21 @@ export class Session extends EventEmitter {
   static ownsPendingProviderLaunch(subject: Session, store: StateStore, publication: ProviderLaunchPublication): boolean {
     return Session.usesProviderLaunchStore(subject, store) && subject.#pendingProviderLaunch === publication;
   }
-  /** Stable retirement selection only: neither execution permission nor native closure. */
+  /** A fresh request can identify an interrupted operation. Only its own lease admits effects. */
+  captureEmployeeRecoveryEvidence(origin: 'live' | 'loaded-observe') {
+    if (origin === 'loaded-observe' && (this.#pendingProviderLaunch || this.#lastProviderLaunch))
+      throw new Error('Loaded observation cannot replace a live provider publication');
+    const launch = this.terminalState.captureLaunchRetention();
+    const stored = origin === 'live'
+      ? this.#providerLaunchStore.captureProviderLaunchRetention(this)
+      : this.#providerLaunchStore.captureLoadedProviderLaunchDenial(this);
+    return Object.freeze({
+      current: () => stored() && launch.current(),
+      sameResource: () => stored() && launch.sameResource(this.terminalState),
+    });
+  }
   captureEmployeeRecoveryRetention(): () => boolean {
-    const retained = this.terminalState.captureLaunchRetention();
-    const storeCurrent = this.#providerLaunchStore.captureProviderLaunchRetention(this);
-    return () => storeCurrent() && retained.current();
+    return this.captureEmployeeRecoveryEvidence('live').current;
   }
   /** Read-only selector continuity chooses actual live ownership or loaded denial. */
   captureEmployeeRecoveryReadRetention(): () => boolean {
@@ -744,11 +754,7 @@ export class Session extends EventEmitter {
   }
   /** Restart observation only. Never reconstruct private launch ownership from disk. */
   captureEmployeeRecoveryLoadedRetention(): () => boolean {
-    if (this.#pendingProviderLaunch || this.#lastProviderLaunch)
-      throw new Error('Loaded observation cannot replace a live provider publication');
-    const retained = this.terminalState.captureLaunchRetention();
-    const current = this.#providerLaunchStore.captureLoadedProviderLaunchDenial(this);
-    return () => current() && retained.current();
+    return this.captureEmployeeRecoveryEvidence('loaded-observe').current;
   }
   employeeRecoveryIntentSelector(): string | null {
     return (

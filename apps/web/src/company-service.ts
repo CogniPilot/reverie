@@ -338,8 +338,7 @@ export class CompanyService {
     if(!(session instanceof Session)||session.owner!==owner)
       throw new CompanyError('Original application Session is unavailable',409);
     const original=Session.prototype.captureEmployeeRecoveryCurrent.call(session);
-    const retained=origin==='live'?Session.prototype.captureEmployeeRecoveryRetention.call(session):
-      Session.prototype.captureEmployeeRecoveryLoadedRetention.call(session);
+    const evidence=Session.prototype.captureEmployeeRecoveryEvidence.call(session,origin);
     const caller=callerSessionId===undefined?undefined:this.deps.getSession(callerSessionId);
     if(callerSessionId!==undefined&&!(caller instanceof Session))
       throw new CompanyError('Original recovery caller Session is unavailable',409);
@@ -347,15 +346,17 @@ export class CompanyService {
     const selected=(row:CompanyEmployee)=>recoveryDataDigest([row.id,row.owner??null,row.sessionId,
       row.sessionGeneration,row.runtimeRecipe??null,session.mode]);
     const resourceDigest=selected(employee);
-    const requireRetained=(state=this.store.snapshot())=>{
+    const requireBinding=(checkLaunch:()=>boolean,state=this.store.snapshot())=>{
       const current=this.employeeRecoveryTarget(state,employeeId,owner);
       if(selected(current)!==resourceDigest||
-        this.deps.getSession(employee.sessionId)!==session||!retained()||
+        this.deps.getSession(employee.sessionId)!==session||!checkLaunch()||
         this.#employeeRuntimeFlights.occupied(employee.sessionId))
         throw new CompanyError('Original employee lifecycle or recovery binding changed',409);
     };
+    // Evidence of an earlier request can only narrow a new request's selection.
+    const requireRetained=(state?:CompanyState)=>requireBinding(evidence.sameResource,state);
     const requireTarget=(state=this.store.snapshot())=>{
-      requireRetained(state);
+      requireBinding(evidence.current,state);
       if(!original())throw new CompanyError('Original employee lifecycle changed',409);
     };
     return Object.freeze({employeeId,owner,session,resourceDigest,requireTarget,requireRetained,require:(state=this.store.snapshot())=>{

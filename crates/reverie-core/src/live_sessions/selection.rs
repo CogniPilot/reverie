@@ -163,7 +163,10 @@ mod tests {
             assert!(original.current());
             replace_selection(&subject, owner);
             assert!(!original.current());
+            assert!(original.same_resource(&subject));
             assert!(subject.capture_launch_retention().current());
+            subject.session.set_owner(Some(vec![9]));
+            assert!(!original.same_resource(&subject));
         }
     }
 

@@ -99,6 +99,11 @@ impl OfficeLaunchRetention {
     pub fn current(&self) -> bool {
         self.0.current()
     }
+
+    #[napi]
+    pub fn same_resource(&self, terminal: &OfficeSessionTerminal) -> bool {
+        self.0.same_resource(&terminal.subject)
+    }
 }
 
 #[napi]
