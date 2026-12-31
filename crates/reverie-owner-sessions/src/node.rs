@@ -1,5 +1,16 @@
 //! Synchronous Node-API adapter for the Rust session registry.
 use crate::Sessions;
+
+/// Queue only owned work. Returning an AsyncTask from an instance method
+/// keeps its native receiver borrowed until completion, preventing the Office
+/// from revoking a selection or handling an unrelated session in the meantime.
+fn queue_owned<T: napi::Task + 'static>(
+    env: &napi::Env,
+    task: T,
+) -> napi::Result<napi::bindgen_prelude::PromiseRaw<'_, T::JsValue>> {
+    Ok(env.spawn(task)?.promise_object())
+}
+
 pub mod approval_evidence;
 pub mod approval_inbox;
 pub mod assignment_goal;

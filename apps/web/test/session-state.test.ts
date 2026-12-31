@@ -7,7 +7,11 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import { LiveSessionMap } from '../src/rust-front/live-session-map.js';
-import { sessionCapacityState, SessionCapacityError } from '../src/session-capacity.js';
+import { runNativeTurns } from '../src/rust-front/session-effects.js';
+import { registrationSource, sessionCapacityState, SessionCapacityError } from '../src/session-capacity.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { Session } from '../src/session.js';
 
 it('keeps live session object identity and Map iteration across registration changes', () => {
@@ -24,6 +28,58 @@ it('keeps live session object identity and Map iteration across registration cha
   expect(entries.next().value?.[1]).toBe(updatedSecond);
   expect(entries.next().value?.[1]).toBe(first);
   expect(entries.next().done).toBe(true);
+});
+
+it('keeps the registry writable while a response read is outstanding', async () => {
+  const { nativeOffice } = await import('../src/owner-auth/native-module.js');
+  const live = new (nativeOffice().OfficeLiveSessions)();
+  const home = mkdtempSync(join(tmpdir(), 'response-'));
+  const id = 'response';
+  try {
+    live.register(id, false, registrationSource(id, { id, workingDir: home } as Session));
+    const read = live.selectSessionRequest(id, { username: 'alice', admin: true, multiUser: false })!;
+    const pending = live.readCodexResponse(read, home, { workingDir: home, lastSubmitAt: 0, siblingSubmits: [] }, false);
+    try {
+      live.clearSessionList();
+      expect(live.remove(id)).toBeTypeOf('number');
+      expect(live.get(id) == null).toBe(true);
+    } finally {
+      await pending;
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it.each(['inspection', 'retirement'])('keeps cleanup revocable during file %s', async phase => {
+  const { nativeOffice } = await import('../src/owner-auth/native-module.js');
+  const live = new (nativeOffice().OfficeLiveSessions)();
+  const saved = new (nativeOffice().OfficeStateSessions)();
+  const roster = new (nativeOffice().OfficeSubagentSources)();
+  const root = mkdtempSync(join(tmpdir(), 'retirement-'));
+  const id = 'cleanup';
+  try {
+    live.register(id, false, registrationSource(id, { id, workingDir: root } as Session));
+    const claim = live.claimCleanup(id, true)!;
+    expect(live.beginRemoval(claim, false, false)).toBe(true);
+    await runNativeTurns(live.reserveRemovalDriver(claim), async turn => {
+      expect(live.authorizeRemovalTurn(claim, turn, roster)).toBe(true);
+      if (turn.effect !== 'remove-session-files') return true;
+      const inspection = live.inspectSessionFiles(claim, saved, { dataDir: root, cacheDir: root, worker: false });
+      const pending = phase === 'inspection' ? inspection : live.retireSessionFiles(claim, saved, await inspection);
+      try {
+        expect(live.releaseCleanup(claim)).toBe(true);
+      } finally {
+        await pending;
+      }
+      const stale = await inspection;
+      expect(() => live.retireSessionFiles(claim, saved, stale)).toThrow('no longer current');
+      return false;
+    });
+    expect(live.cleanupPending(id)).toBe(false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 it('only publishes the latest complete list to its original registry once', async () => {

@@ -24,7 +24,7 @@ pub use monitor::{
 pub use roster::{
     OfficeAgentRegistration, OfficeAgentRow, OfficeAgentStatus, OfficeRegisteredAgent,
 };
-pub use stop::{OfficeAgentCensus, OfficeAgentExits, ScanStop, WaitForExits};
+pub use stop::{OfficeAgentCensus, OfficeAgentExits};
 pub use transcript::{
     OfficeSubagentBatch, OfficeSubagentEvent, OfficeSubagentPublication, OfficeSubagentReadClaim,
     ReadTranscript, office_read_subagent_transcript,

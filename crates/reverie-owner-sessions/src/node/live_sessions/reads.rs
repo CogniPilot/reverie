@@ -1,9 +1,10 @@
 //! Cache projections only beside the registry that owns their identities.
 use super::OfficeLiveSessions;
+use crate::node::queue_owned;
 use crate::node::session_response::codex::{OfficeCodexPane, ReadCodexRollout};
 use napi::{
-    Error, Result,
-    bindgen_prelude::{AsyncTask, Utf16String},
+    Env, Error, Result,
+    bindgen_prelude::{PromiseRaw, Utf16String},
 };
 use napi_derive::napi;
 use reverie_application::office_sessions::transcripts::codex_selection::CodexRollouts;
@@ -167,26 +168,30 @@ impl OfficeLiveSessions {
     }
 
     #[napi]
-    pub fn read_codex_response(
+    pub fn read_codex_response<'env>(
         &mut self,
+        env: &'env Env,
         read: &OfficeSessionRead,
         home: String,
         pane: OfficeCodexPane,
         full: bool,
-    ) -> Result<AsyncTask<ReadCodexRollout>> {
+    ) -> Result<PromiseRaw<'env, Option<String>>> {
         let changed = || Error::from_reason("Session changed during transcript selection");
         let original = read.0.read().ok_or_else(changed)?;
         let pins = self.0.response_pins(original).ok_or_else(changed)?;
         let id = String::from_utf16(original.id())
             .map_err(|_| Error::from_reason("Invalid transcript session ID"))?;
-        Ok(ReadCodexRollout::select(
-            self.3.rollouts.clone(),
-            pins.codex.clone(),
-            id,
-            home,
-            pane,
-            full,
-        ))
+        queue_owned(
+            env,
+            ReadCodexRollout::select(
+                self.3.rollouts.clone(),
+                pins.codex.clone(),
+                id,
+                home,
+                pane,
+                full,
+            ),
+        )
     }
 
     #[napi]

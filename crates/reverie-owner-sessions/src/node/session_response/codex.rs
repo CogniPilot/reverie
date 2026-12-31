@@ -1,5 +1,5 @@
 //! The console passes admitted session observations to the native Codex reader.
-use napi::{Env, Result, Task, bindgen_prelude::AsyncTask};
+use napi::{Env, Result, Task};
 use napi_derive::napi;
 use reverie_application::office_sessions::transcripts::codex_selection::{
     CodexRollouts, PaneObservation,
@@ -24,8 +24,8 @@ impl ReadCodexRollout {
         home: String,
         pane: OfficeCodexPane,
         full: bool,
-    ) -> AsyncTask<ReadCodexRollout> {
-        AsyncTask::new(ReadCodexRollout {
+    ) -> Self {
+        Self {
             selector,
             home: PathBuf::from(home),
             pane: PaneObservation {
@@ -37,7 +37,7 @@ impl ReadCodexRollout {
                 sibling_submits: pane.sibling_submits,
             },
             full,
-        })
+        }
     }
 }
 

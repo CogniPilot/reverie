@@ -1,9 +1,10 @@
 //! Carry the stopped registration through the filesystem inspection. Only the
 //! claim that started it can detach the observed files on the Office thread.
 use super::{OfficeLiveSessions, OfficeSessionCleanup, OfficeStateSessions};
+use crate::node::queue_owned;
 use napi::{
     Env, Error, Result, Task,
-    bindgen_prelude::{AsyncTask, Utf16String},
+    bindgen_prelude::{AsyncTask, PromiseRaw, Utf16String},
 };
 use napi_derive::napi;
 use reverie_core::live_sessions::SessionFileSelection;
@@ -91,7 +92,7 @@ pub async fn office_prune_agent_preambles(
 #[napi]
 pub struct OfficeSessionFileInspection(Option<FileInspection>);
 
-pub struct InspectSessionFiles {
+struct InspectSessionFiles {
     selection: Option<SessionFileSelection>,
     locations: FileLocations,
     paths: Vec<String>,
@@ -124,13 +125,14 @@ impl Task for InspectSessionFiles {
 #[napi]
 impl OfficeLiveSessions {
     #[napi]
-    pub fn inspect_session_files(
+    pub fn inspect_session_files<'env>(
         &mut self,
+        env: &'env Env,
         cleanup: &OfficeSessionCleanup,
         saved: &OfficeStateSessions,
         roots: OfficeSessionFileLocations,
         probed: Option<Utf16String>,
-    ) -> Result<AsyncTask<InspectSessionFiles>> {
+    ) -> Result<PromiseRaw<'env, OfficeSessionFileInspection>> {
         let locations = roots.decode()?;
         let probed = probed.as_ref().and_then(|value| text(value).ok());
         let selection = self
@@ -149,20 +151,24 @@ impl OfficeLiveSessions {
         } else {
             Vec::new()
         };
-        Ok(AsyncTask::new(InspectSessionFiles {
-            selection: Some(selection),
-            locations,
-            paths,
-        }))
+        queue_owned(
+            env,
+            InspectSessionFiles {
+                selection: Some(selection),
+                locations,
+                paths,
+            },
+        )
     }
 
     #[napi]
-    pub fn retire_session_files(
+    pub fn retire_session_files<'env>(
         &mut self,
+        env: &'env Env,
         cleanup: &OfficeSessionCleanup,
         saved: &OfficeStateSessions,
         inspection: &mut OfficeSessionFileInspection,
-    ) -> Result<AsyncTask<DiscardSessionFiles>> {
+    ) -> Result<PromiseRaw<'env, ()>> {
         let files = inspection
             .0
             .take()
@@ -172,7 +178,7 @@ impl OfficeLiveSessions {
                 })
             })
             .ok_or_else(expired)?;
-        Ok(AsyncTask::new(DiscardSessionFiles(files)))
+        queue_owned(env, DiscardSessionFiles(files))
     }
 }
 
