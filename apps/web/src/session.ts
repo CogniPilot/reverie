@@ -8,7 +8,7 @@ import type { CapacityObservation, NativeCapacityRetry, NativeComposerHold } fro
 import type { MaintenanceMode, NativeAutomationTurn, NativeResumeSchedule } from './owner-auth/native-module.js';
 import { runNativeTurns, runSessionEffects } from './rust-front/session-effects.js';
 import { FrontTerminalRecording, stageReplayCapture, terminalRecording } from './rust-front/terminal-recording.js';
-import { DirectConsolePty, spawnDirectPty } from './rust-front/direct-pty.js';
+import { DirectConsolePty, directPtyExecution, spawnDirectPty } from './rust-front/direct-pty.js';
 import type { PersistedSessionRestore, SessionRestoreOptions } from './web/ports/session-port.js';
 import { environmentEntries, sessionRestoreEffects, type RestoreModelEnvironment } from './rust-front/session-restore.js';
 import { TerminalLaneFault } from './rust-front/terminal-lane-fault.js';
@@ -6576,7 +6576,7 @@ export class Session extends EventEmitter {
         throw new Error('The original terminal changed before direct launch');
     };
     requireVacant();
-    const execution = dispatch.publication!.directPtyExecution(binary, args, environment, dispatch.envOverrides);
+    const execution = directPtyExecution(dispatch.publication!, binary, args, environment, dispatch.envOverrides);
     await dispatch.publication!.prepare(this, execution);
     return { dispatch, execution, requireVacant };
   }

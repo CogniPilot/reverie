@@ -16,8 +16,8 @@ import { webviewFetch } from '../src/web/webview-egress.js';
 vi.mock('../src/rust-front/direct-pty.js', async (importOriginal) => {
   const native = await importOriginal<typeof import('../src/rust-front/direct-pty.js')>();
   const { spawn } = await import('node-pty');
-  const { directPtySpawnFixture } = await import('./helpers/direct-pty-fixture.js');
-  return { ...native, spawnDirectPty: directPtySpawnFixture(spawn) };
+  const { directPtyFixture } = await import('./helpers/direct-pty-fixture.js');
+  return { ...native, ...directPtyFixture(spawn) };
 });
 vi.mock('node-pty', () => ({
   spawn: vi.fn(() => {

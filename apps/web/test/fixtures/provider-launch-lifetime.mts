@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFileSync } from 'node:fs';
 import type { ProviderLaunchPublication } from '../../src/provider-launch-publication.js';
+import { directPtyFixture } from '../helpers/direct-pty-fixture.js';
 
 process.env.REVERIE_WORKER_SOCKET = '';
 process.env.REVERIE_CAPACITY_RETRY = '0';
@@ -26,7 +27,7 @@ const spawn = () => ({
 mock.module('node-pty', { namedExports: { spawn }, defaultExport: { spawn } });
 const directPtyPath = fileURLToPath(new URL('../../src/rust-front/direct-pty.ts', import.meta.url));
 const { DirectConsolePty } = await import('../../src/rust-front/direct-pty.js');
-mock.module(directPtyPath, { namedExports: { DirectConsolePty, spawnDirectPty: spawn } });
+mock.module(directPtyPath, { namedExports: { DirectConsolePty, ...directPtyFixture(spawn) } });
 const { Session } = await import('../../src/session.js');
 const { StateStore } = await import('../../src/state-store.js');
 const { PROVIDER_LAUNCH_DISK_KEY } = await import('../../src/provider-launch-publication.js');

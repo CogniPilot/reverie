@@ -37,8 +37,10 @@ it('keeps the registry writable while a response read is outstanding', async () 
   const id = 'response';
   try {
     live.register(id, false, registrationSource(id, { id, workingDir: home } as Session));
-    const read = live.selectSessionRequest(id, { username: 'alice', admin: true, multiUser: false })!;
-    const pending = live.readCodexResponse(read, home, { workingDir: home, lastSubmitAt: 0, siblingSubmits: [] }, false);
+    const caller = { username: 'alice', admin: true, multiUser: false };
+    const read = live.selectResponse(id, caller)!;
+    expect(live.responseCurrent(read, caller, { id, mode: 'codex', workingDir: home, submitted: 0 })).toBe(true);
+    const pending = live.readCodexResponse(read, home, [], false);
     try {
       live.clearSessionList();
       expect(live.remove(id)).toBeTypeOf('number');

@@ -39,6 +39,13 @@ export class DirectConsolePty {
 
 }
 
+/** Select the physical command before the writer seals the launch intent. */
+export function directPtyExecution(
+  publication: ProviderLaunchPublication, ...recipe: Parameters<ProviderLaunchPublication['directPtyExecution']>
+): DirectPtyExecution {
+  return publication.directPtyExecution(...recipe);
+}
+
 export function spawnDirectPty(
   publication: ProviderLaunchPublication, execution: DirectPtyExecution,
   dispatch: NativeDirectPtyDispatch, stripFormFeed = false
