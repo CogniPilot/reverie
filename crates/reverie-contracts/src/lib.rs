@@ -102,6 +102,7 @@ pub mod route_frames_v1;
 pub mod route_frames_v2;
 pub mod session_mode_api;
 pub mod session_read;
+pub mod session_reply;
 mod session_resources_v2;
 pub mod session_runtime_api;
 pub mod session_settings_api;

@@ -1658,37 +1658,18 @@ export function registerSessionRoutes(
     const session = ctx.sessions.get(ticket.id);
     return session ? ctx.captureSessionDeletion(session, ticket) : async () => false;
   };
-  const changed = () => createErrorResponse(ApiErrorCode.CONFLICT, 'The original session changed or is already closing');
   const remove = async (req: FastifyRequest, endpoint: DeletionEndpoint) => {
     const user = getAuthUser(req);
     const decision = ctx.reviewSessionDeletion(endpoint, {
       ...sessionCaller(user),
       query: JSON.stringify(req.query), body: JSON.stringify(req.body),
     });
-    switch (decision.kind) {
-      case 'invalid':
-        return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'Invalid session deletion request');
-      case 'absent':
-        throw sessionNotFoundError((req.params as { id: string }).id);
-      case 'busy':
-        return changed();
-      case 'detached': {
-        const { id } = decision.ticket;
-        const retired = ctx.retireDetachedSession(decision.ticket);
-        if (retired === 'absent') throw sessionNotFoundError(id);
-        if (retired === 'held' || retired === 'changed')
-          return createErrorResponse(ApiErrorCode.CONFLICT, 'The saved session is being restored or has changed');
-        ctx.broadcast(SseEvent.SessionDeleted, { id });
-        return {};
-      }
-      case 'live':
-        return await capture(decision.ticket)() ? {} : changed();
-      case 'bulk': {
-        const candidates = decision.tickets.map(capture);
-        const killed = await nativeOffice().officeDeleteSelected(candidates.length, index => candidates[index]!());
-        return { success: true, data: { killed } };
-      }
-    }
+    const dispatch = decision.dispatch(
+      capture,
+      ticket => { ctx.retireDetachedSession(ticket); },
+      id => ctx.broadcast(SseEvent.SessionDeleted, { id }),
+    );
+    return JSON.parse(await dispatch.finish());
   };
 
   app.delete('/api/sessions/:id', req => remove(req, { kind: 'single', id: (req.params as { id: string }).id }));

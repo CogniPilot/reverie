@@ -1,5 +1,5 @@
 import type { StateStore } from '../../src/state-store.js';
-import type { Session } from '../../src/session.js';
+import { Session } from '../../src/session.js';
 import { RunSummaries } from '../../src/run-summary.js';
 import { LiveSessionMap, type LiveSessionVacancy } from '../../src/rust-front/live-session-map.js';
 import { nativeOffice } from '../../src/owner-auth/native-module.js';
@@ -38,6 +38,8 @@ export function createMockRouteContext(options?: MockRouteOptions, nativeSession
     ? nativeSessions.captureRegistration(session as unknown as Session)
     : () => sessions.get(session.id) === session;
   const cleanupSession = vi.fn<SessionPort['cleanupSession']>(async () => {});
+  let retirement: LiveSessionMap | undefined;
+  let retire: SessionPort['retireDetachedSession'] = () => 'changed';
   const registrations = () => {
     if (nativeSessions) return nativeSessions;
     const registry = new LiveSessionMap();
@@ -113,20 +115,39 @@ export function createMockRouteContext(options?: MockRouteOptions, nativeSession
     cleanupSession,
     reviewSessionDeletion: (...args: Parameters<SessionPort['reviewSessionDeletion']>) => {
       const saved = new (nativeOffice().OfficeStateSessions)();
-      return registrations().reviewDeletion(...args, saved);
+      // Give each simulated host stop a real native registration and publication.
+      const live = new LiveSessionMap();
+      for (const [id, row] of sessions) {
+        live.set(id, new Session({ id, workingDir: row.workingDir, owner: row.owner }));
+      }
+      retirement = live;
+      retire = ticket => live.retireDetached(ticket, saved);
+      return live.reviewDeletion(...args, saved);
     },
     captureSessionDeletion: vi.fn<SessionPort['captureSessionDeletion']>((selected, intent) => {
       const current = captureSessionRegistration(selected as unknown as MockSession);
       const id = selected.id;
       const owner = selected.owner;
+      const session = retirement?.get(id);
+      const select = session && retirement && intent !== 'replace-employee'
+        ? retirement.selectDeletion(session, intent) : undefined;
       return async admitted => {
         if (!current() || selected.id !== id || selected.owner !== owner || (admitted && !admitted())) return false;
-        if (intent === 'replace-employee') await cleanupSession(id, true, 'employee_replaced');
-        else await cleanupSession(id, intent.killing, intent.reason);
-        return true;
+        if (intent === 'replace-employee') {
+          await cleanupSession(id, true, 'employee_replaced');
+          return true;
+        }
+        const cleanup = select?.(true);
+        if (!cleanup) return false;
+        try {
+          await cleanupSession(id, cleanup.killMux, cleanup.reason);
+          return cleanup.claim.publish();
+        } finally {
+          cleanup.claim.release();
+        }
       };
     }),
-    retireDetachedSession: vi.fn<SessionPort['retireDetachedSession']>(() => 'absent'),
+    retireDetachedSession: vi.fn<SessionPort['retireDetachedSession']>(ticket => retire(ticket)),
     cleanupStaleSessions: vi.fn(async () => 0),
     setupSessionListeners: vi.fn(async () => {}),
     persistSessionState: vi.fn(),

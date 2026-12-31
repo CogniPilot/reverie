@@ -35,11 +35,16 @@ export interface NativeSavedDeletion {
 export type DeletionEndpoint = { kind: 'single'; id: string } | { kind: 'bulk' };
 type SessionCaller = ReturnType<typeof sessionCaller>;
 export type DeletionInput = SessionCaller & { query: string; body?: string };
-type SingleReview =
-  | { kind: 'invalid' | 'absent' | 'busy' }
-  | { kind: 'detached'; ticket: NativeSavedDeletion }
-  | { kind: 'live'; ticket: NativeDeletionTicket };
-type BulkReview = { kind: 'invalid' } | { kind: 'bulk'; tickets: NativeDeletionTicket[] };
+export interface NativeDeletionReview {
+  dispatch(
+    capture: (ticket: NativeDeletionTicket) => () => Promise<boolean>,
+    retire: (ticket: NativeSavedDeletion) => void,
+    announce: (id: string) => void,
+  ): NativeDeletionDispatch;
+}
+export interface NativeDeletionDispatch {
+  finish(): Promise<string>;
+}
 type NativeDeletionSelection = { selected: NativeSelectedDeletion; killing: boolean } | null | undefined;
 
 export interface DeletionTransport {
@@ -232,8 +237,8 @@ export interface NativeLiveSessions {
     inspection: NativeFileInspection
   ): Promise<void>;
   claimCleanup(id: string, killing: boolean): NativeSessionCleanup | null | undefined;
-  reviewSessionDeletion(id: string, input: DeletionInput, saved: NativeSavedSessions): SingleReview;
-  reviewBulkDeletion(input: DeletionInput): BulkReview;
+  reviewSessionDeletion(id: string, input: DeletionInput, saved: NativeSavedSessions): NativeDeletionReview;
+  reviewBulkDeletion(input: DeletionInput): NativeDeletionReview;
   bindDeletion(ticket: NativeDeletionTicket, terminal: NativeSessionTerminal, multiplexed: boolean): NativeDeletionSelection;
   selectDeletion(
     terminal: NativeSessionTerminal,
@@ -620,7 +625,7 @@ export class LiveSessionMap implements Map<string, Session> {
     return this.bindCleanup(this.records.claimCleanup(id, killing));
   }
 
-  reviewDeletion(endpoint: DeletionEndpoint, input: DeletionInput, saved: NativeSavedSessions): SingleReview | BulkReview {
+  reviewDeletion(endpoint: DeletionEndpoint, input: DeletionInput, saved: NativeSavedSessions): NativeDeletionReview {
     return endpoint.kind === 'bulk'
       ? this.records.reviewBulkDeletion(input)
       : this.records.reviewSessionDeletion(endpoint.id, input, saved);

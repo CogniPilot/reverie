@@ -14,7 +14,7 @@ pub enum DeletionRequest {
 }
 
 pub enum Disposition {
-    Absent,
+    Absent(Id),
     Busy,
     Detached(DetachedDeletion),
     Live(ReviewedDeletion),
@@ -104,7 +104,7 @@ impl LiveSessions {
             // A repeated detach has no live viewer left. Only a deletion
             // may proceed to retirement of the saved record.
             if intent != DeletionIntent::Delete {
-                return Disposition::Absent;
+                return Disposition::Absent(id);
             }
             return Disposition::Detached(DetachedDeletion {
                 id,
@@ -113,7 +113,7 @@ impl LiveSessions {
             });
         };
         if !access.allows(row.session.owner().as_deref()) {
-            return Disposition::Absent;
+            return Disposition::Absent(id);
         }
         match self.capture_registration(id) {
             Some(registration) => Disposition::Live(ReviewedDeletion {

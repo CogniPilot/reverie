@@ -1,13 +1,14 @@
 //! Keep the selected registration and its terminal stop together until claim.
+mod publication;
 mod request;
 use super::{OfficeLiveSessions, OfficeSessionCleanup};
 use crate::node::session_terminal::{OfficeSessionStop, OfficeSessionTerminal};
-use napi::{Result, Status, bindgen_prelude::Promise, threadsafe_function::ThreadsafeFunction};
 use napi_derive::napi;
+pub(super) use publication::Publication;
 pub use request::{
-    OfficeDeletionInput, OfficeDeletionReview, OfficeDeletionTicket, OfficeSavedDeletion,
+    OfficeDeletionDispatch, OfficeDeletionInput, OfficeDeletionReview, OfficeDeletionTicket,
+    OfficeSavedDeletion,
 };
-use reverie_application::office_sessions::deletion::remove_selected;
 use reverie_core::live_sessions::deletion::{DeletionIntent, SelectedDeletion};
 
 #[napi(string_enum = "kebab-case")]
@@ -30,7 +31,7 @@ impl From<OfficeDeletionIntent> for DeletionIntent {
 }
 
 #[napi]
-pub struct OfficeSelectedDeletion(Option<SelectedDeletion>);
+pub struct OfficeSelectedDeletion(Option<SelectedDeletion>, Option<Publication>);
 
 #[napi(object, object_from_js = false)]
 pub struct OfficeDeletionSelection {
@@ -38,11 +39,11 @@ pub struct OfficeDeletionSelection {
     pub killing: bool,
 }
 
-impl From<SelectedDeletion> for OfficeDeletionSelection {
-    fn from(selection: SelectedDeletion) -> Self {
+impl OfficeDeletionSelection {
+    fn new(selection: SelectedDeletion, proof: Option<Publication>) -> Self {
         Self {
             killing: selection.intent().killing(),
-            selected: OfficeSelectedDeletion(Some(selection)),
+            selected: OfficeSelectedDeletion(Some(selection), proof),
         }
     }
 }
@@ -70,7 +71,7 @@ impl OfficeLiveSessions {
             intent.into(),
             multiplexed,
         )?;
-        Some(selection.into())
+        Some(OfficeDeletionSelection::new(selection, None))
     }
 
     #[napi]
@@ -85,23 +86,17 @@ impl OfficeLiveSessions {
             return None;
         }
         let intent = selection.intent();
-        let (claim, stop) = selection.claim(&mut self.0, &terminal.terminal)?;
+        let publication = selected.1.take();
+        let acquire = || selection.claim(&mut self.0, &terminal.terminal);
+        let (claim, stop) = match &publication {
+            Some(proof) => proof.claim(acquire)?,
+            None => acquire()?,
+        };
         Some(OfficeClaimedDeletion {
-            cleanup: OfficeSessionCleanup { claim },
+            cleanup: OfficeSessionCleanup { claim, publication },
             stop: OfficeSessionStop::from(stop),
             killing: intent.killing(),
             reason: intent.reason().into(),
         })
     }
-}
-
-type Delete = ThreadsafeFunction<u32, Promise<bool>, u32, Status, false>;
-
-#[napi]
-pub async fn office_delete_selected(count: u32, delete: Delete) -> Result<u32> {
-    let delete = &delete;
-    remove_selected(count, |index| async move {
-        delete.call_async_catch(index).await?.await
-    })
-    .await
 }

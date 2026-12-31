@@ -1112,8 +1112,38 @@ describe('session-routes', () => {
       expect(harness.ctx.broadcast).not.toHaveBeenCalled();
     });
 
-    it('retires a detached session through the guarded saved-row operation', async () => {
+    it('does not announce a detached deletion without a receipt from the selected saved row', async () => {
       harness.ctx.retireDetachedSession.mockReturnValueOnce('removed');
+      const result = await harness.app.inject({ method: 'DELETE', url: '/api/sessions/no-receipt' });
+      expect(result.statusCode).toBe(409);
+      expect(harness.ctx.broadcast).not.toHaveBeenCalled();
+    });
+
+    it('expires an unused saved row selection when the retirement callback returns', async () => {
+      const live = new LiveSessionMap();
+      const saved = new (nativeOffice().OfficeStateSessions)();
+      const id = 'late-retirement';
+      saved.set(id, JSON.stringify({ id }));
+      vi.spyOn(harness.ctx, 'reviewSessionDeletion').mockImplementationOnce(
+        (endpoint, input) => live.reviewDeletion(endpoint, input, saved),
+      );
+      harness.ctx.retireDetachedSession.mockReturnValueOnce('removed');
+      const response = await harness.app.inject({ method: 'DELETE', url: '/api/sessions/' + id });
+      expect(response.statusCode).toBe(409);
+      const [ticket] = harness.ctx.retireDetachedSession.mock.calls[0]!;
+      expect(live.retireDetached(ticket, saved)).toBe('changed');
+      expect(saved.get(id)).toBe(JSON.stringify({ id }));
+      expect(harness.ctx.broadcast).not.toHaveBeenCalled();
+    });
+
+    it('retires a detached session through the guarded saved-row operation', async () => {
+      const live = new LiveSessionMap();
+      const saved = new (nativeOffice().OfficeStateSessions)();
+      saved.set('ghost-session', JSON.stringify({ id: 'ghost-session' }));
+      vi.spyOn(harness.ctx, 'reviewSessionDeletion').mockImplementationOnce(
+        (endpoint, input) => live.reviewDeletion(endpoint, input, saved),
+      );
+      harness.ctx.retireDetachedSession.mockImplementationOnce(ticket => live.retireDetached(ticket, saved));
       const res = await harness.app.inject({
         method: 'DELETE',
         url: '/api/sessions/ghost-session',
@@ -1203,6 +1233,17 @@ describe('session-routes', () => {
         await scoped.app.close();
         vi.unstubAllEnvs();
       }
+    });
+
+    it('stops the sweep when an adapter reports removal without publishing its own claim', async () => {
+      const first = harness.ctx.sessions.get(harness.ctx._sessionId)!;
+      const later = { ...first, id: 'after-unpublished' };
+      harness.ctx.sessions.set(later.id, later);
+      harness.ctx.captureSessionDeletion.mockReturnValueOnce(async () => true);
+      const response = await harness.app.inject({ method: 'DELETE', url: '/api/sessions' });
+      expect(response.statusCode).toBe(500);
+      expect(harness.ctx.cleanupSession).not.toHaveBeenCalled();
+      expect(harness.ctx.sessions.get(later.id)).toBe(later);
     });
 
     it('does not stop a later session when the previous deletion is unconfirmed', async () => {

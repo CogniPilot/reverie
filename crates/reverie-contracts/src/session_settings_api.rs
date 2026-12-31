@@ -1,5 +1,6 @@
 //! Existing session settings requests and replies, independent of the live effect adapter.
 use crate::js_json::{self, Object, Value};
+use crate::session_reply::{error, missing, success, wire};
 
 pub const SELECTION: &str = "x-reverie-session-settings";
 pub const PROJECT: &str = "project";
@@ -138,7 +139,6 @@ impl Setting {
     }
 
     fn success(self, payload: Object, envelope: bool) -> String {
-        let mut response = Object::default();
         let (nest, keys): (Option<&str>, &[&str]) = match self {
             Self::Name => (None, &["name"]),
             Self::Color => (None, &["color"]),
@@ -165,9 +165,7 @@ impl Setting {
         } else {
             fields
         };
-        response.set("success", Value::Bool(true));
-        response.set("data", Value::Object(data));
-        wire(response)
+        success(data)
     }
 
     /// The paired front supplies the public envelope. A direct console can
@@ -180,30 +178,11 @@ impl Setting {
                 400,
                 error("INVALID_INPUT", "Invalid color".encode_utf16().collect()),
             ),
-            ("missing-pin", Self::Pin, Value::String(id)) => {
-                let mut message: Vec<_> = "Session ".encode_utf16().collect();
-                message.extend(id);
-                message.extend(" not found".encode_utf16());
-                (404, error("NOT_FOUND", message))
-            }
+            ("missing-pin", Self::Pin, Value::String(id)) => (404, missing(id)),
             _ => return None,
         };
         Some(Reply { status, body })
     }
-}
-
-fn error(code: &str, message: Vec<u16>) -> String {
-    let mut response = Object::default();
-    response.set("success", Value::Bool(false));
-    response.set("error", Value::String(message));
-    response.set("errorCode", string(code));
-    wire(response)
-}
-
-fn wire(object: Object) -> String {
-    let mut output = String::new();
-    js_json::stringify(&Value::Object(object), &mut output);
-    output
 }
 
 fn string(value: &str) -> Value {

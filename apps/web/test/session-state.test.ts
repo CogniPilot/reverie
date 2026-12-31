@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
-import { LiveSessionMap } from '../src/rust-front/live-session-map.js';
+import { LiveSessionMap, type NativeDeletionTicket } from '../src/rust-front/live-session-map.js';
 import { runNativeTurns } from '../src/rust-front/session-effects.js';
 import { registrationSource, sessionCapacityState, SessionCapacityError } from '../src/session-capacity.js';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -141,6 +141,76 @@ it('reobserves an invalidated list once, caches the new row and bounds repeated 
   }
 });
 
+it('spends a native bulk review and each captured removal exactly once', async () => {
+  const { Session } = await import('../src/session.js');
+  const { nativeOffice } = await import('../src/owner-auth/native-module.js');
+  const saved = new (nativeOffice().OfficeStateSessions)();
+  const live = new LiveSessionMap();
+  const order: string[] = [];
+  try {
+    for (const id of ['first', 'second']) live.set(id, new Session({ id, workingDir: '/work' }));
+    const review = live.reviewDeletion({ kind: 'bulk' }, {
+      username: 'operator', admin: true, multiUser: false, query: '{}',
+    }, saved);
+    const invalid = () => { throw new Error('Unexpected effect'); };
+    const dispatch = review.dispatch(ticket => {
+      const { id } = ticket;
+      const select = live.selectDeletion(live.get(id)!, ticket);
+      order.push('capture ' + id);
+      return async () => {
+        order.push('stop ' + id);
+        const cleanup = select(id === 'second');
+        if (!cleanup) return false;
+        try {
+          return cleanup.claim.publish();
+        } finally {
+          cleanup.claim.release();
+        }
+      };
+    }, invalid, invalid);
+    expect(order).toEqual(['capture first', 'capture second']);
+    expect(() => review.dispatch(invalid, invalid, invalid)).toThrow('already been dispatched');
+    const result = dispatch.finish();
+    expect(() => dispatch.finish()).toThrow('already been dispatched');
+    expect(JSON.parse(await result)).toEqual({ success: true, data: { killed: 1 } });
+    expect(order).toEqual(['capture first', 'capture second', 'stop first', 'stop second']);
+  } finally {
+    live.clear();
+  }
+});
+
+it('rejects an unconfirmed live claim and expires the rest of the sweep', async () => {
+  const { Session } = await import('../src/session.js');
+  const { nativeOffice } = await import('../src/owner-auth/native-module.js');
+  const live = new LiveSessionMap();
+  const saved = new (nativeOffice().OfficeStateSessions)();
+  const attempts: string[] = [];
+  let delayed: ReturnType<LiveSessionMap['selectDeletion']> | undefined;
+  try {
+    for (const id of ['first', 'later']) live.set(id, new Session({ id, workingDir: '/work' }));
+    const review = live.reviewDeletion({ kind: 'bulk' }, {
+      username: 'operator', admin: true, multiUser: false, query: '{}',
+    }, saved);
+    const invalid = () => { throw new Error('Unexpected effect'); };
+    const dispatch = review.dispatch(ticket => {
+      const select = live.selectDeletion(live.get(ticket.id)!, ticket);
+      if (ticket.id === 'later') delayed = select;
+      return async () => {
+        attempts.push(ticket.id);
+        expect(select(true)!.claim.release()).toBe(true);
+        return false;
+      };
+    }, invalid, invalid);
+    await expect(dispatch.finish()).rejects.toThrow('original removal was not confirmed');
+    expect(attempts).toEqual(['first']);
+    expect(delayed).toBeTypeOf('function');
+    expect(delayed!(true)).toBeUndefined();
+    expect(live.size).toBe(2);
+  } finally {
+    live.clear();
+  }
+});
+
 it('spends a native detach decision once, only on its original registration', async () => {
   const { Session } = await import('../src/session.js');
   const { nativeOffice } = await import('../src/owner-auth/native-module.js');
@@ -148,24 +218,31 @@ it('spends a native detach decision once, only on its original registration', as
   const live = new LiveSessionMap();
   const session = new Session({ id: 'selected', workingDir: '/work', owner: 'original' });
   live.set(session.id, session);
-  const choose = () => {
+  const choose = (apply: (ticket: NativeDeletionTicket) => boolean) => {
     const decision = live.reviewDeletion({ kind: 'single', id: session.id }, {
       username: 'original', admin: false, multiUser: true, query: '{"killMux":"false"}',
     }, saved);
-    if (decision.kind !== 'live') throw new Error('Expected a live session');
-    return decision.ticket;
+    return decision.dispatch(ticket => async () => apply(ticket),
+      () => { throw new Error('Unexpected saved session'); }, () => {});
   };
   try {
-    const stale = choose();
+    const stale = choose(ticket => {
+      expect(live.selectDeletion(session, ticket)(true)).toBeUndefined();
+      return false;
+    });
     live.delete(session.id);
     live.set(session.id, session);
-    expect(live.selectDeletion(session, stale)(true)).toBeUndefined();
-    const ticket = choose();
-    const first = live.selectDeletion(session, ticket);
-    expect(live.selectDeletion(session, ticket)(true)).toBeUndefined();
-    const claim = first(true)!;
-    expect(claim.killMux).toBe(false);
-    expect(claim.claim.release()).toBe(true);
+    expect(JSON.parse(await stale.finish()).errorCode).toBe('CONFLICT');
+    const current = choose(ticket => {
+      const first = live.selectDeletion(session, ticket);
+      expect(live.selectDeletion(session, ticket)(true)).toBeUndefined();
+      const claim = first(true)!;
+      expect(claim.killMux).toBe(false);
+      expect(claim.claim.publish()).toBe(true);
+      expect(claim.claim.release()).toBe(true);
+      return true;
+    });
+    expect(JSON.parse(await current.finish())).toEqual({ success: true, data: {} });
   } finally {
     live.clear();
   }

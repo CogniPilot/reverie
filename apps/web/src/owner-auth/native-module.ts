@@ -16,7 +16,7 @@ import type { ActiveBashTool, BackgroundTask, BackgroundTaskStats } from '../typ
 import type { RebootAdmission, RebootObservations, RebootRestoreRejection } from '../reboot-restore.js';
 import type { NativeSavedSessions, NativeTabLayouts, NativeUsageHistory } from '../state-store.js';
 import type { NativeRebootPlan } from '../web/reboot-restore-registry.js';
-import type { NativeLiveSessions } from '../rust-front/live-session-map.js';
+import type { NativeDeletionDispatch, NativeDeletionReview, NativeLiveSessions } from '../rust-front/live-session-map.js';
 import type { NativeModelCheck, SessionModelTarget } from '../rust-front/session-models.js';
 import type { NativeEffectDriver, NativeEffectTurn } from '../rust-front/session-effects.js';
 import type { NativeRunSummaries } from '../run-summary.js';
@@ -2500,7 +2500,8 @@ interface OfficeModule {
     maxUnits: number,
   ) => NativeTerminalReplay;
   OfficeSessionTab: new (name: string, source?: SessionNameSource) => NativeSessionTab;
-  officeDeleteSelected(count: number, remove: (index: number) => Promise<boolean>): Promise<number>;
+  OfficeDeletionReview: { readonly prototype: NativeDeletionReview };
+  OfficeDeletionDispatch: { readonly prototype: NativeDeletionDispatch };
   officeSelectCandidateStop(terminal: NativeSessionTerminal): NativeCandidateStop;
   OfficeSessionStop: {
     new (terminal: NativeSessionTerminal, killing: boolean, multiplexed: boolean): NativeSessionStop;
@@ -3383,7 +3384,7 @@ export function nativeOffice(): OfficeModule {
     'officeReadSubagentHistory', 'officeSubagentPromptTitle',
     'officeInspectSubagentFile', 'officeListSubagentFiles',
     'officeScanSubagentProcesses',
-    'OfficeSessionTab', 'OfficeSessionStop', 'officeSelectCandidateStop', 'officeDeleteSelected', 'OfficeSettingsRestore', 'OfficeSessionArtifacts', 'OfficeSessionConversation', 'OfficeSessionRuntime',
+    'OfficeSessionTab', 'OfficeSessionStop', 'officeSelectCandidateStop', 'OfficeDeletionReview', 'OfficeDeletionDispatch', 'OfficeSettingsRestore', 'OfficeSessionArtifacts', 'OfficeSessionConversation', 'OfficeSessionRuntime',
     'officeSessionMode', 'officeDecodeRecoveryRequest', 'officeDecodeRuntimeRequest', 'officeDecodeInteractiveStart',
     'OfficeSubmittedPromptTracker', 'officeDeriveSessionTitle',
     'officeMergeUnifiedSessions', 'officeFilterUnifiedSessions', 'officeProjectHistoryIndex', 'OfficeHistoryIndex',
@@ -3486,6 +3487,8 @@ export function nativeOffice(): OfficeModule {
     'claimSelection', 'claimRecipe', 'reserveRecipeDriver', 'rollbackRecipe', 'retainRecipeDispatch', 'authorizeRecipeTurn',
   ]);
   requireNativeMethods(candidate.OfficeModelWatch, ['stop']);
+  requireNativeMethods(candidate.OfficeDeletionReview, ['dispatch']);
+  requireNativeMethods(candidate.OfficeDeletionDispatch, ['finish']);
   requireNativeMethods(candidate.OfficeLiveSessions, [
     'beginModelSweep', 'finishModelSweep',
     'captureRegistration', 'publishRegisteredSnapshot', 'scheduleSnapshot', 'cancelSnapshot', 'flushSnapshots',

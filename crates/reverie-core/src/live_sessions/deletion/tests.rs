@@ -59,13 +59,13 @@ fn hidden_live_rows_never_fall_through_to_detached_retirement() {
         let request = DeletionRequest::Delete(f.session.id().to_vec());
         assert!(matches!(
             f.live.review_deletion(caller(), request),
-            Disposition::Absent
+            Disposition::Absent(id) if id == f.session.id()
         ));
     }
     let retry = DeletionRequest::Detach(vec![2]);
     assert!(matches!(
         f.live.review_deletion(caller(), retry),
-        Disposition::Absent
+        Disposition::Absent(id) if id == [2]
     ));
     let request = DeletionRequest::Delete(vec![2]);
     let Disposition::Detached(access) = f.live.review_deletion(caller(), request) else {

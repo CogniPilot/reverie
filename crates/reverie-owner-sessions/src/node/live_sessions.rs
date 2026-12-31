@@ -12,9 +12,9 @@ mod transcripts;
 mod usage;
 
 pub use deletion::{
-    OfficeClaimedDeletion, OfficeDeletionInput, OfficeDeletionIntent, OfficeDeletionReview,
-    OfficeDeletionSelection, OfficeDeletionTicket, OfficeSavedDeletion, OfficeSelectedDeletion,
-    office_delete_selected,
+    OfficeClaimedDeletion, OfficeDeletionDispatch, OfficeDeletionInput, OfficeDeletionIntent,
+    OfficeDeletionReview, OfficeDeletionSelection, OfficeDeletionTicket, OfficeSavedDeletion,
+    OfficeSelectedDeletion,
 };
 pub use files::{
     DiscardSessionFiles, OfficeSessionFileInspection, OfficeSessionFileLocations,
@@ -105,6 +105,17 @@ pub struct OfficeNewSessionPublication {
 #[napi]
 pub struct OfficeSessionCleanup {
     claim: SessionCleanup,
+    publication: Option<deletion::Publication>,
+}
+
+impl OfficeSessionCleanup {
+    fn observe_removal(&self, slot: Option<u32>) {
+        if slot.is_some()
+            && let Some(proof) = &self.publication
+        {
+            proof.published();
+        }
+    }
 }
 
 #[napi(string_enum = "kebab-case")]
@@ -438,7 +449,10 @@ impl OfficeLiveSessions {
     ) -> Option<OfficeSessionCleanup> {
         self.0
             .claim_cleanup(id.to_vec(), killing)
-            .map(|claim| OfficeSessionCleanup { claim })
+            .map(|claim| OfficeSessionCleanup {
+                claim,
+                publication: None,
+            })
     }
 
     #[napi]
@@ -467,6 +481,7 @@ impl OfficeLiveSessions {
         cleanup: &OfficeSessionCleanup,
     ) -> Option<OfficeSessionCleanupPublication> {
         let result = self.0.publish_cleanup(&cleanup.claim)?;
+        cleanup.observe_removal(result.removed_slot);
         self.1.retain_current(&self.0);
         Some(OfficeSessionCleanupPublication {
             removed_slot: result.removed_slot,
@@ -488,6 +503,7 @@ impl OfficeLiveSessions {
         })?;
         self.1.retain_current(&self.0);
         Ok(published.map(|(publication, (retirement, global, daily))| {
+            cleanup.observe_removal(publication.removed_slot);
             OfficeSessionRetirementPublication {
                 removed_slot: publication.removed_slot,
                 changed: !matches!(retirement, SessionRetirement::Absent)

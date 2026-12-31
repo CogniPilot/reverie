@@ -1,18 +1,26 @@
 //! The console supplies the authenticated user, decoded query and transport.
 //! Each choice is spent once on the original live registration or saved row.
-use super::{OfficeDeletionSelection, OfficeLiveSessions, OfficeSessionTerminal};
+use super::{
+    OfficeDeletionSelection, OfficeLiveSessions, OfficeSessionTerminal,
+    publication::{Captured, Publication},
+};
 use crate::node::main_state::OfficeStateSessions;
 use napi::{
-    Error, Result,
-    bindgen_prelude::{ClassInstance, Utf16String},
+    Env, Error, Result, Status,
+    bindgen_prelude::{ClassInstance, Function, Promise, PromiseRaw, Utf16String},
+    threadsafe_function::ThreadsafeFunction,
 };
 use napi_derive::napi;
-use reverie_application::office_sessions::deletion::{Endpoint, review};
+use reverie_application::office_sessions::deletion::{Dispatch, Endpoint, Review, review};
 use reverie_core::live_sessions::{
     SessionAccess,
-    deletion::{Disposition, ReviewedDeletion},
+    deletion::{DeletionIntent, ReviewedDeletion},
 };
-use reverie_store::main_state::SavedDeletion;
+use reverie_store::main_state::{DetachedRetirement, SavedDeletion};
+use std::{
+    cell::Cell,
+    rc::{Rc, Weak},
+};
 
 #[napi(object, object_to_js = false)]
 pub struct OfficeDeletionInput {
@@ -24,62 +32,109 @@ pub struct OfficeDeletionInput {
 }
 
 #[napi]
-pub struct OfficeSavedDeletion(Option<SavedDeletion>);
+pub struct OfficeSavedDeletion {
+    id: Vec<u16>,
+    selected: Option<SavedDeletion>,
+    receipt: Weak<Cell<Option<DetachedRetirement>>>,
+}
 
 #[napi]
 impl OfficeSavedDeletion {
     #[napi(getter)]
-    pub fn id(&self) -> Result<Utf16String> {
-        self.0
-            .as_ref()
-            .map(|ticket| ticket.id().to_vec().into())
-            .ok_or_else(|| {
-                Error::from_reason("The saved session deletion has already been selected")
-            })
+    pub fn id(&self) -> Utf16String {
+        self.id.clone().into()
     }
 }
 
 #[napi]
-pub struct OfficeDeletionTicket(Option<ReviewedDeletion>);
+pub struct OfficeDeletionTicket {
+    id: Vec<u16>,
+    intent: DeletionIntent,
+    selected: Option<(ReviewedDeletion, Publication)>,
+}
 
 impl OfficeDeletionTicket {
-    fn unspent(&self) -> Result<&ReviewedDeletion> {
-        self.0
-            .as_ref()
-            .ok_or_else(|| Error::from_reason("The session deletion has already been selected"))
+    pub(super) fn new(row: ReviewedDeletion, proof: Publication) -> Self {
+        Self {
+            id: row.id().to_vec(),
+            intent: row.intent(),
+            selected: Some((row, proof)),
+        }
     }
 }
 
 #[napi]
 impl OfficeDeletionTicket {
     #[napi(getter)]
-    pub fn id(&self) -> Result<Utf16String> {
-        Ok(self.unspent()?.id().to_vec().into())
+    pub fn id(&self) -> Utf16String {
+        self.id.clone().into()
     }
 
     #[napi(getter)]
-    pub fn killing(&self) -> Result<bool> {
-        Ok(self.unspent()?.intent().killing())
+    pub fn killing(&self) -> bool {
+        self.intent.killing()
     }
 
     #[napi(getter)]
-    pub fn reason(&self) -> Result<&'static str> {
-        Ok(self.unspent()?.intent().reason())
+    pub fn reason(&self) -> &'static str {
+        self.intent.reason()
     }
 }
 
-#[napi(
-    discriminant = "kind",
-    discriminant_case = "lowercase",
-    object_from_js = false
-)]
-pub enum OfficeDeletionReview {
-    Invalid,
-    Absent,
-    Busy,
-    Detached { ticket: OfficeSavedDeletion },
-    Live { ticket: OfficeDeletionTicket },
-    Bulk { tickets: Vec<OfficeDeletionTicket> },
+pub(super) type Delete = ThreadsafeFunction<(), Promise<bool>, (), Status, false>;
+
+#[napi]
+pub struct OfficeDeletionReview(Cell<Option<Review>>);
+
+#[napi]
+pub struct OfficeDeletionDispatch(Option<Dispatch<Captured>>);
+
+fn spent() -> Error {
+    Error::from_reason("Session deletion has already been dispatched")
+}
+
+/// The writer may synchronously retire this exact selection once. Only that
+/// native operation can produce a receipt. A callback retained after it
+/// returns or throws cannot use the ticket to retire a row later.
+fn retire_saved(
+    selected: SavedDeletion,
+    retire: &Function<'_, OfficeSavedDeletion, ()>,
+) -> Result<DetachedRetirement> {
+    let receipt = Rc::new(Cell::new(None));
+    retire.call(OfficeSavedDeletion {
+        id: selected.id().to_vec(),
+        selected: Some(selected),
+        receipt: Rc::downgrade(&receipt),
+    })?;
+    Ok(receipt.take().unwrap_or(DetachedRetirement::Changed))
+}
+
+#[napi]
+impl OfficeDeletionReview {
+    #[napi]
+    pub fn dispatch(
+        &self,
+        capture: Function<'_, OfficeDeletionTicket, Delete>,
+        retire: Function<'_, OfficeSavedDeletion, ()>,
+        announce: Function<'_, Utf16String, ()>,
+    ) -> Result<OfficeDeletionDispatch> {
+        let review = self.0.take().ok_or_else(spent)?;
+        let dispatch = review.dispatch(
+            |row| Captured::select(&capture, row),
+            |row| retire_saved(row, &retire),
+            |id| announce.call(id.into()),
+        )?;
+        Ok(OfficeDeletionDispatch(Some(dispatch)))
+    }
+}
+
+#[napi]
+impl OfficeDeletionDispatch {
+    #[napi]
+    pub fn finish<'env>(&mut self, env: &'env Env) -> Result<PromiseRaw<'env, String>> {
+        let dispatch = self.0.take().ok_or_else(spent)?;
+        env.spawn_future(dispatch.finish(Captured::run))
+    }
 }
 
 impl OfficeDeletionInput {
@@ -90,28 +145,15 @@ impl OfficeDeletionInput {
         saved: Option<&OfficeStateSessions>,
     ) -> OfficeDeletionReview {
         let access = SessionAccess::for_user(self.multi_user, self.admin, self.username.to_vec());
-        match review(&live.0, access, endpoint, &self.query, self.body.as_deref()) {
-            None => OfficeDeletionReview::Invalid,
-            Some(Disposition::Absent) => OfficeDeletionReview::Absent,
-            Some(Disposition::Busy) => OfficeDeletionReview::Busy,
-            Some(Disposition::Detached(request)) => {
-                let Some(saved) = saved else {
-                    return OfficeDeletionReview::Invalid;
-                };
-                OfficeDeletionReview::Detached {
-                    ticket: OfficeSavedDeletion(Some(saved.select_detached_record(request))),
-                }
-            }
-            Some(Disposition::Live(selected)) => OfficeDeletionReview::Live {
-                ticket: OfficeDeletionTicket(Some(selected)),
-            },
-            Some(Disposition::Bulk(selected)) => OfficeDeletionReview::Bulk {
-                tickets: selected
-                    .into_iter()
-                    .map(|item| OfficeDeletionTicket(Some(item)))
-                    .collect(),
-            },
-        }
+        let decision = review(
+            &live.0,
+            access,
+            endpoint,
+            &self.query,
+            self.body.as_deref(),
+            |request| Some(saved?.select_detached_record(request)),
+        );
+        OfficeDeletionReview(Cell::new(Some(decision)))
     }
 }
 
@@ -138,10 +180,20 @@ impl OfficeLiveSessions {
         ticket: &mut OfficeSavedDeletion,
         mut saved: ClassInstance<'_, OfficeStateSessions>,
     ) -> Result<&'static str> {
-        let Some(selected) = ticket.0.take() else {
+        let (Some(selected), Some(receipt)) = (ticket.selected.take(), ticket.receipt.upgrade())
+        else {
             return Ok("changed");
         };
-        saved.retire_selected_record(&self.0, selected)
+        let retired = saved.retire_selected_record(&self.0, selected)?;
+        let status = match retired {
+            DetachedRetirement::Absent => "absent",
+            DetachedRetirement::Held => "held",
+            DetachedRetirement::Changed => "changed",
+            DetachedRetirement::Preserved => "preserved",
+            DetachedRetirement::Removed => "removed",
+        };
+        receipt.set(Some(retired));
+        Ok(status)
     }
 
     #[napi]
@@ -151,10 +203,8 @@ impl OfficeLiveSessions {
         terminal: &OfficeSessionTerminal,
         multiplexed: bool,
     ) -> Option<OfficeDeletionSelection> {
-        ticket
-            .0
-            .take()?
-            .bind(&self.0, &terminal.subject, &terminal.terminal, multiplexed)
-            .map(Into::into)
+        let (ticket, proof) = ticket.selected.take()?;
+        let row = ticket.bind(&self.0, &terminal.subject, &terminal.terminal, multiplexed)?;
+        Some(OfficeDeletionSelection::new(row, Some(proof)))
     }
 }

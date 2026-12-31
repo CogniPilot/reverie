@@ -245,17 +245,10 @@ impl OfficeStateSessions {
         &mut self,
         live: &LiveSessions,
         selected: SavedDeletion,
-    ) -> napi::Result<&'static str> {
+    ) -> napi::Result<DetachedRetirement> {
         self.0
             .retire_detached(live, selected)
             .map_err(napi::Error::from_reason)
-            .map(|result| match result {
-                DetachedRetirement::Absent => "absent",
-                DetachedRetirement::Held => "held",
-                DetachedRetirement::Changed => "changed",
-                DetachedRetirement::Preserved => "preserved",
-                DetachedRetirement::Removed => "removed",
-            })
     }
 
     pub(super) fn save_snapshot(
