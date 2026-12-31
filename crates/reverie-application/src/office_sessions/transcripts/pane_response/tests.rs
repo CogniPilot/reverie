@@ -125,10 +125,29 @@ fn long_dividers_and_unterminated_sequences_preserve_answer_text() {
     assert_eq!(field(&row, "text"), "]unterminated");
 }
 
+fn timed_read(buffer: &TerminalBuffer, messages: Option<usize>) -> std::time::Duration {
+    let start = std::time::Instant::now();
+    let snapshot = buffer.clone();
+    let result = Value::Object(from_recording(Some(&snapshot), messages.is_some()));
+    let mut wire = String::new();
+    reverie_contracts::js_json::stringify(&result, &mut wire);
+    let elapsed = start.elapsed();
+
+    let row = object(Some(&result)).unwrap();
+    assert_eq!(field(row, "text"), "All checks passed.");
+    assert!(wire.contains("All checks passed."));
+    match (messages, row.get("messages")) {
+        (Some(count), Some(Value::Array(blocks))) => assert_eq!(blocks.len(), count),
+        (None, None) => {}
+        _ => panic!("unexpected conversation shape"),
+    }
+    elapsed
+}
+
 #[test]
 #[ignore = "CI timing for terminal response parsing and serialization"]
 fn pane_response_reads_stay_under_one_second() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     const TURNS: usize = 2048;
     const SAMPLES: usize = 21;
     let turn = "› Check the result\n• Ran tests\n  └ ok\n─ Worked for 2s ───\n\x1b[32mAll checks passed.\x1b[0m\r\n";
@@ -140,27 +159,8 @@ fn pane_response_reads_stay_under_one_second() {
     let mut slowest = Duration::ZERO;
     println!("\n| Response | UTF-16 units | Samples | Median ms | P95 ms | Max ms |");
     println!("| --- | ---: | ---: | ---: | ---: | ---: |");
-    for (view, full) in [("latest", false), ("full", true)] {
-        let mut times = [Duration::ZERO; SAMPLES];
-        for time in &mut times {
-            let start = Instant::now();
-            let snapshot = buffer.clone();
-            let result = Value::Object(from_recording(Some(&snapshot), full));
-            let mut wire = String::new();
-            reverie_contracts::js_json::stringify(&result, &mut wire);
-            *time = start.elapsed();
-            let row = object(Some(&result)).unwrap();
-            assert_eq!(field(row, "text"), "All checks passed.");
-            assert!(wire.contains("All checks passed."));
-            if full {
-                let Some(Value::Array(messages)) = row.get("messages") else {
-                    panic!("missing full conversation");
-                };
-                assert_eq!(messages.len(), 4 * TURNS + 1);
-            } else {
-                assert!(row.get("messages").is_none());
-            }
-        }
+    for (view, messages) in [("latest", None), ("full", Some(4 * TURNS + 1))] {
+        let mut times: [_; SAMPLES] = std::array::from_fn(|_| timed_read(&buffer, messages));
         times.sort_unstable();
         let ms = |time: Duration| time.as_secs_f64() * 1000.0;
         let max = times[SAMPLES - 1];
