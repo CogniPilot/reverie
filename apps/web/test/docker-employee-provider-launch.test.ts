@@ -66,9 +66,12 @@ function docker(containerWorkdir = '/synthetic/work'): SessionDocker {
     },
   };
 }
-function fixture(mode: 'claude' | 'codex' | 'hands' = 'claude', publicationStore?: StateStore, workdir?: string) {
+function fixture(
+  mode: 'claude' | 'codex' | 'hands' = 'claude',
+  { workdir, ...controls }: { workdir?: string; publicationStore?: StateStore; mux?: TmuxManager; useMux?: boolean } = {},
+) {
   const place = docker(workdir),
-    session = new Session({ id: sid, workingDir: place.containerWorkdir, mode: mode as SessionMode, docker: place, publicationStore });
+    session = new Session({ id: sid, workingDir: place.containerWorkdir, mode: mode as SessionMode, docker: place, ...controls });
   sessions.push(session);
   const binding = {
     version: 1 as const,
@@ -94,7 +97,7 @@ function fixture(mode: 'claude' | 'codex' | 'hands' = 'claude', publicationStore
 }
 describe('boxed original provider publication', () => {
   it('matches the hosted plan viewer to the actual launch in the seeded case directory only', () => {
-    const { opts, binding, session } = fixture('claude', undefined, boxedCanary.workdir);
+    const { opts, binding, session } = fixture('claude', { workdir: boxedCanary.workdir });
     const captureExecution = vi.fn<(command: DockerViewerCommand) => void>();
     buildDockerLaunchCommand({
       ...opts,
@@ -490,11 +493,10 @@ describe('boxed original provider publication', () => {
   ])(
     'never falls back to a control-local PTY when a boxed mux is unavailable ($method, mux=$useMux)',
     async ({ method, useMux }) => {
-      const f = fixture(),
+      const manager = new TmuxManager();
+      const f = fixture('claude', { mux: manager, useMux }),
         owner = captureDockerEmployeeProviderLaunch(f.session, f.binding, () => {});
       f.session.bindDockerContinuationLaunch(owner);
-      Reflect.set(f.session, '_useMux', useMux);
-      Reflect.set(f.session, '_mux', new TmuxManager());
       const subject = f.session as unknown as {
         _setupOrAttachMuxSession(): Promise<never>;
         _assertProviderLaunchAdmission(): void;
@@ -509,11 +511,13 @@ describe('boxed original provider publication', () => {
         await expect(f.session[method]()).rejects.toThrow(
           useMux ? 'original boxed mux unavailable' : 'Boxed Docker provider requires its original multiplexer'
         );
+        expect(mux).toHaveBeenCalledTimes(useMux ? 1 : 0);
         expect(local).not.toHaveBeenCalled();
         expect(f.session.pid).toBeNull();
       } finally {
         mux.mockRestore();
         local.mockRestore();
+        manager.destroy();
       }
     }
   );
@@ -646,7 +650,7 @@ describe('boxed original provider publication', () => {
 describe('boxed provider command contract', () => {
   it('puts only the separate fresh UUID in the provider argv and retains the Office identity', async () => {
     const store = new StateStore(join(homedir(), 'fresh-launch-' + randomUUID() + '.json'));
-    const f = fixture('claude', store);
+    const f = fixture('claude', { publicationStore: store });
     f.place.continuation!.planReplacement = { provider: 'anthropic', projectionDigest: '8'.repeat(64) };
     const original = captureDockerEmployeeProviderLaunch(f.session, f.binding, () => {}, undefined, oid);
     const publication = store.stageProviderLaunch(f.session, {
