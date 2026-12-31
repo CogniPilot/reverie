@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DockerEmployeeContinuationError, dockerContinuationDigest } from './docker-employee-continuation.js';
 import { dockerRecoveryGuidance } from './docker-recovery-guidance.js';
-import { planMoveErrorCode } from './plan-move-error-code.js';
+import { planMoveErrorCode, setPlanMoveFailure } from './plan-move-error-code.js';
 import {
   nativeOffice,
   type NativePlanMoveAction,
@@ -119,6 +119,7 @@ export async function runDockerPlanMove(
       throw new PlanMoveError('The original Docker journal changed');
     for (const key of [
       'error',
+      'errorCode',
       'recoveryAction',
       'recoveredAt',
       'sourceStopRequested',
@@ -273,7 +274,7 @@ export async function runDockerPlanMove(
       checkedFence(await readyRead(() => actor.verify(record, journal)))();
       journal.current();
       record.phase = 'completed';
-      delete record.error;
+      setPlanMoveFailure(record);
       publication = 'published';
       stable();
     },
@@ -335,9 +336,8 @@ export async function runDockerPlanMove(
       message = dockerPlanMoveFailureMessage(reasonToKeep).slice(0, 4000),
       errorCode = planMoveErrorCode(reasonToKeep);
     record.phase = 'recovery-required';
-    record.error = message;
-    if (errorCode === undefined) delete record.errorCode;
-    else record.errorCode = errorCode;
+    const refusal = { error: message, ...(errorCode ? { errorCode } : {}) };
+    setPlanMoveFailure(record, refusal);
     try {
       // Denial-only settlement does not revive a revoked requester or authorize
       // further effects. Exact-before CAS still excludes another actor's cursor.
@@ -347,8 +347,7 @@ export async function runDockerPlanMove(
           cursor,
           {
             phase: disposition,
-            error: message,
-            ...(errorCode ? { errorCode } : {}),
+            ...refusal,
           },
           () => flight.current()
         )

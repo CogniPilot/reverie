@@ -484,28 +484,44 @@ describe('native plan coordinator with recording actor and actual protected jour
     expect(f.actor.prepare).not.toHaveBeenCalled();
     expect(f.actor.stopSource).not.toHaveBeenCalled();
   });
-  it('continues original closed-source preparation without recapturing idle or stopping it again', async () => {
-    const f = await fixture();
-    vi.mocked(f.actor.start).mockRejectedValueOnce(Error('stopped before dispatch'));
-    await f.moves.begin(f.input, f.owner);
-    expect(await f.settled()).toMatchObject({ phase: 'recovery-required' });
-    const original = await f.store.dockerRecord(f.input.id);
-    expect(original.dockerReplacement?.sourceStop?.phase).toBe('closed');
-    vi.mocked(f.actor.idle).mockRejectedValue(Error('a stopped source has no composer'));
-    vi.mocked(f.actor.stopSource).mockImplementation(async (_record, journal) => {
-      expect(journal.read().sourceStop?.phase).toBe('closed'); // read original effect; never issue another STOP
-    });
-    await f.moves.continueDocker(
-      f.input.id,
-      { oldSession: f.input.sessionId, newSession: original.newSession!, toAccount: f.input.toAccount },
-      f.owner,
-      f.port
-    );
-    expect(await f.settled()).toMatchObject({ phase: 'completed' });
-    expect(f.actor.idle).toHaveBeenCalledTimes(1);
-    expect(f.actor.requireContinuation).toHaveBeenCalled();
-    expect(f.port.stop).not.toHaveBeenCalled();
-  });
+  it.each([undefined, 'DOCKER_POOL_CENSUS_UNCONFIRMED'])(
+    'continues original closed-source preparation without recapturing idle or stopping it again (%s)',
+    async (code) => {
+      const f = await fixture();
+      vi.mocked(f.actor.start).mockRejectedValueOnce(
+        code ? new DockerEmployeeContinuationError(code) : Error('stopped before dispatch')
+      );
+      await f.moves.begin(f.input, f.owner);
+      const held = await f.settled();
+      expect(held).toMatchObject({ phase: 'recovery-required' });
+      expect(held.error).toBeTruthy();
+      expect(held.errorCode).toBe(code);
+      const original = await f.store.dockerRecord(f.input.id);
+      expect(original.dockerReplacement?.sourceStop?.phase).toBe('closed');
+      vi.mocked(f.actor.idle).mockRejectedValue(Error('a stopped source has no composer'));
+      vi.mocked(f.actor.stopSource).mockImplementation(async (_record, journal) => {
+        expect(journal.read().sourceStop?.phase).toBe('closed'); // read original effect; never issue another STOP
+      });
+      const resumed = await f.moves.continueDocker(
+        f.input.id,
+        { oldSession: f.input.sessionId, newSession: original.newSession!, toAccount: f.input.toAccount },
+        f.owner,
+        f.port
+      );
+      const completed = await f.settled();
+      const durable = await f.store.dockerRecord(f.input.id);
+      expect(completed).toMatchObject({ phase: 'completed', handoffState: 'delivered' });
+      expect(durable.phase).toBe('completed');
+      for (const row of [durable, completed, resumed]) {
+        expect(row).not.toHaveProperty('error');
+        expect(row).not.toHaveProperty('errorCode');
+      }
+      expect(f.actor.finalize).toHaveBeenCalledTimes(1);
+      expect(f.actor.idle).toHaveBeenCalledTimes(1);
+      expect(f.actor.requireContinuation).toHaveBeenCalled();
+      expect(f.port.stop).not.toHaveBeenCalled();
+    }
+  );
   it('settles a lost final write acknowledgement by fresh read-only inspection, without a second dispatch or handoff', async () => {
     const f = await fixture(),
       original = f.port.dockerJournal!.phase;
@@ -514,12 +530,14 @@ describe('native plan coordinator with recording actor and actual protected jour
       const result = await original(...args);
       if (args[2].phase === 'completed' && lose) {
         lose = false;
-        throw Error('lost final ACK');
+        throw Error('lost final ACK', { cause: new DockerEmployeeContinuationError('DOCKER_POOL_CENSUS_UNCONFIRMED') });
       }
       return result;
     };
     await f.moves.begin(f.input, f.owner);
-    expect(await f.settled()).toMatchObject({ phase: 'recovery-required', error: 'lost final ACK' });
+    expect(await f.settled()).toMatchObject({
+      phase: 'recovery-required', error: 'lost final ACK', errorCode: 'DOCKER_POOL_CENSUS_UNCONFIRMED',
+    });
     const durable = await f.store.dockerRecord(f.input.id);
     expect(durable.phase).toBe('completed');
     expect(() => f.view().current()).toThrow();
@@ -529,7 +547,10 @@ describe('native plan coordinator with recording actor and actual protected jour
       f.owner,
       f.port
     );
-    expect(await f.settled()).toMatchObject({ phase: 'completed' });
+    const completed = await f.settled();
+    expect(completed).toMatchObject({ phase: 'completed' });
+    expect(completed).not.toHaveProperty('error');
+    expect(completed).not.toHaveProperty('errorCode');
     expect(f.actor.start).toHaveBeenCalledTimes(1);
     expect(f.actor.finalize).toHaveBeenCalledTimes(1);
     expect(f.actor.stopSource).toHaveBeenCalledTimes(1);

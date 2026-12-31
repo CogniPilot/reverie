@@ -21,6 +21,7 @@ import { assertResourceOperation, type ResourceOwnerBinding } from './resource-o
 import { ResourceHistoricalSettlement } from './resource-native-client.js';
 import { accountReplacementProfile } from './utils/account-replacement-profile.js';
 import { prepareDockerPlanSeed, runDockerPlanMove } from './plan-move-docker-runner.js';
+import { setPlanMoveFailure } from './plan-move-error-code.js';
 import { describeStartupScreen, type StartupScreenStatus } from './session-first-run-screens.js';
 import type { PlanMoveDestinationReservation } from './plan-move-destination.js';
 
@@ -507,6 +508,8 @@ export class PlanMoves {
           }
         : undefined,
     });
+    // The journal can still contain the last refusal while the original move is being checked.
+    if (docker && (projection.phase ?? record.phase) === 'checking') setPlanMoveFailure(record);
     return { ...record, ...projection, ...(retirement && { sourceViewRetirement: retirement }) };
   }
 
@@ -1636,6 +1639,7 @@ export class PlanMoves {
     try {
       current();
       Object.assign(record, structuredClone(disk), { phase });
+      setPlanMoveFailure(record);
     } catch (error) {
       lease.close();
       throw error;
@@ -1711,7 +1715,7 @@ export class PlanMoves {
         return;
       }
       record.phase = 'recovery-required';
-      record.error = reason;
+      setPlanMoveFailure(record, { error: reason });
       // The journal may be what the step is stuck on. The write is given the same grace and no more; the hold in
       // memory does not depend on it.
       await Promise.race([
@@ -1750,8 +1754,8 @@ export class PlanMoves {
           });
       // A write that came back late must not reach into a continue that has started meanwhile.
       if (this.records.get(id) !== record || !settlement.current()) return;
+      setPlanMoveFailure(record);
       Object.assign(record, structuredClone(saved));
-      if (saved.error === undefined) delete record.error;
     } catch {
       /* the hold stays in memory */
     }
@@ -1799,6 +1803,7 @@ export class PlanMoves {
             case 'run': {
               flight.current();
               if (disk) {
+                setPlanMoveFailure(record);
                 Object.assign(record, structuredClone(disk));
                 disk = undefined;
               }
@@ -1822,7 +1827,7 @@ export class PlanMoves {
         });
       else {
         record.phase = 'recovery-required';
-        record.error = error instanceof Error ? error.message : 'Docker move unavailable';
+        setPlanMoveFailure(record, { error: error instanceof Error ? error.message : 'Docker move unavailable' });
       }
     } finally {
       observer?.stop();

@@ -6,8 +6,19 @@
 import { DockerEmployeeContinuationError } from './docker-employee-continuation.js';
 import { dockerResourceProbeRaceCode } from './docker-engine-command.js';
 import { DockerOwnerStopDiagnosticError } from './docker-owner-stop-status.js';
-import { PlanMoveError } from './plan-move.js';
+import { PlanMoveError, type PlanMoveRecord } from './plan-move.js';
 import { isDockerRefusalCode } from './docker-refusal-code.js';
+
+/** A code describes exactly one refusal. Clearing or replacing its text retires the old code too. */
+export function setPlanMoveFailure(
+  record: Pick<PlanMoveRecord, 'error' | 'errorCode'>,
+  failure?: { error: string; errorCode?: string }
+): void {
+  if (failure) record.error = failure.error;
+  else delete record.error;
+  if (failure?.errorCode !== undefined) record.errorCode = failure.errorCode;
+  else delete record.errorCode;
+}
 
 /** The first coded refusal on the error or its causes, at most eight deep. */
 export function planMoveErrorCode(error: unknown): string | undefined {
