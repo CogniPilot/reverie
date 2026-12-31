@@ -132,19 +132,19 @@ impl Evidence {
     /// A matching argument or an unrelated environment value can keep a
     /// transcript under observation. Neither proves a parent relationship.
     fn bound_for_stop(&self, session: &str) -> bool {
-        let mut bound = false;
-        for field in fields(&self.environment) {
-            if let Some(value) = field
-                .strip_prefix(b"PARENT=")
-                .or_else(|| field.strip_prefix(b"REVERIE_SESSION_ID="))
-            {
-                if value != session.as_bytes() || session.is_empty() {
-                    return false;
-                }
-                bound = true;
-            }
-        }
-        bound
+        let mut parents = fields(&self.environment).filter_map(parent_binding);
+        !session.is_empty()
+            && parents.next() == Some(session.as_bytes())
+            && parents.all(|value| value == session.as_bytes())
+    }
+}
+
+/// A bare key is an invalid binding. Give it the same veto as an empty value.
+fn parent_binding(field: &[u8]) -> Option<&[u8]> {
+    let mut parts = field.splitn(2, |byte| *byte == b'=');
+    match parts.next()? {
+        b"PARENT" | b"REVERIE_SESSION_ID" => Some(parts.next().unwrap_or_default()),
+        _ => None,
     }
 }
 
@@ -220,6 +220,10 @@ mod tests {
             &b"UNRELATED=target\0"[..],
             b"PARENT=target\0REVERIE_SESSION_ID=other\0",
             b"PARENT=other\0PARENT=target\0",
+            b"PARENT=target\0REVERIE_SESSION_ID=\0",
+            b"PARENT=target\0REVERIE_SESSION_ID\0",
+            b"PARENT\0REVERIE_SESSION_ID=target\0",
+            b"NOT_PARENT=target\0",
             b"",
         ] {
             let evidence = Evidence {
@@ -229,6 +233,26 @@ mod tests {
             assert!(evidence.matches("target"));
             assert!(!evidence.bound_for_stop("target"));
         }
+    }
+
+    #[test]
+    fn stop_requires_a_nonempty_parent_and_all_bindings_must_agree() {
+        for environment in [
+            &b"REVERIE_SESSION_ID=target\0"[..],
+            b"OTHER=value\0PARENT=target\0REVERIE_SESSION_ID=target\0",
+        ] {
+            let evidence = Evidence {
+                command: b"claude\0".to_vec(),
+                environment: environment.to_vec(),
+            };
+            assert!(evidence.bound_for_stop("target"));
+            assert!(!evidence.bound_for_stop(""));
+        }
+        let empty = Evidence {
+            command: b"claude\0".to_vec(),
+            environment: b"REVERIE_SESSION_ID=\0".to_vec(),
+        };
+        assert!(!empty.bound_for_stop(""));
     }
 
     #[test]
