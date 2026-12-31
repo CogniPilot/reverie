@@ -232,17 +232,58 @@ async function until(check: () => boolean) {
   }
 }
 function birth(pid: number): string | undefined {
+  let text: string;
   try {
-    const text = fs.readFileSync('/proc/' + pid + '/stat', 'utf8');
-    return text
-      .slice(text.lastIndexOf(')') + 2)
-      .trim()
-      .split(/\s+/)[19];
+    text = fs.readFileSync('/proc/' + pid + '/stat', 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    // The server can disappear before open (ENOENT) or during read (ESRCH).
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ESRCH') return;
     throw error;
   }
+  const end = text.lastIndexOf(')');
+  const start = text.slice(end + 2).trim().split(/\s+/)[19];
+  if (!text.startsWith(pid + ' (') || end < 0 || !start || !/^\d+$/.test(start))
+    throw Error('Unconfirmed process identity; fixture retained');
+  return start;
 }
+
+interface FixtureServer {
+  pid: number;
+  birth: string;
+}
+
+function serverPresent(server: FixtureServer): boolean {
+  const observed = birth(server.pid);
+  if (observed === undefined) return false;
+  if (observed !== server.birth) throw Error('Fixture server incarnation changed; retained');
+  return true;
+}
+
+describe.runIf(process.platform === 'linux')('isolated tmux process observation', () => {
+  it.each(['ENOENT', 'ESRCH'])('recognizes a process that vanished during the stat read (%s)', code => {
+    vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => {
+      throw Object.assign(Error('process exited'), { code });
+    });
+    expect(birth(process.pid)).toBeUndefined();
+  });
+
+  it.each(['EACCES', 'EIO'])('retains the fixture on an uncertain stat read (%s)', code => {
+    const error = Object.assign(Error('unconfirmed process'), { code });
+    vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => { throw error; });
+    expect(() => birth(process.pid)).toThrow(error);
+  });
+
+  it('does not treat a truncated process record as a confirmed exit', () => {
+    vi.spyOn(fs, 'readFileSync').mockReturnValueOnce('1234 (tmux) S 1');
+    expect(() => birth(1234)).toThrow('process identity');
+  });
+
+  it('refuses to clean up a different server that reused the pid', () => {
+    expect(() => serverPresent({ pid: process.pid, birth: 'different' })).toThrow('incarnation changed');
+  });
+});
+
 async function fixture() {
   const root = fs.mkdtempSync(join(tmpdir(), 'rdc-'));
   fs.chmodSync(root, 0o700);
@@ -254,7 +295,7 @@ async function fixture() {
     cp.execFileSync('tmux', ['-f', '/dev/null', '-L', socket, ...args], { encoding: 'utf8', timeout: 2000, env });
   const clients: pty.IPty[] = [];
   const exited = new Set<pty.IPty>();
-  const owned: { pid?: number; birth?: string } = {};
+  let owned: FixtureServer | undefined;
   const rootIdentity = fs.statSync(root, { bigint: true });
   fs.writeFileSync(
     root + '/owner.json',
@@ -270,8 +311,7 @@ async function fixture() {
   );
   console.info('[owned-client-fixture]', JSON.stringify({ root, socket, name }));
   cleanup.push(async () => {
-    const server = owned.pid,
-      serverBirth = owned.birth;
+    const server = owned;
     vi.restoreAllMocks();
     const now = fs.lstatSync(root, { bigint: true });
     if (
@@ -286,18 +326,16 @@ async function fixture() {
       if (fs.existsSync(dir) && fs.readdirSync(dir).some((name) => fs.lstatSync(dir + '/' + name).isSocket()))
         throw Error('Unknown fixture CREATE outcome; socket retained');
     }
-    if (server !== undefined && birth(server) !== undefined && birth(server) !== serverBirth)
-      throw Error('Fixture server incarnation changed; retained');
-    if (server !== undefined && birth(server) === serverBirth) tm(['kill-server']);
+    if (server && serverPresent(server)) tm(['kill-server']);
     await until(() => clients.every((c) => exited.has(c)));
-    if (server !== undefined && birth(server) === serverBirth) await until(() => birth(server!) !== serverBirth);
+    if (server) await until(() => !serverPresent(server));
     fs.rmSync(root, { recursive: true, force: true });
   });
   tm(['new-session', '-d', '-s', name, process.execPath, '-e', 'setTimeout(()=>process.exit(0),1200)']);
   const server = Number(tm(['display-message', '-p', '#{pid}']).trim()),
     serverBirth = birth(server);
-  owned.pid = server;
-  owned.birth = serverBirth;
+  if (serverBirth === undefined) throw Error('Fixture server exited before capture');
+  owned = { pid: server, birth: serverBirth };
   tm(['set-option', '-w', '-t', '=' + name + ':0', 'remain-on-exit', 'on']);
   const docker = {
     hostId: 'boxed-runtime',
