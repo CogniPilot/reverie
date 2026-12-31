@@ -150,9 +150,7 @@ impl<T> Dispatch<T> {
             Pending::Bulk(rows) => {
                 let mut confirmed = 0_u32;
                 for row in rows {
-                    if remove(row).await? {
-                        confirmed += 1;
-                    }
+                    confirmed += u32::from(remove(row).await?);
                 }
                 let mut data = Object::default();
                 data.set("killed", Value::Number(f64::from(confirmed)));

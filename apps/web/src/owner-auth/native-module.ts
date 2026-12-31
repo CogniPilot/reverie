@@ -15,6 +15,7 @@ import type { NativePendingDeliveries } from '../chatroom-pending-delivery.js';
 import type { ActiveBashTool, BackgroundTask, BackgroundTaskStats } from '../types/tools.js';
 import type { RebootAdmission, RebootObservations, RebootRestoreRejection } from '../reboot-restore.js';
 import type { NativeSavedSessions, NativeTabLayouts, NativeUsageHistory } from '../state-store.js';
+import type { ProviderLaunchTransport } from '../provider-launch-publication.js';
 import type { NativeRebootPlan } from '../web/reboot-restore-registry.js';
 import type { NativeDeletionDispatch, NativeDeletionReview, NativeLiveSessions } from '../rust-front/live-session-map.js';
 import type { NativeModelCheck, SessionModelTarget } from '../rust-front/session-models.js';
@@ -1946,7 +1947,7 @@ interface HookStartObservation {
 
 export interface NativeHookDispatch {
   readonly [nativeHookDispatch]: never;
-  readonly transport?: import('../provider-launch-publication.js').ProviderLaunchTransport | null;
+  readonly transport?: ProviderLaunchTransport | null;
   readonly workerPaneRequired: boolean;
   readonly generation?: string | null;
   readonly staged: boolean;
