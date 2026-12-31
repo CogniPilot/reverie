@@ -473,6 +473,7 @@ interface CandidateStop {
 interface StopBinding {
   plan: NativeSessionStop;
   mux: TerminalMultiplexer | null;
+  slot: MuxSession | null;
   pty: SessionClient | null;
   admitted?: () => boolean;
 }
@@ -525,7 +526,8 @@ export class Session extends EventEmitter {
   private set ptyProcess(client: SessionClient | null) {
     if (this.#ptyProcess === client) return;
     this._endClaudeStartup();
-    this.terminalState.clearClient();
+    if (client) this.terminalState.stageClient();
+    else this.terminalState.clearClient();
     this.#ptyProcess = client;
   }
   readonly #consolePtys = new WeakMap<pty.IPty, NativeConsolePty>();
@@ -5476,12 +5478,6 @@ export class Session extends EventEmitter {
     const { run, result } = pending;
 
     try {
-      // Spawn the provider using the original prepared terminal recipe.
-      console.log(
-        '[Session] Spawning PTY for claude with prompt:',
-        prompt.substring(0, 50),
-        model ? `(model: ${model})` : ''
-      );
       try {
         this.ptyProcess = this.#spawnProviderPty(start);
       } catch (spawnErr) {
@@ -6011,7 +6007,7 @@ export class Session extends EventEmitter {
     }
     const { id, delayMs } = deadline;
     deadline.listen(() => void this._fireCapacityRetry(id, admitted));
-    console.log(`[Session ${this.id.slice(0, 8)}] last turn ended at model capacity ("${line.slice(0, 80)}"); retry ${attempt}/${retry.limit()} in ${Math.round(delayMs / 1000)}s`);
+    console.log(`[Session] Model at capacity. Retry ${attempt}/${retry.limit()} in ${Math.round(delayMs / 1000)}s`);
     this.emit('capacityRetry', { kind: 'scheduled', attempt, delayMs, line });
   }
 
@@ -6024,7 +6020,7 @@ export class Session extends EventEmitter {
     const sent = await this._sendCapacityRetry(prompt, admitted, () => retry.attemptCurrent(id)).catch(() => false);
     const result = retry.finishAttempt(id, sent);
     if (!result || !admitted()) return;
-    console.log(`[Session ${this.id.slice(0, 8)}] capacity retry ${attempt}/${retry.limit()}: ${sent ? 'sent' : 'not sent'} "${prompt}"`);
+    console.log(`[Session] Capacity retry ${attempt}/${retry.limit()}: ${sent ? 'sent' : 'not sent'}`);
     if (result.retried) this.emit('capacityRetry', { kind: 'retried', attempt });
     if (result.recheck) this._checkCapacityRetry(undefined, admitted);
   }
@@ -6043,7 +6039,7 @@ export class Session extends EventEmitter {
       return sent;
     } finally {
       this.terminalState.finishCapacityComposerWrite(write, sent, unsent);
-      if (unsent) console.log(`[Session ${this.id.slice(0, 8)}] capacity retry: "${prompt}" typed, Enter withheld; left unsent for review`);
+      if (unsent) console.log('[Session] Capacity retry left unsent for review');
     }
   }
 
@@ -6613,14 +6609,17 @@ export class Session extends EventEmitter {
   #spawnProviderPty({ dispatch, execution, requireVacant }: PreparedDirectPty,
     requireCurrent?: () => void, stripFormFeed = false): pty.IPty | DirectConsolePty {
     const publication = dispatch.publication!;
-    const reserve = () => {
+    const check = () => {
       requireCurrent?.();
       this._refuseNewProviderWhileRecoveryHeld();
       requireVacant();
+    };
+    const reserve = () => {
+      check();
       const permit = publication.reserveDirectPty(this, execution);
       dispatch.onDispatch();
-      // The dispatch admission callback can run application code.
-      requireVacant();
+      // Dispatch notifies listeners synchronously before the PTY consumes the permit.
+      check();
       return permit;
     };
     const client = process.platform === 'linux'
@@ -6718,29 +6717,30 @@ export class Session extends EventEmitter {
     };
     return {require, stop: () => {
       require();
-      return this.stop(true, { plan, mux, pty, admitted: stillCurrent, expected: {transportCurrent: original, record} });
+      return this.stop(true, { plan, mux, slot, pty, admitted: stillCurrent, expected: {transportCurrent: original, record} });
     }};
   }
 
   private captureStopTransport(killMux: boolean, admitted?: () => boolean): SessionStopOptions {
     const mux = this._mux;
+    const slot = this._muxSession;
     const pty = this.ptyProcess;
     const plan = new (nativeOffice().OfficeSessionStop)(this.terminalState, killMux, !!mux);
-    const endMux = killMux && mux ? this.captureMuxStop(mux) : undefined;
-    return { plan, mux, pty, endMux, admitted };
+    const endMux = killMux && mux ? this.captureMuxStop(mux, slot) : undefined;
+    return { plan, mux, slot, pty, endMux, admitted };
   }
 
   /** Select both the native registration and the concrete transport before
    * any previous deletion or layout operation can delay this one. */
   captureDeletion(records: NativeLiveSessions, intent: DeletionIntent): (admitted: boolean) => CapturedDeletion | undefined {
-    const mux = this._mux, pty = this.ptyProcess;
+    const mux = this._mux, slot = this._muxSession, pty = this.ptyProcess;
     const selection = typeof intent === 'string'
       ? records.selectDeletion(this.terminalState, intent, !!mux)
       : records.bindDeletion(intent, this.terminalState, !!mux);
     if (!selection) return () => undefined;
-    const endMux = selection.killing && mux ? this.captureMuxStop(mux) : undefined;
-    const original = () => this._mux === mux && (this.ptyProcess === pty || this.ptyProcess === null)
-      && (!endMux || endMux.current());
+    const endMux = selection.killing && mux ? this.captureMuxStop(mux, slot) : undefined;
+    const original = () => (!endMux || endMux.current()) && this._mux === mux && this._muxSession === slot
+      && (this.ptyProcess === pty || this.ptyProcess === null);
     return (admitted: boolean) => {
       const claimed = records.claimDeletion(selection.selected, this.terminalState, admitted && original());
       if (!claimed) return;
@@ -6751,7 +6751,7 @@ export class Session extends EventEmitter {
           if (!original() || !reserved() || !plan.current(this.terminalState))
             throw new Error('Session cleanup required: original session changed');
         },
-        stop: current => this.stop(killing, { plan, mux, pty, endMux, admitted: () => current() && reserved() }),
+        stop: current => this.stop(killing, { plan, mux, slot, pty, endMux, admitted: () => current() && reserved() }),
       };
       return { cleanup, killing, reason, transport };
     };
@@ -6765,15 +6765,15 @@ export class Session extends EventEmitter {
 
   /** Stop the local session. During Office shutdown, preserve the tmux session for reattachment. */
   async stop(killMux = true, captured?: SessionStopOptions): Promise<void> {
-    const { plan, admitted, mux, pty, endMux, expected } = captured ?? this.captureStopTransport(killMux);
+    const { plan, admitted, mux, slot, pty, endMux, expected } = captured ?? this.captureStopTransport(killMux);
     const { failure } = plan;
     const originalPty = this.ptyProcess;
-    const current = () => (!admitted || admitted()) && this._mux === mux
+    const current = () => (!admitted || admitted()) && this._mux === mux && this._muxSession === slot
       && (this.ptyProcess === originalPty || this.ptyProcess === null) && plan.current(this.terminalState);
     if (!current()) throw new Error(`${failure}: original session changed`);
     if ((expected && !expected.transportCurrent()) || ((expected || originalPty) && originalPty !== pty))
       throw new Error(`${failure}: original transport changed`);
-    if (endMux && !endMux.current()) throw new Error(`${failure}: original mux record changed`);
+    if (endMux && (!endMux.current() || !current())) throw new Error(`${failure}: original mux record changed`);
     const child = this.#stopAuthority(originalPty);
     const client = originalPty instanceof FrontAttachment ? 'viewer'
       : originalPty instanceof DirectConsolePty ? 'direct' : originalPty ? 'console' : 'absent';
@@ -6785,9 +6785,10 @@ export class Session extends EventEmitter {
     }
   }
 
-  private captureMuxStop(mux: TerminalMultiplexer): SelectedMuxEnd {
+  private captureMuxStop(mux: TerminalMultiplexer, slot: MuxSession | null): SelectedMuxEnd {
     const original = mux.getSession(this.id);
-    if (original && this._muxSession && this._muxSession !== original)
+    if (this._mux !== mux || this._muxSession !== slot ||
+        (original && (original !== slot || original.sessionId !== this.id || original.owner !== this.owner)))
       throw new Error('Session stop required: original mux record changed');
     if (!original) return { current: () => !mux.getSession(this.id), end: null };
     if (!mux.captureSessionEnd) throw new Error('Session stop required: original mux stop authority is unavailable');

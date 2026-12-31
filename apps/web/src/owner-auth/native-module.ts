@@ -1129,6 +1129,7 @@ export interface NativeSessionTerminal {
   persistedSnapshot<State extends object>(state: State, facts: NativeSessionPersistence): State;
   directPtyVacancy(): NativeDirectPtyVacancy | null | undefined;
   directPtyVacancyCurrent(vacancy: NativeDirectPtyVacancy): boolean;
+  stageClient(): void;
   bindClient(kind: NativeTerminalClientKind): NativeTerminalClientObservation;
   bindDirectClient(kind: NativeTerminalClientKind, original?: NativeConsolePty): NativeTerminalClientObservation;
   clearClient(): void;
@@ -3489,7 +3490,7 @@ export function nativeOffice(): OfficeModule {
   requireNativeMethods(candidate.OfficeSessionTerminal, [
     'captureLaunchRetention', 'retainProviderLaunch',
     'takeMuxStartupDelivery', 'directPtyVacancy', 'directPtyVacancyCurrent',
-    'bindClient', 'bindDirectClient', 'platformOutput', 'clientOutputCurrent', 'beginClientExit', 'clientExitCurrent', 'finishClientExit',
+    'stageClient', 'bindClient', 'bindDirectClient', 'clearClient', 'platformOutput', 'clientOutputCurrent', 'beginClientExit', 'clientExitCurrent', 'finishClientExit',
   ]);
   requireNativeMethods(candidate.OfficeSaveWake, ['listen', 'consume']);
   requireNativeMethods(candidate.OfficeMainStatePublication, [

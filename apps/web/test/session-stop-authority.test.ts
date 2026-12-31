@@ -27,6 +27,34 @@ function fixture() {
 }
 
 describe('session stop authority', () => {
+  it.each(['stop', 'delete'] as const)('refuses to %s an unrelated pane found by session ID alone', async action => {
+    const { registry, mux, end } = fixture();
+    const session = new Session({
+      id: registry.subject.sessionId, owner: 'first', workingDir: '/tmp', mode: 'shell', useMux: true,
+      mux: mux as unknown as TerminalMultiplexer,
+    });
+    session.addChildAgentId('child');
+    const hooks = session.workspaceHookEpoch;
+    const live = new LiveSessionMap().set(session.id, session);
+    if (action === 'stop') await expect(session.stop()).rejects.toThrow(/original mux record changed/);
+    else expect(() => live.selectDeletion(session, 'delete')).toThrow(/original mux record changed/);
+    expect(session.workspaceHookEpoch).toBe(hooks);
+    expect(live.cleanupPending(session.id)).toBe(false);
+    expect(registry.getSession(session.id)).toBe(registry.subject);
+    expect(end).not.toHaveBeenCalled();
+    expect(session.childAgentIds).toEqual(['child']);
+    await session.stop(false);
+  });
+
+  it('refuses to stop a bound pane whose owner no longer matches', async () => {
+    const { session, registry, end } = fixture();
+    registry.subject.owner = 'another';
+    await expect(session.stop()).rejects.toThrow(/original mux record changed/);
+    expect(end).not.toHaveBeenCalled();
+    expect(session.childAgentIds).toEqual(['child']);
+    await session.stop(false);
+  });
+
   it('settles every fixture stop before reporting a cleanup failure', async () => {
     const failure = new Error('fixture stop failed');
     let release!: () => void;
@@ -292,6 +320,36 @@ describe('session stop authority', () => {
     await session.stop();
     expect(end).toHaveBeenCalledTimes(2);
     expect(session.childAgentIds).toEqual([]);
+  });
+
+  it('invalidates a captured stop when an intervening client left before subscription', async () => {
+    const { session, end } = fixture();
+    const stop = session.captureStop(true, () => true);
+    Object.assign(session, { ptyProcess: { pid: 150 } });
+    Object.assign(session, { ptyProcess: null });
+    await expect(stop()).rejects.toThrow(/original session changed/);
+    expect(end).not.toHaveBeenCalled();
+    expect(session.childAgentIds).toEqual(['child']);
+    await session.stop();
+    expect(end).toHaveBeenCalledOnce();
+  });
+
+  it.each(['detach', 'acknowledgement'] as const)('preserves a replacement mux slot during %s', async when => {
+    const { session, registry, end } = fixture();
+    const replacement = { ...registry.subject, pid: 124 };
+    const stop = session.captureStop(when !== 'detach', () => true);
+    if (when === 'detach') Object.assign(session, { _muxSession: replacement });
+    else end.mockImplementationOnce(async admitted => {
+      expect(admitted()).toBe(true);
+      registry.sessions.delete(session.id);
+      Object.assign(session, { _muxSession: replacement });
+      return true;
+    });
+    await expect(stop()).rejects.toThrow(/original session changed/);
+    expect(Reflect.get(session, '_muxSession')).toBe(replacement);
+    expect(session.childAgentIds).toEqual(['child']);
+    expect(end).toHaveBeenCalledTimes(when === 'detach' ? 0 : 1);
+    await session.stop(false);
   });
 
   it('invalidates a previously captured stop even when the intervening stop had no client', async () => {

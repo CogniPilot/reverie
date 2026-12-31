@@ -312,6 +312,12 @@ impl OfficeSessionTerminal {
     }
 
     #[napi]
+    pub fn stage_client(&mut self) {
+        self.direct_exit = None;
+        self.terminal.stage_client();
+    }
+
+    #[napi]
     pub fn bind_client(
         &mut self,
         kind: OfficeTerminalClientKind,

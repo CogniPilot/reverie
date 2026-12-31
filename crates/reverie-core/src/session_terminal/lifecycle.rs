@@ -88,6 +88,9 @@ pub(super) struct Lifecycle {
     sequence: u32,
     started_at: f64,
     client: Option<TerminalClient>,
+    // The adapter has installed a client but has not subscribed to it yet.
+    // Remember which vacancy it filled for mux delivery and restore.
+    staged_from: Option<Arc<()>>,
     // Survives natural exit, but changes on client installation and stop release.
     transport_generation: Arc<()>,
     startup_clear: Option<Arc<()>>,
@@ -98,14 +101,19 @@ impl Lifecycle {
         &self.owner
     }
 
+    pub(super) fn stage_client(&mut self) {
+        self.clear_client();
+        self.staged_from = Some(std::mem::take(&mut self.transport_generation));
+    }
+
     pub(super) fn bind_client(&mut self, kind: TerminalClientKind) -> TerminalClientObservation {
         // Startup arms before the first output subscription is installed.
         if self.client.is_some() {
             self.cancel_startup_clear();
         }
         let identity = Arc::new(());
-        let installed_from =
-            std::mem::replace(&mut self.transport_generation, Arc::clone(&identity));
+        let previous = std::mem::replace(&mut self.transport_generation, Arc::clone(&identity));
+        let installed_from = self.staged_from.take().unwrap_or(previous);
         self.client = Some(TerminalClient {
             identity: Arc::clone(&identity),
             installed_from,
@@ -118,6 +126,7 @@ impl Lifecycle {
 
     pub(super) fn clear_client(&mut self) {
         self.cancel_startup_clear();
+        self.staged_from = None;
         self.client = None;
     }
 
@@ -219,6 +228,7 @@ impl Lifecycle {
 
     pub(super) fn direct_slot_available(&self) -> bool {
         self.phase == Phase::Live
+            && self.staged_from.is_none()
             && self.client.is_none()
             && !self.in_flight()
             && self.stop_available()
@@ -226,6 +236,7 @@ impl Lifecycle {
 
     pub(super) fn restore_transport_original(&self, restore: &RestoreTransport) -> bool {
         self.phase == Phase::Live
+            && self.staged_from.is_none()
             && !self.in_flight()
             && self.capture_current(&restore.capture)
             && self.client.is_some() == restore.attached
@@ -380,12 +391,17 @@ impl Lifecycle {
 
     /// Only the original startup may install its first output subscription.
     /// An intervening client invalidates delivery even if it has already exited.
-    pub(super) fn startup_finished(&self, operation: &PaneOperation) -> bool {
+    pub(super) fn startup_finished(&self, operation: &PaneOperation, attached: bool) -> bool {
+        let original = match (&self.staged_from, attached) {
+            (Some(previous), true) => previous,
+            (None, false) => &self.transport_generation,
+            _ => return false,
+        };
         self.selected(operation)
             && self.mux_activation == Some(operation.sequence)
             && !self.active.contains(&operation.sequence)
             && self.client.is_none()
-            && Arc::ptr_eq(&operation.transport, &self.transport_generation)
+            && Arc::ptr_eq(&operation.transport, original)
     }
 
     pub(super) fn claim_mux_activation(&mut self, operation: &PaneOperation) -> bool {
@@ -465,6 +481,23 @@ mod tests {
     }
 
     #[test]
+    fn installing_a_client_revokes_the_vacancy_before_subscription() {
+        let mut state = Lifecycle::default();
+        let original = state.capture_transport();
+        let restore = state.restore_transport(RestoreTarget::Launch);
+        state.stage_client();
+        assert!(!state.capture_current(&original));
+        assert!(!state.direct_slot_available());
+        assert!(!state.restore_transport_ready(&restore));
+        state.clear_client();
+        assert!(state.direct_slot_available());
+        assert!(!state.capture_current(&original));
+        state.stage_client();
+        state.bind_client(TerminalClientKind::Shell);
+        assert!(!state.restore_transport_ready(&restore));
+    }
+
+    #[test]
     fn restore_requires_the_original_transport_and_a_new_client_for_launch() {
         let mut lifecycle = Lifecycle::default();
         let original = lifecycle.bind_client(TerminalClientKind::Interactive);
@@ -479,6 +512,8 @@ mod tests {
             lifecycle.finish_client_exit(&original),
             Some(TerminalClientKind::Interactive)
         );
+        assert!(!lifecycle.restore_transport_ready(&launch));
+        lifecycle.stage_client();
         assert!(!lifecycle.restore_transport_ready(&launch));
         let replacement = lifecycle.bind_client(TerminalClientKind::Interactive);
         assert!(lifecycle.restore_transport_ready(&launch));

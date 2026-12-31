@@ -357,7 +357,8 @@ impl SessionTerminal {
             (MuxStartupDelivery::Attached(_), MuxStartupClient::Original)
                 | (MuxStartupDelivery::Direct, MuxStartupClient::Vacant)
         );
-        if !matches || !self.lifecycle.startup_finished(&plan.permit) {
+        let attached = client == MuxStartupClient::Original;
+        if !matches || !self.lifecycle.startup_finished(&plan.permit, attached) {
             return None;
         }
         // An attempted fallback is insufficient. Only a consumed delivery
@@ -412,6 +413,7 @@ mod tests {
             .take_mux_startup_attachment(&mut view, Instant::now())
             .unwrap();
         assert!(session.acknowledge_mux_startup_attachment(&mut view));
+        session.stage_client();
         assert!(session.finish_lifecycle(&view.permit, 1.0));
         view
     }
@@ -467,6 +469,22 @@ mod tests {
         );
         assert!(!session.uses_mux());
         assert_eq!(session.take_mux_startup_delivery(&mut fresh, Vacant), None);
+    }
+
+    #[test]
+    fn delivery_rejects_a_second_unsubscribed_client_or_a_lost_first_client() {
+        for replace in [false, true] {
+            let mut session = terminal();
+            let mut view = attached(&mut session);
+            session.clear_client();
+            if replace {
+                session.stage_client();
+            }
+            assert_eq!(
+                session.take_mux_startup_delivery(&mut view, MuxStartupClient::Original),
+                None
+            );
+        }
     }
 
     #[test]

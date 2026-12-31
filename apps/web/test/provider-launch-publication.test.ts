@@ -109,18 +109,31 @@ function disk() {
   };
 }
 
-it('refuses a direct launch after a temporary client came and went during preparation', async () => {
+it.each(['before', 'after'] as const)('refuses a direct launch after a temporary client left %s subscription during preparation', async when => {
   const original = session();
   const terminal = sessionTerminal(original);
   const prepare = vi.spyOn(original, 'applyFullAccessDefault').mockImplementationOnce(async () => {
-    terminal.bindClient('shell');
-    terminal.clearClient();
+    Object.assign(original, { ptyProcess: { pid: 123 } });
+    if (when === 'after') terminal.bindClient('shell');
+    Object.assign(original, { ptyProcess: null });
     return false;
   });
   await expect(original.startInteractive()).rejects.toThrow('Session launch authorization changed');
   expect(prepare).toHaveBeenCalledOnce();
   expect(spawn).not.toHaveBeenCalled();
   expect(Object.hasOwn(store.getState(), PROVIDER_LAUNCH_DISK_KEY)).toBe(false);
+});
+
+it.each(['shell', 'interactive'] as const)('checks %s admission again after the dispatch notification', async kind => {
+  const original = session({ mode: kind === 'shell' ? 'shell' : 'claude' });
+  let allowed = true;
+  original.once('workspaceHookGenerationChanged', () => { allowed = false; });
+  const launch = kind === 'shell' ? original.startShell(() => allowed) : original.startInteractive(() => allowed);
+  await expect(launch).rejects.toThrow();
+  expect(allowed).toBe(false);
+  expect(spawn).not.toHaveBeenCalled();
+  expect(original.providerDispatchHeld).toBe(true);
+  expect(disk()[PROVIDER_LAUNCH_DISK_KEY].rows[original.id].phase).toBe('dispatch-intent');
 });
 
 it('acknowledges the original intent and private full snapshot BEFORE the direct shell spawn', async () => {
@@ -407,6 +420,7 @@ it('rejects an overlapping prompt before altering a launch receipt or spawning a
 
 it('gives bare runPrompt the same before-effect receipt', async () => {
   const original = session({ mode: 'claude' });
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   let entered!: () => void;
   const spawned = new Promise<void>((resolve) => {
     entered = resolve;
@@ -432,6 +446,7 @@ it('gives bare runPrompt the same before-effect receipt', async () => {
   for (const exit of transport.exits) exit({ exitCode: 0 });
   const outcome = await result;
   expect(outcome.error).toBeUndefined();
+  expect(inspect(log.mock.calls)).not.toContain('synthetic prompt');
 });
 
 it('withholds a one-shot PTY when its registration is replaced during publication', async () => {

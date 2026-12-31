@@ -113,6 +113,13 @@ route becomes available again. Dispatch can install a client. Restarting
 a retained pane publishes its provider once and completes on the original
 session. The console supplies live observations and runs the selected effects.
 
+The terminal records a client when the console installs it, before the
+output subscription is ready. An earlier stop or launch stays revoked
+even if that client disappears before emitting output. A mux startup may
+deliver only the first client installed in its original slot. The console
+still holds the client handle and subscribes to output and exit. It also
+checks that the selected mux row belongs to the session through teardown.
+
 An asynchronous full-access default can update only its original session
 selection and unchanged provider settings. Workspace and hook trust travel
 with the launch whose preparation completed. A viewer reconnect cannot

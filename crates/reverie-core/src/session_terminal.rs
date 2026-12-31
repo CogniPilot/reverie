@@ -523,6 +523,11 @@ impl SessionTerminal {
         self.lifecycle.finish_stop(claim)
     }
 
+    /// Record the change of transport before returning control to the event loop.
+    pub fn stage_client(&mut self) {
+        self.lifecycle.stage_client();
+    }
+
     pub fn bind_client(&mut self, kind: TerminalClientKind) -> TerminalClientObservation {
         self.output.discard_partial();
         self.lifecycle.bind_client(kind)
