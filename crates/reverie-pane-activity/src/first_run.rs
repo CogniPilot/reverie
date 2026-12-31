@@ -70,6 +70,8 @@ pub enum Liveness {
     Selection(&'static [&'static str]),
     /// This prompt is the last thing on the screen.
     Prompt(&'static str),
+    /// Codex can append a device login timeout below the active sign-in menu.
+    CodexSignIn,
 }
 
 /// A menu the Office answers.
@@ -267,10 +269,13 @@ pub static PROVIDER_SCREENS: [ProviderScreen; 11] = [
     ProviderScreen {
         id: "codex-sign-in",
         label: "Codex's sign-in screen",
-        markers: [&["welcometocodex"], &["signinwithchatgpt"]],
+        markers: [
+            &["welcometocodex", "choosehowyouwanttousecodex"],
+            &["signinwithchatgpt"],
+        ],
         answer: ScreenAnswer::Report {
             reason: ReportReason::Credential,
-            live: Liveness::Prompt("pressentertocontinue"),
+            live: Liveness::CodexSignIn,
         },
     },
 ];

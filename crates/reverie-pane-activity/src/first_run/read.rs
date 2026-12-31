@@ -95,6 +95,15 @@ fn selection_on(compact: &str, options: &[&str], mark: &str) -> bool {
     selected(compact, mark).is_some_and(|(selected, _)| on_any(selected, options))
 }
 
+fn codex_sign_in_live(compact: &str) -> bool {
+    const PROMPT: &str = "pressentertocontinue";
+    const TIMEOUT: &str = "deviceauthtimedoutafter15minutes";
+    let Some(menu) = compact.strip_suffix(TIMEOUT) else {
+        return continue_compact(compact, PROMPT).is_some();
+    };
+    continue_compact(menu, PROMPT).is_some() && selection_on(menu, &["signinwithdevicecode"], ">")
+}
+
 /// The frame shows this row's own widget. Never a reason to type.
 fn screen_live(compact: &str, answer: &ScreenAnswer) -> bool {
     match answer {
@@ -116,6 +125,10 @@ fn screen_live(compact: &str, answer: &ScreenAnswer) -> bool {
             live: Liveness::Selection(options),
             ..
         } => selection_on(compact, options, SELECTION_MARK),
+        ScreenAnswer::Report {
+            live: Liveness::CodexSignIn,
+            ..
+        } => codex_sign_in_live(compact),
     }
 }
 

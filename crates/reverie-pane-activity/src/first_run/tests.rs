@@ -5,6 +5,36 @@ const TRUST_ON_YES: &str = "Quick safety check: Is this a project you created or
 const RESUME: &str = "This session belongs to another account.\n\n ❯ 1. Exit Claude Code\n   2. Change login\n   3. Copy to new account and continue\n";
 const OAUTH: &str = "Browser didn't open? Use the url below to sign in\n\nhttps://claude.example/oauth\n\n Paste code here if prompted > ";
 
+const CODEX_LOGIN: &str = "Choose how you want to use Codex.\n  1. Sign in with ChatGPT\n> 2. Sign in with Device Code\n  3. Sign in another way\nPress enter to continue";
+const TIMEOUT: &str = "device auth timed out after 15 minutes";
+
+#[test]
+fn codex_device_login_remains_a_credential_screen_after_timeout() {
+    let options = ScreenReadOptions::default();
+    for frame in [CODEX_LOGIN.to_owned(), format!("{CODEX_LOGIN}\n{TIMEOUT}")] {
+        let reading = read_provider_screen(&frame, &options).expect("sign-in menu");
+        assert_eq!(reading.screen.id, "codex-sign-in");
+        assert_eq!(reading.key, None);
+        let status = startup_screen_status(&reading, false, false);
+        assert_eq!(status.kind, ScreenKind::Credential);
+        assert_eq!(status.shown, ScreenProof::Widget);
+    }
+}
+
+#[test]
+fn a_quoted_device_timeout_is_not_a_live_sign_in_prompt() {
+    let options = ScreenReadOptions::default();
+    assert!(read_provider_screen(TIMEOUT, &options).is_none());
+    let menu = CODEX_LOGIN.replace("> 2.", "  2.");
+    for text in [
+        format!("{menu}\n{TIMEOUT}"),
+        format!("{CODEX_LOGIN}\n{TIMEOUT}\n› restored draft"),
+        format!("{CODEX_LOGIN}\n{TIMEOUT}\nOther output"),
+    ] {
+        assert!(!read_provider_screen(&text, &options).is_some_and(|reading| reading.live));
+    }
+}
+
 fn copy() -> ScreenReadOptions<'static> {
     ScreenReadOptions {
         composer_mark: Some("shift+tab"),

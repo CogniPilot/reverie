@@ -16,6 +16,7 @@ import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
  */
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { Session } from '../src/session.js';
+import { readParkedScreen } from '../src/employee-supervisor-policy.js';
 import type { NativeSessionTerminal } from '../src/owner-auth/native-module.js';
 import { useFirstRunTestClock } from './helpers/first-run-clock.js';
 import { readAccountLimit } from '../src/plan-limit-policy.js';
@@ -1162,8 +1163,8 @@ describe('a session parked on a screen the office does not answer', () => {
     vi.restoreAllMocks();
   });
 
-  function pane(screen: () => string) {
-    const registry = registeredMuxFixture({ mode: 'claude', sessionId: 'parked', muxName: 'reverie-parked', pid: 42 });
+  function pane(screen: () => string, mode: 'claude' | 'codex' = 'claude') {
+    const registry = registeredMuxFixture({ mode, sessionId: 'parked', muxName: 'reverie-parked', pid: 42 });
     const writes: string[] = [];
     const mux = {
       ...registry,
@@ -1174,10 +1175,29 @@ describe('a session parked on a screen the office does not answer', () => {
         return Promise.resolve(true);
       },
     };
-    const session = new Session({ id: registry.subject.sessionId, workingDir: '/tmp', mode: 'claude', mux, muxSession: registry.subject } as ConstructorParameters<typeof Session>[0]);
+    const session = new Session({ id: registry.subject.sessionId, workingDir: '/tmp', mode, mux, muxSession: registry.subject } as ConstructorParameters<typeof Session>[0]);
     const internals = session as unknown as { _armFirstRunScan(): void; terminalState: NativeSessionTerminal };
     return { session, writes, launch: () => internals._armFirstRunScan(), terminal: internals.terminalState };
   }
+
+  it('reports an attached Codex device login to the supervisor even after the code expires', () => {
+    let frame = [
+      'Choose how you want to use Codex.',
+      '  1. Sign in with ChatGPT',
+      '> 2. Sign in with Device Code',
+      '  3. Sign in another way',
+      'Press enter to continue',
+      'device auth timed out after 15 minutes',
+    ].join('\n');
+    const { session, writes } = pane(() => frame, 'codex');
+    const watched = { pid: 42, isWorking: false, status: 'idle', startupScreen: () => session.startupScreen() };
+    expect(readParkedScreen(watched).startupScreen).toMatchObject({
+      kind: 'credential', proof: 'widget', answering: false,
+    });
+    frame += '\n› Next task\n? for shortcuts';
+    expect(readParkedScreen(watched)).toEqual({});
+    expect(writes).toEqual([]);
+  });
 
   it('reports a screen it cannot read as proved by its own launch, types nothing, and logs the shape once', async () => {
     useFirstRunTestClock();
