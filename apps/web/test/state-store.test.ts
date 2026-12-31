@@ -602,7 +602,7 @@ describe('StateStore', () => {
         expect(adoption.publish({ id } as Session, true)).toBe(false);
       });
       const listen = vi.fn();
-      expect(await adoption.run(() => true, () => true, {
+      expect(await adoption.run(() => true, {
         'restore-saved': vi.fn(),
         publish,
         listen,

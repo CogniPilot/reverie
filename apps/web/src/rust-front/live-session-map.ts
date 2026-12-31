@@ -1,6 +1,7 @@
 /** Map-compatible access to native live session registrations. */
 import { nativeOffice, type NativeSessionEdit, type NativeSessionSource, type NativeSessionTerminal, type NativeSessionStop, type NativeUsageUpdate } from '../owner-auth/native-module.js';
 import type { Session } from '../session.js';
+import type { MuxSession } from '../mux-interface.js';
 import type { NativeSubagentRoster } from '../subagent-watcher.js';
 import { observeModels, type ModelDisplacement, type ModelReading, type ModelUse, type NativeModelSweep } from './session-models.js';
 import type { RebootAdmission, RebootRestoreEntry } from '../reboot-restore.js';
@@ -219,13 +220,14 @@ export interface NativeLiveSessions {
   publishNew(vacancy: NativeSessionVacancy, configuredLimit: number | undefined, source: NativeSessionSource):
     { slot?: number; refusal?: SessionCapacityState };
   releaseVacancy(vacancy: NativeSessionVacancy): boolean;
+  selectPaneRestores(survivors: string[], registered: string[]): number[] | null | undefined;
   claimPaneAdoption(saved: NativeSavedSessions, plan: NativeSavedPaneRestore): NativePaneAdoption | null | undefined;
   paneAdoptionUnregistered(adoption: NativePaneAdoption, saved: NativeSavedSessions, admitted: boolean): boolean;
   paneAdoptionRegistered(adoption: NativePaneAdoption, paneCurrent: boolean): boolean;
   reservePaneAdoption(adoption: NativePaneAdoption): NativeEffectDriver<PaneAdoptionEffect> | null | undefined;
   authorizePaneAdoptionTurn(
     adoption: NativePaneAdoption, saved: NativeSavedSessions,
-    turn: NativeEffectTurn<PaneAdoptionEffect>, paneCurrent: boolean, mayPublish: boolean,
+    turn: NativeEffectTurn<PaneAdoptionEffect>, paneCurrent: boolean,
   ): boolean;
   publishPaneAdoption(adoption: NativePaneAdoption, saved: NativeSavedSessions, admitted: boolean, source: NativeSessionSource): number | null | undefined;
   releasePaneAdoption(adoption: NativePaneAdoption): boolean;
@@ -569,18 +571,21 @@ export class LiveSessionMap implements Map<string, Session> {
     };
   }
 
+  selectPaneRestores(survivors: string[], registered: MuxSession[]): MuxSession[] {
+    const selected = this.records.selectPaneRestores(survivors, registered.map(pane => pane.sessionId));
+    if (!selected) throw new Error('The mux registry changed during reconciliation');
+    return selected.map(index => registered[index]!);
+  }
+
   claimPaneAdoption(id: string, saved: () => NativeSavedSessions, plan: NativeSavedPaneRestore) {
     const adoption = this.records.claimPaneAdoption(saved(), plan);
     if (!adoption) return;
     return {
       unregistered: (admitted: boolean) => this.records.paneAdoptionUnregistered(adoption, saved(), admitted),
       registered: (paneCurrent: boolean) => this.records.paneAdoptionRegistered(adoption, paneCurrent),
-      run: (paneCurrent: () => boolean, mayPublish: () => boolean, effects: SessionEffects<PaneAdoptionEffect>) =>
-        runSessionEffects(this.records.reservePaneAdoption(adoption), turn => {
-          const observed = paneCurrent();
-          return this.records.authorizePaneAdoptionTurn(adoption, saved(), turn, observed,
-            observed && !this.records.paneAdoptionRegistered(adoption, observed) && mayPublish());
-        }, effects),
+      run: (paneCurrent: () => boolean, effects: SessionEffects<PaneAdoptionEffect>) =>
+        runSessionEffects(this.records.reservePaneAdoption(adoption),
+          turn => this.records.authorizePaneAdoptionTurn(adoption, saved(), turn, paneCurrent()), effects),
       publish: (session: Session, admitted: boolean) => {
         if (session.id !== id) return false;
         const slot = this.records.publishPaneAdoption(adoption, saved(), admitted, registrationSource(id, session));

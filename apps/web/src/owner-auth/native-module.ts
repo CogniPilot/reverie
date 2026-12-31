@@ -3516,6 +3516,7 @@ export function nativeOffice(): OfficeModule {
   requireNativeMethods(candidate.OfficeDeletionReview, ['dispatch']);
   requireNativeMethods(candidate.OfficeDeletionDispatch, ['finish']);
   requireNativeMethods(candidate.OfficeLiveSessions, [
+    'selectPaneRestores', 'authorizePaneAdoptionTurn',
     'beginModelSweep', 'finishModelSweep',
     'captureRegistration', 'publishRegisteredSnapshot', 'scheduleSnapshot', 'cancelSnapshot', 'flushSnapshots',
     'admitRebuildWorkspace', 'rebuildWorkspaceCurrent',

@@ -154,7 +154,7 @@ import { initializeHookSecret } from '../config/hook-secret.js';
 import { EventEmitter } from 'node:events';
 import { Session, ProviderDispatchUnconfirmedError, cliTakesSessionModel, type BackgroundTask } from '../session.js';
 import type { ClaudeMode, SessionMode, SessionState, WorkflowRunInfo } from '../types.js';
-import type { TerminalMultiplexer } from '../mux-interface.js';
+import { captureMuxPaneIdentity, type TerminalMultiplexer } from '../mux-interface.js';
 import { TmuxManager } from '../tmux-manager.js';
 import { terminalOwner } from '../rust-front/terminal-owner.js';
 import { OfficeScopedActionPublisher } from '../office-scoped-action-publisher.js';
@@ -5600,6 +5600,9 @@ export class WebServer extends EventEmitter {
     try {
       // Reconcile mux sessions to find which ones are still alive (also discovers unknown ones)
       const { alive, dead, discovered } = await this.mux.reconcileSessions();
+      // Capture the surviving registrations before the optional reboot offer can yield.
+      const panes = this.sessions.selectPaneRestores([...alive, ...discovered], this.mux.getSessions())
+        .map(pane => ({ pane, registration: captureMuxPaneIdentity(this.mux, pane.sessionId, pane) }));
 
       if (discovered.length > 0) {
         console.log(`[Server] Discovered ${discovered.length} unknown mux session(s)`);
@@ -5624,11 +5627,10 @@ export class WebServer extends EventEmitter {
       if (alive.length > 0 || discovered.length > 0) {
         console.log(`[Server] Found ${alive.length + discovered.length} alive mux session(s) from previous run`);
 
-        // For each alive mux session, create a Session object if it doesn't exist
-        const muxSessions = this.mux.getSessions();
-        for (const muxSession of muxSessions) {
+        for (const { pane: muxSession, registration: initial } of panes) {
           const id = muxSession.sessionId;
-          if (this.sessions.has(id)) continue;
+          let paneCurrent = initial;
+          if (!paneCurrent()) throw new Error('The surviving mux registration changed before restore');
           const plan = this.store.planSurvivingPane(muxSession);
           if (!plan) continue;
           const { config, saved: savedState } = plan;
@@ -5636,13 +5638,10 @@ export class WebServer extends EventEmitter {
           const adoption = plan.claim(this.sessions);
           if (!adoption) throw new Error('The surviving pane restore plan or session slot changed');
           try {
-            const registration = this.mux.capturePaneRegistration?.(id, muxSession);
-            const paneCurrent = () => this.mux.getSession(id) === muxSession;
-            const mayPublish = () => this.sessions.listenerSetupOpen()
-              && (!this.mux.capturePaneRegistration || registration?.() === true);
+            // A native attach can respawn a dead pane on this exact row.
             const current = () => adoption.registered(paneCurrent());
             const requireVacancy = () => {
-              if (!adoption.unregistered(paneCurrent() && mayPublish()))
+              if (!adoption.unregistered(paneCurrent()))
                 throw new Error('The surviving pane or its saved session changed during restore');
             };
             const permissions = await this.getClaudeModeConfig();
@@ -5656,7 +5655,7 @@ export class WebServer extends EventEmitter {
               claudeMode,
               allowedTools: permissions.allowedTools,
             });
-            const completed = await adoption.run(paneCurrent, mayPublish, {
+            const completed = await adoption.run(() => paneCurrent(), {
               'restore-saved': async () => {
                 if (!savedState) throw new Error('The surviving pane has no saved settings to apply');
                 const restore = this.preparePersistedSessionRestore(session, savedState, {
@@ -5669,7 +5668,7 @@ export class WebServer extends EventEmitter {
                 if (savedState?.name && muxSession.name !== savedState.name) {
                   this.mux.updateSessionName(id, savedState.name);
                 }
-                if (!adoption.publish(session, paneCurrent() && mayPublish()))
+                if (!adoption.publish(session, paneCurrent()))
                   throw new Error('The surviving pane session slot changed during restore');
               },
               listen: async () => {
@@ -5677,10 +5676,11 @@ export class WebServer extends EventEmitter {
               },
               attach: async () => {
                 try {
-                  await session.startInteractive(current);
+                  await session.startInteractive(current, undefined, verified => { paneCurrent = verified; });
+                  if (!current()) throw new Error('The session changed during attachment');
                   console.log(`[Server] Restored and attached session ${id} from mux ${muxSession.muxName}`);
                 } catch (err) {
-                  if (!current()) throw err;
+                  if (!current() || err instanceof ProviderDispatchUnconfirmedError) throw err;
                   console.error(`[Server] Failed to attach session ${id}, keeping as detached:`, err);
                 }
               },

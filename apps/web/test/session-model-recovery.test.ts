@@ -216,6 +216,7 @@ describe('a launch model and an advisor survive recovery together', () => {
           respawns.push(options);
           if (options.admitted && !options.admitted()) return null;
           await acknowledgeMuxFixture(options); // The fake pane now actually dispatches.
+          subject.pid = 4242;
           return 4242;
         },
       } as unknown as TerminalMultiplexer;
@@ -230,7 +231,11 @@ describe('a launch model and an advisor survive recovery together', () => {
         muxSession: subject,
       });
       sessions.push(rebuilt);
-      await rebuilt.startInteractive();
+      let selected: () => boolean = () => subject.pid === 4241;
+      await rebuilt.startInteractive(() => selected(), undefined, current => { selected = current; });
+      expect(selected()).toBe(true);
+      subject.pid = 4243;
+      expect(selected()).toBe(false);
 
       expect(respawns).toHaveLength(1);
       expect(respawns[0]).toEqual(expect.objectContaining({ model: MODEL, advisorModel: ADVISOR }));

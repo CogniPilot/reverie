@@ -116,7 +116,7 @@ import { locateClaudeTranscript } from './claude-delivery-evidence.js';
 import { resumeAlias } from './web/resume-guard.js';
 import { probeDockerCliVersion } from './docker-hosts.js';
 import type { CapturedMuxEnd, ProviderLaunchOptions, TerminalMultiplexer, MuxSession } from './mux-interface.js';
-import { captureMuxPaneIdentity, muxNameForSession, MuxMutationRefusedError, REMOTE_SSH_SESSIONS_RETIRED } from './mux-interface.js';
+import { captureMuxPaneIdentity, captureMuxPanePlacement, muxNameForSession, MuxMutationRefusedError, REMOTE_SSH_SESSIONS_RETIRED } from './mux-interface.js';
 import type { BackgroundTask, BackgroundTaskStats } from './types/tools.js';
 import {
   nativeScreenOptions,
@@ -460,6 +460,7 @@ interface MuxStartupRespawn {
 interface HookStartAttempt {
   lease: NativeWorkspaceStart;
   beforeDispatch?: () => boolean;
+  onRespawn?: (current: () => boolean) => void;
   operation?: HookProviderDispatch;
 }
 
@@ -1189,6 +1190,7 @@ export class Session extends EventEmitter {
   private async _withWorkspaceHookStart(
     kind: NativeSessionStartKind, admitted?: () => boolean,
     beforeDispatch?: () => boolean,
+    onRespawn?: (current: () => boolean) => void,
   ): Promise<void> {
     if (this._isStopped) throw new Error('Session is stopped');
     if (!this.initialLaunchAdmitted()) throw new Error('Initial launch protocol changed; no new provider was admitted');
@@ -1211,7 +1213,7 @@ export class Session extends EventEmitter {
       if (!configured) {
         throw new Error(launchRefusals.changed);
       }
-      attempt = { lease, beforeDispatch };
+      attempt = { lease, beforeDispatch, onRespawn };
       this.#hookStartAttempt = attempt;
       await this._runWorkspaceLaunch(kind, admitted);
       const step = await this._completeWorkspaceHookStart(attempt);
@@ -3366,6 +3368,9 @@ export class Session extends EventEmitter {
   private async _respawnMuxStartup(plan: NativeMuxStartup, mux: TerminalMultiplexer,
     originalCurrent: () => boolean, current: () => boolean, trust?: LaunchTrust): Promise<MuxStartupRespawn | undefined> {
     const original = this._muxSession!;
+    const attempt = this.#hookStartAttempt;
+    const placement = captureMuxPanePlacement(mux, this.id, original);
+    const mode = original.mode;
     this._requireMuxStartupProcess();
     this._pinOmpRespawnId();
     const options = await this._buildRespawnPaneOptionsWithResumePin();
@@ -3382,6 +3387,11 @@ export class Session extends EventEmitter {
     const attempted = dispatch.attempted();
     const confirmed = this.terminalState.settleMuxStartupRespawn(plan, pid ?? undefined, attempted);
     if (confirmed == null || this._muxSession !== original) throw new MuxMutationRefusedError('changed');
+    if (confirmed && attempt?.onRespawn) {
+      if (attempt !== this.#hookStartAttempt || !placement() || original.mode !== mode || original.pid !== pid)
+        throw new MuxMutationRefusedError('changed');
+      attempt.onRespawn(captureMuxPaneIdentity(mux, this.id, original));
+    }
     if (!current()) throw new Error(launchRefusals.changed);
     if (pid == null && !attempted) dispatch.settle(false);
     if (!confirmed) return undefined;
@@ -4269,9 +4279,10 @@ export class Session extends EventEmitter {
   }
 
   /** Admission spans the launch. Check availability before writing the intent and claiming the effect. */
-  async startInteractive(admitted?: () => boolean, beforeDispatch?: () => boolean): Promise<void> {
+  async startInteractive(admitted?: () => boolean, beforeDispatch?: () => boolean,
+    onRespawn?: (current: () => boolean) => void): Promise<void> {
     if (this._remote) throw new Error(REMOTE_SSH_SESSIONS_RETIRED);
-    return this._withWorkspaceHookStart('interactive', admitted, beforeDispatch);
+    return this._withWorkspaceHookStart('interactive', admitted, beforeDispatch, onRespawn);
   }
 
   private async _runWorkspaceLaunch(

@@ -4,7 +4,7 @@ use crate::node::main_state::{OfficeSavedPaneRestore, OfficeStateSessions};
 use crate::node::session_effects::drive;
 use napi::{
     Result, Status,
-    bindgen_prelude::{ClassInstance, Promise},
+    bindgen_prelude::{ClassInstance, Promise, Utf16String},
     threadsafe_function::ThreadsafeFunction,
 };
 use napi_derive::napi;
@@ -84,6 +84,17 @@ impl OfficePaneAdoptionTurn {
 #[napi]
 impl OfficeLiveSessions {
     #[napi]
+    pub fn select_pane_restores(
+        &self,
+        survivors: Vec<Utf16String>,
+        registered: Vec<Utf16String>,
+    ) -> Option<Vec<u32>> {
+        let ids =
+            |rows: Vec<Utf16String>| rows.into_iter().map(|id| id.to_vec()).collect::<Vec<_>>();
+        PaneAdoption::select(&self.0, &ids(survivors), &ids(registered))
+    }
+
+    #[napi]
     pub fn claim_pane_adoption(
         &mut self,
         saved: &OfficeStateSessions,
@@ -137,9 +148,8 @@ impl OfficeLiveSessions {
         saved: &OfficeStateSessions,
         turn: &OfficePaneAdoptionTurn,
         pane_current: bool,
-        may_publish: bool,
     ) -> bool {
-        let admitted = may_publish && saved.pane_restore_current(&adoption.saved);
+        let admitted = saved.pane_restore_current(&adoption.saved);
         adoption
             .slot
             .authorize(&turn.0, &self.0, pane_current, admitted)

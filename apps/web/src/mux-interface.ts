@@ -294,11 +294,20 @@ export function captureMuxPaneTransport(
 ): () => boolean {
   const registration = mux.capturePaneRegistration?.(sessionId, original);
   if (mux.capturePaneRegistration && !registration) return () => false;
-  const { muxName, pid, createdAt, owner, remote, docker, discovered } = original;
+  const placement = captureMuxPanePlacement(mux, sessionId, original);
+  const { pid } = original;
+  return () => placement() && original.pid === pid && (!registration || registration());
+}
+
+/** A confirmed respawn may replace the PID, while the selected row and its placement must survive. */
+export function captureMuxPanePlacement(
+  mux: Pick<TerminalMultiplexer, 'getSession'>, sessionId: string, original: MuxSession,
+): () => boolean {
+  const { muxName, createdAt, owner, remote, docker, discovered } = original;
   return () => original.sessionId === sessionId && mux.getSession(sessionId) === original
-    && original.muxName === muxName && original.pid === pid && original.createdAt === createdAt
+    && original.muxName === muxName && original.createdAt === createdAt
     && original.owner === owner && original.remote === remote
-    && original.docker === docker && original.discovered === discovered && (!registration || registration());
+    && original.docker === docker && original.discovered === discovered;
 }
 
 export interface CapturedMuxEnd {

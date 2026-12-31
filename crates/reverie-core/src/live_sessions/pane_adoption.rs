@@ -1,8 +1,9 @@
 //! Restore a surviving pane through one original live-session vacancy.
 use super::{
-    LiveSessions, SessionIdentity, SessionVacancy,
+    Id, LiveSessions, SessionIdentity, SessionVacancy,
     effects::{Driver, Sequence, Turn},
 };
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdoptionEffect {
@@ -29,7 +30,33 @@ pub struct PaneAdoption {
 }
 
 impl PaneAdoption {
+    /// Accept one complete reconciliation in registry order. A missing or
+    /// additional row makes it unsafe to prune saved sessions after boot.
+    pub fn select(
+        sessions: &LiveSessions,
+        survivors: &[Id],
+        registered: &[Id],
+    ) -> Option<Vec<u32>> {
+        if !sessions.listener_setup_open() || survivors.len() != registered.len() {
+            return None;
+        }
+        let mut remaining: HashSet<_> = survivors.iter().collect();
+        let mut selected = Vec::new();
+        for (index, id) in registered.iter().enumerate() {
+            if !remaining.remove(id) || sessions.cleanup_pending(id) {
+                return None;
+            }
+            if sessions.get(id).is_none() {
+                selected.push(index.try_into().ok()?);
+            }
+        }
+        Some(selected)
+    }
+
     pub fn claim(sessions: &mut LiveSessions, id: Vec<u16>, restore_saved: bool) -> Option<Self> {
+        if !sessions.listener_setup_open() {
+            return None;
+        }
         Some(Self {
             vacancy: sessions.claim_vacancy(id)?,
             effects: Sequence::new(ADOPTION_EFFECTS[usize::from(!restore_saved)..].into()),
@@ -38,6 +65,7 @@ impl PaneAdoption {
 
     pub fn unregistered(&self, sessions: &LiveSessions, admitted: bool) -> bool {
         admitted
+            && sessions.listener_setup_open()
             && matches!(
                 self.effects.next(),
                 Some(
@@ -49,6 +77,7 @@ impl PaneAdoption {
 
     pub fn registered(&self, sessions: &LiveSessions, pane_current: bool) -> bool {
         pane_current
+            && sessions.listener_setup_open()
             && matches!(
                 self.effects.next(),
                 Some(
@@ -153,6 +182,47 @@ mod tests {
             assert_eq!(adoption.next_effect(&sessions, true, false), Some(effect));
         }
         assert_eq!(adoption.next_effect(&sessions, true, false), None);
+    }
+
+    #[test]
+    fn reconciliation_selects_only_vacant_rows_and_requires_the_complete_registry() {
+        let mut sessions = LiveSessions::default();
+        sessions.register(test_session(vec![1]), true).unwrap();
+        let select =
+            |seen: &[Vec<u16>], rows: &[Vec<u16>]| PaneAdoption::select(&sessions, seen, rows);
+        let seen = [vec![1], vec![2], vec![3]];
+        assert_eq!(
+            select(&seen, &[vec![3], vec![1], vec![2]]),
+            Some(vec![0, 2])
+        );
+        assert_eq!(select(&seen, &seen[..2]), None);
+        assert_eq!(select(&seen[..2], &seen), None);
+        assert_eq!(select(&seen, &[vec![1], vec![1], vec![2]]), None);
+        assert_eq!(select(&seen, &[vec![1], vec![3], vec![4]]), None);
+        assert_eq!(select(&[], &[]), Some(Vec::new()));
+        sessions.stop_listener_setup();
+        assert_eq!(PaneAdoption::select(&sessions, &[], &[]), None);
+    }
+
+    #[test]
+    fn shutdown_revokes_recovery_before_and_after_publication() {
+        for publish in [false, true] {
+            let mut sessions = LiveSessions::default();
+            let mut adoption = PaneAdoption::claim(&mut sessions, vec![1], false).unwrap();
+            if publish {
+                assert_eq!(adoption.next_effect(&sessions, true, true), Some(Publish));
+                adoption
+                    .publish(&mut sessions, true, test_session(vec![1]))
+                    .unwrap();
+                assert_eq!(adoption.next_effect(&sessions, true, false), Some(Listen));
+            }
+            sessions.stop_listener_setup();
+            assert!(!adoption.unregistered(&sessions, true));
+            assert!(!adoption.registered(&sessions, true));
+            assert_eq!(adoption.next_effect(&sessions, true, true), None);
+            assert!(adoption.release(&mut sessions));
+            assert!(PaneAdoption::claim(&mut sessions, vec![2], false).is_none());
+        }
     }
 
     #[test]

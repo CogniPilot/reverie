@@ -120,6 +120,13 @@ deliver only the first client installed in its original slot. The console
 still holds the client handle and subscribes to output and exit. It also
 checks that the selected mux row belongs to the session through teardown.
 
+At startup, Rust compares the complete set of surviving and discovered panes
+with the mux registry before selecting vacant slots. Shutdown revokes pending
+restores. The console captures each original pane before it builds the reboot
+offer and checks it through listener installation, attachment and publication.
+Only a confirmed dead-pane respawn can update that selection to a new PID on
+the same row. An uncertain provider launch keeps destructive cleanup closed.
+
 An asynchronous full-access default can update only its original session
 selection and unchanged provider settings. Workspace and hook trust travel
 with the launch whose preparation completed. A viewer reconnect cannot

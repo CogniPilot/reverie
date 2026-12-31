@@ -31,7 +31,7 @@ describe('tab layout restore gate', () => {
       sessions,
       setupSessionListeners,
       mux: {
-        reconcileSessions: async () => ({ alive: [original], dead: [], discovered: [] }),
+        reconcileSessions: async () => ({ alive: [original.sessionId], dead: [], discovered: [] }),
         getSessions: () => [original],
         getSession: () => pane,
       },
@@ -58,6 +58,63 @@ describe('tab layout restore gate', () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+
+  it.each(['missing row', 'unexpected row', 'during offer', 'during listener setup', 'during attach', 'shutdown'] as const)(
+    'keeps recovery closed after a change to the reconciled pane or Office (%s)', async change => {
+      const directory = mkdtempSync(join(tmpdir(), 'restore-gate-'));
+      const store = new StateStore(join(directory, 'state.json'));
+      const sessions = new LiveSessionMap();
+      const pane = {
+        sessionId: 'original', muxName: 'reverie-original', workingDir: directory,
+        mode: 'shell' as const, pid: 42, attached: false, createdAt: 1,
+      };
+      const setup = vi.fn(async () => {
+        if (change === 'during listener setup') pane.pid++;
+        if (change === 'shutdown') sessions.stopListenerSetup();
+      });
+      const persist = vi.fn();
+      const authorized = vi.fn();
+      const start = vi.spyOn(Session.prototype, 'startInteractive').mockImplementation(async admitted => {
+        if (change === 'during attach') {
+          pane.pid++;
+          if (admitted?.()) authorized();
+        }
+      });
+      const server = Object.assign(Object.create(WebServer.prototype) as { restoreMuxSessions(): Promise<boolean> }, {
+        sessions, store,
+        mux: {
+          reconcileSessions: async () => ({
+            alive: change === 'unexpected row' ? [] : [pane.sessionId], dead: [], discovered: [],
+          }),
+          getSessions: () => change === 'missing row' ? [] : [pane],
+          getSession: () => pane,
+          capturePaneRegistration: () => {
+            const pid = pane.pid;
+            return () => pane.pid === pid;
+          },
+        },
+        planRebootRestoreOffer: async () => { if (change === 'during offer') pane.pid++; },
+        getClaudeModeConfig: async () => ({ claudeMode: 'default' }),
+        setupSessionListeners: setup,
+        persistSessionState: persist,
+        ensureHooksForRecoveredWorkspaces: vi.fn(),
+        terminals: { statsStart: async () => {} },
+      });
+      try {
+        expect(await server.restoreMuxSessions()).toBe(false);
+        const published = ['during listener setup', 'during attach', 'shutdown'].includes(change);
+        expect(setup).toHaveBeenCalledTimes(published ? 1 : 0);
+        expect(start).toHaveBeenCalledTimes(change === 'during attach' ? 1 : 0);
+        expect(authorized).not.toHaveBeenCalled();
+        expect(persist).not.toHaveBeenCalled();
+      } finally {
+        start.mockRestore();
+        await sessions.get(pane.sessionId)?.stop(false);
+        store.flush();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    }
+  );
 
   it('does not unlock pruning, cleanup stale state, or reconcile after a failed restore', async () => {
     const markRestorationComplete = vi.fn();
