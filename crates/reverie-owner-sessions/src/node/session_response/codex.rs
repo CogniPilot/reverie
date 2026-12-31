@@ -1,43 +1,42 @@
 //! The console passes admitted session observations to the native Codex reader.
-use napi::{Env, Result, Task};
-use napi_derive::napi;
+use napi::{Env, Error, Result, Task};
 use reverie_application::office_sessions::transcripts::codex_selection::{
     CodexRollouts, PaneObservation,
 };
 use reverie_contracts::js_json;
-use reverie_core::live_sessions::ConversationPin;
+use reverie_core::live_sessions::{ConversationPin, ResponseObservation, SessionRead};
 use std::{path::PathBuf, sync::Arc};
-
-#[napi(object, object_to_js = false)]
-pub struct OfficeCodexPane {
-    pub working_dir: String,
-    pub last_submit_at: f64,
-    pub resume_id: Option<String>,
-    pub sibling_submits: Vec<f64>,
-}
 
 impl ReadCodexRollout {
     pub(in crate::node) fn select(
         selector: Arc<CodexRollouts>,
         pin: ConversationPin,
-        session: String,
+        original: (&SessionRead, &ResponseObservation),
         home: String,
-        pane: OfficeCodexPane,
+        sibling_submits: Vec<f64>,
         full: bool,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let (read, observed) = original;
+        let invalid = || Error::from_reason("Invalid transcript session selection");
+        let working_dir = observed.working_dir.as_deref().ok_or_else(invalid)?;
+        Ok(Self {
             selector,
             home: PathBuf::from(home),
             pane: PaneObservation {
                 pin,
-                session,
-                working_dir: pane.working_dir,
-                last_submit_at: pane.last_submit_at,
-                resume_id: pane.resume_id,
-                sibling_submits: pane.sibling_submits,
+                session: String::from_utf16(read.id()).map_err(|_| invalid())?,
+                working_dir: String::from_utf16(working_dir).map_err(|_| invalid())?,
+                last_submit_at: observed.submitted.unwrap_or(0.0),
+                resume_id: observed
+                    .resume_id
+                    .as_deref()
+                    .map(String::from_utf16)
+                    .transpose()
+                    .map_err(|_| invalid())?,
+                sibling_submits,
             },
             full,
-        }
+        })
     }
 }
 

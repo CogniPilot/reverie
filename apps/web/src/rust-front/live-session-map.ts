@@ -5,7 +5,7 @@ import type { NativeSubagentRoster } from '../subagent-watcher.js';
 import { observeModels, type ModelDisplacement, type ModelReading, type ModelUse, type NativeModelSweep } from './session-models.js';
 import type { RebootAdmission, RebootRestoreEntry } from '../reboot-restore.js';
 import { sessionFileLocations, type SessionFileLocations } from '../session-files.js';
-import { sessionCaller, type CodexPane, type SessionAccess, type SessionReadObservation, type SessionResponseRead } from './session-reads.js';
+import { sessionCaller, type SessionAccess, type SessionReadObservation, type SessionResponseRead } from './session-reads.js';
 import type { AuthUser } from '../types/user.js';
 import type { NativeSavedPaneRestore, NativeSavedSessions, NativeUsageHistory } from '../state-store.js';
 import { runSessionEffects, type NativeEffectDriver, type NativeEffectTurn, type SessionEffects } from './session-effects.js';
@@ -85,6 +85,16 @@ interface DueSnapshot {
 type PublishSnapshot = (session: Session, registration: LiveSessionSnapshotRegistration) => void;
 declare const sessionRead: unique symbol;
 type NativeSessionRead = { readonly [sessionRead]: true; readonly slot: number };
+declare const sessionResponse: unique symbol;
+type NativeSessionResponse = { readonly [sessionResponse]: true; readonly slot: number };
+interface ResponseObservation {
+  id: string;
+  owner?: string;
+  mode: string;
+  workingDir?: string;
+  submitted?: number;
+  resumeId?: string;
+}
 interface NativeStoppedPin {
   readonly _stoppedPin: unique symbol;
 }
@@ -172,9 +182,11 @@ export interface NativeLiveSessions {
     read: NativeSessionRead, caller: SessionCaller, id: string, write: boolean, owner?: string,
   ): boolean;
   waitRegistration(read: NativeSessionRead): number | null | undefined;
-  knownClaudeResponse(read: NativeSessionRead, projects: string, submitted: number): string | null | undefined;
-  rememberClaudeResponse(read: NativeSessionRead, projects: string, submitted: number, conversation: string): boolean;
-  readCodexResponse(read: NativeSessionRead, home: string, pane: CodexPane, full: boolean): Promise<string | null | undefined>;
+  selectResponse(id: string, caller: SessionCaller): NativeSessionResponse | null | undefined;
+  responseCurrent(read: NativeSessionResponse, caller: SessionCaller, row: ResponseObservation): boolean;
+  knownClaudeResponse(read: NativeSessionResponse, projects: string): string | null | undefined;
+  rememberClaudeResponse(read: NativeSessionResponse, projects: string, conversation: string): boolean;
+  readCodexResponse(read: NativeSessionResponse, home: string, siblingSubmits: number[], full: boolean): Promise<string | null | undefined>;
   selectSessionList(caller: SessionCaller): ListRequest;
   publishSessionList(observation: NativeListObservation, rows: string): string | null | undefined;
   clearSessionList(): void;
@@ -371,20 +383,24 @@ export class LiveSessionMap implements Map<string, Session> {
   }
 
   readResponse(id: string, user: () => AuthUser): SessionResponseRead | undefined {
-    const selected = this.selectRequest(id, user);
-    if (!selected) return;
-    const { session, read } = selected;
-    const { mode, lastSubmitAt, workingDir } = session;
-    const resumeId = session.codexConfig?.resumeSessionId;
-    const current = () => session.mode === mode && session.lastSubmitAt === lastSubmitAt &&
-      session.workingDir === workingDir && session.codexConfig?.resumeSessionId === resumeId && selected.current();
+    const read = this.records.selectResponse(id, sessionCaller(user()));
+    if (!read) return;
+    const session = this.projection(read.slot);
+    const current = () => {
+      const row = {
+        id: session.id, owner: session.owner, mode: session.mode, workingDir: session.workingDir,
+        submitted: session.lastSubmitAt, resumeId: session.codexConfig?.resumeSessionId,
+      };
+      return this.records.responseCurrent(read, sessionCaller(user()), row);
+    };
+    if (!current()) return;
     return {
       session,
       current,
-      known: (projects, submitted) => current() ? this.records.knownClaudeResponse(read, projects, submitted) : undefined,
-      remember: (projects, submitted, conversation) =>
-        current() && this.records.rememberClaudeResponse(read, projects, submitted, conversation),
-      codex: (home, pane, full) => current() ? this.records.readCodexResponse(read, home, pane, full) : Promise.resolve(undefined),
+      known: projects => current() ? this.records.knownClaudeResponse(read, projects) : undefined,
+      remember: (projects, conversation) => current() && this.records.rememberClaudeResponse(read, projects, conversation),
+      codex: (home, siblingSubmits, full) => current()
+        ? this.records.readCodexResponse(read, home, siblingSubmits, full) : Promise.resolve(undefined),
     };
   }
 

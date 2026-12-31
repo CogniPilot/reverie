@@ -1,7 +1,7 @@
 //! Cache projections only beside the registry that owns their identities.
 use super::OfficeLiveSessions;
 use crate::node::queue_owned;
-use crate::node::session_response::codex::{OfficeCodexPane, ReadCodexRollout};
+use crate::node::session_response::codex::ReadCodexRollout;
 use napi::{
     Env, Error, Result,
     bindgen_prelude::{PromiseRaw, Utf16String},
@@ -10,7 +10,8 @@ use napi_derive::napi;
 use reverie_application::office_sessions::transcripts::codex_selection::CodexRollouts;
 use reverie_contracts::session_read::SessionList;
 use reverie_core::live_sessions::{
-    SessionAccess, SessionCaller, SessionGrant, SessionListRead, SessionRequest,
+    ResponseObservation, SessionAccess, SessionCaller, SessionGrant, SessionListRead,
+    SessionRequest, SessionResponse,
 };
 use std::{
     path::Path,
@@ -59,6 +60,27 @@ impl OfficeSessionRead {
     pub fn slot(&self) -> u32 {
         self.0.slot()
     }
+}
+
+#[napi]
+pub struct OfficeSessionResponse(SessionResponse);
+
+#[napi]
+impl OfficeSessionResponse {
+    #[napi(getter)]
+    pub fn slot(&self) -> u32 {
+        self.0.slot()
+    }
+}
+
+#[napi(object, object_to_js = false)]
+pub struct OfficeResponseObservation {
+    pub id: Utf16String,
+    pub owner: Option<Utf16String>,
+    pub mode: Utf16String,
+    pub working_dir: Option<Utf16String>,
+    pub submitted: Option<f64>,
+    pub resume_id: Option<Utf16String>,
 }
 
 #[derive(Default)]
@@ -139,14 +161,46 @@ impl OfficeLiveSessions {
     }
 
     #[napi]
+    pub fn select_response(
+        &self,
+        id: Utf16String,
+        caller: OfficeSessionCaller,
+    ) -> Option<OfficeSessionResponse> {
+        self.0
+            .select_response(id.to_vec(), caller.into())
+            .map(OfficeSessionResponse)
+    }
+
+    #[napi]
+    pub fn response_current(
+        &self,
+        read: &mut OfficeSessionResponse,
+        caller: OfficeSessionCaller,
+        row: OfficeResponseObservation,
+    ) -> bool {
+        read.0.review(
+            &self.0,
+            &caller.into(),
+            &row.id,
+            row.owner.as_deref(),
+            ResponseObservation {
+                mode: row.mode.to_vec(),
+                working_dir: row.working_dir.map(|dir| dir.to_vec()),
+                submitted: row.submitted,
+                resume_id: row.resume_id.map(|id| id.to_vec()),
+            },
+        )
+    }
+
+    #[napi]
     pub fn known_claude_response(
         &mut self,
-        read: &OfficeSessionRead,
+        read: &OfficeSessionResponse,
         projects: String,
-        submitted: f64,
     ) -> Option<String> {
+        let submitted = read.0.original(&self.0)?.1.submitted?;
         self.0
-            .response_pins(read.0.read()?)?
+            .response_pins(&read.0)?
             .claude
             .known(Path::new(&projects), submitted)
     }
@@ -154,12 +208,14 @@ impl OfficeLiveSessions {
     #[napi]
     pub fn remember_claude_response(
         &mut self,
-        read: &OfficeSessionRead,
+        read: &OfficeSessionResponse,
         projects: String,
-        submitted: f64,
         conversation: String,
     ) -> bool {
-        let Some(pins) = read.0.read().and_then(|row| self.0.response_pins(row)) else {
+        let Some(submitted) = read.0.original(&self.0).and_then(|(_, row)| row.submitted) else {
+            return false;
+        };
+        let Some(pins) = self.0.response_pins(&read.0) else {
             return false;
         };
         pins.claude
@@ -171,26 +227,24 @@ impl OfficeLiveSessions {
     pub fn read_codex_response<'env>(
         &mut self,
         env: &'env Env,
-        read: &OfficeSessionRead,
+        read: &OfficeSessionResponse,
         home: String,
-        pane: OfficeCodexPane,
+        sibling_submits: Vec<f64>,
         full: bool,
     ) -> Result<PromiseRaw<'env, Option<String>>> {
         let changed = || Error::from_reason("Session changed during transcript selection");
-        let original = read.0.read().ok_or_else(changed)?;
-        let pins = self.0.response_pins(original).ok_or_else(changed)?;
-        let id = String::from_utf16(original.id())
-            .map_err(|_| Error::from_reason("Invalid transcript session ID"))?;
+        let original = read.0.original(&self.0).ok_or_else(changed)?;
+        let pins = self.0.response_pins(&read.0).ok_or_else(changed)?;
         queue_owned(
             env,
             ReadCodexRollout::select(
                 self.3.rollouts.clone(),
                 pins.codex.clone(),
-                id,
+                original,
                 home,
-                pane,
+                sibling_submits,
                 full,
-            ),
+            )?,
         )
     }
 

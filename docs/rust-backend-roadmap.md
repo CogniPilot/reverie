@@ -191,6 +191,12 @@ deadline and cancellation. An admitted hook can settle a wait through the
 original Rust terminal attachment. Rust also tracks the active transcript,
 pending launch selection and conversation history in the existing session record.
 
+For the last response, Rust captures the live provider and runtime before
+the console observes the session. It checks the same caller, assignment,
+submission and resume selection before returning a response or saving a
+transcript choice. Replacing the provider detaches its transcript cache
+even when the new pane has the same visible settings.
+
 For an escalated cross-account prompt, the assigned agent can request Copy
 under the grant for that provider launch. The worker must independently prove
 the selected option on the original inner pane before an effect is issued.

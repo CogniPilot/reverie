@@ -41,6 +41,7 @@ pub struct SessionIdentity {
     parent_agent: RefCell<Option<Id>>,
     children: RefCell<Vec<Id>>,
     pub(super) usage: RegisteredUsage,
+    pub(super) response_source: RefCell<super::response::ResponseSource>,
 }
 
 /// Capturing the assignment object prevents a round trip through another
@@ -81,6 +82,7 @@ impl SessionIdentity {
             restore: RefCell::default(),
             parent_agent: RefCell::default(),
             children: RefCell::default(),
+            response_source: RefCell::default(),
             usage,
         })
     }

@@ -553,30 +553,39 @@ describe('GET /api/sessions/:id/last-response (claude conversation pinning)', ()
     expect(replacement.adoptClaudeSessionId).not.toHaveBeenCalled();
   });
 
-  it('discards a correlation across an owner round trip before adopting it or saving a choice', async () => {
-    const pane = new Session({
-      workingDir: WORKDIR, mode: 'claude', owner: 'alice', lastSubmitAt: NOW, resumeSessionId: 'before-clear',
-    });
-    sessions.set(pane.id, pane);
-    writeTranscript('before-clear', 'original answer', NOW - 60_000);
-    writeTranscript('after-clear', 'stale answer', NOW + 500);
-    const correlate = vi.spyOn(nativeOffice(), 'officeCorrelateClaudeTranscript').mockImplementationOnce(async () => {
-      pane.owner = 'bob';
-      pane.owner = 'alice';
-      return 'after-clear';
-    });
-    try {
-      expect((await getLastResponse(pane.id)).text).toBe('');
-      expect(correlate).toHaveBeenCalledOnce();
-      expect(pane.claudeSessionId).toBe('before-clear');
-      expect(harness.ctx.persistSessionState).not.toHaveBeenCalled();
-      expect((await getLastResponse(pane.id)).text).toBe('original answer');
-    } finally {
-      correlate.mockRestore();
-      sessions.delete(pane.id);
-      await pane.stop();
+  it.each(['owner round trip', 'provider replacement', 'runtime round trip'] as const)(
+    'discards a correlation across %s before adopting it or saving a choice', async change => {
+      const pane = new Session({
+        workingDir: WORKDIR, mode: 'claude', owner: 'alice', lastSubmitAt: NOW, resumeSessionId: 'before-clear',
+      });
+      sessions.set(pane.id, pane);
+      writeTranscript('before-clear', 'original answer', NOW - 60_000);
+      writeTranscript('after-clear', 'stale answer', NOW + 500);
+      const correlate = vi.spyOn(nativeOffice(), 'officeCorrelateClaudeTranscript').mockImplementationOnce(async () => {
+        if (change === 'owner round trip') {
+          pane.owner = 'bob';
+          pane.owner = 'alice';
+        } else if (change === 'provider replacement') {
+          pane['_invalidateWorkspaceHooks']();
+        } else {
+          pane.setMode('shell');
+          pane.setMode('claude');
+        }
+        return 'after-clear';
+      });
+      try {
+        expect((await getLastResponse(pane.id)).text).toBe('');
+        expect(correlate).toHaveBeenCalledOnce();
+        expect(pane.claudeSessionId).toBe('before-clear');
+        expect(harness.ctx.persistSessionState).not.toHaveBeenCalled();
+        expect((await getLastResponse(pane.id)).text).toBe('original answer');
+      } finally {
+        correlate.mockRestore();
+        sessions.delete(pane.id);
+        await pane.stop();
+      }
     }
-  });
+  );
 
   it('stays put when the pane has never submitted through Reverie', async () => {
     const pane = addPane('pane-1', 'pane-conversation', 0);

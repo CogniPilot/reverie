@@ -60,6 +60,13 @@ impl SessionSubject {
         terminal: &crate::session_terminal::SessionTerminal,
     ) -> (Self, Authority) {
         let subject = Self::new(session, runtime);
+        subject
+            .session
+            .response_source
+            .replace(super::response::ResponseSource::terminal(
+                &subject.runtime,
+                &subject.provider,
+            ));
         let authority = Authority::for_terminal(&subject, terminal);
         (subject, authority)
     }

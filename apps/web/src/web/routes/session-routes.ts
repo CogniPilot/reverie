@@ -2491,7 +2491,7 @@ export function registerSessionRoutes(
     // A pane's own hook is stronger than a history match.
     const submitAt = session.lastSubmitAt;
     if (session.claudeSessionIdIsFirstHand || !submitAt) return null;
-    const known = read.known(projectsDir, submitAt);
+    const known = read.known(projectsDir);
     if (known) return known;
 
     const original = session.claudeSessionId;
@@ -2511,7 +2511,7 @@ export function registerSessionRoutes(
     if (!candidate || session.claudeSessionId !== original ||
         session.claudeSessionIdPending || session.claudeSessionIdIsFirstHand)
       return null;
-    return read.remember(projectsDir, submitAt, candidate) ? candidate : null;
+    return read.remember(projectsDir, candidate) ? candidate : null;
   }
 
   app.get('/api/sessions/:id/last-response', async (req) => {
@@ -2635,8 +2635,6 @@ export function registerSessionRoutes(
   async function readCodexLastResponse(read: SessionResponseRead, full: boolean) {
     const empty = full ? { text: '', timestamp: '', messages: [] } : { text: '', timestamp: '' };
     const { session } = read;
-    const lastSubmitAt = session.lastSubmitAt;
-    const resumeSessionId = session.codexConfig?.resumeSessionId;
     const siblingSubmits: number[] = [];
     for (const sibling of ctx.sessions.values()) {
       if (sibling.id !== session.id && sibling.lastSubmitAt &&
@@ -2646,12 +2644,7 @@ export function registerSessionRoutes(
     }
     const codexHome = process.env.CODEX_HOME || join(process.env.HOME || '/tmp', '.codex');
     try {
-      const response = await read.codex(codexHome, {
-        workingDir: session.workingDir,
-        lastSubmitAt: lastSubmitAt ?? 0,
-        resumeId: resumeSessionId,
-        siblingSubmits,
-      }, full);
+      const response = await read.codex(codexHome, siblingSubmits, full);
       return response != null && read.current() ? JSON.parse(response) : empty;
     } catch {
       return empty;

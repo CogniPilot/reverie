@@ -19,13 +19,6 @@ export interface SessionReads {
   response(id: string, user: () => AuthUser): SessionResponseRead | undefined;
 }
 
-export interface CodexPane {
-  workingDir: string;
-  lastSubmitAt: number;
-  resumeId?: string;
-  siblingSubmits: number[];
-}
-
 export interface SessionRead {
   readonly session: Session;
   current(): boolean;
@@ -37,9 +30,9 @@ export interface SessionAccess extends SessionRead {
 }
 
 export interface SessionResponseRead extends SessionRead {
-  known(projects: string, submitted: number): string | null | undefined;
-  remember(projects: string, submitted: number, conversation: string): boolean;
-  codex(home: string, pane: CodexPane, full: boolean): Promise<string | null | undefined>;
+  known(projects: string): string | null | undefined;
+  remember(projects: string, conversation: string): boolean;
+  codex(home: string, siblingSubmits: number[], full: boolean): Promise<string | null | undefined>;
 }
 
 export function sessionCaller(user: AuthUser) {
