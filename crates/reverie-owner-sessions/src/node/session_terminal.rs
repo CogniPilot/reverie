@@ -3,6 +3,7 @@ use super::{
     console_pty::{DirectExit, OfficeConsolePty},
     input_identity::OfficeInputIdentity,
     input_receipts::OfficeInputSubject,
+    provider_hooks::OfficeHookAuthority,
     session_identity::OfficeSessionSource,
     session_runtime::OfficeSessionRuntime,
     terminal_panes::OfficePaneExit,
@@ -229,7 +230,7 @@ pub fn office_terminal_control_policy(alternate_screen: Option<String>, uses_mux
 #[napi(object, object_from_js = false)]
 pub struct OfficeSessionControls {
     pub terminal: OfficeSessionTerminal,
-    pub hooks: super::provider_hooks::OfficeHookAuthority,
+    pub hooks: OfficeHookAuthority,
 }
 
 /// Bind the source and runtime once. Later callbacks cannot substitute another
@@ -264,7 +265,7 @@ pub fn office_create_session_controls(
     }
     let (subject, authority) =
         SessionSubject::with_provider(source.shared(), runtime.shared(), &terminal);
-    let hooks = super::provider_hooks::OfficeHookAuthority {
+    let hooks = OfficeHookAuthority {
         authority,
         placement: reverie_core::provider_launch::LaunchPlacement::new(
             placement,
@@ -304,10 +305,7 @@ impl OfficeSessionTerminal {
     }
 
     #[napi]
-    pub fn bind_boxed_viewer(
-        &mut self,
-        hooks: &super::provider_hooks::OfficeHookAuthority,
-    ) -> bool {
+    pub fn bind_boxed_viewer(&mut self, hooks: &OfficeHookAuthority) -> bool {
         hooks
             .placement
             .bind_boxed_viewer(&hooks.authority, &mut self.terminal)
