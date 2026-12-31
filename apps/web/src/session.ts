@@ -3,7 +3,7 @@ import { sameCopyStep, type CrossAccountCopyDecision } from './cross-account-dec
 import { nativeOffice, type ConversationChange, type HookAdmission, type NativeHookAuthority, type NativeHookDispatch, type NativeManagedPollLease, type NativeCompactionReport, type NativeConsolePty, type NativeInputIdentity, type NativeMuxRestartKind, type NativeMuxStartup, type NativeMuxStartupPane, type NativeMuxStartupRefusal, type NativeMuxWrite, type NativePaneDeadline, type NativePaneOperation, type NativeProviderCheck, type NativeReplayInput, type NativeRuntimeThread, type NativeSessionClock, type NativeSessionIdentity, type NativeSessionContextReset, type NativeSessionConversation, type NativeSessionTab, type NativeSessionTerminal, type NativeTerminalReplay, type NativeTerminalClientKind, type NativeViewerProbe, type NativeWorkspaceStart } from './owner-auth/native-module.js';
 import type { NativeProviderLaunch, NativeSessionStop, NativePromptLine, NativeSessionRuntime, NativeStopMuxEffect, NativeMuxEndReply, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
 import type { NativeProviderPreparation, NativeProviderPreparationTurn } from './owner-auth/native-module.js';
-import type { NativeSessionStartKind, NativeSessionStartRoute, NativeStoppedHookPublication, PaneEndResult, PaneInspectionResult, NativeWorkspaceCompletion, NativeWorkspaceCompletionTurn } from './owner-auth/native-module.js';
+import type { NativeSessionStartKind, NativeSessionStartRefusal, NativeStoppedHookPublication, PaneEndResult, PaneInspectionResult, NativeWorkspaceCompletion, NativeWorkspaceCompletionTurn } from './owner-auth/native-module.js';
 import type { CapacityObservation, NativeCapacityRetry, NativeComposerHold } from './owner-auth/native-module.js';
 import type { MaintenanceMode, NativeAutomationTurn, NativeResumeSchedule } from './owner-auth/native-module.js';
 import { runNativeTurns, runSessionEffects } from './rust-front/session-effects.js';
@@ -373,6 +373,21 @@ function runtimeThreadEntries(saved?: Record<string, string>): NativeRuntimeThre
  */
 /** Why a pane was not replaced: an owner stop of this agent is not settled yet. */
 const OWNER_STOP_HELD = 'An unsettled owner stop holds this expert; its pane is not replaced until the laptop settles the stop';
+
+const launchRefusals: Record<NativeSessionStartRefusal, string> = {
+  'boxed-mux-required': 'Boxed Docker provider requires its original multiplexer',
+  'local-mux-required': 'Resource replacement requires the normal local native worker multiplexer',
+  closing: 'Session is being closed',
+  'owner-stop-held': OWNER_STOP_HELD,
+  'respawn-blocked': 'Respawn blocked: interactive PTY exited non-zero too many times in a short window (circuit breaker tripped). Restart the session to clear it.',
+  running: 'Session already has a running process',
+  changed: 'Session launch authorization changed',
+};
+
+function workspaceLaunchResult<T extends object | boolean>(value: T | NativeSessionStartRefusal): T {
+  if (typeof value === 'string') throw new Error(launchRefusals[value]);
+  return value;
+}
 
 /** Denial only: a retained native publication is not an in-place restart permit. */
 export class NativeProviderRetirementRequiredError extends Error {
@@ -1142,12 +1157,12 @@ export class Session extends EventEmitter {
   }
 
   private async _withWorkspaceHookStart(
-    prepareProvider: boolean, start: () => Promise<void | 'retained-pane-restarted'>,
+    kind: NativeSessionStartKind, admitted?: () => boolean,
     beforeDispatch?: () => boolean,
   ): Promise<void> {
     if (this._isStopped) throw new Error('Session is stopped');
     if (!this.initialLaunchAdmitted()) throw new Error('Initial launch protocol changed; no new provider was admitted');
-    const lease = this.#hooks.beginWorkspaceStart(prepareProvider);
+    const lease = this.#hooks.beginWorkspaceStart(kind);
     if (!lease) throw new Error('Session launch is already in progress');
     let attempt: HookStartAttempt | undefined;
     try {
@@ -1168,12 +1183,7 @@ export class Session extends EventEmitter {
       }
       attempt = { lease, beforeDispatch };
       this.#hookStartAttempt = attempt;
-      if (await start() === 'retained-pane-restarted') {
-        // The mux restart has already published its provider and advanced the hook epoch.
-        if (!this.#hooks.workspaceStartCurrent(lease, false))
-          throw new Error('Session launch authorization changed');
-        return;
-      }
+      await this._runWorkspaceLaunch(kind, admitted);
       const step = await this._completeWorkspaceHookStart(attempt);
       if (step === 'stopped') throw new Error('Original provider launch was stopped');
       if (step === 'provider-unconfirmed') throw new ProviderDispatchUnconfirmedError();
@@ -4211,64 +4221,41 @@ export class Session extends EventEmitter {
   /** Admission spans the launch. Check availability before writing the intent and claiming the effect. */
   async startInteractive(admitted?: () => boolean, beforeDispatch?: () => boolean): Promise<void> {
     if (this._remote) throw new Error(REMOTE_SSH_SESSIONS_RETIRED);
-    return this._withWorkspaceHookStart(true, () => this._runWorkspaceLaunch('interactive', admitted), beforeDispatch);
-  }
-
-  private _workspaceLaunchRoute(kind: NativeSessionStartKind, admitted: boolean): NativeSessionStartRoute {
-    const decision = this.terminalState.sessionStartDecision(kind, {
-      admitted,
-      mux: this._useMux && !!this._mux,
-      muxRequested: this._useMux,
-      pane: !!this._muxSession,
-      client: !!this.ptyProcess,
-      ownerStop: kind === 'interactive' && ownerStopPending(this.id),
-      boxedContinuation: !!this._docker?.continuation,
-      resourceReplacement: !!this._workerResourceLaunch,
-    });
-    switch (decision) {
-      case 'mux':
-      case 'direct':
-      case 'retained-pane':
-        return decision;
-      case 'boxed-mux-required': throw new Error('Boxed Docker provider requires its original multiplexer');
-      case 'local-mux-required': throw new Error('Resource replacement requires the normal local native worker multiplexer');
-      case 'closing': throw new Error('Session is being closed');
-      case 'owner-stop-held': throw new Error(OWNER_STOP_HELD);
-      case 'respawn-blocked': throw new Error(
-        'Respawn blocked: interactive PTY exited non-zero too many times in a short window (circuit breaker tripped). Restart the session to clear it.'
-      );
-      case 'running': throw new Error('Session already has a running process');
-      case 'changed': throw new Error('Session launch authorization changed');
-    }
+    return this._withWorkspaceHookStart('interactive', admitted, beforeDispatch);
   }
 
   private async _runWorkspaceLaunch(
     kind: NativeSessionStartKind,
     admitted: (() => boolean) | undefined,
-  ): Promise<void | 'retained-pane-restarted'> {
-    const current = () => this._hookStartCurrent() && (!admitted || admitted());
-    const route = this._workspaceLaunchRoute(kind, current());
+  ): Promise<void> {
     const attempt = this.#hookStartAttempt;
-    if (!attempt) throw new Error('Session launch authorization changed');
+    if (!attempt) throw new Error(launchRefusals.changed);
     const { lease } = attempt;
     const originalMux = this._mux;
     const originalPane = this._muxSession;
-    const observe = () => this._mux === originalMux && this._muxSession === originalPane
-      ? this._workspaceLaunchRoute(kind, current())
-      : undefined;
+    const current = () => this._hookStartCurrent() && (!admitted || admitted());
+    const original = () => current() && this._mux === originalMux && this._muxSession === originalPane;
+    const observe = () => ({
+      admitted: original(),
+      mux: this._useMux && !!this._mux,
+      muxRequested: this._useMux,
+      pane: !!this._muxSession,
+      client: !!this.ptyProcess,
+      ownerStop: kind === 'interactive' && ownerStopPending(this.id),
+    });
     const assertAdmission = () => {
       if (!current() || this._mux !== originalMux) throw new Error('Session launch authorization changed');
     };
     const completed = await runSessionEffects(
-      this.#hooks.reserveWorkspaceLaunch(lease, route),
-      turn => this.#hooks.authorizeWorkspaceLaunch(lease, turn,
-        turn.effect === 'complete' ? undefined : observe()),
+      workspaceLaunchResult(this.#hooks.reserveTerminalLaunch(lease, this.terminalState, observe())),
+      turn => workspaceLaunchResult(this.#hooks.authorizeTerminalLaunch(lease, turn, this.terminalState,
+        turn.effect === 'complete' ? undefined : observe())),
       {
         prepare: async () => {
           this._ensurePaneDialogScan();
           if (!(await this._prepareProviderLaunch(
             this.#hooks.reserveWorkspacePreparation(lease),
-            turn => this.#hooks.authorizeWorkspacePreparation(lease, turn, current()),
+            turn => this.#hooks.authorizeWorkspacePreparation(lease, turn, this.terminalState, original()),
           ))) throw new Error('Session launch authorization changed');
         },
         mux: () => this.#launchWorkspaceClient(kind, 'mux', assertAdmission, admitted),
@@ -4283,7 +4270,6 @@ export class Session extends EventEmitter {
       },
     );
     if (!completed) throw new Error('Session launch authorization changed');
-    if (route === 'retained-pane') return 'retained-pane-restarted';
   }
 
   #workspacePaneOptions(kind: NativeSessionStartKind): import('./mux-interface.js').CreateSessionOptions {
@@ -5306,7 +5292,7 @@ export class Session extends EventEmitter {
    */
   async startShell(admitted?: () => boolean): Promise<void> {
     if (this._remote) throw new Error(REMOTE_SSH_SESSIONS_RETIRED);
-    return this._withWorkspaceHookStart(false, () => this._runWorkspaceLaunch('shell', admitted));
+    return this._withWorkspaceHookStart('shell', admitted);
   }
 
   #bindShellPty(client: SessionClient, binding: 'start' | 'observe'): void {

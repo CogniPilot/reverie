@@ -124,6 +124,7 @@ struct ReportEvidence {
 
 pub struct Authority {
     subject: SessionSubject,
+    terminal: crate::session_terminal::startup::LaunchOwner,
     epoch: u64,
     stopped_publication: Option<u64>,
     evidence: ReportEvidence,
@@ -135,6 +136,12 @@ pub struct Authority {
 }
 
 #[cfg(test)]
+pub(crate) fn test_terminal() -> crate::session_terminal::SessionTerminal {
+    use crate::session_terminal::{PanePlacement, SessionTerminal};
+    SessionTerminal::new(PanePlacement::Local, false, false, false)
+}
+
+#[cfg(test)]
 impl Default for Authority {
     fn default() -> Self {
         Self::new(&SessionSubject::fixture())
@@ -142,9 +149,18 @@ impl Default for Authority {
 }
 
 impl Authority {
+    #[cfg(test)]
     pub(crate) fn new(subject: &SessionSubject) -> Self {
+        Self::for_terminal(subject, &test_terminal())
+    }
+
+    pub(crate) fn for_terminal(
+        subject: &SessionSubject,
+        terminal: &crate::session_terminal::SessionTerminal,
+    ) -> Self {
         Self {
             subject: subject.clone(),
+            terminal: crate::session_terminal::startup::LaunchOwner::new(terminal),
             epoch: 0,
             stopped_publication: None,
             evidence: ReportEvidence {

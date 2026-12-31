@@ -5,11 +5,38 @@ import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { sessionTerminalFixture } from './helpers/session-terminal-fixture.js';
 
 describe('native session launch ownership', () => {
+  const observed = { admitted: true, mux: false, muxRequested: false, pane: false, client: false, ownerStop: false };
+  const local = {
+    docker: false, remote: false, resourceLaunch: false, remoteViewer: false,
+    discovered: false, dockerContinuation: false, restoredHold: false,
+  };
+
+  it('requires the terminal paired with the hook authority, even for the same identity and runtime', () => {
+    const { terminal, hooks, identity, runtime } = sessionTerminalFixture();
+    const other = nativeOffice().officeCreateSessionControls(local, identity.source(), runtime);
+    const start = hooks.beginWorkspaceStart('shell')!;
+    expect(hooks.reserveTerminalLaunch(start, other.terminal, observed)).toBe('changed');
+    expect(hooks.reserveTerminalLaunch(start, terminal, observed)).toBeTypeOf('object');
+    expect(hooks.finishWorkspaceStart(start)).toBe(true);
+  });
+
+  it.each([
+    [{ ...local, resourceLaunch: true, remoteViewer: true }, 'local-mux-required'],
+    [{ ...local, docker: true, dockerContinuation: true }, 'boxed-mux-required'],
+  ] as const)('keeps the original launch restrictions for %j', (placement, refusal) => {
+    const { identity, runtime } = sessionTerminalFixture();
+    const { terminal, hooks } = nativeOffice().officeCreateSessionControls(placement, identity.source(), runtime);
+    const start = hooks.beginWorkspaceStart('interactive')!;
+    const stale = { ...observed, resourceReplacement: false, boxedContinuation: false };
+    expect(hooks.reserveTerminalLaunch(start, terminal, stale)).toBe(refusal);
+    expect(hooks.finishWorkspaceStart(start)).toBe(true);
+  });
+
   it.each(['assignment', 'runtime', 'same mode'] as const)(
     'revokes all pending operations on an intervening %s selection without a console notification',
     change => {
       const { terminal, identity, runtime, hooks } = sessionTerminalFixture();
-      const original = hooks.beginWorkspaceStart(false)!;
+      const original = hooks.beginWorkspaceStart('shell')!;
       expect(hooks.configureWorkspaceStart(original, 'prepared')).toBe(true);
       const observed = { multiplexed: false, dockerLaunch: false };
       const ticket = hooks.stage(original, observed);
@@ -41,7 +68,7 @@ describe('native session launch ownership', () => {
       expect(terminal.lifecycleInFlight).toBe(false);
       expect(hooks.finishWorkspaceStart(original)).toBe(true);
 
-      const next = hooks.beginWorkspaceStart(false)!;
+      const next = hooks.beginWorkspaceStart('shell')!;
       const fresh = terminal.beginLifecycle()!;
       expect(hooks.finishWorkspaceStart(original)).toBe(false);
       expect(terminal.finishLifecycle(permit, 21)).toBe(false);

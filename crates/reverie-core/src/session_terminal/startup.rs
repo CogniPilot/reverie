@@ -1,6 +1,20 @@
 //! Select an initial terminal launch or recovery using the live session state.
 
 use super::{PanePlacement, SessionTerminal, TransportCapture};
+use std::sync::Arc;
+
+/// Stable across client replacement, unlike a transport reservation.
+pub(crate) struct LaunchOwner(Arc<()>);
+
+impl LaunchOwner {
+    pub(crate) fn new(terminal: &SessionTerminal) -> Self {
+        Self(Arc::clone(terminal.lifecycle.owner()))
+    }
+
+    pub(crate) fn owns(&self, terminal: &SessionTerminal) -> bool {
+        Arc::ptr_eq(&self.0, terminal.lifecycle.owner())
+    }
+}
 
 /// A direct launch must find the same empty terminal after persisting intent.
 /// This observation cannot authorize a launch or replace its one-use permit.
@@ -30,6 +44,7 @@ pub enum SessionStartRefusal {
     Running,
 }
 
+#[cfg_attr(test, derive(Default))]
 pub struct SessionStartObservation {
     pub admitted: bool,
     pub mux: bool,

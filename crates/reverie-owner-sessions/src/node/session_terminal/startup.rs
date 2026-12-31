@@ -1,8 +1,8 @@
 use super::OfficeSessionTerminal;
 use napi_derive::napi;
+use reverie_core::provider_launch::LaunchPlacement;
 use reverie_core::session_terminal::startup::{
-    DirectPtyVacancy, SessionLaunchRoute, SessionStartKind, SessionStartObservation,
-    SessionStartRefusal,
+    DirectPtyVacancy, SessionStartObservation, SessionStartRefusal,
 };
 
 #[napi]
@@ -17,10 +17,7 @@ pub enum OfficeSessionStartKind {
 }
 
 #[napi(string_enum = "kebab-case")]
-pub enum OfficeSessionStartDecision {
-    Mux,
-    Direct,
-    RetainedPane,
+pub enum OfficeSessionStartRefusal {
     Changed,
     BoxedMuxRequired,
     LocalMuxRequired,
@@ -28,17 +25,6 @@ pub enum OfficeSessionStartDecision {
     OwnerStopHeld,
     RespawnBlocked,
     Running,
-}
-
-impl OfficeSessionStartDecision {
-    pub(in crate::node) fn route(&self) -> Option<SessionLaunchRoute> {
-        match self {
-            Self::Mux => Some(SessionLaunchRoute::Mux),
-            Self::Direct => Some(SessionLaunchRoute::Direct),
-            Self::RetainedPane => Some(SessionLaunchRoute::RetainedPane),
-            _ => None,
-        }
-    }
 }
 
 #[napi(object, object_to_js = false)]
@@ -49,8 +35,6 @@ pub struct OfficeSessionStartObservation {
     pub pane: bool,
     pub client: bool,
     pub owner_stop: bool,
-    pub boxed_continuation: bool,
-    pub resource_replacement: bool,
 }
 
 #[napi]
@@ -66,37 +50,27 @@ impl OfficeSessionTerminal {
     pub fn direct_pty_vacancy_current(&self, vacancy: &OfficeDirectPtyVacancy) -> bool {
         self.terminal.direct_pty_vacancy_current(&vacancy.original)
     }
+}
 
-    #[napi]
-    pub fn session_start_decision(
-        &self,
-        kind: OfficeSessionStartKind,
-        observation: OfficeSessionStartObservation,
-    ) -> OfficeSessionStartDecision {
-        let kind = match kind {
-            OfficeSessionStartKind::Interactive => SessionStartKind::Interactive,
-            OfficeSessionStartKind::Shell => SessionStartKind::Shell,
-        };
-        let observation = SessionStartObservation {
-            admitted: observation.admitted,
-            mux: observation.mux,
-            mux_requested: observation.mux_requested,
-            pane: observation.pane,
-            client: observation.client,
-            owner_stop: observation.owner_stop,
-            boxed_continuation: observation.boxed_continuation,
-            resource_replacement: observation.resource_replacement,
-        };
-        match self.terminal.session_start_route(kind, &observation) {
-            Ok(SessionLaunchRoute::Mux) => OfficeSessionStartDecision::Mux,
-            Ok(SessionLaunchRoute::Direct) => OfficeSessionStartDecision::Direct,
-            Ok(SessionLaunchRoute::RetainedPane) => OfficeSessionStartDecision::RetainedPane,
-            Err(reason) => reason.into(),
+impl OfficeSessionStartObservation {
+    pub(in crate::node) fn with_placement(
+        self,
+        placement: &LaunchPlacement,
+    ) -> SessionStartObservation {
+        SessionStartObservation {
+            admitted: self.admitted,
+            mux: self.mux,
+            mux_requested: self.mux_requested,
+            pane: self.pane,
+            client: self.client,
+            owner_stop: self.owner_stop,
+            boxed_continuation: placement.boxed_continuation(),
+            resource_replacement: placement.resource_replacement(),
         }
     }
 }
 
-impl From<SessionStartRefusal> for OfficeSessionStartDecision {
+impl From<SessionStartRefusal> for OfficeSessionStartRefusal {
     fn from(reason: SessionStartRefusal) -> Self {
         match reason {
             SessionStartRefusal::Changed => Self::Changed,

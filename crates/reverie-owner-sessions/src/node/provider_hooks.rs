@@ -2,10 +2,13 @@
 use super::provider_launch::OfficeProviderLaunch;
 use super::provider_preparation::{OfficePreparationDriver, OfficePreparationTurn};
 use super::session_effects::drive;
-use super::session_terminal::OfficeSessionStartDecision;
+use super::session_terminal::{
+    OfficeSessionStartKind, OfficeSessionStartObservation, OfficeSessionStartRefusal,
+    OfficeSessionTerminal,
+};
 use napi::{
     Error, Status,
-    bindgen_prelude::{ClassInstance, Promise, Utf16String},
+    bindgen_prelude::{ClassInstance, Either, Promise, Utf16String},
     threadsafe_function::ThreadsafeFunction,
 };
 use napi_derive::napi;
@@ -447,10 +450,10 @@ impl OfficeHookAuthority {
     #[napi]
     pub fn begin_workspace_start(
         &mut self,
-        prepare_provider: bool,
+        kind: OfficeSessionStartKind,
     ) -> Option<OfficeWorkspaceStart> {
         self.authority
-            .begin_workspace_start(prepare_provider)
+            .begin_workspace_start(matches!(kind, OfficeSessionStartKind::Interactive))
             .map(OfficeWorkspaceStart)
     }
 
@@ -486,30 +489,40 @@ impl OfficeHookAuthority {
     }
 
     #[napi]
-    pub fn reserve_workspace_launch(
+    pub fn reserve_terminal_launch(
         &self,
         mut start: ClassInstance<'_, OfficeWorkspaceStart>,
-        decision: OfficeSessionStartDecision,
-    ) -> Option<OfficeWorkspaceLaunchDriver> {
-        self.authority
-            .reserve_workspace_launch(&mut start.0, decision.route()?)
-            .map(OfficeWorkspaceLaunchDriver)
+        terminal: &OfficeSessionTerminal,
+        observed: OfficeSessionStartObservation,
+    ) -> Either<OfficeWorkspaceLaunchDriver, OfficeSessionStartRefusal> {
+        match self.authority.reserve_workspace_launch(
+            &mut start.0,
+            &terminal.terminal,
+            &observed.with_placement(&self.placement),
+        ) {
+            Ok(driver) => Either::A(OfficeWorkspaceLaunchDriver(driver)),
+            Err(reason) => Either::B(reason.into()),
+        }
     }
 
     #[napi]
-    pub fn authorize_workspace_launch(
+    pub fn authorize_terminal_launch(
         &self,
         mut start: ClassInstance<'_, OfficeWorkspaceStart>,
         turn: &OfficeWorkspaceLaunchTurn,
-        observed: Option<OfficeSessionStartDecision>,
-    ) -> bool {
-        self.authority.authorize_workspace_launch(
+        terminal: &OfficeSessionTerminal,
+        observed: Option<OfficeSessionStartObservation>,
+    ) -> Either<bool, OfficeSessionStartRefusal> {
+        let observed = observed.map(|facts| facts.with_placement(&self.placement));
+        match self.authority.authorize_workspace_launch(
             &mut start.0,
             &turn.0,
-            observed
-                .as_ref()
-                .and_then(OfficeSessionStartDecision::route),
-        )
+            &terminal.terminal,
+            observed.as_ref(),
+        ) {
+            Ok(authorized) => Either::A(authorized),
+            Err(reason) => Either::B(reason.into()),
+        }
     }
 
     #[napi]
@@ -517,10 +530,15 @@ impl OfficeHookAuthority {
         &self,
         mut start: ClassInstance<'_, OfficeWorkspaceStart>,
         turn: &OfficePreparationTurn,
+        terminal: &OfficeSessionTerminal,
         admitted: bool,
     ) -> bool {
-        self.authority
-            .authorize_workspace_preparation(&mut start.0, &turn.0, admitted)
+        self.authority.authorize_workspace_preparation(
+            &mut start.0,
+            &turn.0,
+            &terminal.terminal,
+            admitted,
+        )
     }
 
     #[napi]

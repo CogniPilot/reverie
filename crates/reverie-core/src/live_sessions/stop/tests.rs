@@ -23,14 +23,15 @@ impl Fixture {
         let session = SessionIdentity::new(vec![1], SessionOrigin::default(), None, Rc::default());
         session.add_child(vec![4]);
         let runtime = Rc::new(RefCell::new(Runtime::new(vec![2], false, None)));
+        let pane = terminal();
         let (subject, hooks) =
-            SessionSubject::with_provider(Rc::clone(&session), Rc::clone(&runtime));
+            SessionSubject::with_provider(Rc::clone(&session), Rc::clone(&runtime), &pane);
         Self {
             hooks,
             subject,
             session,
             runtime,
-            pane: terminal(),
+            pane,
         }
     }
 

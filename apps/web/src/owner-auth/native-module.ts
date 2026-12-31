@@ -1069,8 +1069,11 @@ interface NativeDirectPtyVacancy {
 
 export type NativeTerminalClientKind = 'interactive' | 'shell' | 'prompt';
 export type NativeSessionStartKind = 'interactive' | 'shell';
-export type NativeSessionStartRoute = 'mux' | 'direct' | 'retained-pane';
-type NativeSessionStartDecision = NativeSessionStartRoute | 'changed' | 'boxed-mux-required' |
+interface NativeSessionStartObservation {
+  admitted: boolean; mux: boolean; muxRequested: boolean; pane: boolean; client: boolean;
+  ownerStop: boolean;
+}
+export type NativeSessionStartRefusal = 'changed' | 'boxed-mux-required' |
   'local-mux-required' | 'closing' | 'owner-stop-held' | 'respawn-blocked' | 'running';
 
 interface NativeSessionPersistence {
@@ -1111,10 +1114,6 @@ export interface NativeSessionTerminal {
   savedAttachmentHistory(): string | null | undefined;
   retainPermissionRecipe(): void;
   persistedSnapshot<State extends object>(state: State, facts: NativeSessionPersistence): State;
-  sessionStartDecision(kind: NativeSessionStartKind, observation: {
-    admitted: boolean; mux: boolean; muxRequested: boolean; pane: boolean; client: boolean;
-    ownerStop: boolean; boxedContinuation: boolean; resourceReplacement: boolean;
-  }): NativeSessionStartDecision;
   directPtyVacancy(): NativeDirectPtyVacancy | null | undefined;
   directPtyVacancyCurrent(vacancy: NativeDirectPtyVacancy): boolean;
   bindClient(kind: NativeTerminalClientKind): NativeTerminalClientObservation;
@@ -1926,7 +1925,7 @@ export interface NativeWorkspaceStart {
 export type NativeWorkspaceStartStep = 'complete' | 'observe-pane' | 'publish' | 'stopped' | 'changed' |
   'provider-unconfirmed' | 'attachment-unconfirmed';
 export type NativeWorkspaceStartFailure = 'stopped' | 'provider-unconfirmed' | 'refused';
-type WorkspaceLaunchEffect = 'prepare' | NativeSessionStartRoute;
+type WorkspaceLaunchEffect = 'prepare' | 'direct' | 'mux' | 'retained-pane';
 
 declare const workspaceCompletionTurn: unique symbol;
 export interface NativeWorkspaceCompletionTurn {
@@ -2039,16 +2038,16 @@ export interface NativeHookAuthority {
   admitManagedPoll(live: boolean, capability: HookCapability | undefined, presented?: string): NativeManagedPollAdmission;
   managedPollCurrent(lease: NativeManagedPollLease, live: boolean, capability?: HookCapability): boolean;
   retainWorkspacePreparation(preparation?: NativeWorkspaceHookPreparation): void;
-  beginWorkspaceStart(prepareProvider: boolean): NativeWorkspaceStart | null | undefined;
+  beginWorkspaceStart(kind: NativeSessionStartKind): NativeWorkspaceStart | null | undefined;
   configureWorkspaceStart(start: NativeWorkspaceStart, configuration: HookConfiguration): boolean;
   configurePreparedWorkspaceStart(start: NativeWorkspaceStart, workspace: string): boolean;
-  reserveWorkspaceLaunch(start: NativeWorkspaceStart,
-    route: NativeSessionStartRoute): NativeEffectDriver<WorkspaceLaunchEffect> | null | undefined;
-  authorizeWorkspaceLaunch(start: NativeWorkspaceStart, turn: NativeEffectTurn<WorkspaceLaunchEffect>,
-    observed?: NativeSessionStartRoute): boolean;
+  reserveTerminalLaunch(start: NativeWorkspaceStart, terminal: NativeSessionTerminal,
+    observed: NativeSessionStartObservation): NativeEffectDriver<WorkspaceLaunchEffect> | NativeSessionStartRefusal;
+  authorizeTerminalLaunch(start: NativeWorkspaceStart, turn: NativeEffectTurn<WorkspaceLaunchEffect>,
+    terminal: NativeSessionTerminal, observed?: NativeSessionStartObservation): boolean | NativeSessionStartRefusal;
   reserveWorkspacePreparation(start: NativeWorkspaceStart): NativeProviderPreparation | null | undefined;
   authorizeWorkspacePreparation(start: NativeWorkspaceStart, turn: NativeProviderPreparationTurn,
-    admitted: boolean): boolean;
+    terminal: NativeSessionTerminal, admitted: boolean): boolean;
   workspaceStartCurrent(start: NativeWorkspaceStart, preparing: boolean): boolean;
   finishWorkspaceStart(start: NativeWorkspaceStart): boolean;
   reserveWorkspaceCompletion(start: NativeWorkspaceStart,
@@ -3462,6 +3461,9 @@ export function nativeOffice(): OfficeModule {
   ] as const) {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');
   }
+  requireNativeMethods(candidate.OfficeHookAuthority, [
+    'beginWorkspaceStart', 'reserveTerminalLaunch', 'authorizeTerminalLaunch', 'authorizeWorkspacePreparation',
+  ]);
   requireNativeMethods(candidate.OfficeSessionTerminal, [
     'takeMuxStartupDelivery', 'directPtyVacancy', 'directPtyVacancyCurrent',
     'bindClient', 'bindDirectClient', 'platformOutput', 'clientOutputCurrent', 'beginClientExit', 'clientExitCurrent', 'finishClientExit',

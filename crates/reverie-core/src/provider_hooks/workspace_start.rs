@@ -158,7 +158,7 @@ impl Authority {
         &self,
         start: &mut WorkspaceStart,
     ) -> Option<Driver<PreparationEffect>> {
-        if !start.may_prepare(self) {
+        if !start.may_prepare(self) || !start.launch.as_ref()?.preparing() {
             return None;
         }
         start.preparation.as_mut()?.reserve()
@@ -168,9 +168,15 @@ impl Authority {
         &self,
         start: &mut WorkspaceStart,
         turn: &Turn<PreparationEffect>,
+        terminal: &crate::session_terminal::SessionTerminal,
         admitted: bool,
     ) -> bool {
-        let current = admitted && start.may_prepare(self);
+        let current = admitted
+            && start.may_prepare(self)
+            && start
+                .launch
+                .as_ref()
+                .is_some_and(|launch| launch.preparing() && launch.transport_current(terminal));
         start
             .preparation
             .as_mut()
@@ -278,12 +284,21 @@ impl Authority {
                 .launch
                 .as_ref()
                 .is_some_and(|launch| !launch.completed())
-            || !self.workspace_start_current(start, ticket.is_none())
+            || !self.workspace_start_current(start, false)
         {
             return WorkspaceStartStep::Changed;
         }
+        // The retained-pane restart already published its provider. It advances
+        // the hook epoch and must never publish a second workspace dispatch.
+        let restarted = start
+            .launch
+            .as_ref()
+            .is_some_and(launch::WorkspaceLaunch::retained_pane);
+        if restarted && ticket.is_some() {
+            return WorkspaceStartStep::Changed;
+        }
         let Some(ticket) = ticket else {
-            if publication.is_some() || !start.preparation_current(self) {
+            if publication.is_some() || (!restarted && !start.preparation_current(self)) {
                 return WorkspaceStartStep::Changed;
             }
             start.completion = Completion::Finished;

@@ -29,15 +29,16 @@ impl Fixture {
         let session = test_session(vec![1]);
         live.register(Rc::clone(&session), false).unwrap();
         let runtime = Rc::new(RefCell::new(Runtime::new(vec![2], false, None)));
+        let pane = terminal();
         let (subject, hooks) =
-            SessionSubject::with_provider(Rc::clone(&session), Rc::clone(&runtime));
+            SessionSubject::with_provider(Rc::clone(&session), Rc::clone(&runtime), &pane);
         Self {
             hooks,
             subject,
             live,
             session,
             runtime,
-            pane: terminal(),
+            pane,
         }
     }
 

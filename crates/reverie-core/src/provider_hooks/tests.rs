@@ -310,14 +310,15 @@ fn retirement_releases_only_the_original_workspace_start() {
 fn interactive_dispatch_requires_the_original_provider_preparation() {
     use crate::provider_launch::preparation::PreparationEffect;
 
-    let mut office = Authority::default();
-    let mut start = office.begin_workspace_start(true).unwrap();
+    let terminal = test_terminal();
+    let mut office = Authority::for_terminal(&SessionSubject::fixture(), &terminal);
+    let mut start = office.preparing_start(&terminal);
     let mut ticket = dispatch(&office, "prepared-interactive");
     assert!(!ticket.bind_workspace_start(&office, &start));
     let driver = office.reserve_workspace_preparation(&mut start).unwrap();
     assert!(office.reserve_workspace_preparation(&mut start,).is_none());
     for turn in driver.take_turns().unwrap() {
-        assert!(office.authorize_workspace_preparation(&mut start, &turn, true));
+        assert!(office.authorize_workspace_preparation(&mut start, &turn, &terminal, true));
         if turn.effect() != PreparationEffect::Complete {
             assert!(!ticket.bind_workspace_start(&office, &start));
         }
@@ -325,11 +326,11 @@ fn interactive_dispatch_requires_the_original_provider_preparation() {
     assert!(ticket.bind_workspace_start(&office, &start));
 
     assert!(office.finish_workspace_start(&start));
-    let mut revoked = office.begin_workspace_start(true).unwrap();
+    let mut revoked = office.preparing_start(&terminal);
     let driver = office.reserve_workspace_preparation(&mut revoked).unwrap();
     let first = driver.take_turns().unwrap().next().unwrap();
     office.fence();
-    assert!(!office.authorize_workspace_preparation(&mut revoked, &first, true));
+    assert!(!office.authorize_workspace_preparation(&mut revoked, &first, &terminal, true));
     assert!(!dispatch(&office, "revoked-interactive").bind_workspace_start(&office, &revoked));
 }
 

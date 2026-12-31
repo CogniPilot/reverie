@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { Session, ProviderDispatchUnconfirmedError } from '../src/session.js';
 import { runtimeSwitches } from '../src/session-restart-policy.js';
 import { planTarget } from './helpers/plan-target.js';
+import { sessionTerminal } from './helpers/session-terminal.js';
 import { StateStore, StatePublicationUnconfirmedError, AcknowledgedStateWriteError } from '../src/state-store.js';
 import * as storeModule from '../src/state-store.js';
 import { nativeOffice } from '../src/owner-auth/native-module.js';
@@ -107,6 +108,20 @@ function disk() {
     };
   };
 }
+
+it('refuses a direct launch after a temporary client came and went during preparation', async () => {
+  const original = session();
+  const terminal = sessionTerminal(original);
+  const prepare = vi.spyOn(original, 'applyFullAccessDefault').mockImplementationOnce(async () => {
+    terminal.bindClient('shell');
+    terminal.clearClient();
+    return false;
+  });
+  await expect(original.startInteractive()).rejects.toThrow('Session launch authorization changed');
+  expect(prepare).toHaveBeenCalledOnce();
+  expect(spawn).not.toHaveBeenCalled();
+  expect(Object.hasOwn(store.getState(), PROVIDER_LAUNCH_DISK_KEY)).toBe(false);
+});
 
 it('acknowledges the original intent and private full snapshot BEFORE the direct shell spawn', async () => {
   const original = session({ envOverrides: { CLAUDE_CONFIG_DIR: '/synthetic/original-account' } });

@@ -57,9 +57,10 @@ impl SessionSubject {
     pub fn with_provider(
         session: Rc<SessionIdentity>,
         runtime: Rc<RefCell<Runtime>>,
+        terminal: &crate::session_terminal::SessionTerminal,
     ) -> (Self, Authority) {
         let subject = Self::new(session, runtime);
-        let authority = Authority::new(&subject);
+        let authority = Authority::for_terminal(&subject, terminal);
         (subject, authority)
     }
 
@@ -305,13 +306,24 @@ mod tests {
     #[test]
     fn identical_reselection_revokes_the_remaining_provider_preparation() {
         let subject = SessionSubject::fixture();
-        let mut office = Authority::new(&subject);
-        let mut start = office.begin_workspace_start(true).unwrap();
+        let terminal = crate::provider_hooks::test_terminal();
+        let mut office = Authority::for_terminal(&subject, &terminal);
+        let mut start = office.preparing_start(&terminal);
         let driver = office.reserve_workspace_preparation(&mut start).unwrap();
         let mut turns = driver.take_turns().unwrap();
-        assert!(office.authorize_workspace_preparation(&mut start, &turns.next().unwrap(), true));
+        assert!(office.authorize_workspace_preparation(
+            &mut start,
+            &turns.next().unwrap(),
+            &terminal,
+            true
+        ));
         subject.runtime.borrow_mut().select(vec![1], false);
-        assert!(!office.authorize_workspace_preparation(&mut start, &turns.next().unwrap(), true));
+        assert!(!office.authorize_workspace_preparation(
+            &mut start,
+            &turns.next().unwrap(),
+            &terminal,
+            true
+        ));
         assert!(!office.workspace_start_current(&start, false));
         assert!(office.finish_workspace_start(&start));
     }

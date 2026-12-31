@@ -66,8 +66,8 @@ pub use pane_reads::{
 pub use persistence::{OfficeSessionPersistence, OfficeSessionSnapshotKind};
 pub use provider_checks::OfficeProviderRead;
 pub use startup::{
-    OfficeDirectPtyVacancy, OfficeSessionStartDecision, OfficeSessionStartKind,
-    OfficeSessionStartObservation,
+    OfficeDirectPtyVacancy, OfficeSessionStartKind, OfficeSessionStartObservation,
+    OfficeSessionStartRefusal,
 };
 pub use stop::{
     OfficeMuxEndReply, OfficeSessionStop, OfficeStopClient, OfficeStopClientEffect,
@@ -257,7 +257,8 @@ pub fn office_create_session_controls(
     if config.restored_unconfirmed_input == Some(true) {
         terminal.hold_unconfirmed_input();
     }
-    let (subject, authority) = SessionSubject::with_provider(source.shared(), runtime.shared());
+    let (subject, authority) =
+        SessionSubject::with_provider(source.shared(), runtime.shared(), &terminal);
     let hooks = super::provider_hooks::OfficeHookAuthority {
         authority,
         placement: reverie_core::provider_launch::LaunchPlacement::new(

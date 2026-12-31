@@ -43,7 +43,9 @@ impl Transport {
 
 pub struct LaunchPlacement {
     pane: PanePlacement,
-    role: Role,
+    viewer: bool,
+    resource: bool,
+    continuation: bool,
     socket: Option<String>,
 }
 
@@ -86,19 +88,34 @@ impl LaunchPlacement {
         resource: bool,
         continuation: bool,
     ) -> Self {
-        let role = if viewer {
+        Self {
+            pane,
+            viewer,
+            resource,
+            continuation,
+            socket: socket.filter(|s| !s.is_empty()),
+        }
+    }
+
+    // A viewer can still require its original transport. Keep those restrictions
+    // even when viewing takes precedence over dispatch in the role selection.
+    pub fn resource_replacement(&self) -> bool {
+        self.resource
+    }
+
+    pub fn boxed_continuation(&self) -> bool {
+        self.continuation
+    }
+
+    fn role(&self) -> Role {
+        if self.viewer {
             Role::Viewer
-        } else if resource {
+        } else if self.resource {
             Role::Resource
-        } else if continuation {
+        } else if self.continuation {
             Role::Continuation
         } else {
             Role::Ordinary
-        };
-        Self {
-            pane,
-            role,
-            socket: socket.filter(|s| !s.is_empty()),
         }
     }
 
@@ -111,10 +128,11 @@ impl LaunchPlacement {
             } => (multiplexed, docker_launch),
         };
         let prompt = matches!(request, LaunchRequest::Prompt);
-        if docker_launch && !matches!(self.role, Role::Continuation) {
+        let role = self.role();
+        if docker_launch && !matches!(role, Role::Continuation) {
             return None;
         }
-        match self.role {
+        match role {
             Role::Viewer => return (!prompt).then_some(LaunchPath::Viewer),
             Role::Continuation if self.pane == PanePlacement::Docker && !prompt => {
                 return Some(if docker_launch {
@@ -132,7 +150,7 @@ impl LaunchPlacement {
         {
             return None;
         }
-        if matches!(self.role, Role::Resource) {
+        if matches!(role, Role::Resource) {
             return Some(LaunchPath::Resource(self.socket.clone()));
         }
         match self.pane {
