@@ -10,20 +10,25 @@ export async function acknowledgeMuxFixture(options: CreateSessionOptions | Resp
     options.onViewerDispatch?.();
     return;
   }
+  const issue = await prepareMuxFixture(options);
+  options.onProviderDispatch?.();
+  issue();
+}
+
+/** Stop at the writer acknowledgement so tests can distinguish claim from execution. */
+export async function prepareMuxFixture(options: CreateSessionOptions | RespawnPaneOptions): Promise<() => void> {
   const publication = options.providerLaunch;
   const subject = options.providerSubject;
   if (!publication || !subject) throw new Error('Actual original Session publication required by mux fixture');
-  await publication.prepare(
-    subject,
-    Object.freeze({
-      kind: 'mux',
-      sessionId: options.sessionId,
-      owner: options.owner ?? null,
-      mode: options.mode,
-      cwd: options.workingDir,
-      command: 'synthetic-physical-mux-port',
-      environment: Object.freeze({ ...options.envOverrides }),
-    })
-  );
-  options.onProviderDispatch?.();
+  const execution = Object.freeze({
+    kind: 'mux' as const,
+    sessionId: options.sessionId,
+    owner: options.owner ?? null,
+    mode: options.mode,
+    cwd: options.workingDir,
+    command: 'synthetic-physical-mux-port',
+    environment: Object.freeze({ ...options.envOverrides }),
+  });
+  await publication.prepare(subject, execution);
+  return () => publication.takeMuxDispatch(subject, execution);
 }

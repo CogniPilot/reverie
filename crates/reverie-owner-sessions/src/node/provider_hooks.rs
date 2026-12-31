@@ -16,7 +16,7 @@ use reverie_core::provider_launch::{LaunchPath, LaunchPlacement, LaunchRequest};
 use reverie_core::{
     live_sessions::effects::{Driver, Turn},
     provider_hooks::{
-        Admission, Approval, Authority, Begin, Capability, Configuration, Dispatch, Generation,
+        Admission, Approval, Authority, Capability, Configuration, Dispatch, Generation,
         ManagedPollAdmission, ManagedPollLease, Publication, PublicationScope, Report, Settlement,
         StoppedPublication, Supervisor, WorkspaceCompletionEffect, WorkspaceLaunchEffect,
         WorkspacePreparation, WorkspaceStart, WorkspaceStartFailure, WorkspaceStartStep,
@@ -268,9 +268,31 @@ pub enum OfficeWorkspaceStartFailure {
 }
 
 #[napi(object)]
+pub struct OfficeHookPublicationEffects {
+    pub initial: bool,
+    pub local_mux: bool,
+}
+
+#[napi(object)]
 pub struct OfficeHookSettlement {
     pub succeeded: bool,
     pub fenced: bool,
+    pub published: Option<OfficeHookPublicationEffects>,
+}
+
+impl From<Settlement> for OfficeHookSettlement {
+    fn from(result: Settlement) -> Self {
+        Self {
+            succeeded: result.succeeded(),
+            fenced: result.fenced(),
+            published: match result {
+                Settlement::Published { initial, local_mux } => {
+                    Some(OfficeHookPublicationEffects { initial, local_mux })
+                }
+                Settlement::Confirmed | Settlement::Rejected { .. } => None,
+            },
+        }
+    }
 }
 
 #[napi]
@@ -675,21 +697,34 @@ impl OfficeHookAuthority {
     }
 
     #[napi]
-    pub fn begin(
+    pub fn claim_dispatch(
         &mut self,
         mut ticket: ClassInstance<'_, OfficeHookDispatch>,
-        publication: Option<ClassInstance<'_, OfficeProviderLaunch>>,
-    ) -> Option<bool> {
-        let publication = publication.as_deref().map(|launch| &launch.publication);
-        match ticket.dispatch.begin(&mut self.authority, publication) {
-            Begin::Dispatched { fenced } => Some(fenced),
-            Begin::Changed | Begin::Settled => None,
-        }
+        acknowledged: bool,
+        mut publication: Option<ClassInstance<'_, OfficeProviderLaunch>>,
+    ) -> napi::Result<bool> {
+        let publication = publication
+            .as_deref_mut()
+            .map(|launch| &mut launch.publication);
+        ticket
+            .dispatch
+            .begin(&mut self.authority, publication, acknowledged)
+            .map_err(|error| Error::from_reason(error.message()))
     }
 
     #[napi]
-    pub fn prepare(&mut self, ticket: ClassInstance<'_, OfficeHookDispatch>) -> bool {
-        ticket.dispatch.prepare(&mut self.authority)
+    pub fn prepare_dispatch(
+        &mut self,
+        mut ticket: ClassInstance<'_, OfficeHookDispatch>,
+        current: bool,
+        mut publication: Option<ClassInstance<'_, OfficeProviderLaunch>>,
+    ) -> bool {
+        let publication = publication
+            .as_deref_mut()
+            .map(|launch| &mut launch.publication);
+        ticket
+            .dispatch
+            .prepare(&mut self.authority, publication, current)
     }
 
     #[napi]
@@ -738,14 +773,16 @@ impl OfficeHookAuthority {
         let publication = publication
             .as_deref_mut()
             .map(|launch| &mut launch.publication);
-        let Settlement { succeeded, fenced } = ticket.dispatch.settle(
-            &mut self.authority,
-            success,
-            current_transport,
-            publication,
-            transport_pid,
-        );
-        OfficeHookSettlement { succeeded, fenced }
+        ticket
+            .dispatch
+            .settle(
+                &mut self.authority,
+                success,
+                current_transport,
+                publication,
+                transport_pid,
+            )
+            .into()
     }
 }
 

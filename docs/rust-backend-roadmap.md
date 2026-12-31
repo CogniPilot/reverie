@@ -158,6 +158,15 @@ checks for cancellation before delivery and again when the console receives
 the callback. The console still applies the remaining session changes,
 submits writes and reports failures to subscribers.
 
+On the port branch, Rust claims the provider intent and revokes the prior
+hook generation in one operation. The console delivers the notification
+and reports the current transport. Only the original dispatch can then
+release its terminal command. Replacing the provider revokes that permission
+even if the owner and runtime stay the same. A returned PID cannot confirm
+a launch without the terminal consuming its permission. Rust selects the
+initial launch and local hook updates once, even on a repeated reply.
+Attaching a viewer leaves the provider and its launch approval alone.
+
 The Rust writer binds a provider launch to the admitted operation and the
 current revision of the original state writer. It projects the intent from
 that launch's scope, attempt and recipe alongside the saved session. Only

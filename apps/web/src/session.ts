@@ -1066,12 +1066,13 @@ export class Session extends EventEmitter {
       onDispatch: () => {
         if (!ticket.staged) throw new Error('Session launch dispatch was already settled');
         if (!admitEffect()) throw new Error('Session launch generation changed');
-        publication?.claim();
+        const fenced = hooks ? hooks.claim() : this.#hooks.claimDispatch(ticket, false);
         if (publication) this.#lastProviderLaunch = publication;
-        const fenced = hooks ? hooks.begin() : this.#hooks.begin(ticket);
-        if (fenced == null) throw new Error('Session launch generation changed');
         if (fenced) this._noticeWorkspaceHookFence();
-        if (!current() || !this.#hooks.prepare(ticket)) throw new Error('Session launch generation changed');
+        const observed = current();
+        const prepared = hooks ? hooks.prepare(observed && configurationCurrent())
+          : this.#hooks.prepareDispatch(ticket, observed);
+        if (!prepared) throw new Error('Session launch generation changed');
       },
       adoptCreatedMuxSession: (subject) => {
         const refused = () => viewerOnly ? new MuxMutationRefusedError('changed')
@@ -1107,9 +1108,9 @@ export class Session extends EventEmitter {
         const result = hooks
           ? hooks.settle(success, providerCurrent, identity?.subject.pid)
           : this.#hooks.settle(ticket, success, observed);
-        if (result.succeeded && hooks && start) this.#initialLaunchProtocol = undefined;
+        if (result.published?.initial) this.#initialLaunchProtocol = undefined;
         if (result.fenced) this._noticeWorkspaceHookFence();
-        if (result.succeeded && !viewerOnly && transport === 'local-mux') this._publishLocalWorkspaceHooks();
+        if (result.published?.localMux) this._publishLocalWorkspaceHooks();
         return result.succeeded;
       },
     };

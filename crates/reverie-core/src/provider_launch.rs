@@ -8,8 +8,8 @@ pub use placement::{LaunchPath, LaunchPlacement, LaunchRequest, Transport};
 pub use writer::{Retirement, WriterAdmission};
 use writer::{Retirements, Writer};
 
-use crate::live_sessions::{SessionSelection, SessionSubject};
-use std::sync::Arc;
+use crate::live_sessions::{Revision, SessionSelection, SessionSubject};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Phase {
@@ -19,6 +19,7 @@ enum Phase {
     Preparing,
     Writing,
     Armed,
+    AwaitingHooks,
     Claimed,
     Returned,
     Held,
@@ -71,7 +72,46 @@ impl Denial {
 
 enum Origin {
     StandaloneShell,
-    Session(SessionSelection),
+    Session {
+        selection: SessionSelection,
+        provider: Revision,
+    },
+}
+
+/// A dispatch can observe the original terminal taking its permit. Only
+/// the publication, after checking the exact recipe, can record that fact.
+pub(crate) struct HookReceipt(OnceLock<()>);
+
+impl HookReceipt {
+    pub(crate) fn issued(&self) -> bool {
+        self.0.get().is_some()
+    }
+}
+
+enum Permit {
+    Independent,
+    Consumed,
+    Bound(Arc<HookReceipt>),
+}
+
+impl Permit {
+    fn receipt(&self) -> Option<&Arc<HookReceipt>> {
+        match self {
+            Self::Bound(receipt) => Some(receipt),
+            Self::Independent | Self::Consumed => None,
+        }
+    }
+
+    fn take(&mut self) -> bool {
+        match self {
+            Self::Independent => {
+                *self = Self::Consumed;
+                true
+            }
+            Self::Consumed => false,
+            Self::Bound(receipt) => receipt.0.set(()).is_ok(),
+        }
+    }
 }
 
 pub struct Publication {
@@ -80,9 +120,8 @@ pub struct Publication {
     writer: Writer,
     retirements: Retirements,
     recipe: Option<[u8; 32]>,
-    execution_issued: bool,
     direct_pty_reservation: Option<Arc<()>>,
-    hook_dispatch: Option<Arc<()>>,
+    permit: Permit,
 }
 
 /// One terminal dispatch reserved on an armed publication before the writer claim.
@@ -95,7 +134,10 @@ impl Publication {
     }
 
     pub fn for_session(subject: &SessionSubject) -> Self {
-        Self::new(Origin::Session(subject.select()))
+        Self::new(Origin::Session {
+            selection: subject.select(),
+            provider: subject.provider_revision(),
+        })
     }
 
     fn new(origin: Origin) -> Self {
@@ -105,16 +147,18 @@ impl Publication {
             writer: Writer::default(),
             retirements: Retirements::default(),
             recipe: None,
-            execution_issued: false,
             direct_pty_reservation: None,
-            hook_dispatch: None,
+            permit: Permit::Independent,
         }
     }
 
     fn selected(&self) -> bool {
         match &self.origin {
             Origin::StandaloneShell => true,
-            Origin::Session(selection) => selection.current(),
+            Origin::Session {
+                selection,
+                provider,
+            } => selection.current() && (self.permit.receipt().is_none() || provider.current()),
         }
     }
 
@@ -215,13 +259,21 @@ impl Publication {
     }
 
     pub fn claim(&mut self, current: bool) -> Result<(), Denial> {
+        if self.permit.receipt().is_some() {
+            return Err(Denial::ClaimProof);
+        }
+        self.claim_writer(current)?;
+        self.phase = Phase::Claimed;
+        Ok(())
+    }
+
+    fn claim_writer(&mut self, current: bool) -> Result<(), Denial> {
         self.check_armed()?;
         if !current || !self.acknowledged_unused() {
             self.phase = Phase::Held;
             return Err(Denial::ClaimProof);
         }
         self.writer.claim();
-        self.phase = Phase::Claimed;
         Ok(())
     }
 
@@ -284,10 +336,7 @@ impl Publication {
 
     fn take_execution(&mut self, recipe: [u8; 32], issued: Denial) -> Result<(), Denial> {
         self.require_claimed(recipe)?;
-        if std::mem::replace(&mut self.execution_issued, true) {
-            return Err(issued);
-        }
-        Ok(())
+        self.permit.take().then_some(()).ok_or(issued)
     }
 
     pub fn claimed(&self) -> bool {
@@ -303,31 +352,76 @@ impl Publication {
     }
 
     pub fn settle(&mut self, returned: bool) {
-        if self.hook_dispatch.is_none() {
+        if self.permit.receipt().is_none() {
             self.finish(returned);
         }
     }
 
-    pub(crate) fn bind_hook_dispatch(&mut self, selection: &SessionSelection) -> Option<Arc<()>> {
-        let Origin::Session(original) = &self.origin else {
+    pub(crate) fn bind_hook_dispatch(
+        &mut self,
+        selection: &SessionSelection,
+        revision: &Revision,
+    ) -> Option<Arc<HookReceipt>> {
+        let Origin::Session {
+            selection: original,
+            provider,
+        } = &self.origin
+        else {
             return None;
         };
-        if self.check_staged().is_err() || self.hook_dispatch.is_some() || !original.same(selection)
+        if self.check_staged().is_err()
+            || self.permit.receipt().is_some()
+            || !original.same(selection)
+            || !provider.same(revision)
+            || !provider.current()
         {
             return None;
         }
-        let key = Arc::new(());
-        self.hook_dispatch = Some(key.clone());
+        let key = Arc::new(HookReceipt(OnceLock::new()));
+        self.permit = Permit::Bound(Arc::clone(&key));
         Some(key)
     }
 
-    pub(crate) fn owns_hook_dispatch(&self, key: &Arc<()>) -> bool {
-        self.hook_dispatch
-            .as_ref()
+    pub(crate) fn owns_hook_dispatch(&self, key: &Arc<HookReceipt>) -> bool {
+        self.permit
+            .receipt()
             .is_some_and(|original| Arc::ptr_eq(original, key))
     }
 
-    pub(crate) fn settle_hook_dispatch(&mut self, key: &Arc<()>, returned: bool) {
+    /// Consume the durable receipt before notifying listeners. The terminal
+    /// cannot consume the execution permit until that notification returns.
+    pub(crate) fn claim_hook_dispatch(
+        &mut self,
+        key: &Arc<HookReceipt>,
+        current: bool,
+        advance_provider: impl FnOnce() -> Revision,
+    ) -> Result<(), Denial> {
+        if !self.owns_hook_dispatch(key) {
+            return Err(Denial::Binding);
+        }
+        self.claim_writer(current)?;
+        let Origin::Session { provider, .. } = &mut self.origin else {
+            return Err(Denial::Binding);
+        };
+        // Only this dispatch follows the fence. A later provider replacement
+        // revokes its permit even if the owner and runtime never change.
+        *provider = advance_provider();
+        self.phase = Phase::AwaitingHooks;
+        Ok(())
+    }
+
+    pub(crate) fn authorize_hook_dispatch(&mut self, key: &Arc<HookReceipt>) -> bool {
+        if self.phase != Phase::AwaitingHooks
+            || !self.owns_hook_dispatch(key)
+            || self.check_open().is_err()
+        {
+            return false;
+        }
+        self.phase = Phase::Claimed;
+        true
+    }
+
+    pub(crate) fn settle_hook_dispatch(&mut self, key: &Arc<HookReceipt>, returned: bool) {
         if self.owns_hook_dispatch(key) {
             self.finish(returned);
         }
@@ -336,7 +430,13 @@ impl Publication {
     fn finish(&mut self, returned: bool) {
         self.phase = match self.phase {
             Phase::Staged | Phase::Refused => Phase::Refused,
-            Phase::Claimed if returned && self.selected() => Phase::Returned,
+            Phase::Claimed
+                if returned
+                    && self.selected()
+                    && self.permit.receipt().is_none_or(|receipt| receipt.issued()) =>
+            {
+                Phase::Returned
+            }
             _ => Phase::Held,
         };
     }

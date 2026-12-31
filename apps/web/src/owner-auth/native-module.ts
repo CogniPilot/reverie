@@ -2064,15 +2064,19 @@ export interface NativeHookAuthority {
   stagePreparedWorkspace(workspace: string, preparation: NativeWorkspaceHookPreparation | undefined,
     observed: HookStartObservation): NativeHookDispatch;
   current(ticket: NativeHookDispatch): boolean;
-  begin(ticket: NativeHookDispatch, publication?: NativeProviderLaunch): boolean | null | undefined;
-  prepare(ticket: NativeHookDispatch): boolean;
+  claimDispatch(ticket: NativeHookDispatch, acknowledged: boolean, publication?: NativeProviderLaunch): boolean;
+  prepareDispatch(ticket: NativeHookDispatch, current: boolean, publication?: NativeProviderLaunch): boolean;
   canAdopt(ticket: NativeHookDispatch): boolean;
   adopt(ticket: NativeHookDispatch): boolean;
   beginWorkerPaneCheck(ticket: NativeHookDispatch, pid: number, returnedPid?: number): boolean;
   observeWorkerPane(ticket: NativeHookDispatch, livePid: number | undefined, current: boolean): boolean;
   bindInitialLaunch(original: NativeHookPublication): boolean;
   checkInitialLaunch(protocolCurrent: boolean): boolean;
-  settle(ticket: NativeHookDispatch, success: boolean, currentTransport: boolean, publication?: NativeProviderLaunch, transportPid?: number): { succeeded: boolean; fenced: boolean };
+  settle(ticket: NativeHookDispatch, success: boolean, currentTransport: boolean, publication?: NativeProviderLaunch, transportPid?: number): {
+    succeeded: boolean;
+    fenced: boolean;
+    published?: { initial: boolean; localMux: boolean } | null;
+  };
 }
 
 export interface NativeSubmitCheck {
@@ -3464,6 +3468,7 @@ export function nativeOffice(): OfficeModule {
   }
   requireNativeMethods(candidate.OfficeHookAuthority, [
     'beginWorkspaceStart', 'reserveTerminalLaunch', 'authorizeTerminalLaunch', 'authorizeWorkspacePreparation',
+    'claimDispatch', 'prepareDispatch',
   ]);
   requireNativeMethods(candidate.OfficeSessionTerminal, [
     'takeMuxStartupDelivery', 'directPtyVacancy', 'directPtyVacancyCurrent',

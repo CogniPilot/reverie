@@ -310,6 +310,10 @@ impl Authority {
         {
             return WorkspaceStartStep::Changed;
         }
+        if !ticket.execution_issued(publication) {
+            start.completion = Completion::Finished;
+            return Self::unconfirmed(ticket, publication);
+        }
         let identity = Arc::clone(ticket.identity());
         if ticket.needs_pane_observation() {
             start.completion = Completion::Observing(identity);
@@ -334,6 +338,10 @@ impl Authority {
         {
             return WorkspaceStartStep::Complete;
         }
+        Self::unconfirmed(ticket, publication)
+    }
+
+    fn unconfirmed(ticket: &Dispatch, publication: Option<&Publication>) -> WorkspaceStartStep {
         if ticket.attempted(publication.is_some_and(Publication::fenced), true) {
             WorkspaceStartStep::ProviderUnconfirmed
         } else {

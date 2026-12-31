@@ -12,7 +12,7 @@ use crate::{
     live_sessions::{Revision, SessionSelection, SessionSubject},
     session_waits::Signal,
 };
-pub use dispatch::{Begin, Dispatch, Settlement};
+pub use dispatch::{Dispatch, DispatchError, Settlement};
 use effects::SupervisedSequence;
 pub use effects::{Effects, Prompt, Report, Supervisor};
 pub use managed_poll::{ManagedPollAdmission, ManagedPollLease};

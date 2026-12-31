@@ -1,11 +1,13 @@
 use super::pane_check::PaneCheck;
 use super::{Authority, Configuration, Evidence, Generation, HookEpoch, WorkspaceStart};
-use crate::provider_launch::{LaunchPath, Publication};
+use crate::live_sessions::Revision;
+use crate::provider_launch::{Denial, HookReceipt, LaunchPath, Publication};
 use std::sync::Arc;
 
 enum Phase {
     Staged,
-    Dispatched { epoch: u64, handoff: bool },
+    Notifying { epoch: u64 },
+    Authorized { epoch: u64, handoff: bool },
     Finished { epoch: u64, outcome: End },
 }
 
@@ -16,25 +18,49 @@ enum End {
     Succeeded,
 }
 
-pub enum Begin {
-    Dispatched { fenced: bool },
+#[derive(Debug, Eq, PartialEq)]
+pub enum DispatchError {
     Settled,
     Changed,
+    Publication(Denial),
 }
 
-pub struct Settlement {
-    pub succeeded: bool,
-    pub fenced: bool,
+impl DispatchError {
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::Settled => "Session launch dispatch was already settled",
+            Self::Changed => "Session launch generation changed",
+            Self::Publication(denial) => denial.message(),
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum Settlement {
+    Rejected { fenced: bool },
+    Confirmed,
+    Published { initial: bool, local_mux: bool },
+}
+
+impl Settlement {
+    pub fn succeeded(&self) -> bool {
+        !matches!(self, Self::Rejected { .. })
+    }
+
+    pub fn fenced(&self) -> bool {
+        matches!(self, Self::Rejected { fenced: true })
+    }
 }
 
 /// Private launch ticket. An attachment can never commit another provider start.
 pub struct Dispatch {
     binding: HookEpoch,
+    original_provider: Revision,
     identity: Arc<()>,
     configuration: Configuration,
     generation: Option<Generation>,
     path: LaunchPath,
-    publication_key: Option<Arc<()>>,
+    publication_key: Option<Arc<HookReceipt>>,
     pane_check: PaneCheck,
     workspace_start: Option<Arc<crate::live_sessions::SessionSelection>>,
     phase: Phase,
@@ -49,6 +75,7 @@ impl Dispatch {
     ) -> Self {
         Self {
             binding: authority.capture(),
+            original_provider: authority.provider_revision(),
             identity: Arc::new(()),
             configuration,
             generation: generation
@@ -78,7 +105,11 @@ impl Dispatch {
     }
 
     pub fn dispatched(&self) -> bool {
-        matches!(self.phase, Phase::Dispatched { .. })
+        matches!(self.phase, Phase::Authorized { .. })
+            && self
+                .publication_key
+                .as_ref()
+                .map_or_else(|| self.viewer_only(), |receipt| receipt.issued())
     }
 
     pub(super) fn identity(&self) -> &Arc<()> {
@@ -112,7 +143,9 @@ impl Dispatch {
     pub fn current(&self, authority: &Authority) -> bool {
         let epoch = match self.phase {
             Phase::Staged => self.binding.epoch,
-            Phase::Dispatched { epoch, .. } | Phase::Finished { epoch, .. } => epoch,
+            Phase::Notifying { epoch }
+            | Phase::Authorized { epoch, .. }
+            | Phase::Finished { epoch, .. } => epoch,
         };
         self.binding.selected(authority)
             && epoch == authority.epoch
@@ -144,48 +177,91 @@ impl Dispatch {
         if self.viewer_only() || !self.staged() || self.publication_key.is_some() {
             return false;
         }
-        self.publication_key = publication.bind_hook_dispatch(&self.binding.selection);
+        self.publication_key =
+            publication.bind_hook_dispatch(&self.binding.selection, &self.original_provider);
         self.publication_key.is_some()
     }
 
-    pub fn begin(&mut self, authority: &mut Authority, publication: Option<&Publication>) -> Begin {
+    /// Claim the original writer and revoke old hook evidence in one turn.
+    /// Only the matching ticket may release the permit after notifications.
+    pub fn begin(
+        &mut self,
+        authority: &mut Authority,
+        publication: Option<&mut Publication>,
+        acknowledged: bool,
+    ) -> Result<bool, DispatchError> {
         if !self.staged() {
-            return Begin::Settled;
+            return Err(DispatchError::Settled);
+        }
+        if !self.owns(authority) {
+            return Err(DispatchError::Changed);
         }
         if !self.current(authority) {
             self.refuse();
-            return Begin::Changed;
+            return Err(DispatchError::Changed);
         }
-        if !self.matches_publication(publication)
-            || publication.is_some_and(|launch| !launch.claimed())
-        {
-            return Begin::Changed;
-        }
-        let fenced = !self.viewer_only();
-        if fenced {
-            authority.fence();
-        }
-        self.phase = Phase::Dispatched {
-            epoch: authority.epoch,
-            handoff: false,
+        let fenced = match (&self.publication_key, publication) {
+            (Some(key), Some(launch)) if launch.owns_hook_dispatch(key) => {
+                launch
+                    .claim_hook_dispatch(key, acknowledged, || {
+                        authority.fence();
+                        authority.provider_revision()
+                    })
+                    .map_err(DispatchError::Publication)?;
+                true
+            }
+            (None, None) if self.viewer_only() => false,
+            _ => return Err(DispatchError::Changed),
         };
-        Begin::Dispatched { fenced }
+        self.phase = Phase::Notifying {
+            epoch: authority.epoch,
+        };
+        Ok(fenced)
     }
 
-    /// Run after the caller has delivered the fence notification and rechecked
-    /// its live session and transport. A listener can invalidate the dispatch.
-    pub fn prepare(&self, authority: &mut Authority) -> bool {
-        if !matches!(self.phase, Phase::Dispatched { .. }) || !self.current(authority) {
+    /// A listener can synchronously invalidate this dispatch. A rejected
+    /// observation from the original transport closes its only permit.
+    pub fn prepare(
+        &mut self,
+        authority: &mut Authority,
+        mut publication: Option<&mut Publication>,
+        current_transport: bool,
+    ) -> bool {
+        if !matches!(self.phase, Phase::Notifying { .. })
+            || !self.owns(authority)
+            || !self.matches_publication(publication.as_deref())
+        {
+            return false;
+        }
+        if !current_transport
+            || !self.current(authority)
+            || !self.authorize_execution(publication.as_deref_mut())
+        {
+            self.finish_publication(publication, false);
+            self.finish(authority.epoch, End::Failed, false);
             return false;
         }
         if let Some(generation) = &self.generation {
             authority.publish(Evidence::Preparing(generation.clone()));
         }
+        self.phase = Phase::Authorized {
+            epoch: authority.epoch,
+            handoff: false,
+        };
         true
     }
 
+    fn authorize_execution(&self, publication: Option<&mut Publication>) -> bool {
+        match (&self.publication_key, publication) {
+            (Some(key), Some(launch)) => launch.authorize_hook_dispatch(key),
+            (None, None) => self.viewer_only(),
+            _ => false,
+        }
+    }
+
     pub fn can_adopt(&self, authority: &Authority) -> bool {
-        matches!(self.phase, Phase::Dispatched { handoff: false, .. })
+        self.dispatched()
+            && matches!(self.phase, Phase::Authorized { handoff: false, .. })
             && self.current(authority)
             && self.pane_check.allows_handoff()
     }
@@ -194,7 +270,7 @@ impl Dispatch {
         if !self.can_adopt(authority) {
             return false;
         }
-        self.phase = Phase::Dispatched {
+        self.phase = Phase::Authorized {
             epoch: authority.epoch,
             handoff: true,
         };
@@ -223,7 +299,8 @@ impl Dispatch {
     pub fn attempted(&self, publication_fenced: bool, provider_only: bool) -> bool {
         let attempted = matches!(
             self.phase,
-            Phase::Dispatched { .. }
+            Phase::Notifying { .. }
+                | Phase::Authorized { .. }
                 | Phase::Finished {
                     outcome: End::Failed | End::Succeeded,
                     ..
@@ -241,32 +318,32 @@ impl Dispatch {
         transport_pid: Option<f64>,
     ) -> Settlement {
         if !self.owns(authority) || !self.matches_publication(publication.as_deref()) {
-            return Settlement {
-                succeeded: false,
-                fenced: false,
-            };
+            return Settlement::Rejected { fenced: false };
         }
         let current_transport = current_transport && self.pane_check.confirms(transport_pid);
-        if let Phase::Finished { outcome, .. } = self.phase {
-            if outcome == End::Succeeded && success {
-                return Settlement {
-                    succeeded: current_transport
-                        && self.current(authority)
-                        && publication.as_ref().is_none_or(|launch| launch.returned()),
-                    fenced: false,
-                };
-            }
-            if outcome != End::Succeeded {
-                self.finish_publication(publication, false);
-                return Settlement {
-                    succeeded: false,
-                    fenced: false,
-                };
-            }
+        if self.succeeded() && success {
+            return if current_transport
+                && self.current(authority)
+                && publication.as_deref().is_none_or(Publication::returned)
+            {
+                Settlement::Confirmed
+            } else {
+                Settlement::Rejected { fenced: false }
+            };
         }
-        let claimed = publication.as_ref().is_none_or(|launch| launch.claimed());
-        let result = self.settle_current(authority, success, current_transport && claimed);
-        self.finish_publication(publication, result.succeeded);
+        if matches!(
+            self.phase,
+            Phase::Finished {
+                outcome: End::Refused | End::Failed,
+                ..
+            }
+        ) {
+            self.finish_publication(publication, false);
+            return Settlement::Rejected { fenced: false };
+        }
+        let issued = self.execution_issued(publication.as_deref());
+        let result = self.settle_current(authority, success, current_transport && issued);
+        self.finish_publication(publication, result.succeeded());
         result
     }
 
@@ -280,7 +357,7 @@ impl Dispatch {
             if !success {
                 return self.finish(authority.epoch, End::Refused, false);
             }
-            return self.fail(authority, self.current(authority));
+            return self.fail(authority, !self.viewer_only() && self.current(authority));
         }
         let current = self.current(authority);
         if !success || !current_transport || !current {
@@ -293,6 +370,12 @@ impl Dispatch {
             seal(authority, self.configuration, self.generation());
         }
         self.finish(authority.epoch, End::Succeeded, false)
+    }
+
+    /// A successful port response alone cannot prove a provider was issued.
+    /// Callers first verify that this publication belongs to the ticket.
+    pub(super) fn execution_issued(&self, publication: Option<&Publication>) -> bool {
+        self.dispatched() && publication.is_none_or(Publication::claimed)
     }
 
     pub(super) fn matches_publication(&self, publication: Option<&Publication>) -> bool {
@@ -318,9 +401,13 @@ impl Dispatch {
 
     fn finish(&mut self, epoch: u64, outcome: End, fenced: bool) -> Settlement {
         self.phase = Phase::Finished { epoch, outcome };
-        Settlement {
-            succeeded: outcome == End::Succeeded,
-            fenced,
+        match outcome {
+            End::Succeeded if self.viewer_only() => Settlement::Confirmed,
+            End::Succeeded => Settlement::Published {
+                initial: self.workspace_start.is_some(),
+                local_mux: self.path == LaunchPath::LocalMux,
+            },
+            End::Failed | End::Refused => Settlement::Rejected { fenced },
         }
     }
 

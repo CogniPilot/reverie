@@ -29,7 +29,7 @@ import type {AuthUser} from '../src/types.js';
 import type {SseStreamManager} from '../src/web/sse-stream-manager.js';
 import type {CleanupManager} from '../src/utils/index.js';
 import type {MuxSession, CreateSessionOptions, RespawnPaneOptions} from '../src/mux-interface.js';
-import {acknowledgeMuxFixture} from './helpers/acknowledged-mux-fixture.js';
+import {acknowledgeMuxFixture, prepareMuxFixture} from './helpers/acknowledged-mux-fixture.js';
 import {TerminalLaneFault} from '../src/rust-front/terminal-lane-fault.js';
 import {generateHooksConfig} from '../src/hooks-config.js';
 import {nativeOffice} from '../src/owner-auth/native-module.js';
@@ -1309,6 +1309,45 @@ it.each(['busy', 'authority'] as const)('known pre-effect %s refusal preserves w
     expect(session.admitHookReport(token)).toBe('current');
     await post(token); expect((await waiting).json().data.wait.signal).toBe('stop');
   } finally {await app.close();}
+});
+
+it('keeps the mux permit unavailable until hook listeners return', async () => {
+  const session = await start();
+  const respawn = restartTransport(session);
+  const duringNotification = vi.fn();
+  respawn.mockImplementation(async options => {
+    const issue = await prepareMuxFixture(options);
+    session.once('workspaceHookGenerationChanged', () => {
+      duringNotification();
+      expect(issue).toThrow('Original provider dispatch receipt was not consumed');
+    });
+    options.onProviderDispatch?.();
+    expect(duringNotification).toHaveBeenCalledOnce();
+    issue();
+    expect(issue).toThrow('Original mux provider launch was already issued');
+    return 999_999_996;
+  });
+  expect(await session.restartCli()).toBe(true);
+  expect(session.providerDispatchHeld).toBe(false);
+  expect(respawn).toHaveBeenCalledOnce();
+});
+
+it('rejects a successful respawn reply without the original execution receipt', async () => {
+  const session = await start();
+  const originalPid = session.pid;
+  const respawn = restartTransport(session);
+  let issue!: () => void;
+  respawn.mockImplementation(async options => {
+    issue = await prepareMuxFixture(options);
+    options.onProviderDispatch?.();
+    return 999_999_996;
+  });
+  await expect(session.restartCli()).rejects.toBeInstanceOf(ProviderDispatchUnconfirmedError);
+  expect(session.providerDispatchHeld).toBe(true);
+  expect(session.pid).toBe(originalPid);
+  expect(issue).toThrow();
+  await expect(session.restartCli()).rejects.toBeInstanceOf(ProviderDispatchUnconfirmedError);
+  expect(respawn).toHaveBeenCalledOnce();
 });
 
 it.each(['null', 'throw'] as const)('holds uncertain dispatched provider without a second launch (%s)', async outcome => {

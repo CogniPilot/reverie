@@ -115,11 +115,15 @@ export class ProviderLaunchPublication {
     return this.#native.admitWriter(bound, current && (!this.#source.admitWrite || this.#source.admitWrite()), writer);
   }
 
-  /** Synchronous one-use claim immediately followed by the original physical effect. */
-  claim(): void {
+  #claimCurrent(): boolean {
     this.#native.checkArmed();
     this.assertCurrent();
-    this.#native.claim(this.acknowledged(this.#source.subject, 'current'));
+    return this.acknowledged(this.#source.subject, 'current');
+  }
+
+  /** Only standalone launches can claim without their hook authority. */
+  claim(): void {
+    this.#native.claim(this.#claimCurrent());
   }
 
   assertClaimed(subject: object | undefined, execution: ProviderLaunchExecution | DirectPtyExecution): void {
@@ -153,7 +157,8 @@ export class ProviderLaunchPublication {
     if (!ticket.bindPublication(this.#native))
       throw new Error('Original launch publication could not be bound to its hooks');
     return {
-      begin: () => authority.begin(ticket, this.#native),
+      claim: () => authority.claimDispatch(ticket, this.#claimCurrent(), this.#native),
+      prepare: (current: boolean) => authority.prepareDispatch(ticket, current, this.#native),
       settle: (success: boolean, current: boolean, pid?: number) =>
         authority.settle(ticket, success, current, this.#native, pid),
       reserveCompletion: (start: NativeWorkspaceStart) =>

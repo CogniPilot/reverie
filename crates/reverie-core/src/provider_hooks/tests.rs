@@ -1,5 +1,5 @@
 use super::*;
-use crate::provider_launch::{LaunchPath, Publication};
+use crate::provider_launch::{Denial, LaunchPath, Publication};
 
 fn dispatch(authority: &Authority, generation: &str) -> Dispatch {
     Dispatch::new(
@@ -10,14 +10,18 @@ fn dispatch(authority: &Authority, generation: &str) -> Dispatch {
     )
 }
 
-fn claimed_publication(authority: &Authority, ticket: &mut Dispatch) -> Publication {
+fn armed_publication(authority: &Authority, ticket: &mut Dispatch) -> Publication {
     let mut launch = Publication::for_session(&authority.subject);
     assert!(ticket.bind_publication(&mut launch));
     launch.prepare([19; 32]).unwrap();
     launch.admit_writer(true, true).unwrap().committed();
     launch.acknowledge(true).unwrap();
-    launch.claim(true).unwrap();
     launch
+}
+
+fn issue_mux(authority: &mut Authority, ticket: &mut Dispatch, launch: &mut Publication) {
+    assert!(ticket.prepare(authority, Some(launch), true));
+    launch.take_mux([19; 32]).unwrap();
 }
 
 #[test]
@@ -34,26 +38,190 @@ fn a_hook_cannot_bind_a_different_launch_with_identical_session_fields() {
 }
 
 #[test]
-fn only_a_settled_current_start_can_signal_completion() {
+fn dispatch_claim_requires_its_own_acknowledgement_and_provider_revision() {
     let mut authority = Authority::default();
-    let mut original = dispatch(&authority, "original");
-    let mut launch = claimed_publication(&authority, &mut original);
+    let mut ticket = dispatch(&authority, "original");
+    let mut launch = armed_publication(&authority, &mut ticket);
+    let epoch = authority.epoch();
+    let mut foreign = Authority::default();
+    assert_eq!(
+        ticket.begin(&mut foreign, Some(&mut launch), true),
+        Err(DispatchError::Changed)
+    );
+    assert!(ticket.staged());
+    assert_eq!(launch.claim(true), Err(Denial::ClaimProof));
+    assert!(launch.acknowledged_unused());
+    assert_eq!(
+        ticket.begin(&mut authority, Some(&mut launch), false),
+        Err(DispatchError::Publication(Denial::ClaimProof))
+    );
+    assert_eq!(authority.epoch(), epoch);
+    assert!(launch.acknowledged_unused());
+    assert!(
+        ticket
+            .begin(&mut authority, Some(&mut launch), true)
+            .is_err()
+    );
+    let mut earlier = Publication::for_session(&authority.subject);
+    authority.fence();
+    let mut replacement = dispatch(&authority, "original");
+    assert!(!replacement.bind_publication(&mut earlier));
+}
+
+#[test]
+fn an_execution_permit_cannot_escape_the_notification_turn() {
+    let mut authority = Authority::default();
+    let mut ticket = dispatch(&authority, "original");
+    let mut launch = armed_publication(&authority, &mut ticket);
+    let mut other = dispatch(&authority, "other");
+    let mut foreign = armed_publication(&authority, &mut other);
+    assert_eq!(
+        ticket.begin(&mut authority, Some(&mut launch), true),
+        Ok(true)
+    );
+    assert!(!launch.acknowledged_unused());
+    assert!(ticket.attempted(false, true));
+    assert!(!ticket.dispatched());
+    assert!(!ticket.can_adopt(&authority));
+    assert_eq!(launch.take_mux([19; 32]), Err(Denial::MissingClaim));
+    assert!(!ticket.prepare(&mut authority, Some(&mut foreign), true));
+    assert!(!ticket.prepare(&mut authority, Some(&mut launch), false));
+    assert!(!ticket.prepare(&mut authority, Some(&mut launch), true));
+    assert!(launch.take_mux([19; 32]).is_err());
+    assert!(launch.reserve_unused().is_err());
+    assert!(launch.reserve_stopped().is_ok());
+}
+
+#[test]
+fn provider_replacement_revokes_reserved_execution_even_after_preparation() {
+    for prepared in [false, true] {
+        let mut authority = Authority::default();
+        let mut ticket = dispatch(&authority, "original");
+        let mut launch = armed_publication(&authority, &mut ticket);
+        assert_eq!(
+            ticket.begin(&mut authority, Some(&mut launch), true),
+            Ok(true)
+        );
+        if prepared {
+            assert!(ticket.prepare(&mut authority, Some(&mut launch), true));
+        }
+        let mut next = dispatch(&authority, "successor");
+        let mut second = armed_publication(&authority, &mut next);
+        assert_eq!(
+            next.begin(&mut authority, Some(&mut second), true),
+            Ok(true)
+        );
+        issue_mux(&mut authority, &mut next, &mut second);
+        assert!(!ticket.prepare(&mut authority, Some(&mut launch), true));
+        assert_eq!(launch.take_mux([19; 32]), Err(Denial::Changed));
+        let denied = ticket.settle(&mut authority, true, true, Some(&mut launch), None);
+        assert!(!denied.succeeded() && !denied.fenced());
+        assert!(
+            next.settle(&mut authority, true, true, Some(&mut second), None)
+                .succeeded()
+        );
+    }
+}
+
+#[test]
+fn provider_success_without_issuing_the_terminal_command_stays_unconfirmed() {
+    let mut authority = Authority::default();
+    let mut start = authority.begin_workspace_start(false).unwrap();
+    let mut ticket = dispatch(&authority, "original");
+    assert!(ticket.bind_workspace_start(&authority, &start));
+    let mut launch = armed_publication(&authority, &mut ticket);
+    assert_eq!(
+        ticket.begin(&mut authority, Some(&mut launch), true),
+        Ok(true)
+    );
+    assert!(ticket.prepare(&mut authority, Some(&mut launch), true));
+    assert!(!ticket.prepare(&mut authority, Some(&mut launch), true));
+    assert!(!ticket.dispatched());
+    assert!(!ticket.adopt(&authority));
+    let (step, driver) =
+        authority.reserve_workspace_completion(&mut start, Some(&ticket), Some(&launch));
+    assert_eq!(step, WorkspaceStartStep::ProviderUnconfirmed);
+    assert!(driver.is_none());
+    let rejected = ticket.settle(&mut authority, true, true, Some(&mut launch), None);
+    assert_eq!(rejected, Settlement::Rejected { fenced: true });
+    assert!(!launch.returned());
+    assert!(launch.take_mux([19; 32]).is_err());
+    assert!(
+        !ticket
+            .settle(&mut authority, true, true, Some(&mut launch), None)
+            .succeeded()
+    );
     assert_eq!(
         authority.admit(true, Capability::Always, Some("original")),
         Admission::Refused
     );
-    assert!(matches!(
-        original.begin(&mut authority, Some(&launch)),
-        Begin::Dispatched { fenced: true }
-    ));
-    assert!(original.prepare(&mut authority));
+}
+
+#[test]
+fn direct_execution_and_workspace_publication_are_both_single_use() {
+    let mut authority = Authority::default();
+    let start = authority.begin_workspace_start(false).unwrap();
+    let mut ticket = Dispatch::new(
+        &authority,
+        Configuration::OptedOut,
+        LaunchPath::LocalPty,
+        None,
+    );
+    assert!(ticket.bind_workspace_start(&authority, &start));
+    let mut launch = armed_publication(&authority, &mut ticket);
+    let reservation = launch.reserve_direct_pty([19; 32]).unwrap();
+    assert_eq!(
+        ticket.begin(&mut authority, Some(&mut launch), true),
+        Ok(true)
+    );
+    assert_eq!(
+        launch.take_reserved_direct_pty([19; 32], &reservation),
+        Err(Denial::MissingClaim)
+    );
+    assert!(ticket.prepare(&mut authority, Some(&mut launch), true));
+    launch
+        .take_reserved_direct_pty([19; 32], &reservation)
+        .unwrap();
+    assert_eq!(
+        launch.take_reserved_direct_pty([19; 32], &reservation),
+        Err(Denial::DirectPtyIssued)
+    );
+    assert_eq!(
+        ticket.settle(&mut authority, true, true, Some(&mut launch), None),
+        Settlement::Published {
+            initial: true,
+            local_mux: false
+        }
+    );
+    assert_eq!(
+        ticket.settle(&mut authority, true, true, Some(&mut launch), None),
+        Settlement::Confirmed
+    );
+}
+
+#[test]
+fn only_a_settled_current_start_can_signal_completion() {
+    let mut authority = Authority::default();
+    let mut original = dispatch(&authority, "original");
+    let mut launch = armed_publication(&authority, &mut original);
+    assert_eq!(
+        authority.admit(true, Capability::Always, Some("original")),
+        Admission::Refused
+    );
+    assert_eq!(
+        original.begin(&mut authority, Some(&mut launch), true),
+        Ok(true)
+    );
+    issue_mux(&mut authority, &mut original, &mut launch);
     let preparing = authority.admit(true, Capability::Always, Some("original"));
     assert_eq!(preparing, Admission::Preparing);
     assert_eq!(preparing.signal("stop", true), None);
-    assert!(
-        original
-            .settle(&mut authority, true, true, Some(&mut launch), None)
-            .succeeded
+    assert_eq!(
+        original.settle(&mut authority, true, true, Some(&mut launch), None),
+        Settlement::Published {
+            initial: false,
+            local_mux: true
+        }
     );
     assert!(launch.returned());
     let current = authority.admit(true, Capability::Always, Some("original"));
@@ -73,37 +241,38 @@ fn only_a_settled_current_start_can_signal_completion() {
 fn a_stale_dispatch_cannot_revoke_a_successor_or_adopt_another_session() {
     let mut authority = Authority::default();
     let mut old = dispatch(&authority, "old");
-    let mut old_launch = claimed_publication(&authority, &mut old);
+    let mut old_launch = armed_publication(&authority, &mut old);
     let mut never_dispatched = dispatch(&authority, "never-dispatched");
     let mut unused_launch = Publication::for_session(&authority.subject);
     assert!(never_dispatched.bind_publication(&mut unused_launch));
-    assert!(matches!(
-        old.begin(&mut authority, Some(&old_launch)),
-        Begin::Dispatched { .. }
-    ));
-    assert!(old.prepare(&mut authority));
+    assert_eq!(
+        old.begin(&mut authority, Some(&mut old_launch), true),
+        Ok(true)
+    );
+    issue_mux(&mut authority, &mut old, &mut old_launch);
     let mut next = dispatch(&authority, "next");
-    let mut next_launch = claimed_publication(&authority, &mut next);
-    assert!(matches!(
-        next.begin(&mut authority, Some(&next_launch)),
-        Begin::Dispatched { .. }
-    ));
-    assert!(!old.prepare(&mut authority));
+    let mut next_launch = armed_publication(&authority, &mut next);
+    assert_eq!(
+        next.begin(&mut authority, Some(&mut next_launch), true),
+        Ok(true)
+    );
+    assert!(!old.prepare(&mut authority, Some(&mut old_launch), true));
     assert!(!old.adopt(&authority));
+    assert!(!next.adopt(&authority));
+    issue_mux(&mut authority, &mut next, &mut next_launch);
     assert!(next.adopt(&authority));
     assert!(!next.adopt(&authority));
-    assert!(next.prepare(&mut authority));
     assert!(
         next.settle(&mut authority, true, true, Some(&mut next_launch), None)
-            .succeeded
+            .succeeded()
     );
     assert!(
         !old.settle(&mut authority, false, false, Some(&mut old_launch), None)
-            .fenced
+            .fenced()
     );
     let stale =
         never_dispatched.settle(&mut authority, true, false, Some(&mut unused_launch), None);
-    assert!(!stale.succeeded && !stale.fenced);
+    assert!(!stale.succeeded() && !stale.fenced());
     assert_eq!(
         authority.admit(true, Capability::Always, Some("old")),
         Admission::Refused
@@ -117,7 +286,7 @@ fn a_stale_dispatch_cannot_revoke_a_successor_or_adopt_another_session() {
     assert!(
         !next
             .settle(&mut another, true, true, Some(&mut next_launch), None)
-            .succeeded
+            .succeeded()
     );
 }
 
@@ -132,15 +301,12 @@ fn viewer_activation_and_report_retries_do_not_prove_a_new_start() {
         Generation::parse("unused".into()),
     );
     assert!(viewer.generation().is_none());
-    assert!(matches!(
-        viewer.begin(&mut authority, None),
-        Begin::Dispatched { fenced: false }
-    ));
-    assert!(viewer.prepare(&mut authority));
+    assert_eq!(viewer.begin(&mut authority, None, false), Ok(false));
+    assert!(viewer.prepare(&mut authority, None, true));
     assert!(
         viewer
             .settle(&mut authority, true, true, None, None)
-            .succeeded
+            .succeeded()
     );
     assert!(viewer.attempted(false, false));
     assert!(!viewer.attempted(false, true));
@@ -154,33 +320,33 @@ fn provider_settlement_requires_the_original_claim_and_current_configuration() {
     let mut authority = Authority::default();
     let mut original = dispatch(&authority, "original");
     let mut foreign = dispatch(&authority, "foreign");
-    let mut other = claimed_publication(&authority, &mut foreign);
-    let mut launch = claimed_publication(&authority, &mut original);
+    let mut other = armed_publication(&authority, &mut foreign);
+    let mut launch = armed_publication(&authority, &mut original);
     assert!(!foreign.bind_publication(&mut launch));
-    assert!(matches!(
-        original.begin(&mut authority, Some(&other)),
-        Begin::Changed
-    ));
-    assert!(matches!(
-        original.begin(&mut authority, Some(&launch)),
-        Begin::Dispatched { .. }
-    ));
-    assert!(original.prepare(&mut authority));
+    assert_eq!(
+        original.begin(&mut authority, Some(&mut other), true),
+        Err(DispatchError::Changed)
+    );
+    assert_eq!(
+        original.begin(&mut authority, Some(&mut launch), true),
+        Ok(true)
+    );
+    issue_mux(&mut authority, &mut original, &mut launch);
     launch.settle(true);
     assert!(launch.claimed());
     assert!(
         !original
             .settle(&mut authority, true, true, None, None)
-            .succeeded
+            .succeeded()
     );
     assert!(
         !original
             .settle(&mut authority, true, true, Some(&mut other), None)
-            .succeeded
+            .succeeded()
     );
-    assert!(launch.claimed() && other.claimed());
+    assert!(launch.claimed() && other.acknowledged_unused());
     let refused = original.settle(&mut authority, true, false, Some(&mut launch), None);
-    assert!(!refused.succeeded && refused.fenced);
+    assert!(!refused.succeeded() && refused.fenced());
     assert!(launch.check_open().is_err());
     assert_eq!(
         authority.admit(true, Capability::Always, Some("original")),
@@ -192,26 +358,26 @@ fn provider_settlement_requires_the_original_claim_and_current_configuration() {
 fn withdrawal_after_return_keeps_the_current_hook_and_publication_fenced() {
     let mut authority = Authority::default();
     let mut original = dispatch(&authority, "original");
-    let mut launch = claimed_publication(&authority, &mut original);
-    assert!(matches!(
-        original.begin(&mut authority, Some(&launch)),
-        Begin::Dispatched { .. }
-    ));
-    assert!(original.prepare(&mut authority));
+    let mut launch = armed_publication(&authority, &mut original);
+    assert_eq!(
+        original.begin(&mut authority, Some(&mut launch), true),
+        Ok(true)
+    );
+    issue_mux(&mut authority, &mut original, &mut launch);
     assert!(
         original
             .settle(&mut authority, true, true, Some(&mut launch), None)
-            .succeeded
+            .succeeded()
     );
     assert!(
         original
             .settle(&mut authority, true, true, Some(&mut launch), None)
-            .succeeded
+            .succeeded()
     );
     assert!(
         original
             .settle(&mut authority, false, false, Some(&mut launch), None)
-            .fenced
+            .fenced()
     );
     assert!(launch.check_open().is_err());
     assert_eq!(
@@ -228,13 +394,43 @@ fn worker_dispatch() -> (Authority, Dispatch, Publication) {
         LaunchPath::WorkerPane("worker".into()),
         Generation::parse("worker".into()),
     );
-    let launch = claimed_publication(&authority, &mut ticket);
-    assert!(matches!(
-        ticket.begin(&mut authority, Some(&launch)),
-        Begin::Dispatched { .. }
-    ));
-    assert!(ticket.prepare(&mut authority));
+    let mut launch = armed_publication(&authority, &mut ticket);
+    assert_eq!(
+        ticket.begin(&mut authority, Some(&mut launch), true),
+        Ok(true)
+    );
+    issue_mux(&mut authority, &mut ticket, &mut launch);
     (authority, ticket, launch)
+}
+
+#[test]
+fn an_unissued_worker_launch_cannot_collect_early_pane_evidence() {
+    let mut authority = Authority::default();
+    let mut ticket = Dispatch::new(
+        &authority,
+        Configuration::OptedOut,
+        LaunchPath::WorkerPane("worker".into()),
+        None,
+    );
+    let mut launch = armed_publication(&authority, &mut ticket);
+    assert_eq!(
+        ticket.begin(&mut authority, Some(&mut launch), true),
+        Ok(true)
+    );
+    assert!(ticket.prepare(&mut authority, Some(&mut launch), true));
+    assert!(!ticket.begin_worker_pane_check(&authority, 71., Some(71.)));
+    assert!(!ticket.observe_worker_pane(&authority, Some(71.), true));
+    launch.take_mux([19; 32]).unwrap();
+    assert!(ticket.begin_worker_pane_check(&authority, 71., Some(71.)));
+    assert!(ticket.observe_worker_pane(&authority, Some(71.), true));
+    let settled = ticket.settle(&mut authority, true, true, Some(&mut launch), Some(71.));
+    assert_eq!(
+        settled,
+        Settlement::Published {
+            initial: false,
+            local_mux: false
+        }
+    );
 }
 
 #[test]
@@ -254,7 +450,7 @@ fn worker_settlement_requires_the_original_pane_at_publication() {
             assert!(!ticket.observe_worker_pane(&authority, Some(71.), true));
         }
         let result = ticket.settle(&mut authority, true, true, Some(&mut launch), current_pid);
-        assert_eq!(result.succeeded, confirmed);
+        assert_eq!(result.succeeded(), confirmed);
         assert_eq!(launch.returned(), confirmed);
     }
 }
@@ -275,7 +471,7 @@ fn a_changed_worker_pane_cannot_be_reobserved_by_the_same_dispatch() {
         assert!(
             !ticket
                 .settle(&mut authority, true, true, Some(&mut launch), Some(71.))
-                .succeeded
+                .succeeded()
         );
     }
 }
@@ -359,20 +555,17 @@ fn the_original_workspace_start_remains_required_through_dispatch_settlement() {
     let mut ticket = dispatch(&office, "starting");
     assert!(ticket.bind_workspace_start(&office, &start));
     assert!(!ticket.bind_workspace_start(&office, &start));
-    let mut launch = claimed_publication(&office, &mut ticket);
-    assert!(matches!(
-        ticket.begin(&mut office, Some(&launch)),
-        Begin::Dispatched { fenced: true }
-    ));
+    let mut launch = armed_publication(&office, &mut ticket);
+    assert_eq!(ticket.begin(&mut office, Some(&mut launch), true), Ok(true));
     assert!(!office.workspace_start_current(&start, true));
     assert!(office.workspace_start_current(&start, false));
-    assert!(ticket.prepare(&mut office));
+    issue_mux(&mut office, &mut ticket, &mut launch);
     assert!(office.retire_workspace_start(&mut start));
     let later = office.begin_workspace_start(false).unwrap();
     assert!(
         !ticket
             .settle(&mut office, true, true, Some(&mut launch), None)
-            .succeeded
+            .succeeded()
     );
     assert!(!launch.returned());
     assert!(office.workspace_start_current(&later, true));
@@ -384,7 +577,7 @@ fn workspace_start_completion_requires_its_worker_observation_and_durable_public
     let mut start = office.begin_workspace_start(false).unwrap();
     let mut unrelated = dispatch(&office, "unrelated");
     assert!(unrelated.bind_workspace_start(&office, &start));
-    let other_publication = claimed_publication(&office, &mut unrelated);
+    let other_publication = armed_publication(&office, &mut unrelated);
     let mut ticket = Dispatch::new(
         &office,
         Configuration::OptedOut,
@@ -392,12 +585,9 @@ fn workspace_start_completion_requires_its_worker_observation_and_durable_public
         None,
     );
     assert!(ticket.bind_workspace_start(&office, &start));
-    let mut launch = claimed_publication(&office, &mut ticket);
-    assert!(matches!(
-        ticket.begin(&mut office, Some(&launch)),
-        Begin::Dispatched { .. }
-    ));
-    assert!(ticket.prepare(&mut office));
+    let mut launch = armed_publication(&office, &mut ticket);
+    assert_eq!(ticket.begin(&mut office, Some(&mut launch), true), Ok(true));
+    issue_mux(&mut office, &mut ticket, &mut launch);
     let (step, driver) =
         office.reserve_workspace_completion(&mut start, Some(&ticket), Some(&other_publication));
     assert_eq!(step, WorkspaceStartStep::Changed);
@@ -442,7 +632,7 @@ fn workspace_start_completion_requires_its_worker_observation_and_durable_public
     assert!(
         ticket
             .settle(&mut office, true, true, Some(&mut launch), Some(71.))
-            .succeeded
+            .succeeded()
     );
     assert_eq!(
         office.authorize_workspace_completion(&mut start, &ticket, Some(&launch), &complete),
@@ -460,11 +650,9 @@ fn workspace_start_abandonment_keeps_a_claimed_provider_held_until_original_reti
     let mut start = office.begin_workspace_start(false).unwrap();
     let mut ticket = dispatch(&office, "original");
     assert!(ticket.bind_workspace_start(&office, &start));
-    let launch = claimed_publication(&office, &mut ticket);
-    assert!(matches!(
-        ticket.begin(&mut office, Some(&launch)),
-        Begin::Dispatched { .. }
-    ));
+    let mut launch = armed_publication(&office, &mut ticket);
+    assert_eq!(ticket.begin(&mut office, Some(&mut launch), true), Ok(true));
+    issue_mux(&mut office, &mut ticket, &mut launch);
     let (step, driver) =
         office.reserve_workspace_completion(&mut start, Some(&ticket), Some(&launch));
     assert_eq!(step, WorkspaceStartStep::Publish);
@@ -504,12 +692,9 @@ fn a_missing_pane_observation_closes_the_completion_driver() {
         None,
     );
     assert!(ticket.bind_workspace_start(&office, &start));
-    let launch = claimed_publication(&office, &mut ticket);
-    assert!(matches!(
-        ticket.begin(&mut office, Some(&launch)),
-        Begin::Dispatched { .. }
-    ));
-    assert!(ticket.prepare(&mut office));
+    let mut launch = armed_publication(&office, &mut ticket);
+    assert_eq!(ticket.begin(&mut office, Some(&mut launch), true), Ok(true));
+    issue_mux(&mut office, &mut ticket, &mut launch);
     let (_, driver) = office.reserve_workspace_completion(&mut start, Some(&ticket), Some(&launch));
     let driver = driver.unwrap();
     let mut turns = driver.take_turns().unwrap();
@@ -559,12 +744,9 @@ fn confirmed_workspace_provider_settlement_completes_the_initial_admission() {
         let start = office.begin_workspace_start(false).unwrap();
         let mut ticket = dispatch(&office, "workspace");
         assert!(ticket.bind_workspace_start(&office, &start));
-        let mut launch = claimed_publication(&office, &mut ticket);
-        assert!(matches!(
-            ticket.begin(&mut office, Some(&launch)),
-            Begin::Dispatched { .. }
-        ));
-        assert!(ticket.prepare(&mut office));
+        let mut launch = armed_publication(&office, &mut ticket);
+        assert_eq!(ticket.begin(&mut office, Some(&mut launch), true), Ok(true));
+        issue_mux(&mut office, &mut ticket, &mut launch);
         if owner_changed {
             session.set_owner(Some(vec![2]));
             session.set_owner(None);
@@ -576,7 +758,7 @@ fn confirmed_workspace_provider_settlement_completes_the_initial_admission() {
             Some(&mut launch),
             None,
         );
-        assert_eq!(result.succeeded, succeeds);
+        assert_eq!(result.succeeded(), succeeds);
         assert_eq!(launch.returned(), succeeds);
         assert_eq!(
             office.admit(true, Capability::Always, Some("workspace")),
@@ -599,10 +781,8 @@ fn attaching_a_workspace_viewer_keeps_the_initial_admission_pending() {
     let mut start = office.begin_workspace_start(false).unwrap();
     let mut viewer = Dispatch::new(&office, Configuration::OptedOut, LaunchPath::Viewer, None);
     assert!(viewer.bind_workspace_start(&office, &start));
-    assert!(matches!(
-        viewer.begin(&mut office, None),
-        Begin::Dispatched { fenced: false }
-    ));
+    assert_eq!(viewer.begin(&mut office, None, false), Ok(false));
+    assert!(viewer.prepare(&mut office, None, true));
     let (step, driver) = office.reserve_workspace_completion(&mut start, Some(&viewer), None);
     assert_eq!(step, WorkspaceStartStep::Publish);
     let driver = driver.unwrap();
@@ -613,7 +793,11 @@ fn attaching_a_workspace_viewer_keeps_the_initial_admission_pending() {
         office.authorize_workspace_completion(&mut start, &viewer, None, &publish),
         WorkspaceStartStep::Publish
     );
-    assert!(viewer.settle(&mut office, true, true, None, None).succeeded);
+    assert!(
+        viewer
+            .settle(&mut office, true, true, None, None)
+            .succeeded()
+    );
     assert_eq!(
         office.authorize_workspace_completion(&mut start, &viewer, None, &complete),
         WorkspaceStartStep::Complete
