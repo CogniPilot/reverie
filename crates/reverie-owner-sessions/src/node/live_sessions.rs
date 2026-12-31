@@ -25,8 +25,8 @@ pub use pane_adoption::{
     OfficeAdoptionEffect, OfficePaneAdoption, OfficePaneAdoptionDriver, OfficePaneAdoptionTurn,
 };
 pub use reads::{
-    OfficeListObservation, OfficeListRequest, OfficeSessionCaller, OfficeSessionRead,
-    office_allows_owned,
+    OfficeListObservation, OfficeListRequest, OfficeResponseObservation, OfficeSessionCaller,
+    OfficeSessionRead, OfficeSessionResponse, office_allows_owned,
 };
 pub use rebuild::{OfficeRebuildDriver, OfficeRebuildSettlement, OfficeRebuildTurn};
 pub use removal::{OfficeRemovalDriver, OfficeRemovalTurn};

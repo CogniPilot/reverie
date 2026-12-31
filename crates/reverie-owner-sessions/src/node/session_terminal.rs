@@ -64,7 +64,7 @@ pub use pane_reads::{
     OfficePaneInspectionResult, OfficePaneScreenJoin, OfficePaneScreenRead, OfficePaneScreenStart,
 };
 pub use persistence::{OfficeSessionPersistence, OfficeSessionSnapshotKind};
-pub use provider_checks::OfficeProviderRead;
+pub use provider_checks::{OfficeProviderEffect, OfficeProviderRead};
 pub use startup::{
     OfficeDirectPtyVacancy, OfficeSessionStartKind, OfficeSessionStartObservation,
     OfficeSessionStartRefusal,
