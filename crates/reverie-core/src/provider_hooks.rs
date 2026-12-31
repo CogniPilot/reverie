@@ -175,6 +175,13 @@ impl Authority {
         }
     }
 
+    pub(crate) fn owns_terminal(
+        &self,
+        terminal: &crate::session_terminal::SessionTerminal,
+    ) -> bool {
+        self.terminal.owns(terminal)
+    }
+
     fn capture(&self) -> HookEpoch {
         HookEpoch {
             instance: Arc::clone(&self.instance),

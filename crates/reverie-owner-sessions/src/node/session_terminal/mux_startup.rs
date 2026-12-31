@@ -323,7 +323,7 @@ impl OfficeSessionTerminal {
 
     #[napi]
     pub fn take_mux_startup_delivery(
-        &self,
+        &mut self,
         plan: &OfficeMuxStartup,
         client: OfficeMuxStartupClient,
     ) -> OfficeMuxStartupDelivery {

@@ -787,7 +787,7 @@ it.each(['{ incomplete', 'null', '[]'])('preserves damaged settings and refuses 
   expect(await readFile(path, 'utf8')).toBe(bytes); expect(transport.envs).toHaveLength(0);
 });
 it('releases obsolete parked wait and ignores delayed old events after an original local restart over real HTTP routes', async () => {
-  const first = await start({id: 'synthetic-hook-session'}); const oldToken = transport.envs.at(-1)!.REVERIE_HOOK_GENERATION!;
+  const { session: first, token: oldToken, respawn } = await startForRestart('synthetic-hook-session');
   const app = Fastify(); await app.register(cookie); const ctx = createMockRouteContext();
   ctx.sessions.set(first.id, first as never);
   registerSessionRoutes(app, ctx as never, {verifiedOwner: trustedFixtureOwner}); registerHookEventRoutes(app, ctx as never);
@@ -797,7 +797,7 @@ it('releases obsolete parked wait and ignores delayed old events after an origin
     const obsolete = app.inject({method: 'GET', url: waitUrl});
     await new Promise(resolve => setTimeout(resolve, 10)); first.setMode('shell');
     expect((await obsolete).json().data.wait).toMatchObject({ended: true, aborted: false, signal: null});
-    first.setMode('claude'); const respawn = restartTransport(first);
+    first.setMode('claude');
     expect(await first.restartCli()).toBe(true); const next = first;
     const token = respawn.mock.calls[0][0].envOverrides!.REVERIE_HOOK_GENERATION; expect(token).not.toBe(oldToken);
     const pending = app.inject({method: 'GET', url: waitUrl}); let answered = false;
@@ -813,21 +813,16 @@ it('releases obsolete parked wait and ignores delayed old events after an origin
   } finally {await app.close();}
 });
 
-function restartTransport(session: Session) {
-  const respawn = vi.fn(async (options: RespawnPaneOptions) => {await acknowledgeMuxFixture(options); return 999_999_996;});
-  const subject: MuxSession = {sessionId: session.id, muxName: 'synthetic-pane', pid: 999_999_997,
-    owner: session.owner, createdAt: Date.now(), workingDir: workspace, mode: session.mode, attached: true};
-  // This fixture owns the original registry record. Never derive a successor
-  // from the live Session during admission or silently mirror owner changes.
-  const registered = new Map([[session.id, subject]]);
-  Object.assign(session, {_useMux: true, _muxSession: subject,
-    _mux: {getSession: (id: string) => registered.get(id), observeStartupPane: async () => 'live',
-      respawnPane: respawn, clearPaneExit: vi.fn()}});
-  return respawn;
+// Keep the original registered pane through launch and restart. An existing
+// direct PTY cannot be turned into a mux session by changing console fields.
+async function startForRestart(id?: string) {
+  const launch = await controlledMuxStart({id});
+  launch.succeed();
+  await launch.starting;
+  return {session: launch.session, token: launch.token, respawn: launch.mux.respawnPane};
 }
 it('validates again before an actual restart and exports a fresh generation only after dispatch', async () => {
-  const session = await start(); const old = transport.envs.at(-1)!.REVERIE_HOOK_GENERATION;
-  const respawn = restartTransport(session);
+  const {session, token: old, respawn} = await startForRestart();
   expect(await session.restartCli()).toBe(true);
   expect(respawn).toHaveBeenCalledOnce();
   const options = respawn.mock.calls[0][0] as {envOverrides: Record<string, string>};
@@ -838,8 +833,7 @@ it('validates again before an actual restart and exports a fresh generation only
   expect(JSON.stringify(session.toState())).not.toContain(next);
 });
 it('preparation failure leaves the existing provider and its configuration generation untouched', async () => {
-  const session = await start(); const token = transport.envs.at(-1)!.REVERIE_HOOK_GENERATION;
-  const respawn = restartTransport(session);
+  const {session, token, respawn} = await startForRestart();
   const settings = join(workspace, '.claude/settings.local.json');
   await writeFile(settings, '{ damaged before restart');
   await expect(session.restartCli()).rejects.toMatchObject({name: 'WorkspaceHookPreparationError'});
@@ -847,7 +841,7 @@ it('preparation failure leaves the existing provider and its configuration gener
   expect(await readFile(settings, 'utf8')).toBe('{ damaged before restart');
 });
 it('refuses restart when original authority changes during awaited preparation', async () => {
-  const session = await start(); const respawn = restartTransport(session);
+  const {session, respawn} = await startForRestart();
   let checks = 0;
   expect(await session.restartCli(() => ++checks < 2)).toBe(false);
   expect(checks).toBeGreaterThanOrEqual(2); expect(respawn).not.toHaveBeenCalled();
@@ -883,17 +877,18 @@ function deferred<T>() {
   const promise = new Promise<T>((yes, no) => {resolve = yes; reject = no;});
   return {promise, resolve, reject};
 }
-async function controlledMuxStart(options: {prepared?: boolean; viewer?: boolean} = {}) {
+async function controlledMuxStart(options: {id?: string; prepared?: boolean; viewer?: boolean} = {}) {
   const dispatched = deferred<{envOverrides: Record<string, string>}>();
   const settlement = deferred<MuxSession>();
   const registered = new Map<string,MuxSession>();
   const mux = {isAvailable: () => true, backend: 'tmux', muxSessionExists: () => true, isPaneDead: () => false,
     getSession: (id:string) => registered.get(id),
+    observeStartupPane: async () => 'live' as const, clearPaneExit: vi.fn(),
     readPaneLiveness: async () => ({state:'live' as const,pid:999_999_997}),
     setAttached: vi.fn(), createSession: vi.fn(async (options) => {await acknowledgeMuxFixture(options); dispatched.resolve(options); return settlement.promise;}),
-    respawnPane: vi.fn(async (options) => {await acknowledgeMuxFixture(options); return 999_999_995;})};
+    respawnPane: vi.fn(async (options: RespawnPaneOptions) => {await acknowledgeMuxFixture(options); return 999_999_995;})};
   const proof = await prepareWorkspaceHooks(workspace, 'install', {scaffold: false, enabled: async () => true});
-  const session = new Session({workingDir: workspace, workspaceHookPreparation: options.prepared === false ? undefined : proof,
+  const session = new Session({id: options.id, workingDir: workspace, workspaceHookPreparation: options.prepared === false ? undefined : proof,
     workerAttachOnly: options.viewer === true, useMux: true, mux: mux as never});
   sessions.push(session);
   let allowed = true;
@@ -1037,10 +1032,9 @@ it('explicit restored attachment retains legacy non-wait reports until invalidat
   } finally {await app.close();}
 });
 it.each([true, false])('controlled respawn success=%s cannot admit old or unsettled reports', async success => {
-  const session = await start(); const old = transport.envs.at(-1)!.REVERIE_HOOK_GENERATION;
+  const {session, token: old, respawn} = await startForRestart();
   const reached = deferred<{envOverrides: Record<string, string>}>();
   const settlement = deferred<number | null>();
-  const respawn = restartTransport(session);
   respawn.mockImplementation(async options => {await acknowledgeMuxFixture(options); reached.resolve(options as never); return settlement.promise as never;});
   const {app, ctx, post} = await hookHarness(session);
   const wait = app.inject({method: 'GET', url: `/api/sessions/${session.id}/wait?until=stop&fresh=1&timeout=2000`});
@@ -1078,14 +1072,15 @@ it('an owned preparing/fenced provider cannot answer a legacy inbox item through
 });
 
 it.each(['mode', 'restart', 'stop', 'replacement', 'copied'] as const)('approval lease stays held after %s, without rebinding or typing', async change => {
-  const session = await start(); const token = transport.envs.at(-1)!.REVERIE_HOOK_GENERATION;
+  const {session, token} = change === 'restart' ? await startForRestart()
+    : {session: await start(), token: transport.envs.at(-1)!.REVERIE_HOOK_GENERATION!};
   const {app, ctx, post} = await hookHarness(session);
   try {
     await post(token, 'permission_prompt'); const item = approvalInbox.getForSession(session.id)!;
     expect(approvalInbox.providerCurrent(item, session)).toBe(true);
     expect(JSON.stringify(item)).not.toContain(token); expect(item).not.toHaveProperty('providerLease');
     if (change === 'mode') {session.setMode('shell'); session.setMode('claude');}
-    if (change === 'restart') {restartTransport(session); expect(await session.restartCli()).toBe(true);}
+    if (change === 'restart') expect(await session.restartCli()).toBe(true);
     if (change === 'stop') await session.stop(false);
     if (change === 'replacement') {
       const next = new Session({id: session.id, workingDir: workspace, muxSession: {sessionId: session.id, muxName: 'replacement'} as never});
@@ -1118,8 +1113,7 @@ it('revocation during actual capture cannot bind predecessor consent to a succes
   expect(approvalInbox.providerCurrent(previous!, session)).toBe(false);
 });
 it('revocation while a mux write awaits I/O blocks the physical key and reports no-replay uncertainty', async () => {
-  const session = await start(); const token = transport.envs.at(-1)!.REVERIE_HOOK_GENERATION;
-  restartTransport(session);
+  const {session, token} = await startForRestart();
   const ready = deferred<void>(), resume = deferred<void>();
   const admissions: boolean[] = [];
   const sendInput = vi.fn(async (_id: string, data: string, options: {admitted: () => boolean}) => {
@@ -1157,7 +1151,7 @@ it('a physical key followed by invalidation is unconfirmed, held, and never repl
   } finally {await app.close();}
 });
 it('a newly started provider becoming busy does not revoke its settled original restart authority', async () => {
-  const session = await start(); Object.assign(session, {_status: 'idle'}); const respawn = restartTransport(session);
+  const {session, respawn} = await startForRestart(); Object.assign(session, {_status: 'idle'});
   respawn.mockImplementation(async options => {
     expect((options as {admitted: () => boolean}).admitted()).toBe(true);
     await acknowledgeMuxFixture(options);
@@ -1168,8 +1162,7 @@ it('a newly started provider becoming busy does not revoke its settled original 
   expect(session.admitHookReport(options.envOverrides.REVERIE_HOOK_GENERATION)).toBe('current');
 });
 it('work starting during restart preparation refuses dispatch without changing the working provider proof', async () => {
-  const session = await start(); const token = transport.envs.at(-1)!.REVERIE_HOOK_GENERATION;
-  const respawn = restartTransport(session); let checks = 0;
+  const {session, token, respawn} = await startForRestart(); let checks = 0;
   expect(await session.restartCli(() => true, () => ++checks < 2)).toBe(false);
   expect(respawn).not.toHaveBeenCalled(); expect(session.admitHookReport(token)).toBe('current');
 });
@@ -1286,9 +1279,9 @@ it('failed owned dispatch followed by same-pane attachment stays fenced instead 
   finally {await app.close();}
 });
 it.each(['busy', 'authority'] as const)('known pre-effect %s refusal preserves working provider epoch, conversation and parked wait', async reason => {
-  const session = await start(); Object.assign(session, {_status: 'idle'});
-  const token = transport.envs.at(-1)!.REVERIE_HOOK_GENERATION; const conversation = session.claudeSessionId;
-  const respawn = restartTransport(session); const reached = deferred<{envOverrides: Record<string, string>; admitted(): boolean; onProviderDispatch(): void}>();
+  const {session, token, respawn} = await startForRestart(); Object.assign(session, {_status: 'idle'});
+  const conversation = session.claudeSessionId;
+  const reached = deferred<{envOverrides: Record<string, string>; admitted(): boolean; onProviderDispatch(): void}>();
   const release = deferred<void>(); let authority = true;
   respawn.mockImplementation(async options => {
     reached.resolve(options as never); await release.promise;
@@ -1312,8 +1305,7 @@ it.each(['busy', 'authority'] as const)('known pre-effect %s refusal preserves w
 });
 
 it('keeps the mux permit unavailable until hook listeners return', async () => {
-  const session = await start();
-  const respawn = restartTransport(session);
+  const {session, respawn} = await startForRestart();
   const duringNotification = vi.fn();
   respawn.mockImplementation(async options => {
     const issue = await prepareMuxFixture(options);
@@ -1333,9 +1325,8 @@ it('keeps the mux permit unavailable until hook listeners return', async () => {
 });
 
 it('rejects a successful respawn reply without the original execution receipt', async () => {
-  const session = await start();
+  const {session, respawn} = await startForRestart();
   const originalPid = session.pid;
-  const respawn = restartTransport(session);
   let issue!: () => void;
   respawn.mockImplementation(async options => {
     issue = await prepareMuxFixture(options);
@@ -1351,8 +1342,7 @@ it('rejects a successful respawn reply without the original execution receipt', 
 });
 
 it.each(['null', 'throw'] as const)('holds uncertain dispatched provider without a second launch (%s)', async outcome => {
-  const session = await start(); const originalPid = session.pid;
-  const respawn = restartTransport(session);
+  const {session, respawn} = await startForRestart(); const originalPid = session.pid;
   respawn.mockImplementation(async options => {
     await acknowledgeMuxFixture(options);
     if (outcome === 'throw') throw new Error('synthetic partial command');

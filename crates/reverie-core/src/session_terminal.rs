@@ -105,8 +105,15 @@ impl ViewerInput {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PaneRouting {
+    Direct,
+    Mux,
+}
+
 pub struct SessionTerminal {
     placement: PanePlacement,
+    routing: PaneRouting,
     discovered: bool,
     exit: Option<PaneExit>,
     attempted_clean_exits: HashSet<u64>,
@@ -135,14 +142,36 @@ pub struct SessionTerminal {
 }
 
 impl SessionTerminal {
+    #[cfg(test)]
+    pub(crate) fn test_mux() -> Self {
+        Self::with_routing(PanePlacement::Local, false, false, false, PaneRouting::Mux)
+    }
+
     pub fn new(
         placement: PanePlacement,
         discovered: bool,
         docker_continuation: bool,
         restored_hold: bool,
     ) -> Self {
+        Self::with_routing(
+            placement,
+            discovered,
+            docker_continuation,
+            restored_hold,
+            PaneRouting::Direct,
+        )
+    }
+
+    pub fn with_routing(
+        placement: PanePlacement,
+        discovered: bool,
+        docker_continuation: bool,
+        restored_hold: bool,
+        routing: PaneRouting,
+    ) -> Self {
         Self {
             placement,
+            routing,
             discovered,
             exit: None,
             attempted_clean_exits: HashSet::new(),
@@ -238,6 +267,18 @@ impl SessionTerminal {
 
     pub fn worker_backed(&self) -> bool {
         self.placement == PanePlacement::Worker
+    }
+
+    pub fn uses_mux(&self) -> bool {
+        self.routing == PaneRouting::Mux
+    }
+
+    pub(crate) fn bind_boxed_viewer(&mut self) -> bool {
+        if self.placement != PanePlacement::Docker || !self.lifecycle.direct_slot_available() {
+            return false;
+        }
+        self.routing = PaneRouting::Mux;
+        true
     }
 
     pub fn transport_scope(&self) -> bool {

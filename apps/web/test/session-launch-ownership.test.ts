@@ -5,11 +5,67 @@ import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { sessionTerminalFixture } from './helpers/session-terminal-fixture.js';
 
 describe('native session launch ownership', () => {
-  const observed = { admitted: true, mux: false, muxRequested: false, pane: false, client: false, ownerStop: false };
+  const observed = { admitted: true, muxAvailable: false, pane: false, client: false, ownerStop: false };
   const local = {
+    useMux: false,
     docker: false, remote: false, resourceLaunch: false, remoteViewer: false,
     discovered: false, dockerContinuation: false, restoredHold: false,
   };
+
+  it.each([true, false])('keeps the original terminal choice when console fields change (mux %s)', useMux => {
+    const session = new Session({ workingDir: '/tmp', mode: 'shell', useMux });
+    Object.assign(session, { _useMux: !useMux });
+    expect(session.usesMux).toBe(useMux);
+  });
+
+  it('refuses a direct launch if the original mux is unavailable despite a stale request flag', () => {
+    const { identity, runtime } = sessionTerminalFixture();
+    const placement = { ...local, useMux: true };
+    const { terminal, hooks } = nativeOffice().officeCreateSessionControls(placement, identity.source(), runtime);
+    const start = hooks.beginWorkspaceStart('shell')!;
+    const stale = { ...observed, muxRequested: false };
+    expect(hooks.reserveTerminalLaunch(start, terminal, stale)).toBe('changed');
+    expect(hooks.finishWorkspaceStart(start)).toBe(true);
+  });
+
+  it.each([true, false])('chooses hook dispatch from the native terminal despite stale placement (mux %s)', useMux => {
+    const { identity, runtime } = sessionTerminalFixture();
+    const placement = { ...local, useMux };
+    const { terminal, hooks } = nativeOffice().officeCreateSessionControls(placement, identity.source(), runtime);
+    const stale = { multiplexed: !useMux, dockerLaunch: false };
+    const dispatch = hooks.stagePreparedWorkspace('/fixture', undefined, stale, terminal);
+    expect(dispatch.transport).toBe(useMux ? 'local-mux' : 'local-pty');
+  });
+
+  it('rejects a replacement terminal even with the same session and runtime', () => {
+    const { identity, runtime, hooks } = sessionTerminalFixture();
+    const placement = { ...local, useMux: false };
+    const other = nativeOffice().officeCreateSessionControls(placement, identity.source(), runtime);
+    const stale = { multiplexed: false, dockerLaunch: false };
+    expect(() => hooks.stagePreparedWorkspace('/fixture', undefined, stale, other.terminal)).toThrow(/placement changed/);
+  });
+
+  it.each([true, false])('filters output with the original terminal policy (mux %s)', useMux => {
+    const { terminal } = sessionTerminalFixture(useMux);
+    const text = '\x1b[?1049hhello';
+    expect(terminal.filterOutput(text, undefined).text ?? text).toBe(useMux ? 'hello' : text);
+  });
+
+  it('allows only the original idle Docker continuation to bind a viewer', () => {
+    const { identity, runtime, terminal: localTerminal, hooks: localHooks } = sessionTerminalFixture();
+    const placement = { ...local, docker: true, dockerContinuation: true };
+    const create = () => nativeOffice().officeCreateSessionControls(placement, identity.source(), runtime);
+    const { terminal, hooks } = create();
+    expect(localTerminal.bindBoxedViewer(localHooks)).toBe(false);
+    expect(terminal.bindBoxedViewer(create().hooks)).toBe(false);
+    const permit = terminal.beginLifecycle()!;
+    expect(terminal.bindBoxedViewer(hooks)).toBe(false);
+    expect(terminal.usesMux).toBe(false);
+    expect(terminal.finishLifecycle(permit, 10)).toBe(true);
+    expect(terminal.bindBoxedViewer(hooks)).toBe(true);
+    expect(terminal.usesMux).toBe(true);
+    expect(localTerminal.usesMux).toBe(false);
+  });
 
   it.each(['before fence', 'after fence', 'removed and restored'])(
     'rejects an old stopped recovery after a provider hold is replaced (%s)',
@@ -71,8 +127,8 @@ describe('native session launch ownership', () => {
       const { terminal, identity, runtime, hooks } = sessionTerminalFixture();
       const original = hooks.beginWorkspaceStart('shell')!;
       expect(hooks.configureWorkspaceStart(original, 'prepared')).toBe(true);
-      const observed = { multiplexed: false, dockerLaunch: false };
-      const ticket = hooks.stage(original, observed);
+      const observed = { dockerLaunch: false };
+      const ticket = hooks.stage(original, observed, terminal);
       const permit = terminal.beginLifecycle()!;
       const started = terminal.startedAt;
       const stop = new (nativeOffice().OfficeSessionStop)(terminal, true, false);
@@ -92,7 +148,7 @@ describe('native session launch ownership', () => {
       expect(hooks.workspaceStartCurrent(original, true)).toBe(false);
       expect(hooks.workspaceStartCurrent(original, false)).toBe(false);
       expect(hooks.current(ticket)).toBe(false);
-      expect(() => hooks.stage(original, observed)).toThrow(/generation changed/);
+      expect(() => hooks.stage(original, observed, terminal)).toThrow(/generation changed/);
       expect(hooks.reserveWorkspaceCompletion(original, ticket).step).toBe('changed');
       expect(terminal.lifecycleCurrent(permit)).toBe(false);
       expect(stop.current(terminal)).toBe(false);
@@ -185,7 +241,7 @@ describe('provider selection continuity', () => {
   it.each(['assignment', 'same mode'] as const)(
     'retires reports, poll, pending publication and non-start dispatch after %s changes',
     change => {
-      const { identity, runtime, hooks } = sessionTerminalFixture();
+      const { identity, runtime, hooks, terminal } = sessionTerminalFixture(true);
       const replaceSelection = () => {
         if (change === 'assignment') {
           identity.assignOwner('other');
@@ -196,7 +252,7 @@ describe('provider selection continuity', () => {
       hooks.attachVerifiedWorker(generation);
       const poll = hooks.admitManagedPoll(true, 'always', generation);
       if (poll.status !== 'open') throw new Error('Expected a verified worker');
-      const dispatch = hooks.stagePreparedWorkspace('/fixture', undefined, { multiplexed: true, dockerLaunch: false });
+      const dispatch = hooks.stagePreparedWorkspace('/fixture', undefined, { dockerLaunch: false }, terminal);
       const publication = hooks.capturePublication(false);
       const recovery = hooks.capturePublication(true);
       const current = () => [

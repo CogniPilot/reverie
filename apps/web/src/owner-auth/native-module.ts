@@ -501,6 +501,7 @@ export type NativeOwedHandoffEvidence =
   | { kind: 'ready' | 'submitted'; at: number };
 
 interface SessionPlacement {
+  useMux: boolean;
   docker: boolean;
   remote: boolean;
   workerSocket?: string;
@@ -1071,7 +1072,7 @@ interface NativeDirectPtyVacancy {
 export type NativeTerminalClientKind = 'interactive' | 'shell' | 'prompt';
 export type NativeSessionStartKind = 'interactive' | 'shell';
 interface NativeSessionStartObservation {
-  admitted: boolean; mux: boolean; muxRequested: boolean; pane: boolean; client: boolean;
+  admitted: boolean; muxAvailable: boolean; pane: boolean; client: boolean;
   ownerStop: boolean;
 }
 export type NativeSessionStartRefusal = 'changed' | 'boxed-mux-required' |
@@ -1095,6 +1096,8 @@ export interface NativeLaunchRetention {
 }
 
 export interface NativeSessionTerminal {
+  readonly usesMux: boolean;
+  bindBoxedViewer(hooks: NativeHookAuthority): boolean;
   captureLaunchRetention(): NativeLaunchRetention;
   readonly pendingProviderLaunch?: number | null;
   readonly issuedProviderLaunch?: number | null;
@@ -1256,7 +1259,7 @@ export interface NativeSessionTerminal {
   finishProviderCheck(check: NativeProviderCheck, identity?: NativeInputIdentity,
     reading?: NativeProviderReading): ProviderHoldReconciliation;
   rejectProviderCheck(check: NativeProviderCheck, error: unknown): void;
-  filterOutput(text: string, alternateScreen: string | undefined, useMux: boolean): {
+  filterOutput(text: string, alternateScreen: string | undefined): {
     text?: string | null;
     deferred: boolean;
     mouseTrackingChanges: boolean[];
@@ -1952,7 +1955,6 @@ export interface NativeWorkspaceCompletion {
 
 declare const nativeHookDispatch: unique symbol;
 interface HookStartObservation {
-  multiplexed: boolean;
   dockerLaunch: boolean;
   workerSocket?: string;
 }
@@ -2071,10 +2073,10 @@ export interface NativeHookAuthority {
     publication?: NativeProviderLaunch): NativeWorkspaceStartFailure;
   workspaceStartRetirementCurrent(start?: NativeWorkspaceStart): boolean;
   retireWorkspaceStart(start: NativeWorkspaceStart): boolean;
-  stage(start: NativeWorkspaceStart, observed: HookStartObservation): NativeHookDispatch;
+  stage(start: NativeWorkspaceStart, observed: HookStartObservation, terminal: NativeSessionTerminal): NativeHookDispatch;
   stagePrompt(socket?: string): NativeHookDispatch;
   stagePreparedWorkspace(workspace: string, preparation: NativeWorkspaceHookPreparation | undefined,
-    observed: HookStartObservation): NativeHookDispatch;
+    observed: HookStartObservation, terminal: NativeSessionTerminal): NativeHookDispatch;
   current(ticket: NativeHookDispatch): boolean;
   claimDispatch(ticket: NativeHookDispatch, acknowledged: boolean, publication?: NativeProviderLaunch): boolean;
   prepareDispatch(ticket: NativeHookDispatch, current: boolean, publication?: NativeProviderLaunch): boolean;

@@ -35,7 +35,7 @@ vi.mock('../src/custom-model-hosts.js', async (original) => ({
 
 let publicationStore: StateStore;
 beforeEach(() => { publicationStore = new StateStore(join(tmpdir(), 'runtime-intent-' + randomUUID() + '.json')); });
-const makeSession = (id = 'expert-id') => new Session({ publicationStore, id, name: 'Expert', mode: 'opencode', workingDir: '/workspace',
+const makeSession = (id = 'expert-id', useMux = false) => new Session({ publicationStore, id, useMux, name: 'Expert', mode: 'opencode', workingDir: '/workspace',
   subscriptionProfile: { id: 'first', label: 'First', provider: 'openai' },
   envOverrides: { CODEX_HOME: '/accounts/first' }, openCodeConfig: { continueSession: 'ses_exact', autoAllowTools: true } });
 
@@ -219,8 +219,8 @@ describe('owner runtime transaction', () => {
     expect(current()).toBe(false);
   });
 
-  async function harness(detached = false) {
-    const session = makeSession();
+  async function harness(detached = false, useMux = false) {
+    const session = makeSession(undefined, useMux);
     const registration = liveSessionFixture(...(detached ? [] : [session]));
     const ctx = { ...registration, persistSessionStateNow: vi.fn(), addSession: vi.fn(registration.addSession),
       setupSessionListeners: vi.fn(), discardPartiallyBuiltSession: vi.fn() };
@@ -334,7 +334,7 @@ describe('owner runtime transaction', () => {
   });
 
   it.each(['null', 'throw'] as const)('retains the attempted recipe after uncertain physical dispatch without rollback launch (%s)', async outcome => {
-    const {app, session, ctx} = await harness();
+    const {app, session, ctx} = await harness(false, true);
     const respawn = vi.fn(async (options: RespawnPaneOptions) => {
       await acknowledgeMuxFixture(options);
       if (outcome === 'throw') throw new Error('synthetic partial provider dispatch');
@@ -343,7 +343,7 @@ describe('owner runtime transaction', () => {
     const subject: MuxSession = {sessionId: session.id, owner: session.owner, muxName: 'synthetic-runtime-pane',
       pid: 999_999_991, createdAt: Date.now(), workingDir: session.workingDir, mode: session.mode, attached: false};
     const registered = new Map([[subject.sessionId, subject]]);
-    Object.assign(session, {_useMux: true, _muxSession: subject,
+    Object.assign(session, {_muxSession: subject,
       _mux: {getSession: (id: string) => registered.get(id),
         observeStartupPane: async () => 'live' as const, muxSessionExists: () => true,
         respawnPane: respawn, clearPaneExit: vi.fn()}});
@@ -543,14 +543,14 @@ describe('owner runtime transaction', () => {
   });
 
   it.each(['registration', 'selection', 'pane'])('refuses further rollback effects after the pin update changes the %s', async change => {
-    const { app, ctx, session } = await harness();
+    const { app, ctx, session } = await harness(false, change === 'pane');
     try {
       const mux = { updateSessionMode: vi.fn() };
       Object.assign(ctx, { mux });
       const pane: MuxSession = { sessionId: session.id, owner: session.owner, muxName: 'runtime-rollback', pid: 41,
         createdAt: Date.now(), workingDir: session.workingDir, mode: session.mode, attached: false };
       if (change === 'pane') Object.assign(session, {
-        _useMux: true, _muxSession: pane, _mux: { getSession: () => pane },
+        _muxSession: pane, _mux: { getSession: () => pane },
       });
       const pin = session.setPinned.bind(session);
       const changed = vi.fn();

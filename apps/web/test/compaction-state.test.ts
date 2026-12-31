@@ -95,6 +95,7 @@ it('lets a console process exit while the native compaction expiry is armed', ()
       id: 'fixture', remote: false, workerAttachOnly: false, historyLimit: 100, createdAt: 1,
     });
     const { terminal } = officeCreateSessionControls({
+      useMux: false,
       docker: false, remote: false, resourceLaunch: false, remoteViewer: false,
       discovered: false, dockerContinuation: false, restoredHold: false,
     }, identity.source(), new OfficeSessionRuntime('shell', false));

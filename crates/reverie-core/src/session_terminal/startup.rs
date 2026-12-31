@@ -47,8 +47,7 @@ pub enum SessionStartRefusal {
 #[cfg_attr(test, derive(Default))]
 pub struct SessionStartObservation {
     pub admitted: bool,
-    pub mux: bool,
-    pub mux_requested: bool,
+    pub mux_available: bool,
     pub pane: bool,
     pub client: bool,
     pub owner_stop: bool,
@@ -74,7 +73,8 @@ impl SessionTerminal {
     ) -> Result<SessionLaunchRoute, SessionStartRefusal> {
         use SessionStartRefusal::{BoxedMuxRequired, Changed, Closing, LocalMuxRequired, Running};
         let interactive = kind == SessionStartKind::Interactive;
-        let missing_boxed_mux = observation.boxed_continuation && !observation.mux;
+        let mux = self.uses_mux() && observation.mux_available;
+        let missing_boxed_mux = observation.boxed_continuation && !mux;
         if interactive && missing_boxed_mux {
             return Err(BoxedMuxRequired);
         }
@@ -85,7 +85,7 @@ impl SessionTerminal {
             return Err(BoxedMuxRequired);
         }
         if observation.resource_replacement
-            && (!observation.mux
+            && (!mux
                 || matches!(
                     self.placement,
                     PanePlacement::Remote | PanePlacement::Docker
@@ -100,14 +100,14 @@ impl SessionTerminal {
             return Err(Closing);
         }
         if interactive {
-            self.admit_interactive_start(observation)?;
+            self.admit_interactive_start(observation, mux && observation.pane)?;
         }
-        if observation.mux_requested && !observation.mux {
+        if self.uses_mux() && !mux {
             return Err(Changed);
         }
         if observation.client {
             Ok(SessionLaunchRoute::RetainedPane)
-        } else if observation.mux {
+        } else if mux {
             Ok(SessionLaunchRoute::Mux)
         } else {
             Ok(SessionLaunchRoute::Direct)
@@ -117,8 +117,8 @@ impl SessionTerminal {
     fn admit_interactive_start(
         &self,
         observation: &SessionStartObservation,
+        has_pane: bool,
     ) -> Result<(), SessionStartRefusal> {
-        let has_pane = observation.mux && observation.pane;
         if observation.owner_stop && (!has_pane || observation.client) {
             return Err(SessionStartRefusal::OwnerStopHeld);
         }
@@ -167,8 +167,7 @@ mod tests {
     fn observation() -> SessionStartObservation {
         SessionStartObservation {
             admitted: true,
-            mux: true,
-            mux_requested: true,
+            mux_available: true,
             pane: true,
             client: false,
             owner_stop: false,
@@ -179,8 +178,14 @@ mod tests {
 
     #[test]
     fn a_retained_client_only_recovers_through_its_local_pane() {
-        let mut local = SessionTerminal::new(PanePlacement::Local, false, false, false);
-        let boxed = SessionTerminal::new(PanePlacement::Docker, false, true, false);
+        let mut local = SessionTerminal::test_mux();
+        let boxed = SessionTerminal::with_routing(
+            PanePlacement::Docker,
+            false,
+            true,
+            false,
+            crate::session_terminal::PaneRouting::Mux,
+        );
         let existing = SessionStartObservation {
             client: true,
             ..observation()
@@ -208,7 +213,7 @@ mod tests {
 
     #[test]
     fn a_held_start_only_enters_mux_inspection_for_an_existing_pane() {
-        let terminal = SessionTerminal::new(PanePlacement::Local, false, false, false);
+        let terminal = SessionTerminal::test_mux();
         let mut observed = SessionStartObservation {
             owner_stop: true,
             ..observation()
@@ -217,7 +222,7 @@ mod tests {
             terminal.session_start_route(SessionStartKind::Interactive, &observed),
             Ok(SessionLaunchRoute::Mux)
         );
-        observed.mux = false;
+        observed.mux_available = false;
         assert_eq!(
             terminal.session_start_route(SessionStartKind::Interactive, &observed),
             Err(SessionStartRefusal::OwnerStopHeld)
@@ -233,10 +238,12 @@ mod tests {
             terminal.session_start_route(SessionStartKind::Shell, &observed),
             Err(SessionStartRefusal::Changed)
         );
-        observed.mux_requested = false;
-        assert_eq!(
-            terminal.session_start_route(SessionStartKind::Shell, &observed),
-            Ok(SessionLaunchRoute::Direct)
-        );
+        let direct = SessionTerminal::new(PanePlacement::Local, false, false, false);
+        for current in [observed, observation()] {
+            assert_eq!(
+                direct.session_start_route(SessionStartKind::Shell, &current),
+                Ok(SessionLaunchRoute::Direct)
+            );
+        }
     }
 }

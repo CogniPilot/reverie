@@ -164,8 +164,7 @@ mod tests {
 
     fn mux() -> SessionStartObservation {
         SessionStartObservation {
-            mux: true,
-            mux_requested: true,
+            mux_available: true,
             pane: true,
             ..direct()
         }
@@ -193,7 +192,7 @@ mod tests {
 
     #[test]
     fn a_changed_transport_cannot_continue_through_the_original_launch_plan() {
-        let terminal = test_terminal();
+        let terminal = SessionTerminal::test_mux();
         let mut office = authority(&terminal);
         let mut start = office.begin_workspace_start(true).unwrap();
         let driver = office
@@ -218,13 +217,15 @@ mod tests {
         for turn in preparation.take_turns().unwrap() {
             assert!(office.authorize_workspace_preparation(&mut start, &turn, &terminal, true));
         }
-        for observed in [direct(), mux()] {
-            assert!(
-                !office
-                    .authorize_workspace_launch(&mut start, &dispatch, &terminal, Some(&observed))
-                    .unwrap()
-            );
-        }
+        assert_eq!(
+            office.authorize_workspace_launch(&mut start, &dispatch, &terminal, Some(&direct())),
+            Err(SessionStartRefusal::Changed)
+        );
+        assert!(
+            !office
+                .authorize_workspace_launch(&mut start, &dispatch, &terminal, Some(&mux()))
+                .unwrap()
+        );
         assert!(
             !office
                 .authorize_workspace_launch(&mut start, &complete, &terminal, None)
@@ -358,7 +359,7 @@ mod tests {
 
     #[test]
     fn retained_pane_restart_can_settle_once_after_publishing_its_own_provider() {
-        let terminal = test_terminal();
+        let terminal = SessionTerminal::test_mux();
         let mut office = authority(&terminal);
         let mut start = office.begin_workspace_start(true).unwrap();
         let observed = SessionStartObservation {

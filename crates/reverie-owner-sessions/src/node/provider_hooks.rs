@@ -12,7 +12,7 @@ use napi::{
     threadsafe_function::ThreadsafeFunction,
 };
 use napi_derive::napi;
-use reverie_core::provider_launch::{LaunchPath, LaunchPlacement, LaunchRequest};
+use reverie_core::provider_launch::{LaunchPath, LaunchPlacement};
 use reverie_core::{
     live_sessions::effects::{Driver, Turn},
     provider_hooks::{
@@ -64,7 +64,6 @@ pub struct OfficeHookAuthority {
 
 #[napi(object, object_to_js = false)]
 pub struct OfficeHookStart {
-    pub multiplexed: bool,
     pub docker_launch: bool,
     pub worker_socket: Option<String>,
 }
@@ -658,19 +657,24 @@ impl OfficeHookAuthority {
         &self,
         start: &OfficeWorkspaceStart,
         observed: OfficeHookStart,
+        terminal: &OfficeSessionTerminal,
     ) -> napi::Result<OfficeHookDispatch> {
         let configuration = self
             .authority
             .workspace_start_configuration(&start.0)
             .ok_or_else(|| Error::from_reason("Session launch generation changed"))?;
-        self.stage_dispatch(configuration, self.start_path(observed)?, Some(&start.0))
+        self.stage_dispatch(
+            configuration,
+            self.start_path(observed, terminal)?,
+            Some(&start.0),
+        )
     }
 
     #[napi]
     pub fn stage_prompt(&mut self, socket: Option<String>) -> napi::Result<OfficeHookDispatch> {
         let path = self
             .placement
-            .select(LaunchRequest::Prompt, socket.as_deref())
+            .select_prompt(socket.as_deref())
             .ok_or_else(placement_changed)?;
         self.authority.retain_workspace_preparation(None);
         self.authority.fence();
@@ -683,8 +687,9 @@ impl OfficeHookAuthority {
         workspace: Utf16String,
         preparation: Option<&OfficeWorkspaceHookPreparation>,
         observed: OfficeHookStart,
+        terminal: &OfficeSessionTerminal,
     ) -> napi::Result<OfficeHookDispatch> {
-        let path = self.start_path(observed)?;
+        let path = self.start_path(observed, terminal)?;
         let configuration = preparation.map_or(Configuration::Unknown, |receipt| {
             receipt.0.consume(&workspace)
         });
@@ -791,13 +796,18 @@ fn placement_changed() -> Error {
 }
 
 impl OfficeHookAuthority {
-    fn start_path(&self, observed: OfficeHookStart) -> napi::Result<LaunchPath> {
-        let request = LaunchRequest::Start {
-            multiplexed: observed.multiplexed,
-            docker_launch: observed.docker_launch,
-        };
+    fn start_path(
+        &self,
+        observed: OfficeHookStart,
+        terminal: &OfficeSessionTerminal,
+    ) -> napi::Result<LaunchPath> {
         self.placement
-            .select(request, observed.worker_socket.as_deref())
+            .select_start(
+                &self.authority,
+                &terminal.terminal,
+                observed.docker_launch,
+                observed.worker_socket.as_deref(),
+            )
             .ok_or_else(placement_changed)
     }
 

@@ -30,8 +30,7 @@ pub enum OfficeSessionStartRefusal {
 #[napi(object, object_to_js = false)]
 pub struct OfficeSessionStartObservation {
     pub admitted: bool,
-    pub mux: bool,
-    pub mux_requested: bool,
+    pub mux_available: bool,
     pub pane: bool,
     pub client: bool,
     pub owner_stop: bool,
@@ -59,8 +58,7 @@ impl OfficeSessionStartObservation {
     ) -> SessionStartObservation {
         SessionStartObservation {
             admitted: self.admitted,
-            mux: self.mux,
-            mux_requested: self.mux_requested,
+            mux_available: self.mux_available,
             pane: self.pane,
             client: self.client,
             owner_stop: self.owner_stop,

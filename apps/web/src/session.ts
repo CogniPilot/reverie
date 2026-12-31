@@ -564,7 +564,6 @@ export class Session extends EventEmitter {
   // Multiplexer session support (tmux)
   private _mux: TerminalMultiplexer | null = null;
   private _muxSession: MuxSession | null = null;
-  private _useMux: boolean = false;
   private readonly terminalState: NativeSessionTerminal;
 
   // Ephemeral env overrides (e.g., CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS). Exported by tmux
@@ -1050,11 +1049,11 @@ export class Session extends EventEmitter {
     const mode = this.mode;
     const socket = process.env.REVERIE_WORKER_SOCKET;
     const dockerLaunch = this._dockerContinuationLaunch;
-    const observed = { multiplexed: this._useMux, dockerLaunch: !!dockerLaunch, workerSocket: socket };
+    const observed = { dockerLaunch: !!dockerLaunch, workerSocket: socket };
     const start = request !== 'prompt' && 'start' in request ? request.start : undefined;
     const ticket = request === 'prompt' ? this.#hooks.stagePrompt(socket)
-      : 'start' in request ? this.#hooks.stage(request.start, observed)
-        : this.#hooks.stagePreparedWorkspace(this.workingDir, request.preparation, observed);
+      : 'start' in request ? this.#hooks.stage(request.start, observed, this.terminalState)
+        : this.#hooks.stagePreparedWorkspace(this.workingDir, request.preparation, observed, this.terminalState);
     if (request === 'prompt') this._noticeWorkspaceHookFence();
     const { transport, workerPaneRequired } = ticket;
     const viewerOnly = transport == null;
@@ -1380,7 +1379,9 @@ export class Session extends EventEmitter {
     this.#runtime = new (nativeOffice().OfficeSessionRuntime)(
       mode, getCli(mode)?.capabilities.startMode !== 'shell', config.resumeSessionId, config.niceConfig,
     );
+    this._mux = config.mux || null;
     const controls = nativeOffice().officeCreateSessionControls({
+      useMux: config.useMux ?? (this._mux !== null && this._mux.isAvailable()),
       docker: !!config.docker,
       remote: !!config.remote,
       workerSocket: process.env.REVERIE_WORKER_SOCKET,
@@ -1437,8 +1438,6 @@ export class Session extends EventEmitter {
       Array.isArray(config.claudeSessionChain) ? config.claudeSessionChain : [], pendingConversation,
       runtimeThreadEntries(config.runtimeThreads),
     );
-    this._mux = config.mux || null;
-    this._useMux = config.useMux ?? (this._mux !== null && this._mux.isAvailable());
     this._muxSession = config.muxSession || null;
     // Actual restore/attach metadata, never a serialized hook-readiness claim.
     if (config.muxSession || config.discoveredMuxSession || config.workerAttachOnly
@@ -1676,9 +1675,14 @@ export class Session extends EventEmitter {
     if (view.descriptor.mode !== this.mode || (hooks.kind === 'none' && (hooks.mode !== this.mode || dockerProviderHookPolicy(this.mode)?.kind !== 'none')))
       throw Error('Original Docker provider hook mode changed');
     this.#dockerContinuationView = view;
-    DockerEmployeeProviderView.prototype.require.call(view, this.id, this._docker);
+    try {
+      DockerEmployeeProviderView.prototype.require.call(view, this.id, this._docker);
+      if (!this.terminalState.bindBoxedViewer(this.#hooks)) throw Error('Original unopened Docker provider view required');
+    } catch (error) {
+      if (this.#dockerContinuationView === view) this.#dockerContinuationView = undefined;
+      throw error;
+    }
     this._mux = mux;
-    this._useMux = true;
     this.#hooks.attachVerifiedWorker(
       hooks.kind === 'none' || getCli(this.mode)?.capabilities.hooks === 'none' ? undefined : hooks.generation
     );
@@ -1947,7 +1951,7 @@ export class Session extends EventEmitter {
   }
 
   private get hasMuxPane(): boolean {
-    return this._useMux && this._muxSession !== null;
+    return this.terminalState.usesMux && this._muxSession !== null;
   }
 
   private get paneExitApplies(): boolean {
@@ -2061,7 +2065,7 @@ export class Session extends EventEmitter {
    * `useMux` gate as the live strip (isMuxAltScreenOnlyStripMode, isMuxMouseStripMode).
    */
   get usesMux(): boolean {
-    return this._useMux;
+    return this.terminalState.usesMux;
   }
 
   get totalCost(): number {
@@ -3067,7 +3071,7 @@ export class Session extends EventEmitter {
       'effort', 'advisorModel', 'niceEnabled', 'niceValue', 'resumeSessionId', 'openCodeConfig', 'codexConfig',
       'geminiConfig', 'antigravityConfig', 'piConfig', 'grokConfig', 'deepSeekConfig', 'ompConfig', 'remote', 'docker'];
     return JSON.stringify([fields.map(key => (state as unknown as Record<string, unknown>)[key]),
-      this._customModel, this._runtimeThreadState(), this._useMux,
+      this._customModel, this._runtimeThreadState(), this.terminalState.usesMux,
       this._claudeMode, this._allowedTools, this._model, this.niceConfig, this._resumeSessionId]);
   }
 
@@ -3282,7 +3286,6 @@ export class Session extends EventEmitter {
           !unchanged ? 'changed' : viewer ? 'original' : 'vacant');
         if (delivery.kind === 'direct') {
           this.clearPaneExitForNewPane(this.viewerInputHeld);
-          this._useMux = false;
           this._muxSession = null;
           return delivery;
         }
@@ -3919,7 +3922,7 @@ export class Session extends EventEmitter {
   private async _doRestartCli(permit: NativePaneOperation, kind: NativeMuxRestartKind,
     stillCurrent: () => boolean = () => true, dispatchAdmitted: () => boolean = stillCurrent): Promise<boolean> {
     this.assertRestartCliPreflight();
-    const original = this._useMux && this._captureMuxSessionIdentity();
+    const original = this.terminalState.usesMux && this._captureMuxSessionIdentity();
     if (!original || ownerStopPending(this.id)) return false;
     const { mux, subject, name } = original;
     const terminal = this.terminalState;
@@ -4219,7 +4222,7 @@ export class Session extends EventEmitter {
         if (!current()) return;
       }
     } else {
-      const output = this.terminalState.filterOutput(data, capabilities?.altScreen, this._useMux);
+      const output = this.terminalState.filterOutput(data, capabilities?.altScreen);
       if (output.deferred) return;
       data = output.text ?? data;
       for (const active of output.mouseTrackingChanges) {
@@ -4282,8 +4285,7 @@ export class Session extends EventEmitter {
     const original = () => current() && this._mux === originalMux && this._muxSession === originalPane;
     const observe = () => ({
       admitted: original(),
-      mux: this._useMux && !!this._mux,
-      muxRequested: this._useMux,
+      muxAvailable: !!this._mux,
       pane: !!this._muxSession,
       client: !!this.ptyProcess,
       ownerStop: kind === 'interactive' && ownerStopPending(this.id),

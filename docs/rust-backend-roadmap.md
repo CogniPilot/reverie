@@ -119,6 +119,13 @@ with the launch whose preparation completed. A viewer reconnect cannot
 inherit either value. For local managed workspaces, a grant withdrawn during
 the hook read stops that launch before provider dispatch.
 
+The native terminal keeps the direct PTY or tmux choice for startup,
+provider dispatch and output filtering. The console reports whether the
+adapter is present. Losing a requested adapter suspends the launch. Only
+confirmed fallback on the original vacant terminal can switch to direct
+execution. An existing Docker provider can gain a tmux viewer after the
+engine verifies that provider and Rust checks the original idle terminal.
+
 The native terminal also owns the employee recovery claim. It checks the
 claim during input delivery, submit verification and failed session cleanup.
 It rechecks local holds after the initial launch policy returns. A hold acquired during

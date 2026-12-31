@@ -1,6 +1,6 @@
 //! The start plan for one lifecycle operation and one observed tmux pane.
 
-use super::{PaneOperation, SessionTerminal};
+use super::{PaneOperation, PaneRouting, SessionTerminal};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
@@ -181,6 +181,9 @@ impl SessionTerminal {
         pane: Option<MuxStartupPane>,
         admission: MuxStartupAdmission,
     ) -> Option<MuxStartup> {
+        if !self.uses_mux() {
+            return None;
+        }
         self.lifecycle
             .claim_mux_activation(permit)
             .then(|| MuxStartup {
@@ -342,7 +345,7 @@ impl SessionTerminal {
     /// Never infer a launch from a disappearing client. Even an unsuccessful
     /// delivery consumes this plan so a stale selection cannot be retried.
     pub fn take_mux_startup_delivery(
-        &self,
+        &mut self,
         plan: &mut MuxStartup,
         client: MuxStartupClient,
     ) -> Option<MuxStartupDelivery> {
@@ -354,17 +357,24 @@ impl SessionTerminal {
             (MuxStartupDelivery::Attached(_), MuxStartupClient::Original)
                 | (MuxStartupDelivery::Direct, MuxStartupClient::Vacant)
         );
-        (matches && self.lifecycle.startup_finished(&plan.permit)).then_some(delivery)
+        if !matches || !self.lifecycle.startup_finished(&plan.permit) {
+            return None;
+        }
+        // An attempted fallback is insufficient. Only a consumed delivery
+        // for the original vacant transport can switch later dispatches.
+        if delivery == MuxStartupDelivery::Direct {
+            self.routing = PaneRouting::Direct;
+        }
+        Some(delivery)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_terminal::PanePlacement;
 
     fn terminal() -> SessionTerminal {
-        SessionTerminal::new(PanePlacement::Local, false, false, false)
+        SessionTerminal::test_mux()
     }
 
     fn plan(
@@ -447,12 +457,15 @@ mod tests {
             let mut fresh = direct(&mut session);
             assert_eq!(session.take_mux_startup_delivery(&mut fresh, wrong), None);
             assert_eq!(session.take_mux_startup_delivery(&mut fresh, Vacant), None);
+            assert!(session.uses_mux());
         }
         let mut fresh = direct(&mut session);
+        assert!(session.uses_mux());
         assert_eq!(
             session.take_mux_startup_delivery(&mut fresh, Vacant),
             Some(MuxStartupDelivery::Direct)
         );
+        assert!(!session.uses_mux());
         assert_eq!(session.take_mux_startup_delivery(&mut fresh, Vacant), None);
     }
 

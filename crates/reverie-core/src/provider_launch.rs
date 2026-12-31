@@ -5,7 +5,7 @@ mod placement;
 pub mod preparation;
 mod retention;
 mod writer;
-pub use placement::{LaunchPath, LaunchPlacement, LaunchRequest, Transport};
+pub use placement::{LaunchPath, LaunchPlacement, Transport};
 pub use retention::LaunchRetention;
 pub(crate) use retention::LaunchSlots;
 use retention::Registration;

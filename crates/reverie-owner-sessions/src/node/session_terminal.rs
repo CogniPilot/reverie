@@ -12,8 +12,8 @@ use napi_derive::napi;
 use reverie_application::office_sessions::attachments::SessionAttachments;
 use reverie_core::live_sessions::SessionSubject;
 use reverie_core::session_terminal::{
-    LaunchSettle, MuxWrite, PaneOperation, PanePlacement, RuntimeHealth, SessionTerminal,
-    StartupClear, TerminalClientKind, TerminalClientObservation,
+    LaunchSettle, MuxWrite, PaneOperation, PanePlacement, PaneRouting, RuntimeHealth,
+    SessionTerminal, StartupClear, TerminalClientKind, TerminalClientObservation,
     context::{CompactionReport, ResetCause},
     sizing::{Dimensions, Viewport},
 };
@@ -80,6 +80,7 @@ pub use viewer_probe::{
 
 #[napi(object)]
 pub struct OfficeSessionPlacement {
+    pub use_mux: bool,
     pub docker: bool,
     pub remote: bool,
     pub worker_socket: Option<String>,
@@ -247,11 +248,16 @@ pub fn office_create_session_controls(
             .as_ref()
             .is_some_and(|socket| !socket.is_empty()),
     );
-    let mut terminal = SessionTerminal::new(
+    let mut terminal = SessionTerminal::with_routing(
         placement,
         config.discovered,
         config.docker_continuation,
         config.restored_hold,
+        if config.use_mux {
+            PaneRouting::Mux
+        } else {
+            PaneRouting::Direct
+        },
     );
     if config.restored_unconfirmed_input == Some(true) {
         terminal.hold_unconfirmed_input();
@@ -292,6 +298,21 @@ pub fn office_create_session_controls(
 
 #[napi]
 impl OfficeSessionTerminal {
+    #[napi(getter)]
+    pub fn uses_mux(&self) -> bool {
+        self.terminal.uses_mux()
+    }
+
+    #[napi]
+    pub fn bind_boxed_viewer(
+        &mut self,
+        hooks: &super::provider_hooks::OfficeHookAuthority,
+    ) -> bool {
+        hooks
+            .placement
+            .bind_boxed_viewer(&hooks.authority, &mut self.terminal)
+    }
+
     #[napi]
     pub fn bind_client(
         &mut self,
@@ -657,8 +678,8 @@ impl OfficeSessionTerminal {
         &mut self,
         text: Utf16String,
         alternate_screen: Option<String>,
-        uses_mux: bool,
     ) -> OfficeLiveOutput {
+        let uses_mux = self.terminal.uses_mux();
         self.terminal
             .output_filter_mut()
             .feed(

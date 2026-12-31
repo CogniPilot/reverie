@@ -934,6 +934,21 @@ describe('actual saved Docker Session private attachment', () => {
       expect(f.session.providerDispatchHeld).toBe(true);
     }
   );
+  it('selects mux only after the saved provider view has been checked', async () => {
+    const f = await savedFixture();
+    const session = new Session({
+      ...f.loaded.getSession(sid)!, publicationStore: f.loaded, useMux: false,
+    });
+    try {
+      expect(session.usesMux).toBe(false);
+      session.bindDockerContinuationView(await f.capture(), f.mux);
+      expect(session.usesMux).toBe(true);
+      expect(session.dockerContinuationViewCurrent).toBe(true);
+      expect(native.ptys).toEqual([]);
+    } finally {
+      await session.stop(false);
+    }
+  });
   it('refuses an actual view on a different saved destination without a provider effect', async () => {
     const f = await savedFixture(),
       view = await f.capture();

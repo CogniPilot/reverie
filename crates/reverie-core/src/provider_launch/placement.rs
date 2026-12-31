@@ -57,7 +57,7 @@ enum Role {
 }
 
 #[derive(Clone, Copy)]
-pub enum LaunchRequest {
+enum LaunchRequest {
     Prompt,
     Start {
         multiplexed: bool,
@@ -119,7 +119,40 @@ impl LaunchPlacement {
         }
     }
 
-    pub fn select(&self, request: LaunchRequest, socket: Option<&str>) -> Option<LaunchPath> {
+    pub fn select_prompt(&self, socket: Option<&str>) -> Option<LaunchPath> {
+        self.select(LaunchRequest::Prompt, socket)
+    }
+
+    pub fn select_start(
+        &self,
+        authority: &crate::provider_hooks::Authority,
+        terminal: &crate::session_terminal::SessionTerminal,
+        docker_launch: bool,
+        socket: Option<&str>,
+    ) -> Option<LaunchPath> {
+        if !authority.owns_terminal(terminal) {
+            return None;
+        }
+        self.select(
+            LaunchRequest::Start {
+                multiplexed: terminal.uses_mux(),
+                docker_launch,
+            },
+            socket,
+        )
+    }
+
+    pub fn bind_boxed_viewer(
+        &self,
+        authority: &crate::provider_hooks::Authority,
+        terminal: &mut crate::session_terminal::SessionTerminal,
+    ) -> bool {
+        self.boxed_continuation()
+            && authority.owns_terminal(terminal)
+            && terminal.bind_boxed_viewer()
+    }
+
+    fn select(&self, request: LaunchRequest, socket: Option<&str>) -> Option<LaunchPath> {
         let (mux, docker_launch) = match request {
             LaunchRequest::Prompt => (false, false),
             LaunchRequest::Start {
