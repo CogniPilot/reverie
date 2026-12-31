@@ -17,12 +17,15 @@ import { trustedFixtureOwner } from '../helpers/trusted-owner-fixture.js';
  *   - Claude mode still takes the Claude path (regression guard)
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { readDeepSeekLastResponse } from '../../src/deepseek-transcript.js';
 import Fastify, { type FastifyInstance } from 'fastify';
 import fastifyCookie from '@fastify/cookie';
 import { createMockRouteContext, createMockSession, type MockRouteContext } from '../mocks/index.js';
 import { ApiErrorCode, httpStatusForErrorCode } from '../../src/types.js';
 import { registerSessionRoutes } from '../../src/web/routes/session-routes.js';
+
+vi.mock('../../src/deepseek-transcript.js', () => ({ readDeepSeekLastResponse: vi.fn() }));
 
 interface LocalHarness {
   app: FastifyInstance;
@@ -119,6 +122,22 @@ describe('GET /api/sessions/:id/last-response — external CLI panes', () => {
       expect(body.data.messages).toBeUndefined();
     });
   }
+
+  it.each(['local', 'docker', 'remote'] as const)('selects the %s DeepSeek response source', async location => {
+    session.mode = 'deepseek';
+    session.terminalBuffer = PANE;
+    if (location === 'docker') session.docker = { containerId: 'boxed' };
+    if (location === 'remote') {
+      session.remote = { hostId: 'other', label: 'Remote', host: 'host.invalid', username: 'user', remotePath: '/work' };
+    }
+    const reader = vi.mocked(readDeepSeekLastResponse).mockClear();
+    reader.mockResolvedValue({ text: 'local transcript', timestamp: '', blocks: [] });
+
+    const { res, body } = await lastResponse();
+    expect(res.statusCode).toBe(200);
+    expect(reader).toHaveBeenCalledTimes(location === 'local' ? 1 : 0);
+    expect(body.data.text).toContain(location === 'local' ? 'local transcript' : 'Documented the helper');
+  });
 
   it('carries the parsed blocks under ?context=full', async () => {
     session.mode = 'opencode';
