@@ -11,6 +11,39 @@ describe('native session launch ownership', () => {
     discovered: false, dockerContinuation: false, restoredHold: false,
   };
 
+  it.each(['before fence', 'after fence', 'removed and restored'])(
+    'rejects an old stopped recovery after a provider hold is replaced (%s)',
+    when => {
+      const { terminal } = sessionTerminalFixture();
+      const recovery = new (nativeOffice().OfficeEmployeeRecoveryDispatch)();
+      terminal.replaceProviderHold('intrinsic');
+      expect(terminal.retainEmployeeRecovery(recovery)).toBe(true);
+      expect(terminal.stoppedEmployeeRecovery(recovery, 'capture')).toBe(true);
+      if (when !== 'before fence') expect(terminal.stoppedEmployeeRecovery(recovery, 'fence')).toBe(true);
+      if (when === 'removed and restored') terminal.replaceProviderHold();
+      terminal.replaceProviderHold('intrinsic');
+      expect(terminal.stoppedEmployeeRecovery(recovery, 'capture')).toBe(false);
+      expect(terminal.stoppedEmployeeRecovery(recovery, 'fence')).toBe(false);
+      expect(terminal.stoppedEmployeeRecovery(recovery, 'can-release')).toBe(false);
+      expect(terminal.stoppedEmployeeRecovery(recovery, 'release')).toBe(false);
+      expect(terminal.providerHoldKind).toBe('intrinsic');
+      expect(terminal.inputRecoveryHeld).toBe(true);
+    }
+  );
+
+  it('clears only the original provider hold when the stopped recovery is released', () => {
+    const { terminal } = sessionTerminalFixture();
+    const recovery = new (nativeOffice().OfficeEmployeeRecoveryDispatch)();
+    terminal.replaceProviderHold('loaded-intent');
+    expect(terminal.retainEmployeeRecovery(recovery)).toBe(true);
+    for (const step of ['capture', 'capture', 'fence', 'can-release', 'release', 'released'] as const)
+      expect(terminal.stoppedEmployeeRecovery(recovery, step)).toBe(true);
+    expect(terminal.providerHoldKind == null).toBe(true);
+    terminal.replaceProviderHold('intrinsic');
+    expect(terminal.stoppedEmployeeRecovery(recovery, 'release')).toBe(false);
+    expect(terminal.providerHoldKind).toBe('intrinsic');
+  });
+
   it('requires the terminal paired with the hook authority, even for the same identity and runtime', () => {
     const { terminal, hooks, identity, runtime } = sessionTerminalFixture();
     const other = nativeOffice().officeCreateSessionControls(local, identity.source(), runtime);

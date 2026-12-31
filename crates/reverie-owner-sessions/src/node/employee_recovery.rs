@@ -12,6 +12,7 @@ pub struct OfficeEmployeeRecoveryDispatch(DispatchGate);
 #[napi(string_enum = "kebab-case")]
 pub enum OfficeStoppedEmployeeRecovery {
     Capture,
+    Current,
     Fence,
     CanRelease,
     Release,
@@ -57,6 +58,9 @@ impl OfficeSessionTerminal {
             OfficeStoppedEmployeeRecovery::Capture => {
                 self.terminal.employee_recovery().capture_stopped(gate)
             }
+            OfficeStoppedEmployeeRecovery::Current => {
+                self.terminal.employee_recovery().stopped_current(gate)
+            }
             OfficeStoppedEmployeeRecovery::Fence => {
                 self.terminal.employee_recovery().fence_stopped(gate)
             }
@@ -65,7 +69,11 @@ impl OfficeSessionTerminal {
                 .employee_recovery()
                 .stopped_release_admitted(gate),
             OfficeStoppedEmployeeRecovery::Release => {
-                self.terminal.release_stopped_employee_recovery(gate)
+                if !self.terminal.release_stopped_employee_recovery(gate) {
+                    return false;
+                }
+                self.supersede_provider_reply();
+                true
             }
             OfficeStoppedEmployeeRecovery::Released => {
                 self.terminal.employee_recovery().stopped_released(gate)

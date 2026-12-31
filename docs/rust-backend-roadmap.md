@@ -123,7 +123,10 @@ The native terminal also owns the employee recovery claim. It checks the
 claim during input delivery, submit verification and failed session cleanup.
 It rechecks local holds after the initial launch policy returns. A hold acquired during
 that callback prevents a provider effect. The console reads the boxed
-recovery journal and returns the original diagnostic.
+recovery journal and returns the original diagnostic. When an employee
+recovery confirms a stop, Rust checks that the provider hold is still the
+one captured for that stop. It releases both claims together. Replacing
+the hold invalidates the old release even if the error stays the same.
 
 The port branch keeps a session deletion request in Rust from selection
 through the HTTP reply. Rust binds every selected live transport before

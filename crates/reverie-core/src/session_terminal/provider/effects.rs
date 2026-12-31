@@ -26,7 +26,11 @@ impl SessionTerminal {
     }
 
     pub fn release_stopped_employee_recovery(&mut self, original: &mut DispatchGate) -> bool {
-        self.employee_recovery.release_stopped(original)
+        if !self.employee_recovery.release_stopped(original) {
+            return false;
+        }
+        self.replace_provider_hold(None);
+        true
     }
 
     fn local_effect_check(&self) -> Result<(), EffectDenial> {

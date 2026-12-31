@@ -32,12 +32,12 @@ enum Publication {
     Acknowledged,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Debug, Default)]
 enum StoppedRetirement {
     #[default]
     Uncaptured,
-    Captured,
-    Fenced,
+    Captured(Arc<()>),
+    Fenced(Arc<()>),
     Released,
 }
 
@@ -128,6 +128,7 @@ impl DispatchGate {
 pub struct SessionRecovery {
     identity: Arc<()>,
     owner: Option<Arc<()>>,
+    provider: Arc<()>,
 }
 
 impl SessionRecovery {
@@ -147,7 +148,7 @@ impl SessionRecovery {
         }
         if self.held()
             || matches!(original.phase, Phase::Refused)
-            || original.retirement == StoppedRetirement::Released
+            || matches!(original.retirement, StoppedRetirement::Released)
             || original
                 .session
                 .as_ref()
@@ -164,7 +165,7 @@ impl SessionRecovery {
         if !self.owns(original)
             || original.issued
             || original.phase != Phase::Refused
-            || original.retirement != StoppedRetirement::Uncaptured
+            || !matches!(original.retirement, StoppedRetirement::Uncaptured)
         {
             return false;
         }
@@ -172,31 +173,43 @@ impl SessionRecovery {
         true
     }
 
+    /// A diagnostic may survive several different holds. A stopped proof
+    /// belongs to the provider state that existed at its first capture.
+    pub(crate) fn replace_provider_hold(&mut self) {
+        if self.held() {
+            self.provider = Arc::default();
+        }
+    }
+
     pub fn capture_stopped(&self, original: &mut DispatchGate) -> bool {
         if !self.owns(original) {
             return false;
         }
-        if original.retirement == StoppedRetirement::Uncaptured {
-            original.retirement = StoppedRetirement::Captured;
+        if matches!(original.retirement, StoppedRetirement::Uncaptured) {
+            original.retirement = StoppedRetirement::Captured(Arc::clone(&self.provider));
         }
-        true
+        self.stopped_current(original)
+    }
+
+    pub fn stopped_current(&self, original: &DispatchGate) -> bool {
+        let provider = match &original.retirement {
+            StoppedRetirement::Captured(value) | StoppedRetirement::Fenced(value) => value,
+            StoppedRetirement::Uncaptured | StoppedRetirement::Released => return false,
+        };
+        self.owns(original) && Arc::ptr_eq(provider, &self.provider)
     }
 
     pub fn fence_stopped(&self, original: &mut DispatchGate) -> bool {
-        if !self.owns(original)
-            || !matches!(
-                original.retirement,
-                StoppedRetirement::Captured | StoppedRetirement::Fenced
-            )
-        {
+        if !self.stopped_current(original) {
             return false;
         }
-        original.retirement = StoppedRetirement::Fenced;
+        original.retirement = StoppedRetirement::Fenced(Arc::clone(&self.provider));
         true
     }
 
     pub fn stopped_release_admitted(&self, original: &DispatchGate) -> bool {
-        self.owns(original) && original.retirement == StoppedRetirement::Fenced
+        matches!(original.retirement, StoppedRetirement::Fenced(_))
+            && self.stopped_current(original)
     }
 
     pub fn release_stopped(&mut self, original: &mut DispatchGate) -> bool {
@@ -209,7 +222,7 @@ impl SessionRecovery {
     }
 
     pub fn stopped_released(&self, original: &DispatchGate) -> bool {
-        original.retirement == StoppedRetirement::Released
+        matches!(original.retirement, StoppedRetirement::Released)
             && original
                 .session
                 .as_ref()

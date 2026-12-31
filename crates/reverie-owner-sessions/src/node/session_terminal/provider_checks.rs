@@ -239,7 +239,7 @@ impl OfficeSessionTerminal {
             .take_if(|pending| pending.check.same_read(check))
     }
 
-    fn supersede_provider_reply(&mut self) {
+    pub(in crate::node) fn supersede_provider_reply(&mut self) {
         if let Some(pending) = self.provider_reply.take() {
             pending.deliver(Ok(SUPERSEDED));
         }

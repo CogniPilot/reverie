@@ -735,7 +735,7 @@ export interface NativeEmployeeRecoveryDispatch {
   hold(): void;
 }
 
-export type NativeStoppedEmployeeRecovery = 'capture' | 'fence' | 'can-release' | 'release' | 'released';
+export type NativeStoppedEmployeeRecovery = 'capture' | 'current' | 'fence' | 'can-release' | 'release' | 'released';
 
 interface NativeRecoveryRequest {
   forceRestart?: boolean;

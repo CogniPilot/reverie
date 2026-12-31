@@ -24,6 +24,56 @@ fn live() -> Reading {
 }
 
 #[test]
+fn a_stopped_capture_cannot_follow_a_replaced_provider_hold() {
+    use crate::employee_recovery::DispatchGate;
+    for fenced in [false, true] {
+        let mut terminal = terminal();
+        let mut gate = DispatchGate::default();
+        assert!(terminal.retain_employee_recovery(&mut gate));
+        assert!(terminal.employee_recovery().capture_stopped(&mut gate));
+        if fenced {
+            assert!(terminal.employee_recovery().fence_stopped(&mut gate));
+        }
+        terminal.replace_provider_hold(Some(ProviderHoldKind::Intrinsic));
+        assert!(!terminal.employee_recovery().stopped_current(&gate));
+        assert!(!terminal.employee_recovery().capture_stopped(&mut gate));
+        assert!(!terminal.employee_recovery().fence_stopped(&mut gate));
+        assert!(!terminal.release_stopped_employee_recovery(&mut gate));
+        assert!(terminal.employee_recovery().held());
+        assert_eq!(
+            terminal.provider_hold_kind(),
+            Some(ProviderHoldKind::Intrinsic)
+        );
+    }
+}
+
+#[test]
+fn stopped_release_retires_its_provider_check_and_cannot_repeat() {
+    use crate::employee_recovery::DispatchGate;
+    let mut terminal = terminal();
+    let mut gate = DispatchGate::default();
+    assert!(terminal.retain_employee_recovery(&mut gate));
+    assert!(terminal.employee_recovery().capture_stopped(&mut gate));
+    terminal.invalidate_observations();
+    let pane = Pane::new();
+    let check = start(&mut terminal, &pane);
+    assert!(terminal.employee_recovery().fence_stopped(&mut gate));
+    assert!(terminal.release_stopped_employee_recovery(&mut gate));
+    assert_eq!(terminal.provider_hold_kind(), None);
+    assert!(!terminal.employee_recovery().held());
+    assert_eq!(
+        terminal.finish_provider_check(&check, pane.identity(), Some(live())),
+        Decision::Held(HeldReason::PaneChanged)
+    );
+    terminal.replace_provider_hold(Some(ProviderHoldKind::LoadedIntent));
+    assert!(!terminal.release_stopped_employee_recovery(&mut gate));
+    assert_eq!(
+        terminal.provider_hold_kind(),
+        Some(ProviderHoldKind::LoadedIntent)
+    );
+}
+
+#[test]
 fn recheck_cadence_starts_fresh_when_the_hold_or_terminal_changes() {
     let mut terminal = terminal();
     assert_eq!(terminal.take_provider_recheck(1_000, true), Some(true));

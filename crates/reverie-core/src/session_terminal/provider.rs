@@ -96,6 +96,7 @@ impl Recovery {
 impl SessionTerminal {
     pub fn replace_provider_hold(&mut self, kind: Option<ProviderHoldKind>) {
         if self.provider.kind.is_some() || kind.is_some() {
+            self.employee_recovery.replace_provider_hold();
             self.input_authority.revoke();
         }
         self.provider = Recovery {

@@ -571,8 +571,9 @@ export class Session extends EventEmitter {
   // at spawn, preserved across respawns via persisted state. Not written to .claude/settings.local.json.
   readonly #environment = new (nativeOffice().OfficeSessionEnvironment)();
   #initialLaunchProtocol?: () => boolean;
+  // Preserve the original thrown cause for callers. Only the terminal identifies a hold.
   #providerDispatchUncertainty?: ProviderDispatchUnconfirmedError;
-  private _replaceProviderHold(...[error, kind]: [] | [ProviderDispatchUnconfirmedError, 'loaded-intent' | 'intrinsic']): void {
+  private _replaceProviderHold(error: ProviderDispatchUnconfirmedError, kind: 'loaded-intent' | 'intrinsic'): void {
     this.terminalState.replaceProviderHold(kind);
     this.#providerDispatchUncertainty = error;
   }
@@ -589,7 +590,6 @@ export class Session extends EventEmitter {
     {
       pending: ProviderLaunchPublication | undefined;
       last: ProviderLaunchPublication | undefined;
-      providerError: ProviderDispatchUnconfirmedError | undefined;
       start: NativeWorkspaceStart | undefined;
       stoppedPublication?: NativeStoppedHookPublication;
     }
@@ -601,11 +601,7 @@ export class Session extends EventEmitter {
       throw Error('Original stopped recovery claim changed');
     const previous = this.#stoppedRetirementEvidence.get(root);
     if (previous) {
-      if (
-        previous.pending !== this.#pendingProviderLaunch ||
-        previous.last !== this.#lastProviderLaunch ||
-        previous.providerError !== this.#providerDispatchUncertainty
-      )
+      if (previous.pending !== this.#pendingProviderLaunch || previous.last !== this.#lastProviderLaunch)
         throw Error('Original provider retirement changed');
     } else {
       const approval = EmployeeRecoveryAttempt.prototype.stoppedApproval.call(attempt),
@@ -621,7 +617,6 @@ export class Session extends EventEmitter {
       this.#stoppedRetirementEvidence.set(root, {
         pending,
         last,
-        providerError: this.#providerDispatchUncertainty,
         start: this.#hookStartAttempt?.lease,
       });
     }
@@ -638,11 +633,10 @@ export class Session extends EventEmitter {
       plan = this.#stoppedRetirementEvidence.get(root);
     if (
       store !== this.#providerLaunchStore ||
-      !EmployeeRecoveryAttempt.prototype.ownsSessionRecovery.call(root, this, this.terminalState) ||
+      !EmployeeRecoveryAttempt.prototype.stoppedSessionRecovery.call(attempt, this, this.terminalState, 'current') ||
       !plan ||
       plan.pending !== this.#pendingProviderLaunch ||
       plan.last !== this.#lastProviderLaunch ||
-      plan.providerError !== this.#providerDispatchUncertainty ||
       !this.#hooks.workspaceStartRetirementCurrent(plan.start)
     )
       throw Error('Original stopped Session changed');
@@ -696,9 +690,9 @@ export class Session extends EventEmitter {
       if (!this.#hooks.retireWorkspaceStart(plan.start)) throw Error('Original stopped acknowledgement is unavailable');
       if (this.#hookStartAttempt?.lease === plan.start) this.#hookStartAttempt = undefined;
     }
-    if (this.#providerDispatchUncertainty === plan.providerError) this._replaceProviderHold();
     if (!EmployeeRecoveryAttempt.prototype.stoppedSessionRecovery.call(attempt, this, this.terminalState, 'release'))
       throw Error('Original stopped acknowledgement is unavailable');
+    this.#providerDispatchUncertainty = undefined;
   }
   stoppedEmployeeRecoveryReleased(attempt: EmployeeRecoveryAttempt): boolean {
     return EmployeeRecoveryAttempt.prototype.stoppedSessionRecovery.call(attempt, this, this.terminalState, 'released');
@@ -855,7 +849,7 @@ export class Session extends EventEmitter {
    * authenticates). Nothing is typed, replayed, launched or retired here.
    */
   async reconcileProviderHold(claim: ProviderHoldClaim = 'auto'): Promise<ProviderHoldReconciliation> {
-    const inspect = claim !== 'not-running' && this.#providerDispatchUncertainty !== undefined;
+    const inspect = claim !== 'not-running' && this.providerDispatchHeld;
     const pane = inspect ? this._captureMuxPaneObservation(() => !this._closing) : undefined;
     const current = () => pane?.current() ? this.inputIdentity() : undefined;
     const engineView = inspect && this._providerEngineViewCurrent();
@@ -931,7 +925,7 @@ export class Session extends EventEmitter {
   assertRestartCliPreflight(): void {
     // Keep the original live dispatch failure, including its cause and identity.
     // Saved history is denial data; it cannot relabel an unconfirmed effect.
-    if (this.providerDispatchHoldKind === 'intrinsic') throw this.#providerDispatchUncertainty;
+    if (this.providerDispatchHoldKind === 'intrinsic') throw this.#providerDispatchUncertainty ?? new ProviderDispatchUnconfirmedError();
     const previous = this.#lastProviderLaunch;
     if (previous && previous.retainedDenial(this).transport === 'native-ordinary' &&
       !previous.retiredStoppedFor(this)) throw new NativeProviderRetirementRequiredError();
@@ -1848,10 +1842,10 @@ export class Session extends EventEmitter {
   }
   private _existingProviderObservationAdmitted(): boolean {
     return this.terminalState.admitsProviderInput(this._providerEngineViewCurrent(),
-      this.#providerDispatchUncertainty ? this._providerPresenceIdentity() : undefined);
+      this._providerPresenceIdentity());
   }
   private _providerEngineViewCurrent(): boolean {
-    return !!this.#providerDispatchUncertainty && this.providerDispatchHoldKind === 'loaded-intent' && this.dockerContinuationViewCurrent;
+    return this.providerDispatchHoldKind === 'loaded-intent' && this.dockerContinuationViewCurrent;
   }
   get docker(): SessionDocker | undefined {
     return this._docker;
