@@ -4,7 +4,9 @@ mod replay;
 use super::{RelayBody, matches, unavailable};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{HeaderMap, Method, Response, body::Bytes, header};
-use reverie_application::office_terminals::OfficeTerminals;
+use reverie_application::{
+    office_sessions::transcripts::pane_response, office_terminals::OfficeTerminals,
+};
 use reverie_contracts::{
     js_json::{self, Value},
     terminal_lane_v1::RequestId,
@@ -16,16 +18,26 @@ const OUTPUT: &str = "x-reverie-recorded-output";
 const REPLAY: &str = "x-reverie-recorded-replay";
 const CAPTURE: &str = "x-reverie-recorded-capture";
 const REPLAY_REQUEST: &str = "x-reverie-terminal-replay";
+const TRANSCRIPT: &str = "x-reverie-recorded-response";
+const TRANSCRIPT_REQUEST: &str = "x-reverie-terminal-response";
 const MAX_METADATA: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(super) enum Route {
     Output,
     Replay,
+    Transcript,
 }
 
 pub(super) fn strip_internal(headers: &mut HeaderMap) {
-    for name in [OUTPUT, REPLAY, CAPTURE, REPLAY_REQUEST] {
+    for name in [
+        OUTPUT,
+        REPLAY,
+        CAPTURE,
+        REPLAY_REQUEST,
+        TRANSCRIPT,
+        TRANSCRIPT_REQUEST,
+    ] {
         headers.remove(name);
     }
 }
@@ -39,21 +51,27 @@ impl Route {
             Some(Self::Output)
         } else if matches("/api/sessions/*/terminal", path) {
             Some(Self::Replay)
+        } else if matches("/api/sessions/*/last-response", path) {
+            Some(Self::Transcript)
         } else {
             None
         }
     }
 
     pub(super) fn prepare_request(self, headers: &mut HeaderMap) {
-        if let Self::Replay = self {
-            headers.insert(REPLAY_REQUEST, header::HeaderValue::from_static("1"));
-        }
+        let key = match self {
+            Self::Output => return,
+            Self::Replay => REPLAY_REQUEST,
+            Self::Transcript => TRANSCRIPT_REQUEST,
+        };
+        headers.insert(key, header::HeaderValue::from_static("1"));
     }
 
     fn header(self) -> &'static str {
         match self {
             Self::Output => OUTPUT,
             Self::Replay => REPLAY,
+            Self::Transcript => TRANSCRIPT,
         }
     }
 
@@ -94,7 +112,7 @@ impl Route {
         else {
             return unavailable();
         };
-        if let Self::Replay = self {
+        if let Self::Replay | Self::Transcript = self {
             complete_timing(&mut parts.headers, started, preparing);
         }
         for name in [
@@ -118,7 +136,7 @@ impl Route {
         handle: &header::HeaderValue,
     ) -> Result<Option<TerminalBuffer>, ()> {
         let text = handle.to_str().map_err(|_| ())?;
-        if matches!(self, Self::Replay) && text == "empty" {
+        if matches!(self, Self::Replay | Self::Transcript) && text == "empty" {
             return Ok(None);
         }
         take_snapshot(terminals, handle).map(Some).ok_or(())
@@ -146,6 +164,12 @@ impl Route {
                 *field = Value::String(output.tail(output.len()));
             }
             Self::Replay => *data = replay::compose(data, recording, capture)?,
+            Self::Transcript => {
+                let Value::Bool(full) = data.get("full")? else {
+                    return None;
+                };
+                *data = pane_response::from_recording(recording, *full);
+            }
         }
         let mut encoded = String::new();
         js_json::stringify(&Value::Object(response), &mut encoded);

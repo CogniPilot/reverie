@@ -197,6 +197,13 @@ submission and resume selection before returning a response or saving a
 transcript choice. Replacing the provider detaches its transcript cache
 even when the new pane has the same visible settings.
 
+For terminal-backed responses the paired front reads its own immutable
+recording snapshot. The console authorizes the session and hands back the
+snapshot reference. A Rust worker separates prompts, replies, tools and
+status lines without transferring the scrollback through the console.
+The direct listener uses the same parser on a snapshot of its local blocks.
+A structured provider transcript still takes precedence over the pane.
+
 For an escalated cross-account prompt, the assigned agent can request Copy
 under the grant for that provider launch. The worker must independently prove
 the selected option on the original inner pane before an effect is issued.

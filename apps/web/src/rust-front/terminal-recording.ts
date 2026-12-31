@@ -103,11 +103,28 @@ export class FrontTerminalRecording {
       }
       return parts.join('');
     } finally {
-      try {
-        recordingRequest(this.#lane, { closeSnapshot: { id: snapshot.id } });
-      } catch {
-        // The owner bounds snapshots even if the lane disappears before release.
-      }
+      this.#closeSnapshot(snapshot.id);
+    }
+  }
+
+  // Only the front consumes a handed-off handle. Keep ownership here until
+  // the original session read has survived capture.
+  handoffSnapshot(current: () => boolean): number | 'empty' | 'stale' {
+    const snapshot = this.openSnapshot();
+    let admitted = false;
+    try {
+      admitted = current();
+      return admitted ? snapshot?.id ?? 'empty' : 'stale';
+    } finally {
+      if (snapshot && !admitted) this.#closeSnapshot(snapshot.id);
+    }
+  }
+
+  #closeSnapshot(id: number): void {
+    try {
+      recordingRequest(this.#lane, { closeSnapshot: { id } });
+    } catch {
+      // The owner bounds snapshots even if the lane disappears before release.
     }
   }
 

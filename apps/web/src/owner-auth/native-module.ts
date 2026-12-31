@@ -2580,6 +2580,8 @@ interface OfficeModule {
   officeDiscoverSubagentDirectories(root: string): Promise<SubagentDirectory[]>;
   officeReadSubagentTranscript(claim: NativeSubagentReadClaim): Promise<NativeSubagentBatch>;
   officeReadClaudeResponse(path: string, context: 'latest' | 'turn' | 'full'): Promise<string>;
+  officeResponseSource(mode: string, local: boolean, transcript?: string): 'codex' | 'claude' | 'deepseek' | 'pane';
+  officeReadPaneResponse(full: boolean, text?: string, recording?: NativeTerminalBuffer): Promise<string>;
   OfficeCodexHistory: new () => NativeCodexHistory;
   officeCodexThreadAliases(rows: ReadonlyArray<{ sessionId: string; originator?: string }>):
     Array<{ session: string; thread: string }>;
@@ -3377,7 +3379,7 @@ export function nativeOffice(): OfficeModule {
     'OfficeRuntimeFlights', 'OfficeCreationAdmission', 'OfficeLaunchFlights', 'OfficeEmployeeRuntimeFlights', 'OfficeWakeDispatch', 'officeEmployeeWakePlan', 'officeEmployeeWakeAttempt',
     'officeRestartEligibility', 'OfficeViewerRepairs', 'OfficeStartupViewerRestore',
     'OfficeSubagentSources', 'officeSubagentFile', 'officeDiscoverSubagentDirectories', 'officeReadSubagentTranscript',
-    'officeReadClaudeResponse',
+    'officeReadClaudeResponse', 'officeResponseSource', 'officeReadPaneResponse',
     'officeLocateClaudeDelivery', 'officeMarkClaudeDelivery',
     'officeSelectLegacyClaudeResume',
     'officeInspectClaudeResume',

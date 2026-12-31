@@ -803,8 +803,10 @@ it('requires both core timing checks before publishing either release output', (
   expect(reads?.run).toContain('terminal_response::tests::timing::large_terminal_replays_stay_under_one_second');
   expect(reads?.run).toContain('office_terminals::effects::tests::parts::large_pane_transfers_stay_under_one_second');
   expect(reads?.run).toContain('2>&1 | tee -a "$log"');
-  expect(reads?.run).toContain(' -eq 3');
-  expect(reads?.run).toContain('test result: ok. 1 passed; 0 failed;');
+  expect(reads?.run).toContain('office_sessions::transcripts::pane_response::tests::pane_response_reads_stay_under_one_second');
+  expect(reads?.run).toContain('--test-threads=1');
+  expect(reads?.run).toContain(`grep -Fc 'test result: ok. 1 passed; 0 failed;' "$log")" -eq 2`);
+  expect(reads?.run).toContain(`grep -Fc 'test result: ok. 2 passed; 0 failed;' "$log")" -eq 1`);
   const browser = jobs['worker-browser'].steps.find((step) => step.run?.includes('core action timings'));
   expect(browser?.if).toBeUndefined();
   expect(browser?.run).toContain('apps/web/test/split-pane-terminal.browser.test.ts');

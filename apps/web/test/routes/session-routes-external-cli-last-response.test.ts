@@ -155,6 +155,24 @@ describe('GET /api/sessions/:id/last-response — external CLI panes', () => {
     expect(body.data.hasContext).toBe(false);
   });
 
+  it('discards a response if the session changes owner during worker parsing', async () => {
+    session.mode = 'opencode';
+    let parsed = false;
+    Object.assign(session, {
+      async readPaneResponse() {
+        session.owner = 'another-owner';
+        parsed = true;
+        return JSON.stringify({ text: 'private answer', hasContext: true });
+      },
+    });
+
+    const { res, body } = await lastResponse(true);
+    expect(parsed).toBe(true);
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['server-timing']).toMatch(/^prepare;dur=\d+\.\d$/);
+    expect(body.data).toEqual({ text: '', timestamp: '', messages: [] });
+  });
+
   it('leaves Claude mode on the Claude transcript path', async () => {
     // Regression guard: a claude pane must NOT be segmented off its terminal
     // buffer, or a real transcript would be shadowed by scraped pane text.

@@ -1549,10 +1549,21 @@ export class Session extends EventEmitter {
     return replay.compose(input, this._terminalBuffer);
   }
 
+  frontTerminalSnapshot(current: () => boolean): number | 'empty' | 'stale' | undefined {
+    if (!(this._terminalBuffer instanceof FrontTerminalRecording)) return undefined;
+    return this._terminalBuffer.handoffSnapshot(current);
+  }
+
   frontTerminalReplaySnapshot(replay: NativeTerminalReplay, paneHasOutput: boolean): number | 'empty' | undefined {
     if (!(this._terminalBuffer instanceof FrontTerminalRecording)) return undefined;
     if (!replay.usesRecording(paneHasOutput)) return 'empty';
     return this._terminalBuffer.openSnapshot()?.id ?? 'empty';
+  }
+
+  async readPaneResponse(full: boolean): Promise<string> {
+    if (this._terminalBuffer instanceof FrontTerminalRecording)
+      return nativeOffice().officeReadPaneResponse(full, await this._terminalBuffer.snapshot());
+    return nativeOffice().officeReadPaneResponse(full, undefined, this._terminalBuffer);
   }
 
   stageFrontReplayCapture(text: string, current: () => boolean): Promise<number | undefined> {

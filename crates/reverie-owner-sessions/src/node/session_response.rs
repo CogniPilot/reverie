@@ -10,6 +10,7 @@ pub mod codex;
 pub mod codex_history;
 pub mod delivery;
 pub mod omp;
+pub mod pane;
 pub mod resume;
 pub mod selection;
 

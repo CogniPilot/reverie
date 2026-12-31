@@ -9,6 +9,7 @@ pub mod codex_response;
 pub mod codex_selection;
 mod observations;
 pub mod omp;
+pub mod pane_response;
 mod response_wire;
 
 pub use observations::Observation;

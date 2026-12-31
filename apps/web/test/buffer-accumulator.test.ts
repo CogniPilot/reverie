@@ -72,6 +72,17 @@ describe('Rust terminal recording', () => {
     expect(buffer.value).toBe('frame after clear');
   });
 
+  it('reads a direct response from the original blocks while terminal output continues', async () => {
+    const office = nativeOffice();
+    const buffer = new office.OfficeTerminalBuffer(100_000, 80_000);
+    buffer.replace('› request\nBefore replacement\ud800');
+    const pending = office.officeReadPaneResponse(false, undefined, buffer);
+    buffer.replace('› next\nNext answer');
+    expect(JSON.parse(await pending)).toEqual({ text: 'Before replacement\ud800', timestamp: '', hasContext: true });
+    expect(buffer.value).toBe('› next\nNext answer');
+    expect(() => office.officeReadPaneResponse(true, 'second recording', buffer)).toThrow();
+  });
+
   it.runIf(process.platform === 'linux')('holds paired recordings in the front across split writes and replay', async () => {
     const app = Fastify();
     let front: FrontChannel | undefined;
@@ -88,6 +99,19 @@ describe('Rust terminal recording', () => {
       const snapshot = recording.openSnapshot();
       if (snapshot) reply.header('x-reverie-recorded-output', snapshot.id);
       return { success: true, data: { textOutput: '', messages: [], errorBuffer: '' } };
+    });
+    app.get('/api/sessions/fixture/last-response', (req, reply) => {
+      if (req.headers.authorization !== 'Fixture allowed') return reply.code(403).send({ success: false });
+      expect(req.headers['x-reverie-terminal-response']).toBe('1');
+      expect(req.headers['x-reverie-recorded-response']).toBeUndefined();
+      const { source } = req.query as { source?: string };
+      if (source === 'file') return { success: true, data: { text: 'from file' } };
+      const snapshot = source === 'empty' ? 'empty' : recording.handoffSnapshot(() => source !== 'retired');
+      if (snapshot === 'stale') return { success: true, data: { text: '' } };
+      recording.clear();
+      reply.header('x-reverie-recorded-response', snapshot);
+      reply.header('Server-Timing', 'capture;dur=1.0');
+      return { success: true, data: { full: true } };
     });
     app.get('/api/sessions/fixture/terminal', (req, reply) => {
       if (req.headers.authorization !== 'Fixture allowed') return reply.code(403).send({ success: false });
@@ -171,6 +195,26 @@ describe('Rust terminal recording', () => {
       const data = (await tail.json()).data;
       expect(data).toMatchObject({ source: 'mux-full-history', fullSize: large.length, truncationReason: 'capped' });
       expect(data.terminalBuffer).toBe(large.slice(-4096).replace(/^[^\n]*\n/, ''));
+
+      const lastResponse = terminal.replace(/terminal$/, 'last-response');
+      buffer.replace('› request\nBefore replacement\ud800\n› follow-up');
+      const headers = { authorization: 'Fixture allowed', 'x-reverie-terminal-response': 'other', 'x-reverie-recorded-response': '42' };
+      expect((await fetch(lastResponse, { headers: { 'x-reverie-terminal-response': '1' } })).status).toBe(403);
+      const fromFile = await fetch(`${lastResponse}?source=file`, { headers });
+      expect(await fromFile.json()).toEqual({ success: true, data: { text: 'from file' } });
+      const retired = await fetch(`${lastResponse}?source=retired`, { headers });
+      expect(await retired.json()).toEqual({ success: true, data: { text: '' } });
+      const transcript = await fetch(lastResponse, { headers });
+      expect(transcript.status).toBe(200);
+      expect(transcript.headers.has('x-reverie-recorded-response')).toBe(false);
+      expect(transcript.headers.get('server-timing')).toMatch(/^capture;dur=1\.0, prepare;dur=\d+\.\d, total;dur=\d+\.\d$/);
+      expect(await transcript.json()).toMatchObject({ success: true, data: {
+        text: 'Before replacement\ud800', timestamp: '', hasContext: true,
+        messages: [{ role: 'user' }, { role: 'assistant' }, { role: 'user' }],
+      } });
+      expect(buffer.length).toBe(0);
+      const empty = await fetch(`${lastResponse}?source=empty`, { headers });
+      expect(await empty.json()).toEqual({ success: true, data: { text: '', timestamp: '', hasContext: false, messages: [] } });
 
       const streamUrl = `${terminal}/stream?view=browser`;
       expect((await fetch(streamUrl, { headers: { 'x-reverie-terminal-view': '1' } })).status).toBe(403);

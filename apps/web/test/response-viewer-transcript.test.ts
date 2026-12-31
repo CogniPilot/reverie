@@ -1,14 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import {
-  getLastTranscriptResponse,
-  isExternalCliTranscriptMode,
-  parseExternalCliTranscript,
-} from '../src/web/response-viewer-transcript.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { isExternalCliMode } from '../src/session.js';
 import type { SessionMode } from '../src/types.js';
 
+interface Transcript {
+  text: string;
+  messages: Array<{ kind: string; text: string; label: string; role: string }>;
+}
+
+async function parse(buffer: string): Promise<Transcript> {
+  return JSON.parse(await nativeOffice().officeReadPaneResponse(true, buffer));
+}
+
 describe('response viewer transcript parser', () => {
-  it('extracts structured COD transcript blocks and keeps labeled status/tool entries', () => {
+  it('extracts structured COD transcript blocks and keeps labeled status/tool entries', async () => {
     const transcript = `
 ╭──────────────────────────────────────────────────────╮
 │ >_ OpenAI Codex (v0.143.0)                           │
@@ -37,7 +42,7 @@ and effort involved in moving workloads.
 gpt-5.4 medium · kb · main · Ready · Context 92% left
 `.trim();
 
-    const blocks = parseExternalCliTranscript(transcript, 'codex');
+    const { messages: blocks } = await parse(transcript);
 
     expect(blocks.map((block) => block.kind)).toEqual([
       'status',
@@ -63,7 +68,7 @@ gpt-5.4 medium · kb · main · Ready · Context 92% left
     expect(blocks[4]?.role).toBe('assistant');
   });
 
-  it('returns the most recent completed response when the last block is a new prompt', () => {
+  it('returns the most recent completed response when the last block is a new prompt', async () => {
     const transcript = `
 › say again
 
@@ -75,12 +80,12 @@ With two lines
 gpt-5.4 medium · kb · main · Ready · Context 92% left
 `.trim();
 
-    const blocks = parseExternalCliTranscript(transcript, 'codex');
+    const { text: last } = await parse(transcript);
 
-    expect(getLastTranscriptResponse(blocks)).toBe('Final polished answer\nWith two lines');
+    expect(last).toBe('Final polished answer\nWith two lines');
   });
 
-  it('drops box-drawing dividers from the last response and treats worked-for lines as status', () => {
+  it('drops box-drawing dividers from the last response and treats worked-for lines as status', async () => {
     const transcript = `
 ────────────────────────────────────────────────────────────────────────
 
@@ -105,11 +110,11 @@ One detail: I had to restart it outside the sandbox because the sandboxed launch
 › what are these lines in the middle column?
 `.trim();
 
-    const blocks = parseExternalCliTranscript(transcript, 'codex');
+    const { messages: blocks, text: last } = await parse(transcript);
 
-    expect(getLastTranscriptResponse(blocks)).toContain('• Deployed.');
-    expect(getLastTranscriptResponse(blocks)).not.toContain('────────────────');
-    expect(getLastTranscriptResponse(blocks)).not.toContain('Worked for 1m 51s');
+    expect(last).toContain('• Deployed.');
+    expect(last).not.toContain('────────────────');
+    expect(last).not.toContain('Worked for 1m 51s');
     expect(blocks.some((block) => block.kind === 'status' && block.text === 'Worked for 1m 51s')).toBe(true);
   });
 
@@ -117,7 +122,7 @@ One detail: I had to restart it outside the sandbox because the sandboxed launch
   // Prompt block, not be misclassified as Response. The gutter is authoritative ahead
   // of every structural detector (divider, prompt-marker, tool, status).
   describe('COD-226 multiline prompt gutter is authoritative', () => {
-    it('keeps bullet/prose continuations and internal blank lines in the Prompt block', () => {
+    it('keeps bullet/prose continuations and internal blank lines in the Prompt block', async () => {
       const transcript = `
 › i think we can improve this slide. or maybe a follow on slide. here is what i'm thinking:
   * left hand side: current AI stack (frontier model, cloud hosted, sovereign concerns)
@@ -135,7 +140,7 @@ Here is the actual assistant answer that starts at column zero and is a real res
 › next prompt
 `.trim();
 
-      const blocks = parseExternalCliTranscript(transcript, 'codex');
+      const { messages: blocks, text: last } = await parse(transcript);
       const promptBlocks = blocks.filter((b) => b.kind === 'prompt');
 
       // Exactly two prompts, and the first holds the whole multiline prompt.
@@ -147,11 +152,11 @@ Here is the actual assistant answer that starts at column zero and is a real res
       // The continuation must NOT have leaked into a Response block.
       const responseBlocks = blocks.filter((b) => b.kind === 'response');
       expect(responseBlocks.some((b) => b.text.includes('make the point'))).toBe(false);
-      expect(getLastTranscriptResponse(blocks)).toContain('actual assistant answer');
-      expect(getLastTranscriptResponse(blocks)).not.toContain('make the point');
+      expect(last).toContain('actual assistant answer');
+      expect(last).not.toContain('make the point');
     });
 
-    it('does not let an indented divider inside a prompt flush the Prompt block', () => {
+    it('does not let an indented divider inside a prompt flush the Prompt block', async () => {
       const transcript = `
 › compare these two layouts
   first layout uses a single column
@@ -161,16 +166,16 @@ Here is the actual assistant answer that starts at column zero and is a real res
 The response begins here at column zero.
 `.trim();
 
-      const blocks = parseExternalCliTranscript(transcript, 'codex');
+      const { messages: blocks, text: last } = await parse(transcript);
       const promptBlocks = blocks.filter((b) => b.kind === 'prompt');
 
       expect(promptBlocks).toHaveLength(1);
       expect(promptBlocks[0]?.text).toContain('first layout');
       expect(promptBlocks[0]?.text).toContain('second layout uses two columns');
-      expect(getLastTranscriptResponse(blocks)).toBe('The response begins here at column zero.');
+      expect(last).toBe('The response begins here at column zero.');
     });
 
-    it('treats a gutter-indented literal › as prompt content, not a new prompt', () => {
+    it('treats a gutter-indented literal › as prompt content, not a new prompt', async () => {
       const transcript = `
 › here is my question about the ui
   › should this arrow start a new prompt?
@@ -179,24 +184,24 @@ The response begins here at column zero.
 Answer at column zero.
 `.trim();
 
-      const blocks = parseExternalCliTranscript(transcript, 'codex');
+      const { messages: blocks, text: last } = await parse(transcript);
       const promptBlocks = blocks.filter((b) => b.kind === 'prompt');
 
       // The gutter-indented › must NOT open a second prompt.
       expect(promptBlocks).toHaveLength(1);
       expect(promptBlocks[0]?.text).toContain('here is my question');
       expect(promptBlocks[0]?.text).toContain('no it should not');
-      expect(getLastTranscriptResponse(blocks)).toBe('Answer at column zero.');
+      expect(last).toBe('Answer at column zero.');
     });
 
     // The two exact live roadmap-tab examples from the ticket (AC: use both verbatim).
-    it('live example 1: two-line prompt keeps the gutter continuation in the Prompt block', () => {
+    it('live example 1: two-line prompt keeps the gutter continuation in the Prompt block', async () => {
       const transcript = `
 › create uid for each feature so it's easy to ref.
   for the p200 - why is diffentiation only 2/5?
 `.trim();
 
-      const blocks = parseExternalCliTranscript(transcript, 'codex');
+      const { messages: blocks } = await parse(transcript);
       const promptBlocks = blocks.filter((b) => b.kind === 'prompt');
 
       expect(promptBlocks).toHaveLength(1);
@@ -206,7 +211,7 @@ Answer at column zero.
       expect(blocks.some((b) => b.kind === 'response')).toBe(false);
     });
 
-    it('live example 2: five-line prompt (bullet + prose + blank + prose) stays one Prompt block', () => {
+    it('live example 2: five-line prompt (bullet + prose + blank + prose) stays one Prompt block', async () => {
       const transcript = `
 › i think we can improve this slide. or maybe a follow on slide. here is what i'm thinking:
   * left hand side... current AI stack: (frontier model), large component cloud hosted, soverign concerns etc.
@@ -215,7 +220,7 @@ Answer at column zero.
   make the point that the right hand side addresses the concerns.
 `.trim();
 
-      const blocks = parseExternalCliTranscript(transcript, 'codex');
+      const { messages: blocks } = await parse(transcript);
       const promptBlocks = blocks.filter((b) => b.kind === 'prompt');
 
       expect(promptBlocks).toHaveLength(1);
@@ -225,7 +230,7 @@ Answer at column zero.
       expect(blocks.some((b) => b.kind === 'response')).toBe(false);
     });
 
-    it('still separates a single-line prompt from a column-zero response (no regression)', () => {
+    it('still separates a single-line prompt from a column-zero response (no regression)', async () => {
       const transcript = `
 › say again
 
@@ -234,12 +239,12 @@ Final polished answer at column zero.
 › next
 `.trim();
 
-      const blocks = parseExternalCliTranscript(transcript, 'codex');
+      const { messages: blocks, text: last } = await parse(transcript);
       const promptBlocks = blocks.filter((b) => b.kind === 'prompt');
 
       expect(promptBlocks).toHaveLength(2);
       expect(promptBlocks[0]?.text).toBe('say again');
-      expect(getLastTranscriptResponse(blocks)).toBe('Final polished answer at column zero.');
+      expect(last).toBe('Final polished answer at column zero.');
     });
   });
 
@@ -268,9 +273,8 @@ Final polished answer at column zero.
   - Regression-test criteria
 `.trim();
 
-    it('returns the final • Created … answer, not the Jira Calling/Called tool log', () => {
-      const blocks = parseExternalCliTranscript(MINIMAL_REPRO, 'codex');
-      const last = getLastTranscriptResponse(blocks);
+    it('returns the final • Created … answer, not the Jira Calling/Called tool log', async () => {
+      const { text: last } = await parse(MINIMAL_REPRO);
 
       expect(last).toContain('Created COD-226');
       expect(last).toContain('Two concrete failures');
@@ -281,8 +285,8 @@ Final polished answer at column zero.
       expect(last).not.toContain('fresh read');
     });
 
-    it('classifies genuine • Calling / • Called (with box-drawing results) as Tool', () => {
-      const blocks = parseExternalCliTranscript(MINIMAL_REPRO, 'codex');
+    it('classifies genuine • Calling / • Called (with box-drawing results) as Tool', async () => {
+      const { messages: blocks } = await parse(MINIMAL_REPRO);
       const toolText = blocks
         .filter((b) => b.kind === 'tool')
         .map((b) => b.text)
@@ -295,15 +299,15 @@ Final polished answer at column zero.
       expect(toolText).not.toContain('Created COD-226');
     });
 
-    it('labels the repro chronologically: Prompt, Response (commentary), Tool, Response (final)', () => {
-      const blocks = parseExternalCliTranscript(MINIMAL_REPRO, 'codex');
+    it('labels the repro chronologically: Prompt, Response (commentary), Tool, Response (final)', async () => {
+      const { messages: blocks } = await parse(MINIMAL_REPRO);
 
       expect(blocks.map((b) => b.kind)).toEqual(['prompt', 'response', 'tool', 'response']);
       expect(blocks[1]?.text).toContain('fresh read');
       expect(blocks[3]?.text).toContain('Created COD-226');
     });
 
-    it('does not classify a verb-prefixed prose bullet as Tool when no result tree follows', () => {
+    it('does not classify a verb-prefixed prose bullet as Tool when no result tree follows', async () => {
       const transcript = `
 › do it
 
@@ -312,14 +316,14 @@ Final polished answer at column zero.
   Follow-up prose that belongs to the same answer.
 `.trim();
 
-      const blocks = parseExternalCliTranscript(transcript, 'codex');
+      const { messages: blocks, text: last } = await parse(transcript);
 
       expect(blocks.some((b) => b.kind === 'tool')).toBe(false);
-      expect(getLastTranscriptResponse(blocks)).toContain('Created COD-999');
-      expect(getLastTranscriptResponse(blocks)).toContain('Follow-up prose');
+      expect(last).toContain('Created COD-999');
+      expect(last).toContain('Follow-up prose');
     });
 
-    it('does not regress a genuine verb tool block that has a box-drawing continuation', () => {
+    it('does not regress a genuine verb tool block that has a box-drawing continuation', async () => {
       const transcript = `
 › look around
 
@@ -329,10 +333,10 @@ Final polished answer at column zero.
 Here is the assistant answer at column zero.
 `.trim();
 
-      const blocks = parseExternalCliTranscript(transcript, 'codex');
+      const { messages: blocks, text: last } = await parse(transcript);
 
       expect(blocks.some((b) => b.kind === 'tool' && b.text.includes('Explored'))).toBe(true);
-      expect(getLastTranscriptResponse(blocks)).toBe('Here is the assistant answer at column zero.');
+      expect(last).toBe('Here is the assistant answer at column zero.');
     });
   });
 
@@ -343,13 +347,13 @@ Here is the assistant answer at column zero.
   // linear counter walk. Same approach as the glob-matcher ReDoS fix (68ae9a8):
   // the hostile input below fails by timeout with the RegExp version.
   describe('divider-status ReDoS hardening', () => {
-    it('classifies a hostile 10k dash run in linear time', () => {
+    it('classifies a hostile 10k dash run in linear time', async () => {
       const hostile = '-'.repeat(10_000) + '>';
       const started = Date.now();
-      const blocks = parseExternalCliTranscript(`› q\n${hostile}`, 'opencode');
+      const { messages: blocks } = await parse(`› q\n${hostile}`);
       const elapsed = Date.now() - started;
 
-      expect(elapsed).toBeLessThan(2_000);
+      expect(elapsed).toBeLessThanOrEqual(1_000);
       // No 3-dash tail, so the line is not a status divider — it stays prose.
       expect(blocks.some((b) => b.kind === 'response' && b.text.includes('>'))).toBe(true);
       expect(blocks.some((b) => b.kind === 'status')).toBe(false);
@@ -359,7 +363,7 @@ Here is the assistant answer at column zero.
     // the old regex (including its backtracking quirks on all-dash lines), so
     // brute-force both against a corpus. The old regex is safe here: probes are
     // capped at 24 chars, far below the blowup threshold.
-    it('matches the old regex char-for-char on a brute-force corpus', () => {
+    it('matches the old regex char-for-char on a brute-force corpus', async () => {
       const oldNormalize = (line: string): string | null => {
         const trimmed = line.trim();
         const matched = trimmed.match(/^[─-]+\s*(.+?)\s*[─-]{3,}$/);
@@ -367,16 +371,7 @@ Here is the assistant answer at column zero.
         return matched[1]?.trim() || null;
       };
 
-      // Observe the private normalizeDividerStatusLine through the parser: after
-      // a prompt, a column-zero probe from this alphabet is a status block iff
-      // the divider detector matched, and the status text is its return value.
-      // (The alphabet triggers no other status arm; letters are limited to 'x'.)
-      const observedStatusText = (probe: string): string | null => {
-        const blocks = parseExternalCliTranscript(`› q\n${probe}`, 'opencode');
-        const status = blocks.find((b) => b.kind === 'status');
-        return status ? status.text : null;
-      };
-
+      // The probe alphabet only triggers status detection on a divider.
       const directed = [
         '──── Status ────',
         '─ Worked for 1m 51s ───────',
@@ -419,23 +414,23 @@ Here is the assistant answer at column zero.
         probes.push(probe);
       }
 
-      for (const raw of probes) {
-        const probe = raw.trim();
-        // Divider-only lines (8+ dash/whitespace chars) are consumed by
-        // isDividerOnlyLine before the status detector ever runs, in both the
-        // old and new worlds — the detector is unobservable there.
-        if (!probe || /^[\s─-]{8,}$/.test(probe)) continue;
-        expect(observedStatusText(probe), `probe: ${JSON.stringify(probe)}`).toBe(oldNormalize(probe));
+      // Delimit probes with a fresh prompt so one worker processes the
+      // corpus. Pure dividers are separators before status classification.
+      const tests = probes.map(row => row.trim()).filter(row => row && !/^[\s─-]{8,}$/.test(row));
+      const { messages } = await parse(tests.map(probe => `› q\n${probe}`).join('\n'));
+      const observed: Array<string | null> = [];
+      for (const block of messages) {
+        if (block.kind === 'prompt') observed.push(null);
+        if (block.kind === 'status') observed[observed.length - 1] = block.text;
+      }
+      expect(observed).toHaveLength(tests.length);
+      for (const [index, probe] of tests.entries()) {
+        expect(observed[index], `probe ${JSON.stringify(probe)}`).toBe(oldNormalize(probe));
       }
     });
   });
 
-  // EXTERNAL_CLI_MODES is a local duplicate of isExternalCliMode() in
-  // src/session.ts (importing session.ts would drag node-pty and the whole
-  // session layer into the pure transcript module). This pin is what keeps the
-  // two from drifting — 'pi' was missing here while isExternalCliMode() had it,
-  // which left pi sessions with the exact empty-viewer symptom the transcript
-  // branch exists to fix.
+  // Pin native fallback support to the registered session modes.
   describe('mode parity with isExternalCliMode()', () => {
     // Exhaustive by construction: adding a SessionMode without deciding its
     // transcript behavior fails to compile here.
@@ -451,12 +446,12 @@ Here is the assistant answer at column zero.
 
     it('agrees with isExternalCliMode() for every SessionMode', () => {
       for (const mode of Object.keys(ALL_SESSION_MODES) as SessionMode[]) {
-        expect(isExternalCliTranscriptMode(mode), `mode: ${mode}`).toBe(isExternalCliMode(mode));
+        expect(nativeOffice().officeResponseSource(mode, true) === 'pane', `mode: ${mode}`).toBe(isExternalCliMode(mode));
       }
     });
 
     it('covers pi', () => {
-      expect(isExternalCliTranscriptMode('pi')).toBe(true);
+      expect(nativeOffice().officeResponseSource('pi', true)).toBe('pane');
     });
   });
 });

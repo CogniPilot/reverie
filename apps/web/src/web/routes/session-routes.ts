@@ -183,11 +183,6 @@ import { findLatestOmpSessionId } from '../../utils/omp-session-resolver.js';
 import { scanOmpSessionsHistory } from '../../omp-transcript.js';
 import { scanClaudeHistory } from '../../claude-history.js';
 import { scanCodexSessionsHistory, codexThreadBySessionId } from '../../codex-transcript.js';
-import {
-  getLastTranscriptResponse,
-  isExternalCliTranscriptMode,
-  parseExternalCliTranscript,
-} from '../response-viewer-transcript.js';
 import { readDeepSeekLastResponse } from '../../deepseek-transcript.js';
 import { uploadDirectoryNames } from '../paste-image-gc.js';
 import { CompanyError, type CompanyService, type RuntimeRestartIntent } from '../../company-service.js';
@@ -2514,7 +2509,7 @@ export function registerSessionRoutes(
     return read.remember(projectsDir, candidate) ? candidate : null;
   }
 
-  app.get('/api/sessions/:id/last-response', async (req) => {
+  app.get('/api/sessions/:id/last-response', async (req, reply) => {
     const { id } = req.params as { id: string };
     const read = ctx.sessionReads.response(id, () => getAuthUser(req));
     if (!read) throw sessionNotFoundError(id);
@@ -2524,29 +2519,14 @@ export function registerSessionRoutes(
     const context = query.context === 'turn' ? 'turn' : full ? 'full' : 'latest';
     const empty = context === 'latest' ? { text: '', timestamp: '' } : { text: '', timestamp: '', messages: [] };
 
-    // Codex sessions don't write to ~/.claude/projects — their transcripts
-    // live in ~/.codex/sessions/**. Branch to a Codex-specific reader so the
-    // response-viewer works for Codex panes too.
-    if (getCli(session.mode)?.capabilities.transcript === 'codex-rollout') {
-      return await readCodexLastResponse(read, full);
-    }
+    let source = nativeOffice().officeResponseSource(
+      session.mode, !session.docker && !session.remote, getCli(session.mode)?.capabilities.transcript,
+    );
+    if (source === 'codex') return await readCodexLastResponse(read, full);
 
-    // DeepSeek Harness writes a real structured transcript under
-    // `$DSH_HOME/sessions/**`, so read that rather than segmenting the pane.
-    // ⚠️ For dsh the pane fallback is not merely coarse, it is WRONG: dsh-TUI
-    // paints a full-screen splash, and the segmenter served its ASCII-art logo
-    // back as the worker's answer (measured), which an agent polling for a
-    // reply reads as a reply. So an EMPTY transcript result still wins over the
-    // pane — "nothing said yet" is the honest answer. Only `null`, meaning a
-    // Node too old to decode zstd, falls through to the segmenter below.
-    // ⚠️ Local sessions only: a docker case's harness writes its transcript
-    // inside the CONTAINER's ~/.dsh (the workspace bind-mount does not cover
-    // it) and a remote-SSH case's lives on the remote host, so the local
-    // reader would scan a $DSH_HOME that can never hold this session's file
-    // and return "nothing said yet" forever — an agent polling that worker
-    // would starve on an answer that exists. Those configurations keep the
-    // pane segmenter below: coarse, but the real conversation.
-    if (getCli(session.mode)?.capabilities.transcript === 'deepseek-zstd' && !session.docker && !session.remote) {
+    // A local DeepSeek transcript, even an empty one, takes precedence over
+    // the splash screen. Only an unavailable decoder permits a pane read.
+    if (source === 'deepseek') {
       const transcript = await readDeepSeekLastResponse(session, { blocks: full });
       if (!current()) return empty;
       if (transcript) {
@@ -2557,22 +2537,25 @@ export function registerSessionRoutes(
           messages: full ? transcript.blocks : undefined,
         };
       }
+      source = nativeOffice().officeResponseSource(session.mode, false);
     }
 
-    // OpenCode / Gemini / Antigravity / Pi render their own TUIs and write no
-    // Claude transcript, so the scan below finds nothing and the response viewer
-    // renders permanently empty for them. Segment the terminal buffer instead —
-    // the pane IS the transcript for these CLIs. Codex is already handled above,
-    // where a real rollout file is the better source.
-    if (isExternalCliTranscriptMode(session.mode)) {
-      const blocks = parseExternalCliTranscript(session.terminalBuffer, session.mode);
+    if (source === 'pane') {
       if (!current()) return empty;
-      return {
-        text: getLastTranscriptResponse(blocks),
-        timestamp: '',
-        hasContext: blocks.length > 0,
-        messages: full ? blocks : undefined,
-      };
+      const started = performance.now();
+      if (pairedFront && req.headers['x-reverie-terminal-response'] === '1') {
+        const snapshot = session.frontTerminalSnapshot?.(current);
+        if (snapshot === 'stale') return empty;
+        if (snapshot !== undefined) {
+          reply.header('x-reverie-recorded-response', snapshot);
+          reply.header('Server-Timing', `capture;dur=${(performance.now() - started).toFixed(1)}`);
+          return { full };
+        }
+      }
+      const wire = await (session.readPaneResponse?.(full)
+        ?? nativeOffice().officeReadPaneResponse(full, session.terminalBuffer));
+      reply.header('Server-Timing', `prepare;dur=${(performance.now() - started).toFixed(1)}`);
+      return current() ? JSON.parse(wire) : empty;
     }
 
     // No website-side guess can identify the runtime selector's choice. Even

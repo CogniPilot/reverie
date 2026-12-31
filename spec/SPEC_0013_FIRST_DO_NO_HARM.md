@@ -123,6 +123,13 @@ owner dividing and serving all parts of 1, 8, 16 and 32 MiB captures in the
 workspace test build. Verify the byte and part counts, require the owner
 to release the text and fail on any transfer over one second.
 
+In the same job, time the response viewer from recording snapshot through
+JSON serialization in the workspace test build. Read a 2,048-turn recording
+with tool output, status lines, terminal controls and an unanswered prompt.
+Measure 21 reads each for the latest answer and full history. Check the last
+answer and message count, publish the median, P95 and maximum in milliseconds,
+and fail if any read exceeds one second.
+
 The container image and offline release bundle both require `check` and
 `worker-browser` to pass on the tagged commit. Each required browser action
 must appear in the published measurements with a duration for every sample.

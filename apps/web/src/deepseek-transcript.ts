@@ -56,11 +56,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import * as zlib from 'node:zlib';
 
-/**
- * One rendered block, in the shape the Response Viewer already speaks (see
- * `web/response-viewer-transcript.ts`). Imported as a type only — this module
- * must stay usable from the session layer without dragging web/ into it.
- */
+/** Match the native pane response and the viewer's role and label fields. */
 export interface DeepSeekTranscriptBlock {
   kind: 'prompt' | 'response' | 'status' | 'tool';
   label: 'Prompt' | 'Response' | 'Status' | 'Tool';
