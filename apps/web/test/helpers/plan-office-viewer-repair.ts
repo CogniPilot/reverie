@@ -14,7 +14,13 @@ import { viewerRecoveryStatus } from '../../src/cli-agent-viewer.js';
 import { dockerProviderProbeArguments } from '../../src/docker-employee-provider-view-native.js';
 import { LEGACY as boxedCanary } from '../fixtures/boxed-canary-fixture-contract.mjs';
 import { PlanOfficeForceChild, planOfficeForceChildArgs } from './plan-office-force-child.js';
-import type { PlanOfficeStartupCheckpoint } from './plan-office-startup-diagnostic.js';
+import {
+  PLAN_OFFICE_STARTUP_PREFIX,
+  PLAN_OFFICE_WEBSITE_CLIENT_STAGES,
+  planOfficeStartupDiagnostic,
+  readPlanOfficeStartupDiagnostic,
+  type PlanOfficeStartupCheckpoint,
+} from './plan-office-startup-diagnostic.js';
 import { planOfficeViewerProgress } from './plan-office-client-argv.js';
 import { viewerChecks, viewerDiagnosticKey } from '../../src/docker-viewer-diagnostic.js';
 
@@ -766,14 +772,16 @@ export interface PlanOfficeWebsiteClientPorts {
   open(input: PlanOfficeWebsiteClientInput): { value: PlanOfficeWebsiteClient; close(): void };
   detach(tty: string): void;
 }
-function openWebsiteClient(input: PlanOfficeWebsiteClientInput) {
+function openWebsiteClient(input: PlanOfficeWebsiteClientInput, entered: PlanOfficeStartupCheckpoint) {
   const muxName = 'reverie-' + input.sessionId.slice(0, 8);
+  entered('team-viewer-client-server');
   const [server, socketPath, ...extra] = websiteTmux(['display-message', '-p', '#{pid}|#{socket_path}'])
     .trim()
     .split('|');
   assert.equal(extra.length, 0);
   assert.ok(socketPath && path.isAbsolute(socketPath));
   const serverPid = positivePid.parse(Number(server));
+  entered('team-viewer-client-open-tty');
   const tty = fs.readlinkSync('/proc/' + input.pid + '/fd/0');
   assert.match(tty, /^\/dev\/pts\/[0-9]+$/);
   const fd = fs.openSync(
@@ -782,18 +790,25 @@ function openWebsiteClient(input: PlanOfficeWebsiteClientInput) {
   );
   try {
     const capture = () => {
+      entered('team-viewer-client-process');
       const website = parsePlanOfficeViewerProcess(readDockerViewerProcess(input.pid), input.pid, '/bin/tmux');
+      entered('team-viewer-client-attachment');
       requirePlanOfficeViewerAttachment(website, muxName);
+      entered('team-viewer-client-tty');
       assert.equal(fs.readlinkSync('/proc/' + input.pid + '/fd/0'), tty);
       const ttyStamp = ttyIdentity(fs.fstatSync(fd, { bigint: true }));
       assert.equal(ttyIdentity(fs.statSync('/proc/' + input.pid + '/fd/0', { bigint: true })), ttyStamp);
+      entered('team-viewer-client-manager');
       const manager = parsePlanOfficeViewerProcess(readDockerViewerProcess(serverPid), serverPid, '/bin/tmux');
+      entered('team-viewer-client-outer');
       const outer = parsePlanOfficeViewerProcess(
         readDockerViewerProcess(input.outerPid),
         input.outerPid,
         '/bin/docker'
       );
+      entered('team-viewer-client-transport');
       requirePlanOfficeViewerTransport(outer, serverPid, input);
+      entered('team-viewer-client-pane');
       const pane = websiteTmux([
         'list-panes',
         '-t',
@@ -802,6 +817,7 @@ function openWebsiteClient(input: PlanOfficeWebsiteClientInput) {
         '#{session_name}|#{pane_pid}|#{pane_dead}',
       ]).trim();
       assert.equal(pane, muxName + '|' + input.outerPid + '|0');
+      entered('team-viewer-client-census');
       const clients = websiteTmux([
         'list-clients',
         '-F',
@@ -814,8 +830,13 @@ function openWebsiteClient(input: PlanOfficeWebsiteClientInput) {
       assert.ok(clients.length <= 128 && clients.every((fields) => fields.length === 5));
       const own = clients.filter((fields) => fields[2] === muxName);
       assert.deepEqual(own, [[String(input.pid), tty, muxName, String(serverPid), socketPath]]);
+      entered('team-viewer-client-manifests');
       assert.equal(website.manifestDigest, manager.manifestDigest);
       assert.equal(outer.manifestDigest, manager.manifestDigest);
+      entered('team-viewer-client-parent');
+      const parent = controlParent(input.controlCommand);
+      entered('team-viewer-client-socket');
+      const socketStamp = socketIdentity(socketPath);
       return PlanOfficeWebsiteClient.parse({
         sessionId: input.sessionId,
         muxName,
@@ -823,11 +844,11 @@ function openWebsiteClient(input: PlanOfficeWebsiteClientInput) {
         birth: website.birth,
         tty,
         ttyStamp,
-        ...controlParent(input.controlCommand),
+        ...parent,
         serverPid,
         serverBirth: manager.birth,
         socketPath,
-        socketStamp: socketIdentity(socketPath),
+        socketStamp,
         outerPid: input.outerPid,
         outerBirth: outer.birth,
         outerCommandDigest: planOfficeViewerDigest(JSON.stringify(outer.args)),
@@ -836,7 +857,9 @@ function openWebsiteClient(input: PlanOfficeWebsiteClientInput) {
       });
     };
     const value = capture();
-    assert.deepEqual(capture(), value, 'Website client native tuple changed during observation');
+    const repeated = capture();
+    entered('team-viewer-client-repeat');
+    assert.deepEqual(repeated, value, 'Website client native tuple changed during observation');
     return { value, close: () => fs.closeSync(fd) };
   } catch (error) {
     fs.closeSync(fd);
@@ -847,23 +870,29 @@ function openWebsiteClient(input: PlanOfficeWebsiteClientInput) {
  * descriptors and two complete observations precede one exact detach. */
 export function planOfficeWebsiteClientOperation(
   unchecked: unknown,
-  ports: PlanOfficeWebsiteClientPorts = {
-    open: openWebsiteClient,
-    detach: (tty) => {
+  ports?: PlanOfficeWebsiteClientPorts,
+  entered: PlanOfficeStartupCheckpoint = () => {}
+) {
+  const io = ports ?? {
+    open: (input: PlanOfficeWebsiteClientInput) => openWebsiteClient(input, entered),
+    detach: (tty: string) => {
       websiteTmux(['detach-client', '-t', tty]);
     },
-  }
-) {
+  };
+  entered('team-viewer-client-input');
   const input = PlanOfficeWebsiteClientInput.parse(unchecked);
   const opened: Array<{ value: PlanOfficeWebsiteClient; close(): void }> = [];
   let value: PlanOfficeWebsiteClient | undefined,
     cause: unknown,
     failed = false;
   try {
-    const first = ports.open(input);
+    entered('team-viewer-client-first-open');
+    const first = io.open(input);
     opened.push(first);
-    const second = ports.open(input);
+    entered('team-viewer-client-second-open');
+    const second = io.open(input);
     opened.push(second);
+    entered('team-viewer-client-compare');
     value = PlanOfficeWebsiteClient.parse(second.value);
     assert.deepEqual(value, PlanOfficeWebsiteClient.parse(first.value));
     assert.equal(value.pid, input.pid);
@@ -872,7 +901,8 @@ export function planOfficeWebsiteClientOperation(
     assert.equal(value.outerForm, input.transport.kind);
     if (input.operation === 'detach') {
       assert.deepEqual(value, input.expected, 'The original captured website client changed before detach');
-      ports.detach(value.tty); // No await, signal, pane command or retry between final native read and this effect.
+      entered('team-viewer-client-detach');
+      io.detach(value.tty); // No await, signal, pane command or retry between final native read and this effect.
     }
   } catch (error) {
     cause = error;
@@ -881,6 +911,7 @@ export function planOfficeWebsiteClientOperation(
   const errors: unknown[] = [];
   for (const record of opened.reverse())
     try {
+      if (!failed && !errors.length) entered('team-viewer-client-close');
       record.close();
     } catch (error) {
       errors.push(error);
@@ -892,8 +923,37 @@ export function planOfficeWebsiteClientOperation(
     );
   return value!;
 }
+/** A child failure exposes only its last entered closed stage. The original
+ * exception and uncertain effect stay failures; neither this frame nor its
+ * absence grants a retry. Raw process, terminal and assertion data stay private. */
+export function planOfficeWebsiteClientCommand(
+  unchecked: unknown,
+  instance: string,
+  ports?: PlanOfficeWebsiteClientPorts,
+  report: (frame: string) => void = (frame) => {
+    process.stderr.write(frame);
+  }
+) {
+  assert.match(instance, /^[a-f0-9]{32}$/);
+  let stage: (typeof PLAN_OFFICE_WEBSITE_CLIENT_STAGES)[number] = 'team-viewer-client-input';
+  try {
+    return planOfficeWebsiteClientOperation(unchecked, ports, (value) => {
+      // Only this command's closed observations may be projected by its parent.
+      if ((PLAN_OFFICE_WEBSITE_CLIENT_STAGES as readonly string[]).includes(value)) stage = value as typeof stage;
+    });
+  } catch (error) {
+    report(PLAN_OFFICE_STARTUP_PREFIX + JSON.stringify(planOfficeStartupDiagnostic(stage, instance, error)) + '\n');
+    throw error;
+  }
+}
+export function planOfficeWebsiteClientFailureStage(stderr: unknown, instance: string) {
+  const diagnostic = readPlanOfficeStartupDiagnostic(stderr, instance);
+  return diagnostic && (PLAN_OFFICE_WEBSITE_CLIENT_STAGES as readonly string[]).includes(diagnostic.stage)
+    ? diagnostic.stage
+    : undefined;
+}
 export const PLAN_OFFICE_WEBSITE_CLIENT_PROGRAM =
-  'const m=await import(process.argv[1]);process.stdout.write(JSON.stringify(m.planOfficeWebsiteClientOperation(JSON.parse(process.argv[2]))));';
+  'const m=await import(process.argv[1]);process.stdout.write(JSON.stringify(m.planOfficeWebsiteClientCommand(JSON.parse(process.argv[2]),process.argv[3])));';
 /** Read-only completion of the one detach. A missing old process and census
  * membership are joined to the still-original server/socket/paid outer pane. */
 export function planOfficeWebsiteClientGone(unchecked: unknown) {

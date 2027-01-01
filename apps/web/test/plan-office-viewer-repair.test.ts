@@ -24,9 +24,16 @@ import {
   lastMissingViewerCheck,
   runPlanOfficeViewerRepair,
   planOfficeWebsiteClientOperation,
+  planOfficeWebsiteClientCommand,
+  planOfficeWebsiteClientFailureStage,
   parsePlanOfficeViewerProcess,
   type PlanOfficeWebsiteClientInput,
 } from './helpers/plan-office-viewer-repair.js';
+import {
+  PLAN_OFFICE_STARTUP_PREFIX,
+  PLAN_OFFICE_WEBSITE_CLIENT_STAGES,
+  planOfficeStartupDiagnostic,
+} from './helpers/plan-office-startup-diagnostic.js';
 const cleanups: Array<() => void> = [];
 afterEach(() => {
   vi.restoreAllMocks();
@@ -481,6 +488,106 @@ it.each([undefined, null, false, 0, ''])('even a falsy thrown detach result stay
   ).toThrow('never repeat');
   expect(detach).toHaveBeenCalledOnce();
   expect(close).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  ['first-open', 1, 0, 0],
+  ['second-open', 2, 0, 1],
+  ['compare', 2, 0, 2],
+  ['detach', 2, 1, 2],
+  ['close', 2, 1, 2],
+] as const)(
+  'projects only the entered %s stage without retrying or losing cleanup',
+  (where, opens, detaches, closes) => {
+    const instance = 'a'.repeat(32),
+      secret = 'synthetic-private-error-contents';
+    const report = vi.fn(),
+      close = vi.fn(() => {
+        if (where === 'close') throw Error(secret);
+      });
+    const open = vi.fn(() => {
+      if (
+        (where === 'first-open' && open.mock.calls.length === 1) ||
+        (where === 'second-open' && open.mock.calls.length === 2)
+      )
+        throw Error(secret);
+      const value = website();
+      if (where === 'compare' && open.mock.calls.length === 2) value.pid++;
+      return { value, close };
+    });
+    const detach = vi.fn(() => {
+      if (where === 'detach') throw Error(secret);
+    });
+    expect(() => planOfficeWebsiteClientCommand(websiteInput(), instance, { open, detach }, report)).toThrow(
+      'never repeat'
+    );
+    expect(open).toHaveBeenCalledTimes(opens);
+    expect(detach).toHaveBeenCalledTimes(detaches);
+    expect(close).toHaveBeenCalledTimes(closes);
+    expect(report).toHaveBeenCalledOnce();
+    const frame = report.mock.calls[0]![0] as string;
+    expect(frame).not.toContain(secret);
+    expect(planOfficeWebsiteClientFailureStage(frame, instance)).toBe('team-viewer-client-' + where);
+    expect(planOfficeWebsiteClientFailureStage(frame, 'b'.repeat(32))).toBeUndefined();
+  }
+);
+
+it('does not publish a successful observation as failure evidence or authorize a detach', () => {
+  const report = vi.fn(),
+    close = vi.fn(),
+    detach = vi.fn();
+  const input = { ...websiteInput(), operation: 'observe' };
+  Reflect.deleteProperty(input, 'expected');
+  expect(
+    planOfficeWebsiteClientCommand(
+      input,
+      'a'.repeat(32),
+      {
+        open: () => ({ value: website(), close }),
+        detach,
+      },
+      report
+    )
+  ).toEqual(website());
+  expect(report).not.toHaveBeenCalled();
+  expect(detach).not.toHaveBeenCalled();
+  expect(close).toHaveBeenCalledTimes(2);
+});
+
+it('rejects invalid command correlation and inputs before opening or detaching', () => {
+  const instance = 'a'.repeat(32),
+    open = vi.fn(),
+    detach = vi.fn(),
+    report = vi.fn();
+  for (const bad of ['', 'private', instance + '0']) {
+    expect(() => planOfficeWebsiteClientCommand(websiteInput(), bad, { open, detach }, report)).toThrow();
+  }
+  expect(report).not.toHaveBeenCalled();
+  expect(() => planOfficeWebsiteClientCommand({}, instance, { open, detach }, report)).toThrow();
+  expect(open).not.toHaveBeenCalled();
+  expect(detach).not.toHaveBeenCalled();
+  expect(planOfficeWebsiteClientFailureStage(report.mock.calls[0]![0], instance)).toBe('team-viewer-client-input');
+});
+
+it('accepts only one canonical run-correlated website failure frame and never raw child text', () => {
+  const instance = 'a'.repeat(32);
+  const frame = (stage: Parameters<typeof planOfficeStartupDiagnostic>[0]) =>
+    PLAN_OFFICE_STARTUP_PREFIX + JSON.stringify(planOfficeStartupDiagnostic(stage, instance, Error('private'))) + '\n';
+  for (const stage of PLAN_OFFICE_WEBSITE_CLIENT_STAGES)
+    expect(planOfficeWebsiteClientFailureStage(frame(stage), instance)).toBe(stage);
+  const valid = frame('team-viewer-client-transport');
+  expect(planOfficeWebsiteClientFailureStage('private stderr\n' + valid, instance)).toBe(
+    'team-viewer-client-transport'
+  );
+  for (const invalid of [
+    frame('driver-contract'),
+    valid + valid,
+    valid.trimEnd(),
+    valid.replace('"version":1', '"version":1,"private":"contents"'),
+    valid.replace('"version":1', '"version":1,"version":1'),
+    'x'.repeat(65536) + valid,
+  ])
+    expect(planOfficeWebsiteClientFailureStage(invalid, instance)).toBeUndefined();
 });
 
 function rawProcess() {

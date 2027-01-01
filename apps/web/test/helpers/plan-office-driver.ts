@@ -41,6 +41,7 @@ import {
   PlanOfficeWebsiteClient,
   PlanOfficeViewerRepairCompletion,
   PLAN_OFFICE_WEBSITE_CLIENT_PROGRAM,
+  planOfficeWebsiteClientFailureStage,
   PLAN_OFFICE_WEBSITE_GONE_PROGRAM,
   planOfficeViewerPrompt,
   planOfficeViewerDigest,
@@ -555,10 +556,10 @@ class Driver {
     assert.ok(process.getuid!() > 0 && process.getgid!() > 0);
     this.user = process.getuid!() + ':' + process.getgid!();
   }
-  docker(args: string[], input?: string) {
-    return this.dockerOutput(args, input).stdout;
+  docker(args: string[], input?: string, failed?: PlanOfficeStartupCheckpoint) {
+    return this.dockerOutput(args, input, failed).stdout;
   }
-  private dockerOutput(args: string[], input?: string) {
+  private dockerOutput(args: string[], input?: string, failed?: PlanOfficeStartupCheckpoint) {
     const key = String(++this.evidence.serial).padStart(3, '0');
     this.evidence.save(key + '-intent', {
       args,
@@ -578,6 +579,10 @@ class Driver {
       stdout: r.stdout,
       stderr: r.stderr,
     });
+    if (r.status !== 0 && failed) {
+      const stage = planOfficeWebsiteClientFailureStage(r.stderr, this.input.instance);
+      if (stage) failed(stage);
+    }
     assert.equal(r.error, undefined, 'Original Docker outcome unknown; no replay');
     assert.equal(r.status, 0, r.stderr);
     return r;
@@ -1943,9 +1948,9 @@ async function runPlanOfficeTeamViewerRepair(p: {
   const permissions = structuredClone(initial.caller.current.permissions) as Json;
   const draft = 'BCVIEW_DRAFT_' + randomUUID().replaceAll('-', '');
   let requirePublishedView = false;
-  const metadata = (args: string[]) => {
+  const metadata = (args: string[], diagnoseWebsite = false) => {
     current();
-    const value = driver.docker(args);
+    const value = driver.docker(args, undefined, diagnoseWebsite ? p.entered : undefined);
     current();
     return value;
   };
@@ -2035,17 +2040,21 @@ async function runPlanOfficeTeamViewerRepair(p: {
     p.entered(who === 'caller' ? 'team-viewer-caller-attachment' : 'team-viewer-target-launch');
     const observed = PlanOfficeWebsiteClient.parse(
       JSON.parse(
-        metadata([
-          'exec',
-          control,
-          node,
-          '--input-type=module',
-          '-e',
-          PLAN_OFFICE_WEBSITE_CLIENT_PROGRAM,
-          '--',
-          module,
-          JSON.stringify(input),
-        ])
+        metadata(
+          [
+            'exec',
+            control,
+            node,
+            '--input-type=module',
+            '-e',
+            PLAN_OFFICE_WEBSITE_CLIENT_PROGRAM,
+            '--',
+            module,
+            JSON.stringify(input),
+            p.input.instance,
+          ],
+          true
+        )
       )
     );
     assert.equal(observed.outerForm, input.transport.kind);
@@ -2303,17 +2312,21 @@ async function runPlanOfficeTeamViewerRepair(p: {
       evidence.save('viewer-detach-intent', { original, noReplay: true, control });
       const acknowledged = PlanOfficeWebsiteClient.parse(
         JSON.parse(
-          metadata([
-            'exec',
-            control,
-            node,
-            '--input-type=module',
-            '-e',
-            PLAN_OFFICE_WEBSITE_CLIENT_PROGRAM,
-            '--',
-            module,
-            JSON.stringify(request),
-          ])
+          metadata(
+            [
+              'exec',
+              control,
+              node,
+              '--input-type=module',
+              '-e',
+              PLAN_OFFICE_WEBSITE_CLIENT_PROGRAM,
+              '--',
+              module,
+              JSON.stringify(request),
+              p.input.instance,
+            ],
+            true
+          )
         )
       );
       assert.deepEqual(acknowledged, original);
