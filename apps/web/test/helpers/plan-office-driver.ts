@@ -974,7 +974,15 @@ export async function completePlanOfficeOriginal(
           noRetry: true,
         });
       }
-    } else if (operation.state === 'held' && !unissuedStorage && operation.code !== 'DOCKER_CONTINUATION_EFFECT_UNCONFIRMED') {
+    } else if (
+      operation.state === 'held' &&
+      !unissuedStorage &&
+      operation.code !== 'DOCKER_CONTINUATION_EFFECT_UNCONFIRMED' &&
+      // Publication may precede the original flight's release. A busy read
+      // offers observation only; it never permits another continuation.
+      !(operation.phase === 'ready' && operation.code === 'DOCKER_CONTINUATION_BUSY' &&
+        operation.allowedActions.length === 1 && operation.allowedActions[0] === 'observe')
+    ) {
       throw Error('Original recovery held; inspect saved operation, never begin again');
     }
     await ports.pause();
