@@ -267,7 +267,7 @@ async function fixture(
   const liveHome = vi.spyOn(engine, 'planReplacementHome').mockImplementation(async (row, current, placement) => {
     if (placement !== 'running') return readReplacementHome(row, current, placement);
     current();
-    return { source: row.destination!.home.source, user: '1000:100', dev: '11', ino: '12' };
+    return { source: row.destination!.home.source, user: f.raw.Config.User!, dev: '11', ino: '12' };
   });
   const sessions = new Map(),
     ctx = {
@@ -1439,15 +1439,17 @@ function syntheticSourceHolder(
     }
     if (args.includes(helperId) && args.at(-1) === PLAN_INIT_ROLE)
       return JSON.stringify({ startTicks: '5000' });
-    if (args[4] === PLAN_SOURCE_READ_ROLE)
-        return JSON.stringify({
+    if (args[4] === PLAN_SOURCE_READ_ROLE) {
+      const [uid, gid] = home.user.split(':').map(Number);
+      return JSON.stringify({
         version: 1,
         purpose: 'reverie-plan-source-home-v1',
         homeDev: home.dev,
         homeIno: home.ino,
-        uid: 1000,
-        gid: 100,
+        uid,
+        gid,
       });
+    }
     return baseRun(args, input);
   });
 }
@@ -1455,7 +1457,7 @@ function syntheticSourceHolder(
 describe('a forced move whose old conversation cannot be carried over', () => {
   async function stoppedSource(source: Parameters<typeof fixture>[0]) {
     const f = await fixture(source),
-      home = { source: f.seed.source.record.destination!.home.source, user: '1000:100', dev: '11', ino: '12' };
+      home = { source: f.seed.source.record.destination!.home.source, user: f.raw.Config.User!, dev: '11', ino: '12' };
     expect(f.seed.forceBusy).toBe(true);
     vi.spyOn(f.engine, 'planReplacementHome').mockImplementation(async (_r, current) => {
       current();
@@ -1468,9 +1470,16 @@ describe('a forced move whose old conversation cannot be carried over', () => {
     return { f, warned };
   }
 
-  it('still requires a confirmed account snapshot for an external mount', async () => {
-    const { f } = await stoppedSource({ running: false, seat: 'a', external: true });
-    await expect(f.actor.start(f.record, f.journal)).rejects.toThrow('DOCKER_PLAN_SOURCE_ACCOUNT_UNCONFIRMED');
+  it.each([
+    { owner: 'same', refusal: 'DOCKER_PLAN_SOURCE_ACCOUNT_UNCONFIRMED' },
+    { owner: 'different', refusal: 'DOCKER_PLAN_SOURCE_ACCOUNT_OWNER_CHANGED' },
+  ])('requires a confirmed external account when the fixture owner is $owner', async ({ owner, refusal }) => {
+    // The real account directory belongs to the runner. Only a matching home
+    // owner can reach the missing provider selection in the Engine fixture.
+    const uid = process.getuid!();
+    const user = `${owner === 'same' ? uid : uid + 1}:${process.getgid!()}`;
+    const { f } = await stoppedSource({ running: false, seat: 'a', external: true, user });
+    await expect(f.actor.start(f.record, f.journal)).rejects.toThrow(refusal);
     expect(f.journal.read().work).toBeUndefined();
   });
 

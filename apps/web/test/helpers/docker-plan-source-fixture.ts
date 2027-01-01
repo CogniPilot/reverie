@@ -15,7 +15,7 @@ export const PLAN_INIT_ROLE = 'observe-init';
 export const PLAN_SOURCE_READ_ROLE = 'plan-source-read';
 
 export function dockerPlanSourceFixture(
-  state: boolean | { running: boolean; seat: string; external?: boolean } = true,
+  state: boolean | { running: boolean; seat: string; external?: boolean; user?: string } = true,
   historicalDns?: null,
   initProbeVersion: string | null = 'v1'
 ) {
@@ -46,7 +46,7 @@ export function dockerPlanSourceFixture(
       ExitCode: 0,
     },
     Config: {
-      User: '1000:100',
+      User: (typeof state === 'object' && state.user) || '1000:100',
       Entrypoint: ['/opt/reverie/perf/bin/reverie-worker-init'],
       Cmd: null,
       Env: ['HOME=/home/agent', 'PATH=/bin'],
