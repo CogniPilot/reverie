@@ -230,11 +230,15 @@ describe('TerminalTile in a real browser', () => {
     return viewer.evaluate(text => (window as any).jobTile.terminal.input(text, true), bytes);
   }
 
+  function numberedJob(directory: string) {
+    const job = fileURLToPath(new URL('./helpers/numbered-terminal.mjs', import.meta.url));
+    return [process.execPath, job, directory].map(value => "'" + value.replaceAll("'", "'\\''") + "'").join(' ');
+  }
+
   it('preserves an unfinished edit and every numbered line across a closed offline tab and a narrow viewer', async () => {
     const id = await startShell();
     const directory = await mkdtemp(join(tmpdir(), 'tile-job-'));
-    const job = fileURLToPath(new URL('./helpers/numbered-terminal.mjs', import.meta.url));
-    const command = [process.execPath, job, directory].map(value => "'" + value.replaceAll("'", "'\\''") + "'").join(' ');
+    const command = numberedJob(directory);
     let viewer: Page | undefined;
     try {
       viewer = await browser.newPage({ viewport: { width: 1280, height: 760 } });
@@ -268,6 +272,132 @@ describe('TerminalTile in a real browser', () => {
       await rm(directory, { recursive: true, force: true });
     }
   });
+
+  it('settles a lost reply once and keeps another shell usable during the receipt check', async () => {
+    const id = await startShell();
+    const directory = await mkdtemp(join(tmpdir(), 'tile-lost-'));
+    const viewer = await browser.newPage();
+    let resume!: () => void;
+    const delayed = new Promise<void>(resolve => { resume = resolve; });
+    const receipt = (url: URL) => url.pathname === '/api/sessions/' + id + '/input-receipt';
+    try {
+      await openViewer(viewer, id);
+      await writeFile(join(directory, 'continue'), '');
+      await type(viewer, numberedJob(directory) + '\r');
+      await see(viewer, 'JOB_ROW_48');
+      await viewer.waitForFunction(session => {
+        const app = (window as any).app;
+        return !app._inputFlights.has(session) && !app._pendingDeliveries.get(session)?.length;
+      }, id);
+      await viewer.route(receipt, async route => {
+        await delayed;
+        await route.continue();
+      });
+      // Lose one genuine successful reply at the tile, then drop its socket.
+      // Leave the journal and the Office's dispatch and receipt paths intact.
+      await viewer.evaluate(session => {
+        const app = (window as any).app;
+        const socket: WebSocket = app._inputSocketFor(session).ws;
+        (window as any).lostSocket = socket;
+        const deliver = socket.onmessage!;
+        socket.onmessage = event => {
+          const message = JSON.parse(event.data);
+          if (message.t !== 'ia' || message.seq !== app._inputFlights.get(session)?.record.seq)
+            return deliver.call(socket, event);
+          (window as any).droppedReply = message.confirmed;
+          socket.close();
+        };
+      }, id);
+      const checking = viewer.waitForRequest(req => receipt(new URL(req.url())), { timeout: 12_000 });
+      await type(viewer, 'count-once\r');
+      await checking;
+      expect(await viewer.evaluate(() => (window as any).droppedReply)).toBe(true);
+      await expect.poll(() => readFile(join(directory, 'effects'), 'utf8')).toBe('count-once\n');
+      expect(await viewer.evaluate(session =>
+        (window as any).app._sendInputAsync(session, "printf '%s%s\\n' 'SECOND_' 'READY'\r"), primary)).toBe(true);
+      await viewer.waitForFunction(async session => {
+        const output = await fetch('/api/sessions/' + session + '/terminal?full=1');
+        return (await output.json()).data.terminalBuffer.includes('SECOND_READY');
+      }, primary, { timeout: 10_000 });
+      await viewer.waitForFunction(session => {
+        const app = (window as any).app;
+        const socket = app._inputSocketFor(session)?.ws;
+        return socket?.readyState === WebSocket.OPEN && socket !== (window as any).lostSocket;
+      }, id);
+      const confirmation = viewer.waitForResponse(res => receipt(new URL(res.url())), { timeout: 10_000 });
+      resume();
+      expect((await (await confirmation).json()).data.state).toBe('confirmed');
+      await viewer.waitForFunction(session => {
+        const app = (window as any).app;
+        return !app._inputFlights.has(session) && !app._sessionInputHeld(session);
+      }, id);
+      await type(viewer, 'resumed\r');
+      await see(viewer, 'JOB_EDIT_resumed');
+      await type(viewer, 'finish\r');
+      await see(viewer, 'JOB_END_');
+      expect(await readFile(join(directory, 'effects'), 'utf8')).toBe('count-once\nresumed\n');
+    } finally {
+      resume();
+      await viewer.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  it('accepts paste, resize and an interrupt with optional services stalled or offline', async () => {
+    const id = await startShell();
+    const viewer = await browser.newPage({ viewport: { width: 1100, height: 720 } });
+    const directory = await mkdtemp(join(tmpdir(), 'tile-isolated-'));
+    const unavailable = new Set<string>();
+    let settingsWaiting = false;
+    let release!: () => void;
+    const stalled = new Promise<void>(resolve => { release = resolve; });
+    try {
+      await viewer.route(url => url.pathname === '/api/settings', async route => {
+        settingsWaiting = true;
+        await stalled;
+        await route.continue();
+      });
+      await viewer.route(url => /^\/api\/(tunnel|chat|presence|board|usage|diagnostics|automation|plans)(\/|$)/.test(url.pathname),
+        async route => {
+          unavailable.add(new URL(route.request().url()).pathname.split('/')[2]);
+          await route.fulfill({ status: 503, json: { success: false } });
+        });
+      await openViewer(viewer, id);
+      expect(settingsWaiting).toBe(true);
+      expect(unavailable.has('tunnel')).toBe(true);
+      await viewer.evaluate(command => (window as any).jobTile.terminal.paste(command), numberedJob(directory));
+      await type(viewer, '\r');
+      await see(viewer, 'JOB_START_');
+      const cols = await viewer.evaluate(() => (window as any).jobTile.terminal.cols);
+      await viewer.setViewportSize({ width: 520, height: 680 });
+      const resize = await viewer.evaluate(() => {
+        const tile = (window as any).jobTile;
+        return new Promise<{cols: number; rows: number}>((resolve, reject) => {
+          const deadline = setTimeout(() => reject(new Error('Missing resize confirmation')), 5000);
+          const report = tile._onPtyGeometryReport.bind(tile);
+          tile._onPtyGeometryReport = (cols: number, rows: number) => {
+            report(cols, rows);
+            if (cols !== tile.terminal.cols || rows !== tile.terminal.rows) return;
+            clearTimeout(deadline);
+            resolve({ cols, rows });
+          };
+          tile.fit();
+        });
+      });
+      expect(resize.cols).toBeLessThan(cols);
+      await type(viewer, '\x03');
+      await type(viewer, "printf 'INTERRUPTED_%s=%s\\n' SIZE \"$(stty size)\"\r");
+      const output = await see(viewer, 'INTERRUPTED_SIZE=');
+      expect(output).toContain('INTERRUPTED_SIZE=' + resize.rows + ' ' + resize.cols);
+      release();
+      await type(viewer, "printf 'STILL_%s\\n' USABLE\r");
+      await see(viewer, 'STILL_USABLE');
+    } finally {
+      release();
+      await viewer.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 45_000);
 
   it('gates app-level chords out of Pane B instead of forwarding their raw bytes', async () => {
     // Regression guard for PR #453's Ctrl+K/Alt+1/Alt+B leak: Pane B had no
