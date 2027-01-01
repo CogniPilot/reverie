@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use tokio::runtime::Handle;
 
 pub mod attachments;
+#[cfg(target_os = "linux")]
+pub mod console_terminal;
 pub mod controls;
 pub mod deletion;
 pub mod history_index;
