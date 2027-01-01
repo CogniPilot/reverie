@@ -1156,10 +1156,11 @@ async function planLayoutFixture(page: Page, respond: (route: Route) => Promise<
   await page.addScriptTag({
     content: `const B={planBurn:${JSON.stringify(accounts)}};
       let planAllocations={employees:[${JSON.stringify(planEmployee)}],accounts:[]};
-      let pendingPlanRequests=[],planMembersBusy=false,planMembersError=false;
+      let pendingPlanRequests=[],planMembersBusy=false,planMembersError=false,planMoveActivityBusy=false;
       const fmt=()=>'', esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
       ${methods}
       window.__openPlanMove=openPlanMove;
+      window.__refreshPlanMoveActivity=refreshPlanMoveActivity;
       window.__showPlanMove=record=>{
         const dialog=document.getElementById('moveDlg');
         dialog.showModal();showPlanMoveProgress(dialog,record,${JSON.stringify(planEmployee.name)});
@@ -1168,6 +1169,59 @@ async function planLayoutFixture(page: Page, respond: (route: Route) => Promise<
 }
 
 type ForcePlanBody = { id: string; employeeId: string; sessionId: string; toAccount: string; handoff: string };
+
+for (const width of [320, 1280])
+  it(`keeps background plan activity visible outside the dialog at ${width}px`, async () => {
+    const browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
+      args: ['--no-sandbox'],
+    });
+    try {
+      const page = await browser.newPage({ viewport: { width, height: 900 } });
+      const calls: string[] = [];
+      let record = { ...heldPlanMove('original-background-move'), name: planEmployee.name };
+      await planLayoutFixture(page, async (route) => {
+        const path = new URL(route.request().url()).pathname;
+        calls.push(path);
+        const data =
+          path === '/api/plans/moves/recent'
+            ? [record]
+            : path.endsWith('/status')
+              ? record
+              : path === '/api/plans/requests/recent'
+                ? []
+                : { employees: [planEmployee], accounts: [] };
+        return route.fulfill({ json: { success: true, data } });
+      });
+      const refresh = () =>
+        page.evaluate(() =>
+          (window as unknown as { __refreshPlanMoveActivity(): Promise<void> }).__refreshPlanMoveActivity()
+        );
+      await refresh();
+      const activity = page.getByRole('region', { name: 'Plan move activity' });
+      expect(await activity.isVisible()).toBe(true);
+      await activity.getByRole('button').click();
+      const dialog = page.getByRole('dialog', { name: 'Move employee to another plan', exact: true });
+      await dialog.getByRole('button', { name: 'Hide progress', exact: true }).click();
+      expect(await activity.isVisible()).toBe(true);
+      record = { ...record, phase: 'completed', allowedActions: [] };
+      await refresh();
+      expect(await activity.textContent()).toContain('Plan moved');
+      expect(await dialog.isVisible()).toBe(false);
+      expect(await page.locator('html').evaluate((el) => el.scrollWidth > el.clientWidth + 1)).toBe(false);
+      const bounds = await activity.getByRole('button').boundingBox();
+      expect(bounds).not.toBeNull();
+      expect(bounds!.x).toBeGreaterThanOrEqual(0);
+      expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width);
+      expect(
+        calls.every((path) => path.endsWith('/recent') || path.endsWith('/status') || path.endsWith('/allocations'))
+      ).toBe(true);
+    } finally {
+      await browser.close();
+    }
+  });
+
 const forceWarning = `Force ${planEmployee.name} to move now? This skips their handoff approval. The current session is stopped before the replacement starts and becomes ready. Unfinished work may be interrupted, and downtime or recovery may be required.`;
 const heldPlanMove = (id: string) => ({
   id,

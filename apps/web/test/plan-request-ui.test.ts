@@ -429,6 +429,39 @@ describe('plan move create and preview dialog ownership', () => {
 
 describe('held plan move recovery navigation', () => {
   const reply = (data: unknown) => ({ ok: true, status: 200, json: async () => ({ success: true, data }) });
+  it.each(['owed', 'unconfirmed'])('waits for a %s work handoff after the plan changed', async (handoffState) => {
+    const h = harness();
+    const move = {
+      id: 'handoff-pending',
+      employeeId: 'alex',
+      name: 'Alex',
+      phase: 'completed',
+      oldSession: 'old',
+      newSession: 'new',
+      toAccount: 'second',
+      backend: 'docker',
+      handoffState,
+      allowedActions: [],
+    };
+    let finish!: (data: unknown) => void;
+    h.fetch.mockImplementation(async (path: string) =>
+      reply(
+        path.endsWith('/status')
+          ? await new Promise((resolve) => {
+              finish = resolve;
+            })
+          : { employees: [], accounts: [] }
+      )
+    );
+    h.dialog.showModal();
+    h.methods.showPlanMoveProgress(h.dialog, move, 'Alex');
+    expect(h.dialog.open).toBe(true);
+    expect(h.dialog.querySelector('.status')?.textContent).toContain('Plan changed · handoff');
+    await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+    finish({ ...move, handoffState: 'delivered' });
+    await vi.waitFor(() => expect(h.dialog.open).toBe(false));
+    expect(h.fetch.mock.calls.every(([path]) => !path.endsWith('/resolve') && !path.endsWith('/force'))).toBe(true);
+  });
   it.each(['completed', 'unconfirmed'])(
     'keeps completed moves open until pending cleanup is observed as %s',
     async (state) => {
@@ -951,7 +984,7 @@ describe('blocked move contextual recovery', () => {
       .dispatchEvent(new h.dom.window.Event('submit', { bubbles: true, cancelable: true }));
     await vi.waitFor(() => expect(h.dialog.querySelector('[data-resolve]')).not.toBeNull());
     expect(h.dialog.querySelector<HTMLButtonElement>('[data-resolve]')!.hidden).toBe(true);
-    expect(h.dialog.textContent).toContain('checking');
+    expect(h.dialog.textContent).toContain('Verifying the move');
     expect(h.fetch.mock.calls.filter(([path]) => path === '/api/plans/requests')).toHaveLength(1);
     expect(h.fetch.mock.calls.some(([path]) => path.endsWith('/resolve') || path.endsWith('/cancel'))).toBe(false);
   });
