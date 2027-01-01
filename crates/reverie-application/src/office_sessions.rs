@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use tokio::runtime::Handle;
 
 pub mod attachments;
+pub mod controls;
 pub mod deletion;
 pub mod history_index;
 pub mod laptop_reconnect;
