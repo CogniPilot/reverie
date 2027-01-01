@@ -19,11 +19,22 @@ const failed = (stderr: string, fields: Record<string, unknown> = { code: 1, kil
   Object.assign(Error('Command failed: ' + command + '\n' + stderr), { cmd: command, ...fields });
 
 describe('why a docker exec failed', () => {
+  it('keeps status identity stable when only the diagnostic byte count changes', () => {
+    const first = classifyDockerExecFailure(failed('private first diagnostic', { code: 128 }));
+    const next = classifyDockerExecFailure(failed('private second diagnostic of a different length', { code: 128 }));
+    expect(describeDockerExecFailure(first, 'status')).toBe('kind=failed exit=128');
+    expect(describeDockerExecFailure(next, 'status')).toBe(describeDockerExecFailure(first, 'status'));
+    expect(describeDockerExecFailure(next)).not.toBe(describeDockerExecFailure(first));
+  });
   it.each([
     ['', { code: 137, killed: false, signal: null }, 'killed'],
     ['', { code: null, killed: true, signal: 'SIGTERM' }, 'timed-out'],
     ['', { code: 'ENOENT' }, 'engine-unreachable'],
-    ['Cannot connect to the Docker daemon at unix:///run/reverie-engine/docker.sock.\n', { code: 1 }, 'engine-unreachable'],
+    [
+      'Cannot connect to the Docker daemon at unix:///run/reverie-engine/docker.sock.\n',
+      { code: 1 },
+      'engine-unreachable',
+    ],
     ['Error response from daemon: No such container: ' + 'a'.repeat(64) + '\n', { code: 1 }, 'absent'],
     ['Error response from daemon: container ' + 'a'.repeat(64) + ' is not running\n', { code: 1 }, 'not-running'],
     [

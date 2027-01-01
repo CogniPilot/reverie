@@ -1180,7 +1180,11 @@ for (const width of [320, 1280])
     try {
       const page = await browser.newPage({ viewport: { width, height: 900 } });
       const calls: string[] = [];
-      let record = { ...heldPlanMove('original-background-move'), name: planEmployee.name };
+      let record = {
+        ...heldPlanMove('original-background-move'),
+        name: planEmployee.name + ' with a longer display name',
+        error: 'The original read is unavailable: ' + 'DIAGNOSTIC_'.repeat(24),
+      };
       await planLayoutFixture(page, async (route) => {
         const path = new URL(route.request().url()).pathname;
         calls.push(path);

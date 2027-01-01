@@ -1733,6 +1733,40 @@ describe('original target recovery with engine-earned native views', () => {
     expect(f.native.command.create).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { failure: { killed: true, code: null }, kind: 'timed-out' },
+    { failure: { code: 128 }, kind: 'failed' },
+    { failure: { code: 128, message: 'Command failed: fixed helper\nOCI runtime exec failed: cannot allocate memory' }, kind: 'out-of-memory' },
+  ])('reports a closed account-probe failure class $kind and retains the original candidate', async ({ failure, kind }) => {
+    const f = await publishedTargetFixture('published', 'submitted'),
+      journal = await f.loadJournal(),
+      before = journal.read();
+    f.accountStatus(async () => {
+      throw Object.assign(new Error('Command failed: fixed helper\nprivate diagnostic text'), failure);
+    });
+    await expect(f.actor().verify(f.record, journal)).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringContaining('kind=' + kind),
+    });
+    try {
+      await f.actor().verify(f.record, journal);
+    } catch (error) {
+      expect((error as Error).message).not.toContain('private diagnostic text');
+      expect((error as Error).message).not.toContain('fixed helper');
+    }
+    expect(journal.read()).toEqual(before);
+    expect((await f.moves.dockerRecord(f.record.id)).dockerReplacement).toEqual(before);
+    expect(f.launch).not.toHaveBeenCalled();
+    expect(f.create).not.toHaveBeenCalled();
+    expect(f.native.command.create).not.toHaveBeenCalled();
+    f.accountStatus(undefined);
+    const fence = await f.actor().verify(f.record, journal);
+    expect(() => fence()).not.toThrow();
+    expect(journal.read()).toEqual(before);
+    expect(f.launch).not.toHaveBeenCalled();
+    expect(f.create).not.toHaveBeenCalled();
+  });
+
   it('rechecks a revoked recovery-only grant after awaiting native account status before repairing the ACK', async () => {
     const f = await publishedTargetFixture('issued'),
       journal = await f.loadJournal(),

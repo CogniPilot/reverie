@@ -274,6 +274,14 @@ h2 {
 #moveDlg .hint {
   color: var(--muted);
 }
+#planMoveActivity {
+  padding: 0 14px 14px;
+  overflow-wrap: anywhere;
+}
+#planMoveActivity .btn {
+  max-width: 100%;
+  text-align: left;
+}
 .empty {
   color: var(--faint);
   font-size: 13px;
