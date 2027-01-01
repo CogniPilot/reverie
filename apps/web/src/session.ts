@@ -414,6 +414,7 @@ interface HookProviderDispatch {
   envOverrides: Record<string, string>;
   onDispatch(): void;
   adoptCreatedMuxSession(subject: MuxSession, plan: NativeMuxStartup): void;
+  prepareDirectMuxDelivery(): () => void;
   staged(): boolean;
   attempted(): boolean;
   providerAttempted(): boolean;
@@ -1091,9 +1092,10 @@ export class Session extends EventEmitter {
     const current = () => contextCurrent() && (identity ? identity.current() : !originalSubject);
     if (this.#lastProviderLaunch && !this.#lastProviderLaunch.owns(this)) throw new Error('Original launch owner changed');
     const resourceLaunch = this._workerResourceLaunch;
-    const recipeCurrent = this._captureProviderLaunchRecipe();
+    let recipeCurrent = this._captureProviderLaunchRecipe();
+    const directRecipeCurrent = this._captureProviderLaunchRecipe(false);
     const protocolCurrent = captureLaunchProtocolAdmission(mode);
-    const configurationCurrent = () => protocolCurrent() && recipeCurrent()
+    const configurationCurrent = (recipe = recipeCurrent) => protocolCurrent() && recipe()
       && this._dockerContinuationLaunch === dockerLaunch
       && this._workerResourceLaunch === resourceLaunch && socket === process.env.REVERIE_WORKER_SOCKET;
     const admitEffect = () => {
@@ -1144,6 +1146,24 @@ export class Session extends EventEmitter {
         if (!identity?.current() || !this.#hooks.adopt(ticket)) throw refused();
       },
       attempted: () => ticket.attempted(publication?.fenced === true, false),
+      prepareDirectMuxDelivery: () => {
+        if (!current() || !configurationCurrent() || !ticket.staged)
+          throw new MuxMutationRefusedError('changed');
+        const previous = binding;
+        let consumed = false;
+        return () => {
+          if (consumed) throw new MuxMutationRefusedError('changed');
+          consumed = true;
+          if (binding !== previous || this.terminalState.muxSlot === previous
+            || this._mux !== originalMux || this._muxSession || this.ptyProcess
+            || this.terminalState.usesMux || !authority() || !configurationCurrent(directRecipeCurrent)
+            || !ticket.staged || !this.#hooks.current(ticket))
+            throw new MuxMutationRefusedError('changed');
+          binding = this.terminalState.muxSlot;
+          recipeCurrent = directRecipeCurrent;
+          identity = undefined;
+        };
+      },
       providerAttempted: () => ticket.attempted(publication?.fenced === true, true),
       current,
       staged: () => ticket.staged,
@@ -3089,18 +3109,18 @@ export class Session extends EventEmitter {
       [key, typeof thread === 'string' ? thread : JSON.parse(legacyJson)]));
   }
 
-  private _captureProviderLaunchRecipe(): () => boolean {
-    const check = this.#environment.captureLaunch(this._providerLaunchRecipe());
-    return () => this.#environment.launchCurrent(check, this._providerLaunchRecipe());
+  private _captureProviderLaunchRecipe(usesMux?: boolean): () => boolean {
+    const check = this.#environment.captureLaunch(this._providerLaunchRecipe(usesMux));
+    return () => this.#environment.launchCurrent(check, this._providerLaunchRecipe(usesMux));
   }
 
-  private _providerLaunchRecipe(): string {
+  private _providerLaunchRecipe(usesMux = this.terminalState.usesMux): string {
     const state = this.toState();
     const fields = ['mode', 'owner', 'workingDir', 'subscriptionProfile', 'claudeMode', 'model', 'allowedTools',
       'effort', 'advisorModel', 'niceEnabled', 'niceValue', 'resumeSessionId', 'openCodeConfig', 'codexConfig',
       'geminiConfig', 'antigravityConfig', 'piConfig', 'grokConfig', 'deepSeekConfig', 'ompConfig', 'remote', 'docker'];
     return JSON.stringify([fields.map(key => (state as unknown as Record<string, unknown>)[key]),
-      this._customModel, this._runtimeThreadState(), this.terminalState.usesMux,
+      this._customModel, this._runtimeThreadState(), usesMux,
       this._claudeMode, this._allowedTools, this._model, this.niceConfig, this._resumeSessionId]);
   }
 
@@ -3224,6 +3244,7 @@ export class Session extends EventEmitter {
       });
       if (!plan) throw new MuxMutationRefusedError('changed');
       let createdPane: { pane: MuxSession; registration?: () => boolean } | undefined;
+      let directDispatch: HookProviderDispatch | undefined;
       const create = async (recreating: boolean) => {
         requireCurrent(originalCurrent);
         const launch = { ...options.createSessionOptions, ...options.trust };
@@ -3250,6 +3271,7 @@ export class Session extends EventEmitter {
             originalCurrent() && !ownerStopPending(this.id) && (!launch.admitted || launch.admitted()) });
         } catch (error) {
           await this._fallbackAfterMuxCreation(error, plan, dispatch, mux, originalCurrent);
+          directDispatch = dispatch;
           return undefined;
         }
         dispatch.adoptCreatedMuxSession(created, plan);
@@ -3310,13 +3332,15 @@ export class Session extends EventEmitter {
         const unchanged = viewer
           ? (admitted || dispatched) && sameTarget() && viewer.current()
           : admitted && this._muxSession === original && registered(witness) && !this.ptyProcess;
+        const adoptDirect = unchanged && !viewer ? directDispatch?.prepareDirectMuxDelivery() : undefined;
         const delivery = terminal.takeMuxStartupDelivery(plan,
           !unchanged ? 'changed' : viewer ? 'original' : 'vacant');
         if (delivery.kind === 'direct') {
           const key = terminal.muxSlot;
           if (!key) throw new MuxMutationRefusedError('changed');
           this.#muxHandles.set(key, { mux, pane: null });
-          this.clearPaneExitForNewPane(this.viewerInputHeld);
+          if (!adoptDirect) throw new MuxMutationRefusedError('changed');
+          adoptDirect();
           return delivery;
         }
         if (delivery.kind !== 'attached' || !viewer) throw new MuxMutationRefusedError('changed');

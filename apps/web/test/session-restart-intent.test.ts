@@ -1,5 +1,6 @@
 import { acknowledgeMuxFixture } from './helpers/acknowledged-mux-fixture.js';
 import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
+import { sessionTerminal } from './helpers/session-terminal.js';
 import { randomUUID } from 'node:crypto';
 /** Bug 11: explicit verified-owner restarts record running intent through the real routes; automatic paths never do. */
 import { trustedFixtureOwner } from './helpers/trusted-owner-fixture.js';
@@ -46,6 +47,8 @@ function deadPaneSession() {
   // Fake attach client with no OS process; never signals a real process or tmux server.
   const attach = { pid: 999_999_998, kill: vi.fn() };
   Object.assign(session, { ptyProcess: attach, _pid: attach.pid });
+  const terminal = sessionTerminal(session);
+  terminal.bindClient('interactive', terminal.clientSlot!);
   session.setPaneExit({ status: 137, at: 1000 });
   return session;
 }

@@ -388,9 +388,11 @@ describe('a launch model and an advisor survive recovery together', () => {
         const argv = words.map((word) =>
           word[1]!.replace(/\\([0-7]{3})/g, (_match, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)))
         );
-        expect(argv.slice(0, 6)).toEqual(['new-session', '-d', '-s', 'reverie-dkr-' + session.id, '-c', root]);
-        expect(argv).toHaveLength(7);
-        expectBoth(argv[6]!, effort, true);
+        expect(argv.slice(0, 5)).toEqual(['new-session', '-d', '-s', 'reverie-dkr-' + session.id, '-e']);
+        expect(argv[5]).toMatch(/^REVERIE_DOCKER_PANE_KEY=[a-f0-9]{32}$/);
+        expect(argv.slice(6, 8)).toEqual(['-c', root]);
+        expect(argv).toHaveLength(9);
+        expectBoth(argv[8]!, effort, true);
         expect(session.toState()).toMatchObject({ model: MODEL, advisorModel: ADVISOR, effort });
       } finally {
         await session.stop();

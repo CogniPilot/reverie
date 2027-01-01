@@ -2,7 +2,7 @@ import { acknowledgeMuxFixture } from './helpers/acknowledged-mux-fixture.js';
 import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
 import { randomUUID } from 'node:crypto';
 import { trustedFixtureOwner } from './helpers/trusted-owner-fixture.js';
-import { exitInteractiveClient } from './helpers/session-terminal.js';
+import { exitInteractiveClient, sessionTerminal } from './helpers/session-terminal.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Session } from '../src/session.js';
 import { REMOTE_SSH_SESSIONS_RETIRED, type RespawnPaneOptions, type TerminalMultiplexer } from '../src/mux-interface.js';
@@ -43,6 +43,8 @@ function fixture(extra: Record<string, unknown> = {}) {
   sessions.push(session);
   const attach = { pid: 999_999_999, kill: vi.fn() };
   Object.assign(session, { ptyProcess: attach, _pid: attach.pid });
+  const terminal = sessionTerminal(session);
+  terminal.bindClient('interactive', terminal.clientSlot!);
   return { session, mux, attach };
 }
 
