@@ -139,6 +139,12 @@ sequence keeps cleanup closed if any row failed or changed and releases
 the original vacancies on cancellation. The console still supplies pane
 observations, prepares the actual session and installs its listeners.
 
+Rust selects local Claude workspaces from that same recovery, once per
+path, before the console reads the hooks preference. A new session cannot
+join the sweep while it waits. Each path needs an original eligible owner,
+runtime and provider after the preference read and after the path probe.
+Remote sessions and containers without an explicit opt-in stay excluded.
+
 An asynchronous full-access default can update only its original session
 selection and unchanged provider settings. Workspace and hook trust travel
 with the launch whose preparation completed. A viewer reconnect cannot

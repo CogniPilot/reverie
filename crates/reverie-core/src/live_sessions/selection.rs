@@ -65,8 +65,8 @@ impl SessionSubject {
         let subject = Self::new(session, runtime);
         subject
             .session
-            .response_source
-            .replace(super::response::ResponseSource::terminal(
+            .terminal_source
+            .replace(super::terminal_scope::TerminalSource::terminal(
                 &subject.runtime,
                 &subject.provider,
             ));

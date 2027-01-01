@@ -6,6 +6,8 @@ use std::{cell::RefCell, rc::Rc};
 pub struct SessionOrigin {
     pub working_dir: Option<Vec<u16>>,
     pub remote: bool,
+    /// Local workspaces follow the Office preference. A container must opt in.
+    pub docker_hooks: Option<bool>,
     pub created_at: f64,
     pub worker_attach_only: bool,
     pub history_limit: f64,
@@ -41,7 +43,7 @@ pub struct SessionIdentity {
     parent_agent: RefCell<Option<Id>>,
     children: RefCell<Vec<Id>>,
     pub(super) usage: RegisteredUsage,
-    pub(super) response_source: RefCell<super::response::ResponseSource>,
+    pub(super) terminal_source: RefCell<super::terminal_scope::TerminalSource>,
 }
 
 /// Capturing the assignment object prevents a round trip through another
@@ -82,7 +84,7 @@ impl SessionIdentity {
             restore: RefCell::default(),
             parent_agent: RefCell::default(),
             children: RefCell::default(),
-            response_source: RefCell::default(),
+            terminal_source: RefCell::default(),
             usage,
         })
     }

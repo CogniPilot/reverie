@@ -1,6 +1,6 @@
 //! Each provider remembers at most one transcript choice per live assignment.
 //! A worker completing after replacement can update only its detached pin.
-use super::response::ResponseScope;
+use super::terminal_scope::TerminalScope;
 use super::{LiveSessions, Revision, SessionResponse};
 use std::{
     path::{Path, PathBuf},
@@ -37,7 +37,7 @@ impl ConversationPin {
 
 pub struct ResponsePins {
     assignment: Revision,
-    scope: ResponseScope,
+    scope: TerminalScope,
     pub claude: ConversationPin,
     pub codex: ConversationPin,
 }

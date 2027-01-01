@@ -1,70 +1,9 @@
 //! A response belongs to one registered provider, including when a replacement
 //! launches with the same visible mode, resume ID, directory and submit time.
-use super::{Id, LiveSessions, Revision, SessionCaller, SessionGrant, SessionRead, SessionRequest};
-use crate::session_terminal::runtime::{Runtime, RuntimeGeneration};
-use std::{
-    cell::RefCell,
-    rc::{Rc, Weak},
+use super::{
+    Id, LiveSessions, SessionCaller, SessionGrant, SessionRead, SessionRequest,
+    terminal_scope::TerminalScope,
 };
-
-/// Lightweight registrations have no terminal. Once a terminal is bound,
-/// losing it must never turn the session back into a lightweight projection.
-#[derive(Default)]
-pub(super) enum ResponseSource {
-    #[default]
-    Projection,
-    Terminal {
-        runtime: Weak<RefCell<Runtime>>,
-        provider: Weak<RefCell<Revision>>,
-    },
-}
-
-impl ResponseSource {
-    pub(super) fn terminal(
-        runtime: &Rc<RefCell<Runtime>>,
-        provider: &Rc<RefCell<Revision>>,
-    ) -> Self {
-        Self::Terminal {
-            runtime: Rc::downgrade(runtime),
-            provider: Rc::downgrade(provider),
-        }
-    }
-
-    fn select(&self) -> Option<ResponseScope> {
-        match self {
-            Self::Projection => Some(ResponseScope::Projection),
-            Self::Terminal { runtime, provider } => Some(ResponseScope::Terminal {
-                runtime: runtime.upgrade()?.try_borrow().ok()?.generation(),
-                provider: provider.upgrade()?.try_borrow().ok()?.clone(),
-            }),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(super) enum ResponseScope {
-    Projection,
-    Terminal {
-        runtime: RuntimeGeneration,
-        provider: Revision,
-    },
-}
-
-impl ResponseScope {
-    pub(super) fn same(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Projection, Self::Projection) => true,
-            (
-                Self::Terminal { runtime, provider },
-                Self::Terminal {
-                    runtime: next,
-                    provider: after,
-                },
-            ) => runtime.same(next) && provider.same(after),
-            _ => false,
-        }
-    }
-}
 
 #[derive(PartialEq)]
 pub struct ResponseObservation {
@@ -82,7 +21,7 @@ enum State {
 
 pub struct SessionResponse {
     request: SessionRequest,
-    pub(super) scope: ResponseScope,
+    pub(super) scope: TerminalScope,
     state: State,
 }
 
@@ -98,11 +37,11 @@ impl LiveSessions {
         })
     }
 
-    fn response_scope(&self, read: &SessionRead) -> Option<ResponseScope> {
+    fn response_scope(&self, read: &SessionRead) -> Option<TerminalScope> {
         self.indices
             .get(read.id())?
             .session
-            .response_source
+            .terminal_source
             .try_borrow()
             .ok()?
             .select()

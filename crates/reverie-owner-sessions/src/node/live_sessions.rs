@@ -25,7 +25,7 @@ pub use files::{
 pub use pane_adoption::{OfficeAdoptionEffect, OfficePaneAdoptionDriver, OfficePaneAdoptionTurn};
 pub use pane_recovery::{
     OfficePaneRecovery, OfficePaneRecoveryDriver, OfficePaneRecoveryTurn, OfficeRecoveryAction,
-    OfficeRecoveryPane,
+    OfficeRecoveryPane, OfficeRecoveryWorkspace,
 };
 pub use reads::{
     OfficeListObservation, OfficeListRequest, OfficeResponseObservation, OfficeSessionCaller,

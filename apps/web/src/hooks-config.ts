@@ -763,7 +763,9 @@ export async function refreshStaleReverieHooks(casePath: string): Promise<Settin
  *  - errors retain an unconfirmed outcome and original cause. Optional callers
  *    may ignore it; mandatory start owners must refuse before provider launch.
  */
-export async function applyWorkspaceHooks(workspace: string, install?: boolean): Promise<SettingsWriteOutcome> {
+export async function applyWorkspaceHooks(
+  workspace: string, install?: boolean, current?: () => boolean,
+): Promise<SettingsWriteOutcome> {
   try {
     const state = await probeBeforeTouching(workspace);
     if (state !== 'present') {
@@ -771,6 +773,7 @@ export async function applyWorkspaceHooks(workspace: string, install?: boolean):
       return {state: 'unconfirmed', reason: 'the workspace could not be verified as present', cause: undefined};
     }
     const shouldInstall = install ?? (await readWorkspaceHooksEnabled());
+    if (current && !current()) return {state: 'refused', reason: 'the original terminal selection changed'};
     return await (shouldInstall ? ensureReverieHooks(workspace) : refreshStaleReverieHooks(workspace));
   } catch (cause) {
     // Optional callers may continue with output-based evidence. Mandatory start

@@ -5,6 +5,8 @@ use super::{
     effects::{Driver, Sequence, Turn},
 };
 use std::sync::Arc;
+mod hooks;
+pub use hooks::RecoveredWorkspace;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effect {
@@ -34,6 +36,7 @@ pub struct Recovery {
     rows: Vec<Entry>,
     effects: Sequence<Effect>,
     pending: Option<Turn<Effect>>,
+    hooks_taken: bool,
     closed: bool,
 }
 
@@ -63,6 +66,7 @@ impl Recovery {
             rows,
             effects: Sequence::new(effects.into()),
             pending: None,
+            hooks_taken: false,
             closed: false,
         })
     }

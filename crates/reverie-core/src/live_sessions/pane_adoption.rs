@@ -31,6 +31,10 @@ pub struct PaneAdoption {
 }
 
 impl PaneAdoption {
+    pub(super) fn id(&self) -> &[u16] {
+        &self.vacancy.id
+    }
+
     /// Accept one complete reconciliation in registry order. A missing or
     /// additional row makes it unsafe to prune saved sessions after boot.
     pub fn select(

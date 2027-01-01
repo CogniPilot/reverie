@@ -197,6 +197,7 @@ import { RunSummaries } from '../run-summary.js';
 import { getLifecycleLog } from '../session-lifecycle-log.js';
 import { versionBackupFailure, versionBackupWarning } from '../version-backup.js';
 import { applyWorkspaceHooks, pruneAgentSessionPreambles } from '../hooks-config.js';
+import type { RecoveredWorkspace } from '../rust-front/pane-recovery.js';
 import { PushSubscriptionStore } from '../push-store.js';
 import webpush from 'web-push';
 import { sendChatPush } from '../chat-push.js';
@@ -5655,7 +5656,7 @@ export class WebServer extends EventEmitter {
           if (!completed) throw new Error('The surviving pane registration changed during restore');
         },
         failed: err => console.error('[Server] Failed to restore a surviving mux session:', err),
-        hooks: () => this.ensureHooksForRecoveredWorkspaces(),
+        hooks: workspaces => this.ensureHooksForRecoveredWorkspaces(workspaces),
         statistics: () => {
           void this.terminals.statsStart(STATS_COLLECTION_INTERVAL_MS).catch(err => {
             console.warn('[Server] Process statistics did not start:', getErrorMessage(err));
@@ -5685,40 +5686,14 @@ export class WebServer extends EventEmitter {
   }
 
   /**
-   * Install Reverie's hooks into the workspaces of the sessions just recovered.
-   *
-   * Deduped by workspace, because sessions in one repo share a single
-   * `.claude/settings.local.json` and the write is otherwise repeated per tab.
-   * Claude mode only (nothing else reads `.claude` hooks), never for remote
-   * sessions (their `workingDir` is a path on ANOTHER host, so writing it here
-   * would scaffold a stray directory locally), and never for a docker case that
-   * opted out of hooks.
-   *
-   * Failures are swallowed per workspace: `ensureReverieHooks` already refuses
-   * unsafe targets with a warning, and a workspace we cannot write to must not
-   * stop the rest of recovery.
-   *
-   * Skipped entirely when `workspaceHooksEnabled` is OFF: that setting exists so a
-   * user can keep Reverie out of their repos, and a boot-time sweep is the last
-   * place that should ignore it.
-   *
-   * A workspace that no longer EXISTS is skipped by applyWorkspaceHooks: a tmux
-   * session can outlive its deleted repo, and `ensureReverieHooks` mkdir -p's, so
-   * the sweep used to resurrect the directory as an empty tree holding only
-   * `.claude/settings.local.json`.
+   * Recovery has already selected and deduplicated its local workspaces.
+   * Check the selection after reading the preference and again after the
+   * path probe. Optional settings must never resurrect a deleted directory.
    */
-  private async ensureHooksForRecoveredWorkspaces(): Promise<void> {
-    if (!(await this.getWorkspaceHooksEnabled())) return;
-    const workspaces = new Set<string>();
-    for (const session of this.sessions.values()) {
-      if (session.mode !== 'claude' || session.remote) continue;
-      if (session.docker && !session.docker.hooksEnabled) continue;
-      if (session.workingDir) workspaces.add(session.workingDir);
-    }
-    for (const workspace of workspaces) {
-      // install=true: the setting was already resolved ON above for the whole batch
-      // (OFF skips the sweep wholesale, keeping its documented semantics).
-      await applyWorkspaceHooks(workspace, true);
+  private async ensureHooksForRecoveredWorkspaces(workspaces: readonly RecoveredWorkspace[]): Promise<void> {
+    if (!workspaces.length || !(await this.getWorkspaceHooksEnabled())) return;
+    for (const { path, current } of workspaces) {
+      if (current()) await applyWorkspaceHooks(path, true, current);
     }
   }
 

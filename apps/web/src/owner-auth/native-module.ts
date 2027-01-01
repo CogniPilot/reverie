@@ -1022,6 +1022,7 @@ interface NativeSessionOrigin {
   id: string;
   workingDir?: string;
   remote: boolean;
+  dockerHooks?: boolean;
   workerAttachOnly: boolean;
   historyLimit: number;
   createdAt: number;
@@ -3521,6 +3522,7 @@ export function nativeOffice(): OfficeModule {
   requireNativeMethods(candidate.OfficeDeletionDispatch, ['finish']);
   requireNativeMethods(candidate.OfficeLiveSessions, [
     'beginPaneRecovery', 'authorizePaneRecovery', 'finishPaneRecovery', 'selectedPaneRestore',
+    'recoveryHookWorkspaces', 'recoveryWorkspaceCurrent',
     'reservePaneAdoption', 'authorizePaneAdoptionTurn', 'paneAdoptionUnregistered',
     'paneAdoptionRegistered', 'publishPaneAdoption',
     'beginModelSweep', 'finishModelSweep',

@@ -304,10 +304,11 @@ export function captureMuxPanePlacement(
   mux: Pick<TerminalMultiplexer, 'getSession'>, sessionId: string, original: MuxSession,
 ): () => boolean {
   const { muxName, createdAt, owner, workingDir, remote, docker, discovered } = original;
+  const hooksEnabled = docker?.hooksEnabled;
   return () => original.sessionId === sessionId && mux.getSession(sessionId) === original
     && original.muxName === muxName && original.createdAt === createdAt
     && original.owner === owner && original.workingDir === workingDir && original.remote === remote
-    && original.docker === docker && original.discovered === discovered;
+    && original.docker === docker && docker?.hooksEnabled === hooksEnabled && original.discovered === discovered;
 }
 
 export interface CapturedMuxEnd {

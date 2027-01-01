@@ -9,10 +9,12 @@ import type { SessionState } from '../types/session.js';
 import { runNativeTurns, runSessionEffects, type NativeEffectDriver, type NativeEffectTurn, type SessionEffects } from './session-effects.js';
 
 type PaneEffect = 'restore-saved' | 'publish' | 'listen' | 'attach' | 'record-recovery';
-type SharedEffect = 'offer' | 'hooks' | 'statistics' | 'watch';
-type Action = SharedEffect | 'restore' | 'complete' | 'skip';
+type SharedEffect = 'offer' | 'statistics' | 'watch';
+type Action = SharedEffect | 'restore' | 'hooks' | 'complete' | 'skip';
 export type PaneSource = Pick<TerminalMultiplexer, 'getSession' | 'getSessions' | 'capturePaneRegistration'>;
 interface RecoveryTurn { readonly index?: number | null }
+interface HookWorkspace { readonly path: string }
+export interface RecoveredWorkspace extends HookWorkspace { current(): boolean }
 interface Recovery {
   reserve(): { run(effect: (turn: RecoveryTurn) => Promise<boolean>): Promise<boolean> } | null | undefined;
 }
@@ -21,6 +23,8 @@ interface Input { id: string; mux: string; nestedResume: boolean }
 export interface NativePaneRecoveryPort {
   beginPaneRecovery(saved: NativeSavedSessions, survivors: string[], registered: Input[]): Recovery | null | undefined;
   authorizePaneRecovery(recovery: Recovery, row: RecoveryTurn, original: boolean): Action | null | undefined;
+  recoveryHookWorkspaces(recovery: Recovery, row: RecoveryTurn): HookWorkspace[];
+  recoveryWorkspaceCurrent(recovery: Recovery, workspace: HookWorkspace): boolean;
   selectedPaneRestore(recovery: Recovery, row: RecoveryTurn, saved: NativeSavedSessions, current: boolean): NativeSavedPaneRestore | null | undefined;
   paneAdoptionUnregistered(recovery: Recovery, row: RecoveryTurn, saved: NativeSavedSessions, current: boolean): boolean;
   paneAdoptionRegistered(recovery: Recovery, row: RecoveryTurn, current: boolean): boolean;
@@ -46,6 +50,7 @@ export interface PaneAdoption {
 }
 
 export interface PaneRecoveryEffects extends SessionEffects<SharedEffect> {
+  hooks(workspaces: readonly RecoveredWorkspace[]): Promise<void>;
   restore(adoption: PaneAdoption): Promise<void>;
   failed(error: unknown): void;
 }
@@ -100,6 +105,12 @@ export async function runPaneRecovery(
           // selected row. Preserve that failure while servicing the next row.
           effects.failed(error);
         }
+      } else if (action === 'hooks') {
+        const workspaces = records.recoveryHookWorkspaces(recovery, turn);
+        await effects.hooks(workspaces.map(workspace => ({
+          path: workspace.path,
+          current: () => allCurrent(mux.getSessions().length) && records.recoveryWorkspaceCurrent(recovery, workspace),
+        })));
       } else if (action !== 'complete' && action !== 'skip') {
         await effects[action]();
       }

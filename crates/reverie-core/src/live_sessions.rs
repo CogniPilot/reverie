@@ -17,6 +17,7 @@ mod selection;
 mod settings;
 pub mod snapshots;
 pub mod stop;
+mod terminal_scope;
 
 pub use files::{FileRetirement, SessionFileSelection};
 use identity::Assignment;

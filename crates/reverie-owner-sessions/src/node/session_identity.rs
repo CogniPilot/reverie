@@ -10,6 +10,7 @@ pub struct OfficeSessionOrigin {
     pub id: Utf16String,
     pub working_dir: Option<Utf16String>,
     pub remote: bool,
+    pub docker_hooks: Option<bool>,
     pub worker_attach_only: bool,
     pub history_limit: f64,
     pub created_at: f64,
@@ -38,6 +39,7 @@ impl OfficeSessionIdentity {
         let origin = SessionOrigin {
             working_dir: config.working_dir.map(|s| s.to_vec()),
             remote: config.remote,
+            docker_hooks: config.docker_hooks,
             worker_attach_only: config.worker_attach_only,
             history_limit: config.history_limit,
             created_at: config.created_at,

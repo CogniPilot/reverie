@@ -12,7 +12,7 @@ use napi::{
 use napi_derive::napi;
 use reverie_core::live_sessions::{
     effects::{Driver, Turn},
-    pane_recovery::{Effect, Plan, Recovery},
+    pane_recovery::{Effect, Plan, RecoveredWorkspace, Recovery},
 };
 use std::sync::Arc;
 
@@ -34,6 +34,17 @@ pub struct OfficePaneRecoveryDriver(Driver<Effect>);
 
 #[napi]
 pub struct OfficePaneRecoveryTurn(pub(super) Turn<Effect>);
+
+#[napi]
+pub struct OfficeRecoveryWorkspace(RecoveredWorkspace);
+
+#[napi]
+impl OfficeRecoveryWorkspace {
+    #[napi(getter)]
+    pub fn path(&self) -> Utf16String {
+        self.0.path().to_vec().into()
+    }
+}
 
 #[napi(string_enum = "kebab-case")]
 pub enum OfficeRecoveryAction {
@@ -163,6 +174,29 @@ impl OfficeLiveSessions {
             Effect::Watch => OfficeRecoveryAction::Watch,
             Effect::Complete => OfficeRecoveryAction::Complete,
         })
+    }
+
+    #[napi]
+    pub fn recovery_hook_workspaces(
+        &self,
+        mut recovery: ClassInstance<'_, OfficePaneRecovery>,
+        turn: &OfficePaneRecoveryTurn,
+    ) -> Vec<OfficeRecoveryWorkspace> {
+        recovery
+            .batch
+            .hook_workspaces(&turn.0, &self.0)
+            .into_iter()
+            .map(OfficeRecoveryWorkspace)
+            .collect()
+    }
+
+    #[napi]
+    pub fn recovery_workspace_current(
+        &self,
+        recovery: &OfficePaneRecovery,
+        workspace: &OfficeRecoveryWorkspace,
+    ) -> bool {
+        workspace.0.current(&recovery.batch, &self.0)
     }
 
     #[napi]

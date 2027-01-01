@@ -1376,6 +1376,7 @@ export class Session extends EventEmitter {
       id: config.id || uuidv4(),
       workingDir: config.workingDir,
       remote: !!config.remote,
+      dockerHooks: config.docker ? config.docker.hooksEnabled === true : undefined,
       createdAt: config.createdAt || Date.now(),
       workerAttachOnly: config.workerAttachOnly === true,
       historyLimit: config.tmuxHistoryLimit ?? DEFAULT_TMUX_HISTORY_LIMIT,
