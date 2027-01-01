@@ -1,20 +1,9 @@
-//! Prepare and commit the native account, conversation and provider recipe.
-use super::super::launch::{decode_local_model, decode_subscription};
-use crate::node::{
-    session_conversation::OfficeSessionConversation,
-    session_environment::{OfficeEnvEntry, OfficeSessionEnvironment, entries},
-};
-use napi::{Error, Result, bindgen_prelude::Utf16String};
+//! Lossless Node values for the application's unchecked recipe request.
+use crate::node::session_environment::{OfficeEnvEntry, entries};
+use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
-use reverie_contracts::session_runtime_api::legacy_options::{self, Departure, Rebind, ThreadKey};
-use reverie_core::session_terminal::{
-    conversation::{RuntimeScope, RuntimeSwitch},
-    runtime::{
-        Runtime, RuntimeSnapshot,
-        launch::{LaunchText, source::RecipeSource},
-    },
-};
-use std::sync::Arc;
+use reverie_application::office_sessions::runtime::change::{LegacyRecipe, RecipeRequest};
+use reverie_contracts::session_runtime_api::legacy_options::ThreadKey;
 
 #[napi(object, object_to_js = false)]
 pub struct OfficeRuntimeRecipe {
@@ -53,115 +42,24 @@ impl From<OfficeRecipeThreadKey> for ThreadKey {
     }
 }
 
-pub(super) struct PreparedRecipe {
-    conversation: OfficeSessionConversation,
-    mode: Vec<u16>,
-    accepts_prompts: bool,
-    source: RecipeSource,
-    model: Option<Vec<u16>>,
-    effort: Option<Vec<u16>>,
-    resume: Option<Vec<u16>>,
-    legacy: Option<(Vec<u16>, Arc<str>)>,
-    environment: Vec<OfficeEnvEntry>,
-}
-
-impl PreparedRecipe {
-    pub(super) fn prepare(
-        runtime: &Runtime,
-        before: &RuntimeSnapshot,
-        previous_conversation: &OfficeSessionConversation,
-        conversation: &OfficeSessionConversation,
-        recipe: OfficeRuntimeRecipe,
-    ) -> Result<Self> {
-        let change = conversation_change(before, &recipe)?;
-        let source = RecipeSource::select(
-            &recipe.source,
-            recipe.subscription.map(decode_subscription).transpose()?,
-            recipe.custom_model.map(decode_local_model).transpose()?,
-        )
-        .ok_or_else(invalid)?;
-        let mut next = conversation.capture();
-        let thread = next.switch_runtime(previous_conversation, change)?;
-        let model = recipe.model.map(|value| value.to_vec());
-        let effort = recipe.effort.map(|value| value.to_vec());
-        let (legacy, resume) = match recipe.legacy {
-            Some(binding) => {
-                let field = binding.field.to_vec();
-                let wire = legacy_options::rebind(
-                    runtime.launch().provider(&field),
-                    Rebind {
-                        model: model.clone(),
-                        effort: effort.clone(),
-                        effort_field: recipe.effort_field.map(|value| value.to_vec()),
-                        thread,
-                        thread_key: binding.thread_key.into(),
-                    },
-                )
-                .map_err(|_| invalid())?;
-                (Some((field, wire.into())), None)
-            }
-            None => (None, thread),
-        };
-        Ok(Self {
-            conversation: next,
+impl From<OfficeRuntimeRecipe> for RecipeRequest {
+    fn from(recipe: OfficeRuntimeRecipe) -> Self {
+        Self {
+            session_id: recipe.session_id.to_vec(),
             mode: recipe.mode.to_vec(),
             accepts_prompts: recipe.accepts_prompts,
-            source,
-            model,
-            effort,
-            resume,
-            legacy,
-            environment: recipe.environment,
-        })
-    }
-
-    pub(super) fn commit(
-        self,
-        runtime: &mut Runtime,
-        environment: &mut OfficeSessionEnvironment,
-        conversation: &mut OfficeSessionConversation,
-    ) {
-        runtime.select(self.mode, self.accepts_prompts);
-        let launch = runtime.launch_mut();
-        launch.replace_source(
-            environment.state_mut(),
-            self.source,
-            entries(self.environment),
-        );
-        launch.set_text(LaunchText::Model, self.model);
-        launch.set_text(LaunchText::Effort, self.effort);
-        if let Some((field, wire)) = self.legacy {
-            launch.set_provider(field, Some(wire));
+            source: recipe.source.to_vec(),
+            previous_legacy_field: recipe.previous_legacy_field.map(|field| field.to_vec()),
+            legacy: recipe.legacy.map(|binding| LegacyRecipe {
+                field: binding.field.to_vec(),
+                thread_key: binding.thread_key.into(),
+            }),
+            subscription: recipe.subscription,
+            custom_model: recipe.custom_model,
+            model: recipe.model.map(|value| value.to_vec()),
+            effort: recipe.effort.map(|value| value.to_vec()),
+            effort_field: recipe.effort_field.map(|value| value.to_vec()),
+            environment: entries(recipe.environment),
         }
-        runtime.set_resume_id(self.resume);
-        *conversation = self.conversation;
     }
-}
-
-fn conversation_change(
-    before: &RuntimeSnapshot,
-    recipe: &OfficeRuntimeRecipe,
-) -> Result<RuntimeSwitch> {
-    let previous = recipe
-        .previous_legacy_field
-        .as_ref()
-        .and_then(|field| before.launch().provider(field));
-    let departure =
-        legacy_options::departure(previous, before.resume_id()).map_err(|_| invalid())?;
-    let (configured_thread, allow_observed_alias) = match departure {
-        Departure::Configured(thread) => (Some(thread), false),
-        Departure::ObservedAlias => (None, true),
-        Departure::LegacyValueWithoutThread => (None, false),
-    };
-    Ok(RuntimeSwitch {
-        session_id: recipe.session_id.to_vec(),
-        from: RuntimeScope::new(before.mode().to_vec(), &before.launch().source_key()),
-        to: RuntimeScope::new(recipe.mode.to_vec(), &recipe.source),
-        configured_thread,
-        allow_observed_alias,
-    })
-}
-
-fn invalid() -> Error {
-    Error::from_reason("Invalid provider launch options")
 }

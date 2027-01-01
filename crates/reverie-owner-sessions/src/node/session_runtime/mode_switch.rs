@@ -1,12 +1,11 @@
-//! Carry the session's native mode-switch transaction through the paired console.
+//! Node values for the application-owned mode-switch transaction.
 use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
+use reverie_application::office_sessions::runtime::ModeSwitchOperation;
 use reverie_contracts::session_mode_api;
-use reverie_core::session_terminal::runtime::{
-    Runtime,
-    mode_switch::{Admission, Begin, Denial, ModeSwitch, RestartOutcome, Settlement},
+use reverie_core::session_terminal::runtime::mode_switch::{
+    Admission, Begin, Denial, RestartOutcome, Settlement,
 };
-use std::{cell::RefCell, rc::Rc};
 
 #[napi]
 pub fn office_session_mode(wire: String) -> Option<String> {
@@ -23,17 +22,7 @@ pub struct OfficeModeAdmission {
 }
 
 #[napi]
-pub struct OfficeModeSwitch {
-    runtime: Rc<RefCell<Runtime>>,
-    change: ModeSwitch,
-}
-
-impl OfficeModeSwitch {
-    pub(super) fn plan(runtime: Rc<RefCell<Runtime>>, target: Utf16String) -> Self {
-        let change = ModeSwitch::plan(&runtime.borrow(), target.to_vec());
-        Self { runtime, change }
-    }
-}
+pub struct OfficeModeSwitch(pub(super) ModeSwitchOperation);
 
 #[napi(string_enum = "lowercase")]
 pub enum OfficeRestartOutcome {
@@ -56,12 +45,12 @@ impl From<OfficeRestartOutcome> for RestartOutcome {
 impl OfficeModeSwitch {
     #[napi(getter)]
     pub fn original(&self) -> Utf16String {
-        self.change.original().to_vec().into()
+        self.0.original().to_vec().into()
     }
 
     #[napi]
     pub fn admit(&mut self, facts: OfficeModeAdmission) -> Option<&'static str> {
-        self.change
+        self.0
             .admit(Admission {
                 local: facts.local,
                 pinned: facts.pinned,
@@ -82,7 +71,7 @@ impl OfficeModeSwitch {
 
     #[napi]
     pub fn begin(&mut self, original: bool, busy: bool) -> &'static str {
-        match self.change.begin(&self.runtime.borrow(), original, busy) {
+        match self.0.begin(original, busy) {
             Begin::Select => "select",
             Begin::Busy => "busy",
             Begin::Stale => "stale",
@@ -91,27 +80,22 @@ impl OfficeModeSwitch {
 
     #[napi]
     pub fn select(&mut self, original: bool, accepts_prompts: bool) -> bool {
-        self.change
-            .select(&mut self.runtime.borrow_mut(), original, accepts_prompts)
+        self.0.select(original, accepts_prompts)
     }
 
     #[napi]
     pub fn restore(&mut self, original: bool, accepts_prompts: bool) -> bool {
-        self.change
-            .restore(&mut self.runtime.borrow_mut(), original, accepts_prompts)
+        self.0.restore(original, accepts_prompts)
     }
 
     #[napi]
     pub fn current(&self) -> bool {
-        self.change.current(&self.runtime.borrow())
+        self.0.current()
     }
 
     #[napi]
     pub fn settle(&mut self, original: bool, observed: OfficeRestartOutcome) -> &'static str {
-        match self
-            .change
-            .settle(&self.runtime.borrow(), original, observed.into())
-        {
+        match self.0.settle(original, observed.into()) {
             Settlement::Publish => "publish",
             Settlement::Restore => "restore",
             Settlement::Hold => "hold",

@@ -9,6 +9,7 @@ pub mod attachments;
 #[cfg(target_os = "linux")]
 pub mod console_terminal;
 pub mod controls;
+pub mod conversation;
 pub mod deletion;
 pub mod history_index;
 pub mod laptop_reconnect;

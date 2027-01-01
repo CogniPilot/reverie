@@ -1,38 +1,18 @@
-//! Keep an in-flight runtime change's rollback capabilities together.
+//! Node values for the application-owned runtime replacement and rollback.
 use super::OfficeSessionRuntime;
-use super::launch::decode_subscription;
 use crate::node::{
     session_conversation::OfficeSessionConversation,
-    session_environment::{OfficeEnvEntry, OfficeEnvironmentLaunchCheck, OfficeSessionEnvironment},
+    session_environment::{OfficeEnvEntry, OfficeSessionEnvironment, entries},
 };
 use napi::{Error, Result, bindgen_prelude::Utf16String};
 use napi_derive::napi;
-use reverie_core::{
-    session_environment::EnvironmentRollback,
-    session_terminal::runtime::{Runtime, RuntimeSelection, RuntimeSnapshot},
-};
+use reverie_application::office_sessions::runtime::change::{AccountRefresh, RuntimeChange};
 
 pub mod recipe;
-use recipe::{OfficeRuntimeRecipe, PreparedRecipe};
+use recipe::OfficeRuntimeRecipe;
 
 #[napi]
-pub struct OfficeRuntimeChange {
-    before: RuntimeSnapshot,
-    conversation: OfficeSessionConversation,
-    stage: Stage,
-}
-
-enum Stage {
-    Captured {
-        runtime: RuntimeSelection,
-        environment: OfficeEnvironmentLaunchCheck,
-    },
-    Selected {
-        runtime: RuntimeSelection,
-        environment: EnvironmentRollback,
-    },
-    RolledBack,
-}
+pub struct OfficeRuntimeChange(RuntimeChange);
 
 #[napi(object, object_to_js = false)]
 pub struct OfficeRuntimeAccountRefresh {
@@ -50,15 +30,10 @@ impl OfficeSessionRuntime {
         environment: &OfficeSessionEnvironment,
         conversation: &OfficeSessionConversation,
     ) -> OfficeRuntimeChange {
-        let runtime = self.runtime.borrow();
-        OfficeRuntimeChange {
-            before: runtime.snapshot(),
-            conversation: conversation.capture(),
-            stage: Stage::Captured {
-                runtime: runtime.capture_selection(),
-                environment: environment.capture_launch(Vec::new().into()),
-            },
-        }
+        OfficeRuntimeChange(
+            self.owner
+                .begin_runtime_change(environment.state(), &conversation.owner),
+        )
     }
 }
 
@@ -72,22 +47,14 @@ impl OfficeRuntimeChange {
         conversation: &mut OfficeSessionConversation,
         recipe: OfficeRuntimeRecipe,
     ) -> Result<()> {
-        let mut runtime = runtime.runtime.borrow_mut();
-        self.require_original(&runtime, environment)?;
-        let prepared = PreparedRecipe::prepare(
-            &runtime,
-            &self.before,
-            &self.conversation,
-            conversation,
-            recipe,
-        )?;
-        let rollback = environment.capture_rollback();
-        prepared.commit(&mut runtime, environment, conversation);
-        self.stage = Stage::Selected {
-            runtime: runtime.capture_selection(),
-            environment: rollback,
-        };
-        Ok(())
+        self.0
+            .replace_recipe(
+                &mut runtime.owner,
+                environment.state_mut(),
+                &mut conversation.owner,
+                recipe.into(),
+            )
+            .map_err(|error| Error::from_reason(error.message()))
     }
 
     #[napi]
@@ -97,19 +64,18 @@ impl OfficeRuntimeChange {
         environment: &mut OfficeSessionEnvironment,
         request: OfficeRuntimeAccountRefresh,
     ) -> Result<()> {
-        let runtime = runtime.runtime.borrow();
-        self.require_original(&runtime, environment)?;
-        let subscription = request.subscription.map(decode_subscription).transpose()?;
-        if !runtime.keeps_launch_source(&request.mode, &request.source, subscription.as_ref()) {
-            return Err(Error::from_reason("Saved runtime source changed"));
-        }
-        let rollback = environment.capture_rollback();
-        environment.select_account(request.environment);
-        self.stage = Stage::Selected {
-            runtime: runtime.capture_selection(),
-            environment: rollback,
-        };
-        Ok(())
+        self.0
+            .refresh_account(
+                &runtime.owner,
+                environment.state_mut(),
+                AccountRefresh {
+                    mode: request.mode.to_vec(),
+                    source: request.source.to_vec(),
+                    subscription: request.subscription,
+                    environment: entries(request.environment),
+                },
+            )
+            .map_err(|error| Error::from_reason(error.message()))
     }
 
     #[napi]
@@ -119,41 +85,10 @@ impl OfficeRuntimeChange {
         environment: &mut OfficeSessionEnvironment,
         conversation: &mut OfficeSessionConversation,
     ) -> bool {
-        let Stage::Selected {
-            runtime: selected,
-            environment: rollback,
-        } = &self.stage
-        else {
-            return false;
-        };
-        if !runtime.runtime.borrow().selection_current(selected)
-            || !conversation.same_session(&self.conversation)
-            || !environment.restore_rollback(rollback)
-        {
-            return false;
-        }
-        self.stage = Stage::RolledBack;
-        runtime.restore_snapshot(&self.before);
-        *conversation = self.conversation.capture();
-        true
-    }
-}
-
-impl OfficeRuntimeChange {
-    fn require_original(
-        &self,
-        runtime: &Runtime,
-        environment: &OfficeSessionEnvironment,
-    ) -> Result<()> {
-        if let Stage::Captured {
-            runtime: selected,
-            environment: scope,
-        } = &self.stage
-            && runtime.selection_current(selected)
-            && environment.launch_current(scope, Vec::new().into())
-        {
-            return Ok(());
-        }
-        Err(Error::from_reason("The original runtime selection changed"))
+        self.0.rollback(
+            &mut runtime.owner,
+            environment.state_mut(),
+            &mut conversation.owner,
+        )
     }
 }
