@@ -6,6 +6,9 @@ import { homedir } from 'node:os';
 import { safeRmHomeTree } from './mocks/index.js';
 
 import { startBehindFront } from './helpers/front.js';
+import { installFixtureClaude } from './helpers/fixture-claude.js';
+const restoreClaude = installFixtureClaude();
+afterAll(restoreClaude);
 const CASES_DIR = join(homedir(), 'reverie-cases');
 
 describe('Edge Cases and Error Handling', () => {
@@ -294,8 +297,6 @@ describe('Concurrent Session Handling', () => {
 
   it('should handle multiple quick starts concurrently', async () => {
     const caseNames = ['concurrent-test-1', 'concurrent-test-2', 'concurrent-test-3'];
-    const createdCases: string[] = [];
-
     const quickStartPromises = caseNames.map((name) =>
       ownerFetch(`${baseUrl}/api/quick-start`, {
         method: 'POST',
@@ -306,16 +307,20 @@ describe('Concurrent Session Handling', () => {
 
     const results = await Promise.all(quickStartPromises);
 
-    for (const result of results) {
-      expect(result.success).toBe(true);
-      if (result.data.caseName) {
-        createdCases.push(result.data.caseName);
+    try {
+      for (const result of results) {
+        expect(result.success, JSON.stringify(result)).toBe(true);
+        expect(result.data.sessionId).toBeTypeOf('string');
       }
-    }
-
-    // Cleanup (containment-gated: never touch prod ~/reverie-cases)
-    for (const name of createdCases) {
-      safeRmHomeTree(join(homedir(), 'reverie-cases', name));
+    } finally {
+      for (const result of results) {
+        if (!result.success) continue;
+        const removed = await ownerFetch(`${baseUrl}/api/sessions/${encodeURIComponent(result.data.sessionId)}`, {
+          method: 'DELETE',
+        });
+        expect(await removed.json()).toMatchObject({ success: true });
+        if (result.data.caseName) safeRmHomeTree(join(homedir(), 'reverie-cases', result.data.caseName));
+      }
     }
   });
 });

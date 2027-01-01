@@ -650,7 +650,7 @@ let
         test/webview-capability-revocation.test.ts test/webview-egress-policy.test.ts test/webview-egress.test.ts \
         test/webview-loopback-links.test.ts test/webview-lost-root-frame.test.ts test/webview-menu-rows.test.ts \
         test/webview-proxy-timeout.test.ts test/webview-proxy.test.ts test/webview-sse.test.ts test/wiki-home-index.test.ts \
-        test/workflow-run-watcher.test.ts test/working-directory-schema.test.ts test/workspace-hooks-unreachable-mount.test.ts \
+        test/workflow-run-watcher.test.ts test/working-directory-schema.test.ts test/workspace-hooks-unreachable-mount.test.ts test/recovered-workspace-hooks.test.ts \
         test/ws-reconnect-plan.test.ts test/ws-state-lifecycle.test.ts test/xterm-private-api.test.ts
       trap - ERR
       set -e +E

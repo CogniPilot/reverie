@@ -134,9 +134,8 @@ const ALLOWED_BRANCHES: Record<string, Allowance> = {
     'deliberately mode-not-capability; pinned by deepseek-mode.test.ts'
   ),
   "web/server.ts::mode !== 'claude'": allow(
-    2,
-    "intent capture reads Claude's own transcript, and the recovered-workspace hook sweep " +
-      'writes .claude hooks — both are claude questions, not capability ones (see CLAUDE.md)'
+    1,
+    "intent capture reads Claude's own transcript (see CLAUDE.md)"
   ),
 
   // The TUI is a CLIENT of the server, and these two are about what it can offer for a row:
