@@ -202,7 +202,9 @@ fn has_matching_borders(screen: &str, last: usize, end: usize) -> bool {
     if last == 0 || end <= last + 1 {
         return false;
     }
-    let mut lines = screen.split('\n');
+    let mut lines = screen
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line));
     let top = lines.nth(last - 1);
     lines
         .nth(end - last - 1)
