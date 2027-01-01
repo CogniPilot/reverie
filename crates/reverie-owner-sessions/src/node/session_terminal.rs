@@ -8,7 +8,7 @@ use super::{
     session_runtime::OfficeSessionRuntime,
     terminal_panes::OfficePaneExit,
 };
-use napi::bindgen_prelude::{Env, Utf16String};
+use napi::bindgen_prelude::{Env, ObjectRef, Utf16String};
 use napi_derive::napi;
 use reverie_application::office_sessions::attachments::SessionAttachments;
 use reverie_core::live_sessions::SessionSubject;
@@ -48,6 +48,7 @@ pub use candidate::{
     OfficeCandidateClient, OfficeCandidateObservation, OfficeCandidatePane, OfficeCandidateStop,
     office_select_candidate_stop,
 };
+pub use client_slot::OfficeTerminalBinding;
 pub use compaction_expiry::OfficeCompactionExpiry;
 pub use composer_custody::{OfficeCapacityComposerWrite, OfficeComposerHold};
 pub use launch_settle::{OfficeLaunchOutcome, OfficeLaunchSettle};
@@ -99,6 +100,7 @@ pub struct OfficeSessionTerminal {
     pub(super) subject: SessionSubject,
     pub(super) terminal: SessionTerminal,
     client_slot: Option<client_slot::ClientSlot>,
+    mux_slot: Option<ObjectRef>,
     direct_exit: Option<DirectExit>,
     pty_size: Dimensions,
     launch_timer: Option<watch::Sender<()>>,
@@ -281,6 +283,7 @@ pub fn office_create_session_controls(
         subject,
         terminal,
         client_slot: None,
+        mux_slot: None,
         direct_exit: None,
         pty_size: Dimensions {
             cols: 120,

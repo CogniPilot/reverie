@@ -10,7 +10,10 @@ use napi::{
     bindgen_prelude::{Env, Object, ObjectFinalize, ObjectRef},
 };
 use napi_derive::napi;
-use reverie_core::session_terminal::TerminalClientInstallation;
+use reverie_core::session_terminal::{TerminalBinding, TerminalClientInstallation};
+
+#[napi]
+pub struct OfficeTerminalBinding(TerminalBinding);
 
 pub(super) struct ClientSlot {
     key: ObjectRef,
@@ -19,7 +22,11 @@ pub(super) struct ClientSlot {
 
 impl ObjectFinalize for OfficeSessionTerminal {
     fn finalize(mut self, env: Env) -> Result<()> {
-        self.release_client(&env)
+        let client = self.release_client(&env);
+        if let Some(slot) = self.mux_slot.take() {
+            slot.unref(&env)?;
+        }
+        client
     }
 }
 
@@ -48,6 +55,16 @@ impl OfficeSessionTerminal {
 
 #[napi]
 impl OfficeSessionTerminal {
+    #[napi]
+    pub fn capture_binding(&self) -> OfficeTerminalBinding {
+        OfficeTerminalBinding(self.terminal.binding())
+    }
+
+    #[napi]
+    pub fn binding_current(&self, original: &OfficeTerminalBinding) -> bool {
+        self.terminal.bound(&original.0)
+    }
+
     #[napi(getter)]
     pub fn client_slot<'env>(&self, env: &'env Env) -> Result<Option<Object<'env>>> {
         self.client_slot

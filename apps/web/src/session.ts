@@ -413,7 +413,7 @@ interface HookProviderDispatch {
   publication?: ProviderLaunchPublication;
   envOverrides: Record<string, string>;
   onDispatch(): void;
-  adoptCreatedMuxSession(subject: MuxSession): void;
+  adoptCreatedMuxSession(subject: MuxSession, plan: NativeMuxStartup): void;
   staged(): boolean;
   attempted(): boolean;
   providerAttempted(): boolean;
@@ -567,9 +567,27 @@ export class Session extends EventEmitter {
   // Timer tracking for cleanup (prevents memory leaks)
   private _cancelClaudeStartup?: () => void;
 
-  // Multiplexer session support (tmux)
-  private _mux: TerminalMultiplexer | null = null;
-  private _muxSession: MuxSession | null = null;
+  // The native binding owns the current key. Keep the manager and its
+  // selected record together, without rooting their event listeners.
+  readonly #muxHandles = new WeakMap<object, { mux: TerminalMultiplexer | null; pane: MuxSession | null }>();
+  private get _mux(): TerminalMultiplexer | null {
+    const key = this.terminalState.muxSlot;
+    return key ? this.#muxHandles.get(key)?.mux ?? null : null;
+  }
+  private set _mux(mux: TerminalMultiplexer | null) {
+    if (mux !== this._mux) this.#bindMux(mux, this._muxSession);
+  }
+  private get _muxSession(): MuxSession | null {
+    const key = this.terminalState.muxSlot;
+    return key ? this.#muxHandles.get(key)?.pane ?? null : null;
+  }
+  private set _muxSession(pane: MuxSession | null) {
+    if (pane !== this._muxSession) this.#bindMux(this._mux, pane);
+  }
+  #bindMux(mux: TerminalMultiplexer | null, pane: MuxSession | null, creation?: NativeMuxStartup): void {
+    const key = this.terminalState.replaceMuxSlot(this.terminalState.muxSlot, creation);
+    this.#muxHandles.set(key, { mux, pane });
+  }
   private readonly terminalState: NativeSessionTerminal;
 
   // Ephemeral env overrides (e.g., CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS). Exported by tmux
@@ -1064,10 +1082,11 @@ export class Session extends EventEmitter {
     const { transport, workerPaneRequired } = ticket;
     const viewerOnly = transport == null;
     const originalMux = this._mux, originalSubject = this._muxSession;
+    let binding = this.terminalState.muxSlot;
     let identity = originalSubject ? this._captureMuxSessionIdentity() : undefined;
     let workerPaneCurrent: (() => boolean) | undefined;
     const contextCurrent = () => authority() && (viewerOnly || this._providerEffectsAdmitted()) && !this._closing && !this._isStopped
-      && this._mux === originalMux
+      && this.terminalState.muxSlot === binding
       && this.#hooks.current(ticket);
     const current = () => contextCurrent() && (identity ? identity.current() : !originalSubject);
     if (this.#lastProviderLaunch && !this.#lastProviderLaunch.owns(this)) throw new Error('Original launch owner changed');
@@ -1107,7 +1126,7 @@ export class Session extends EventEmitter {
           : this.#hooks.prepareDispatch(ticket, observed);
         if (!prepared) throw new Error('Session launch generation changed');
       },
-      adoptCreatedMuxSession: (subject) => {
+      adoptCreatedMuxSession: (subject, plan) => {
         const refused = () => viewerOnly ? new MuxMutationRefusedError('changed')
           : this._holdUnconfirmedProvider(new Error('The original mux creation result was not confirmed'));
         if (!this.#hooks.canAdopt(ticket) || !contextCurrent() || !configurationCurrent()
@@ -1118,7 +1137,9 @@ export class Session extends EventEmitter {
           || !isDeepStrictEqual(subject.docker, this._docker)) throw refused();
         // Only the result of this dispatched creation may replace the selected
         // row. The row itself supplies no native readiness or execution permit.
-        this._muxSession = subject;
+        if (this.terminalState.muxSlot !== binding) throw refused();
+        this.#bindMux(originalMux, subject, plan);
+        binding = this.terminalState.muxSlot;
         identity = this._captureMuxSessionIdentity();
         if (!identity?.current() || !this.#hooks.adopt(ticket)) throw refused();
       },
@@ -1387,9 +1408,9 @@ export class Session extends EventEmitter {
     this.#runtime = new (nativeOffice().OfficeSessionRuntime)(
       mode, getCli(mode)?.capabilities.startMode !== 'shell', config.resumeSessionId, config.niceConfig,
     );
-    this._mux = config.mux || null;
+    const mux = config.mux ?? null;
     const controls = nativeOffice().officeCreateSessionControls({
-      useMux: config.useMux ?? (this._mux !== null && this._mux.isAvailable()),
+      useMux: config.useMux ?? (mux !== null && mux.isAvailable()),
       docker: !!config.docker,
       remote: !!config.remote,
       workerSocket: process.env.REVERIE_WORKER_SOCKET,
@@ -1401,6 +1422,7 @@ export class Session extends EventEmitter {
       restoredUnconfirmedInput: config.terminalInputHeld === true,
     }, this.#identity.source(), this.#runtime);
     this.terminalState = controls.terminal;
+    if (mux || config.muxSession) this.#bindMux(mux, config.muxSession ?? null);
     this.#hooks = controls.hooks;
     this._workerResourceLaunch = config.workerResourceLaunch;
     if (config.providerDispatchHeld === true) this._holdUnconfirmedProvider();
@@ -1446,7 +1468,6 @@ export class Session extends EventEmitter {
       Array.isArray(config.claudeSessionChain) ? config.claudeSessionChain : [], pendingConversation,
       runtimeThreadEntries(config.runtimeThreads),
     );
-    this._muxSession = config.muxSession || null;
     // Actual restore/attach metadata, never a serialized hook-readiness claim.
     if (config.muxSession || config.discoveredMuxSession || config.workerAttachOnly
       || (config.remote?.owned === false && config.remote.remoteSessionName))
@@ -3231,9 +3252,8 @@ export class Session extends EventEmitter {
           await this._fallbackAfterMuxCreation(error, plan, dispatch, mux, originalCurrent);
           return undefined;
         }
-        dispatch.adoptCreatedMuxSession(created);
+        dispatch.adoptCreatedMuxSession(created, plan);
         requireCurrent(current);
-        if (!terminal.acknowledgeMuxStartupCreation(plan)) throw new MuxMutationRefusedError('changed');
         createdPane = { pane: created, registration: capture(created) };
         console.log('[Session] Created mux session:', created.muxName);
       };
@@ -3680,6 +3700,7 @@ export class Session extends EventEmitter {
   }
   /** Original mux row identity; a manager-owned PID handoff is checked separately. */
   private _captureMuxSessionIdentity() {
+    const binding = this.terminalState.muxSlot;
     const mux = this._mux,
       subject = this._muxSession,
       owner = this.owner,
@@ -3688,22 +3709,21 @@ export class Session extends EventEmitter {
       return undefined;
     const name = subject.muxName;
     const current = () =>
-      this._mux === mux &&
-      this._muxSession === subject &&
       this.owner === owner &&
       mux.getSession?.(id) === subject &&
       subject.sessionId === id &&
       subject.owner === owner &&
-      subject.muxName === name;
+      subject.muxName === name &&
+      this.terminalState.muxSlot === binding;
     return { mux, subject, name, current };
   }
   /** Denial-only continuity of this original application object. It supplies
    * neither input authority nor native process/readiness/death evidence. */
   private captureLifecyclePublication(followOwnStoppedEpoch: boolean): () => boolean {
     const publication = this.#hooks.capturePublication(followOwnStoppedEpoch);
-    const { ptyProcess, _mux: mux, _muxSession: subject } = this;
+    const binding = this.terminalState.captureBinding();
     return () => this.#hooks.publicationCurrent(publication,
-      !this._closing && this._mux === mux && this._muxSession === subject && this.ptyProcess === ptyProcess);
+      !this._closing && this.terminalState.bindingCurrent(binding));
   }
   captureEmployeeRecoveryCurrent(): () => boolean {
     return this.captureLifecyclePublication(true);
@@ -3715,27 +3735,28 @@ export class Session extends EventEmitter {
 
   /** Rollback may update mode while the original client and pane stay bound. */
   captureRollbackTransport(): () => boolean {
-    const { ptyProcess, _pid, _mux, _muxSession } = this;
-    const client = () => !this._closing && this.ptyProcess === ptyProcess && this._pid === _pid &&
-      this._mux === _mux && this._muxSession === _muxSession;
+    const binding = this.terminalState.captureBinding();
+    const pid = this._pid;
+    const client = () => !this._closing && this._pid === pid && this.terminalState.bindingCurrent(binding);
     if (!this._muxSession) return client;
     const pane = this._captureMuxSessionIdentity();
     if (!pane) return () => false;
-    const { pid, createdAt } = pane.subject;
+    const { pid: panePid, createdAt } = pane.subject;
     const registered = pane.mux.capturePaneRegistration?.(this.id, pane.subject);
-    return () => client() && pane.current() && pane.subject.pid === pid && pane.subject.createdAt === createdAt &&
-      (!pane.mux.capturePaneRegistration || registered?.() === true);
+    return () => client() && pane.current() && pane.subject.pid === panePid && pane.subject.createdAt === createdAt &&
+      (!pane.mux.capturePaneRegistration || registered?.() === true) && client();
   }
 
   /** Keep observations on the original website-side pane and provider epoch. */
   private _captureMuxPaneObservation(stillCurrent: () => boolean = () => true) {
+    const binding = this.terminalState.muxSlot;
     const { _mux: mux, _muxSession: subject, owner, id } = this;
     if (!mux || !subject || subject.owner !== owner || mux.getSession?.(id) !== subject) return undefined;
     const registered = captureMuxPaneIdentity(mux, id, subject);
     const lease = this.#hooks.capturePublication(false);
     const current = () => this.#hooks.publicationCurrent(lease,
-      stillCurrent() && !this._isStopped && this.owner === owner && this._mux === mux &&
-      this._muxSession === subject && registered());
+      stillCurrent() && !this._isStopped && this.owner === owner && registered() &&
+      this.terminalState.muxSlot === binding);
     return { mux, subject, current, pid: subject.pid };
   }
 
@@ -5805,8 +5826,9 @@ export class Session extends EventEmitter {
   async attachedInputHeld(tag?: RawInputReceiptTag, recover = false): Promise<boolean> {
     const original = this.ptyProcess;
     if (!(original instanceof FrontAttachment)) return false;
+    const binding = this.terminalState.captureBinding();
     try {
-      return await original.inputFence(tag, recover) || original !== this.ptyProcess;
+      return await original.inputFence(tag, recover) || !this.terminalState.bindingCurrent(binding);
     } catch {
       return true;
     }
@@ -5822,7 +5844,8 @@ export class Session extends EventEmitter {
   async writePairedNewline(chord: NewlineSequence, admitted: () => boolean): Promise<Effected | 'held'> {
     const attachment = this.ptyProcess;
     if (!(attachment instanceof FrontAttachment)) return 'refused';
-    const current = () => this.ptyProcess === attachment && admitted();
+    const binding = this.terminalState.captureBinding();
+    const current = () => admitted() && this.terminalState.bindingCurrent(binding);
     if (!current()) return 'refused';
 
     const identity = nativeOffice().officeTerminalInputFingerprint(chord, undefined, true, false, false);
@@ -5852,7 +5875,10 @@ export class Session extends EventEmitter {
 
   private prepareRawInput(data: string, options: SessionWriteOptions):
     { client: SessionClient; admitted: () => boolean } | undefined {
-    const admitted = this.captureInputAdmission(options.admitted);
+    const binding = this.terminalState.captureBinding();
+    const original = this.captureInputAdmission();
+    const current = () => original() && this.terminalState.bindingCurrent(binding);
+    const admitted = () => (!options.admitted || options.admitted()) && current();
     if (!admitted() || options.effectAdmitted?.() === false || this.viewerInputHeld || this._inputHeldForRecovery()) return undefined;
     // An agent's raw write (a mux failure's fallback, an explicit raw send) is checked here, with no await before the write.
     if (options.agentInput && this.composerHeldByMove) {
@@ -5863,7 +5889,10 @@ export class Session extends EventEmitter {
       options.onDecisionHeld?.();
       return undefined;
     }
-    return this.ptyProcess ? { client: this.ptyProcess, admitted } : undefined;
+    // The final guard can itself observe a new terminal. Never look up
+    // a replacement as the recipient of the previously selected write.
+    const client = this.ptyProcess;
+    return client && current() ? { client, admitted } : undefined;
   }
 
   // ── Conversation tracking ─────────────────────────────────────────────

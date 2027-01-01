@@ -1,5 +1,9 @@
 use super::{OfficePaneOperation, OfficeSessionTerminal};
-use napi::{Result, Status, bindgen_prelude::Promise, threadsafe_function::ThreadsafeFunction};
+use napi::{
+    Error, Result, Status,
+    bindgen_prelude::{Env, Object, Promise},
+    threadsafe_function::ThreadsafeFunction,
+};
 use napi_derive::napi;
 use reverie_core::session_terminal::mux_startup::{
     MuxFallbackAction, MuxFallbackEvidence, MuxRespawnResult, MuxStartup, MuxStartupAction,
@@ -243,11 +247,52 @@ impl OfficeSessionTerminal {
         .map(|_| result == MuxRespawnResult::Confirmed)
     }
 
+    /// Keep a key for the adapter's handle pair, never a reference back
+    /// through the manager's listeners to this session.
+    #[napi(getter)]
+    pub fn mux_slot<'env>(&self, env: &'env Env) -> Result<Option<Object<'env>>> {
+        self.mux_slot
+            .as_ref()
+            .map(|slot| slot.get_value(env))
+            .transpose()
+    }
+
+    /// Withdrawal also issues a fresh key. Returning to an empty slot
+    /// cannot revive a lock held by an earlier caller.
     #[napi]
-    pub fn acknowledge_mux_startup_creation(&self, plan: &OfficeMuxStartup) -> bool {
-        plan.during(CREATION, |plan| {
-            self.terminal.acknowledge_mux_startup_creation(plan)
-        }) == Some(true)
+    pub fn replace_mux_slot<'env>(
+        &mut self,
+        env: &'env Env,
+        original: Option<Object<'env>>,
+        creation: Option<&OfficeMuxStartup>,
+    ) -> Result<Object<'env>> {
+        let current = match (self.mux_slot.as_ref(), original) {
+            (Some(active), Some(expected)) => {
+                env.strict_equals(active.get_value(env)?, expected)?
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !current {
+            return Err(Error::from_reason("The original mux binding changed"));
+        }
+        let key = Object::new(env)?;
+        let slot = key.create_ref()?;
+        if let Some(creation) = creation {
+            if creation.during(CREATION, |plan| {
+                self.terminal.acknowledge_mux_startup_creation(plan)
+            }) != Some(true)
+            {
+                slot.unref(env)?;
+                return Err(Error::from_reason("The pending mux creation changed"));
+            }
+        } else {
+            self.terminal.replace_mux_binding();
+        }
+        if let Some(previous) = self.mux_slot.replace(slot) {
+            previous.unref(env)?;
+        }
+        Ok(key)
     }
 
     #[napi]

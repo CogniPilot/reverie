@@ -126,6 +126,74 @@ describe('Session State Management', () => {
     terminal.clearClient(current);
   });
 
+  it('retires a queued raw write when the same direct handle returns', () => {
+    const session = new Session({ workingDir: testDir, mode: 'shell', useMux: false });
+    const adapter = session as unknown as { ptyProcess: object | null };
+    const writes: string[] = [];
+    const client = { pid: 42, write: (text: string) => writes.push(text) };
+    adapter.ptyProcess = client;
+    const admitted = session.captureInputAdmission();
+    expect(admitted()).toBe(true);
+    adapter.ptyProcess = null;
+    adapter.ptyProcess = client;
+    expect(session.write('held', { admitted })).toBe(false);
+    expect(writes).toEqual([]);
+    expect(session.captureInputAdmission()()).toBe(true);
+    expect(admitted()).toBe(false);
+    adapter.ptyProcess = null;
+  });
+
+  it('checks the selected client again after the last input guard', () => {
+    const session = new Session({ workingDir: testDir, mode: 'shell', useMux: false });
+    const adapter = session as unknown as { ptyProcess: object | null };
+    const writes: string[] = [];
+    const client = { pid: 42, write: (text: string) => writes.push(text) };
+    adapter.ptyProcess = client;
+    const effectAdmitted = () => { adapter.ptyProcess = { ...client }; return true; };
+    expect(session.write('queued', { effectAdmitted })).toBe(false);
+    expect(writes).toEqual([]);
+    expect(session.terminalInputHeld).toBe(false);
+    adapter.ptyProcess = null;
+  });
+
+  it.each(['client', 'pane', 'manager'] as const)('retires a pending publication and rollback when the same %s returns', kind => {
+    const session = new Session({ workingDir: testDir, mode: 'shell', useMux: false });
+    const adapter = session as unknown as { ptyProcess: object | null; _mux: object | null; _muxSession: object | null };
+    const client = { pid: 42 };
+    adapter.ptyProcess = client;
+    const publication = session.captureRuntimePublicationCurrent();
+    const rollback = session.captureRollbackTransport();
+    expect(publication()).toBe(true);
+    expect(rollback()).toBe(true);
+    if (kind === 'client') {
+      adapter.ptyProcess = null;
+      adapter.ptyProcess = client;
+    } else if (kind === 'pane') {
+      adapter._muxSession = { pid: 42 };
+      adapter._muxSession = null;
+    } else {
+      adapter._mux = {};
+      adapter._mux = null;
+    }
+    expect.soft(rollback()).toBe(false);
+    expect.soft(publication()).toBe(false);
+    expect(session.captureRollbackTransport()()).toBe(true);
+    adapter.ptyProcess = null;
+  });
+
+  it('rejects a stale or foreign mux key even when returning to an empty binding', () => {
+    const terminal = sessionTerminal(new Session({ workingDir: testDir }));
+    const other = sessionTerminal(new Session({ workingDir: testDir }));
+    const empty = terminal.captureBinding();
+    const original = terminal.replaceMuxSlot(terminal.muxSlot);
+    const next = terminal.replaceMuxSlot(original);
+    expect(terminal.bindingCurrent(empty)).toBe(false);
+    expect(() => other.replaceMuxSlot(next)).toThrow(/changed/);
+    expect(() => terminal.replaceMuxSlot(original)).toThrow(/changed/);
+    expect(() => terminal.replaceMuxSlot(undefined)).toThrow(/changed/);
+    expect(terminal.muxSlot).toBe(next);
+  });
+
   it('uses the native stream filter for platform PTY chunks', () => {
     const state = sessionTerminal(new Session({ workingDir: testDir }));
     const interactive = state.bindClient('interactive', state.stageClient());

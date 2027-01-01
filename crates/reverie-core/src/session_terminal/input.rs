@@ -83,6 +83,18 @@ pub struct InputAuthority {
 }
 
 impl InputAuthority {
+    /// Raw input belongs to a single client installation. A mux receipt
+    /// belongs to the pane even while its viewer is disconnected.
+    pub(super) fn client_changed(&mut self) {
+        if self
+            .identity
+            .as_ref()
+            .is_some_and(|old| old.mux.is_none() || old.pane.is_none())
+        {
+            self.revoke();
+        }
+    }
+
     pub(super) fn revoke(&mut self) {
         self.identity = None;
         self.subject = InputSubject::default();
@@ -143,6 +155,21 @@ mod tests {
     }
 
     #[test]
+    fn the_same_direct_handle_cannot_revive_a_write_after_reinstallation() {
+        let mut terminal = crate::session_terminal::SessionTerminal::test_mux();
+        let client = direct(1, Some(InputObject::default()));
+        terminal.stage_client();
+        let write = terminal.capture_input(Some(client.clone()));
+        assert!(terminal.admits_input(&write, Some(client.clone())));
+        terminal.clear_client();
+        terminal.stage_client();
+        assert!(!terminal.admits_input(&write, Some(client.clone())));
+        let current = terminal.capture_input(Some(client.clone()));
+        terminal.stage_client();
+        assert!(!terminal.admits_input(&current, Some(client)));
+    }
+
+    #[test]
     fn a_republished_pane_rotates_the_subject_even_when_its_row_and_pid_return() {
         let mut authority = InputAuthority::default();
         let mux = InputObject::default();
@@ -170,6 +197,7 @@ mod tests {
             observation
         };
         let first = authority.capture(Some(identity(&registry, 1)));
+        authority.client_changed();
         assert!(authority.current(&first, Some(identity(&registry, 1))));
         registry.insert(vec![1], ());
         assert!(!authority.current(&first, Some(identity(&registry, 1))));

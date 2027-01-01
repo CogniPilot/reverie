@@ -34,8 +34,8 @@ use input::{InputAuthority, InputIdentity};
 pub use launch_settle::{LaunchSettle, LaunchSettleOutcome};
 use lifecycle::StopStage;
 pub use lifecycle::{
-    PaneOperation, RestoreTarget, RestoreTransport, StartupClear, TerminalClientInstallation,
-    TerminalClientKind, TerminalClientObservation,
+    PaneOperation, RestoreTarget, RestoreTransport, StartupClear, TerminalBinding,
+    TerminalClientInstallation, TerminalClientKind, TerminalClientObservation,
 };
 pub(crate) use lifecycle::{PaneStop, TransportCapture};
 pub use mux_writes::MuxWrite;
@@ -525,6 +525,7 @@ impl SessionTerminal {
 
     /// Record the change of transport before returning control to the event loop.
     pub fn stage_client(&mut self) -> TerminalClientInstallation {
+        self.input_authority.client_changed();
         self.lifecycle.stage_client()
     }
 
@@ -566,7 +567,23 @@ impl SessionTerminal {
     }
 
     pub fn clear_client(&mut self) {
+        self.input_authority.client_changed();
         self.lifecycle.clear_client();
+    }
+
+    /// A change of manager or pane retires any pending selection, even
+    /// when the adapter subsequently reinstalls the same handle.
+    pub fn replace_mux_binding(&mut self) {
+        self.input_authority.revoke();
+        self.lifecycle.replace_mux_binding(false);
+    }
+
+    pub fn binding(&self) -> TerminalBinding {
+        self.lifecycle.binding()
+    }
+
+    pub fn bound(&self, binding: &TerminalBinding) -> bool {
+        self.lifecycle.bound(binding)
     }
 
     pub fn arm_startup_clear(&mut self) -> Option<StartupClear> {
@@ -614,6 +631,7 @@ impl SessionTerminal {
         monotonic: f64,
     ) -> Option<ClientExit> {
         let kind = self.lifecycle.finish_client_exit(claim)?;
+        self.input_authority.client_changed();
         let breaker_count = match kind {
             TerminalClientKind::Interactive => {
                 self.record_interactive_exit(docker_continuation, has_pane, exit_code, monotonic)

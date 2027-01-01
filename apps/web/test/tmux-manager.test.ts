@@ -1177,6 +1177,42 @@ describe('TmuxManager (unit)', () => {
         expect(vi.mocked(currentExec)).not.toHaveBeenCalled(); expect(send).not.toHaveBeenCalled(); expect(session.terminalInputHeld).toBe(false);
       } finally {send.mockRestore(); vi.mocked(currentExec).mockImplementation(previous!); await session.stop(false); instance.destroy(); useRealSubmitTimers();}
     });
+    it('preserves the input subject across viewer changes but retires it on pane withdrawal', async () => {
+      const instance = new TmuxManager();
+      const {Session} = await import('../src/session.js');
+      const record = {sessionId: 'retained-input-row', muxName: 'reverie-abcd5678', pid: 12345,
+        createdAt: Date.now(), workingDir: '/tmp', mode: 'claude' as const, attached: true};
+      instance.registerSession(record);
+      const session = new Session({id: record.sessionId, workingDir: '/tmp', useMux: true, mux: instance, muxSession: record});
+      const adapter = session as unknown as { ptyProcess: object | null; _muxSession: typeof record | null };
+      try {
+        const original = session.captureInputAdmission();
+        expect(original()).toBe(true);
+        adapter.ptyProcess = { pid: 42 };
+        adapter.ptyProcess = null;
+        expect(original()).toBe(true);
+        adapter._muxSession = null;
+        adapter._muxSession = record;
+        expect(original()).toBe(false);
+        expect(session.captureInputAdmission()()).toBe(true);
+      } finally {await session.stop(false); instance.destroy();}
+    });
+    it('retires a queued stop after the original row is withdrawn and restored', async () => {
+      const instance = new TmuxManager();
+      const {Session} = await import('../src/session.js');
+      const record = {sessionId: 'reinstalled-stop-row', muxName: 'reverie-abcd5678', pid: 12345,
+        createdAt: Date.now(), workingDir: '/tmp', mode: 'claude' as const, attached: true};
+      instance.registerSession(record);
+      const session = new Session({id: record.sessionId, workingDir: '/tmp', useMux: true, mux: instance, muxSession: record});
+      const adapter = session as unknown as { _muxSession: typeof record | null };
+      try {
+        const stop = session.captureStop(false, () => true);
+        adapter._muxSession = null;
+        adapter._muxSession = record;
+        await expect(stop()).rejects.toThrow(/original session changed/);
+        expect(adapter._muxSession).toBe(record);
+      } finally {await session.stop(false); instance.destroy();}
+    });
     it('revokes a queued Session write when the same row is registered again', async () => {
       const instance = new TmuxManager();
       const {Session} = await import('../src/session.js');

@@ -1066,6 +1066,14 @@ interface NativeTerminalClientSlot {
   readonly _terminalClientSlot: unique symbol;
 }
 
+interface NativeTerminalMuxSlot {
+  readonly _terminalMuxSlot: unique symbol;
+}
+
+interface NativeTerminalBinding {
+  readonly _terminalBinding: unique symbol;
+}
+
 interface NativeStartupClear {
   readonly _startupClear: unique symbol;
 }
@@ -1135,6 +1143,8 @@ export interface NativeSessionTerminal {
   directPtyVacancy(): NativeDirectPtyVacancy | null | undefined;
   directPtyVacancyCurrent(vacancy: NativeDirectPtyVacancy): boolean;
   readonly clientSlot: NativeTerminalClientSlot | null | undefined;
+  captureBinding(): NativeTerminalBinding;
+  bindingCurrent(original: NativeTerminalBinding): boolean;
   stageClient(): NativeTerminalClientSlot;
   reconnectClient(slot: NativeTerminalClientSlot): NativeTerminalClientSlot;
   bindClient(kind: NativeTerminalClientKind, slot: NativeTerminalClientSlot, original?: NativeConsolePty): NativeTerminalClientObservation;
@@ -1313,7 +1323,8 @@ export interface NativeSessionTerminal {
     target: NativeMuxStartupPane; original: NativeMuxStartupPane | undefined; provider: boolean;
     ownerStop: boolean; originalTransportRequired: boolean; dispatchAttempted: boolean;
   }): 'direct' | 'refused' | 'unconfirmed-pane';
-  acknowledgeMuxStartupCreation(plan: NativeMuxStartup): boolean;
+  readonly muxSlot: NativeTerminalMuxSlot | null | undefined;
+  replaceMuxSlot(original: NativeTerminalMuxSlot | null | undefined, creation?: NativeMuxStartup): NativeTerminalMuxSlot;
   takeMuxStartupAttachment(plan: NativeMuxStartup): { restored: boolean; respawned: boolean } | null | undefined;
   acknowledgeMuxStartupAttachment(plan: NativeMuxStartup): boolean;
   takeMuxStartupDelivery(plan: NativeMuxStartup, client: 'original' | 'vacant' | 'changed'):

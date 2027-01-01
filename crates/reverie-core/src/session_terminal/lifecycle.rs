@@ -18,6 +18,7 @@ pub struct PaneOperation {
     selection: SessionSelection,
     owner: Arc<()>,
     transport: Arc<()>,
+    mux: Arc<()>,
     sequence: u32,
 }
 
@@ -28,7 +29,15 @@ pub(crate) struct PaneStop(TransportCapture);
 pub(crate) struct TransportCapture {
     owner: Arc<()>,
     transport_generation: Arc<()>,
+    mux: Arc<()>,
     sequence: u32,
+}
+
+/// Denies a late callback after replacement or withdrawal. A routine pane
+/// inspection can finish on the same binding without retiring a publication.
+pub struct TerminalBinding {
+    capture: TransportCapture,
+    occupied: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,10 +105,29 @@ pub(super) struct Lifecycle {
     staged_from: Option<Arc<()>>,
     // Survives natural exit, but changes on client installation and stop release.
     transport_generation: Arc<()>,
+    mux: Arc<()>,
+    // Only a confirmed creation may take its own operation from the old
+    // registration to the new one. Remember at most one such transition.
+    adopted_mux: Option<(u32, Arc<()>)>,
     startup_clear: Option<Arc<()>>,
 }
 
 impl Lifecycle {
+    pub(super) fn replace_mux_binding(&mut self, created: bool) {
+        let previous = std::mem::take(&mut self.mux);
+        self.adopted_mux = created.then_some((self.sequence, previous));
+    }
+
+    fn own_mux_or_adoption(&self, original: &Arc<()>) -> bool {
+        Arc::ptr_eq(original, &self.mux)
+            || self
+                .adopted_mux
+                .as_ref()
+                .is_some_and(|(sequence, previous)| {
+                    *sequence == self.sequence && Arc::ptr_eq(original, previous)
+                })
+    }
+
     pub(super) fn owner(&self) -> &Arc<()> {
         &self.owner
     }
@@ -268,6 +296,7 @@ impl Lifecycle {
         self.phase == Phase::Live
             && !self.in_flight()
             && Arc::ptr_eq(&self.owner, &original.owner)
+            && self.own_mux_or_adoption(&original.mux)
             && (self.sequence == original.sequence
                 || original.sequence.checked_add(1) == Some(self.sequence))
             && self.client.as_ref().is_some_and(|client| {
@@ -306,14 +335,34 @@ impl Lifecycle {
         TransportCapture {
             owner: Arc::clone(&self.owner),
             transport_generation: Arc::clone(&self.transport_generation),
+            mux: Arc::clone(&self.mux),
             sequence: self.sequence,
         }
     }
 
     pub(super) fn capture_current(&self, capture: &TransportCapture) -> bool {
+        self.same_binding(capture) && self.sequence == capture.sequence
+    }
+
+    fn same_binding(&self, capture: &TransportCapture) -> bool {
         Arc::ptr_eq(&self.owner, &capture.owner)
             && Arc::ptr_eq(&self.transport_generation, &capture.transport_generation)
-            && self.sequence == capture.sequence
+            && Arc::ptr_eq(&self.mux, &capture.mux)
+    }
+
+    fn occupied(&self) -> bool {
+        self.client.is_some() || self.staged_from.is_some()
+    }
+
+    pub(super) fn binding(&self) -> TerminalBinding {
+        TerminalBinding {
+            capture: self.capture_transport(),
+            occupied: self.occupied(),
+        }
+    }
+
+    pub(super) fn bound(&self, binding: &TerminalBinding) -> bool {
+        self.same_binding(&binding.capture) && self.occupied() == binding.occupied
     }
 
     pub(super) fn stop_available(&self) -> bool {
@@ -399,6 +448,7 @@ impl Lifecycle {
         self.phase == Phase::Live
             && Arc::ptr_eq(&self.owner, &operation.owner)
             && self.sequence == operation.sequence
+            && self.own_mux_or_adoption(&operation.mux)
             && operation.selection.current()
     }
 
@@ -439,6 +489,7 @@ impl Lifecycle {
             selection: subject.select(),
             owner: Arc::clone(&self.owner),
             transport: Arc::clone(&self.transport_generation),
+            mux: Arc::clone(&self.mux),
             sequence: self.sequence,
         })
     }
@@ -511,6 +562,29 @@ mod tests {
         assert!(lifecycle.stop());
         assert_eq!(lifecycle.finish_startup_clear(&stopped, true), None);
         assert!(lifecycle.arm_startup_clear().is_none());
+    }
+
+    #[test]
+    fn callback_observations_do_not_survive_a_short_lived_client_or_pane() {
+        let mut state = Lifecycle::default();
+        let empty = state.binding();
+        assert!(state.bound(&empty));
+        assert!(!Lifecycle::default().bound(&empty));
+        state.stage_client();
+        state.clear_client();
+        assert!(!state.bound(&empty));
+        let vacant = state.binding();
+        state.replace_mux_binding(false);
+        assert!(!state.bound(&vacant));
+        state.stage_client();
+        let pending = state.binding();
+        let client = state.bind_client(TerminalClientKind::Shell);
+        assert!(!state.bound(&pending));
+        let attached = state.binding();
+        assert!(state.bound(&attached));
+        assert!(state.begin_client_exit(&client));
+        assert!(state.finish_client_exit(&client).is_some());
+        assert!(!state.bound(&attached));
     }
 
     #[test]

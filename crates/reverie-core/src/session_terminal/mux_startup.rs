@@ -241,10 +241,12 @@ impl SessionTerminal {
         true
     }
 
-    pub fn acknowledge_mux_startup_creation(&self, plan: &mut MuxStartup) -> bool {
+    pub fn acknowledge_mux_startup_creation(&mut self, plan: &mut MuxStartup) -> bool {
         if !self.lifecycle_current(&plan.permit) || !matches!(plan.stage, Stage::Creating(_)) {
             return false;
         }
+        self.input_authority.revoke();
+        self.lifecycle.replace_mux_binding(true);
         plan.stage = attach(false, None);
         true
     }
@@ -502,6 +504,47 @@ mod tests {
             terminal().take_mux_startup_delivery(&mut view, Original),
             None
         );
+    }
+
+    #[test]
+    fn only_an_acknowledged_creation_can_advance_the_selected_pane() {
+        use crate::session_terminal::{RestoreTarget, TerminalClientKind};
+        let mut session = terminal();
+        let restore = session.restore_transport(RestoreTarget::Launch);
+        let surviving = session.restore_transport(RestoreTarget::SurvivingPane);
+        let mut creation = plan(&mut session, None, admitted(false));
+        let captured = session.capture_transport();
+        assert_eq!(
+            session.take_mux_startup_creation(&mut creation, None, false),
+            Ok(())
+        );
+        assert!(session.acknowledge_mux_startup_creation(&mut creation));
+        assert!(!session.acknowledge_mux_startup_creation(&mut creation));
+        assert!(!session.capture_current(&captured));
+        assert!(session.lifecycle_current(&creation.permit));
+        assert!(session.finish_lifecycle(&creation.permit, 1.0));
+        session.stage_client();
+        session.bind_client(TerminalClientKind::Interactive);
+        assert!(!session.restore_transport_ready(&surviving));
+        assert!(session.restore_transport_ready(&restore));
+        session.replace_mux_binding();
+        assert!(!session.restore_transport_ready(&restore));
+    }
+
+    #[test]
+    fn a_missing_and_reinstated_pane_retires_the_pending_creation_and_its_result() {
+        let mut session = terminal();
+        let mut creation = plan(&mut session, None, admitted(false));
+        assert_eq!(
+            session.take_mux_startup_creation(&mut creation, None, false),
+            Ok(())
+        );
+        session.replace_mux_binding();
+        session.replace_mux_binding();
+        assert!(!session.acknowledge_mux_startup_creation(&mut creation));
+        assert!(!session.finish_lifecycle(&creation.permit, 1.0));
+        let fresh = plan(&mut session, None, admitted(false));
+        assert!(session.lifecycle_current(&fresh.permit));
     }
 
     #[test]
