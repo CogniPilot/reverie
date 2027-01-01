@@ -138,8 +138,7 @@ impl OfficeSessionStop {
             .begin(&mut terminal.terminal, &mut hooks.authority, client)
             .map_err(|error| self.error(error))?;
         self.direct = direct;
-        terminal.launch_timer = None;
-        terminal.compaction_timer = None;
+        terminal.timing.cancel_all();
         Ok(())
     }
 

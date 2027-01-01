@@ -24,6 +24,7 @@ pub mod subagent_descriptions;
 pub mod subagent_monitor;
 pub mod subagent_stop;
 pub mod subagent_transcript;
+pub mod terminal_timing;
 pub mod transcripts;
 pub mod unified;
 pub mod viewer_restore;

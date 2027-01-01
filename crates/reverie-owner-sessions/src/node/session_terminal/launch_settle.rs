@@ -1,28 +1,15 @@
-use crate::node::deadline::Deadline;
 use napi_derive::napi;
-use reverie_core::session_terminal::{LaunchSettle, LaunchSettleOutcome};
-use std::time::Duration;
-use tokio::sync::watch;
+use reverie_application::office_sessions::terminal_timing::LaunchSettlement;
+use reverie_core::session_terminal::LaunchSettleOutcome;
 
 #[napi]
-pub struct OfficeLaunchSettle {
-    pub(super) attempt: LaunchSettle,
-    deadline: Deadline,
-}
-
-impl OfficeLaunchSettle {
-    pub(super) fn new(attempt: LaunchSettle) -> (watch::Sender<()>, Self) {
-        let (cancel, deadline) =
-            Deadline::start(Duration::from_millis(u64::from(attempt.delay_ms())));
-        (cancel, Self { attempt, deadline })
-    }
-}
+pub struct OfficeLaunchSettle(pub(super) LaunchSettlement);
 
 #[napi]
 impl OfficeLaunchSettle {
     #[napi]
     pub async fn wait(&self) -> bool {
-        self.deadline.wait().await
+        self.0.wait().await
     }
 }
 

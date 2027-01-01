@@ -13,11 +13,12 @@ use napi_derive::napi;
 use reverie_application::office_sessions::{
     attachments::SessionAttachments,
     controls::{SessionConfiguration, SessionControls},
+    terminal_timing::{LaunchStart, TerminalTiming},
 };
 use reverie_core::live_sessions::SessionSubject;
 use reverie_core::session_terminal::{
-    LaunchSettle, MuxWrite, PaneOperation, RuntimeHealth, SessionTerminal, StartupClear,
-    TerminalClientKind, TerminalClientObservation,
+    MuxWrite, PaneOperation, RuntimeHealth, SessionTerminal, StartupClear, TerminalClientKind,
+    TerminalClientObservation,
     context::{CompactionReport, ResetCause},
     sizing::{Dimensions, Viewport},
 };
@@ -106,8 +107,7 @@ pub struct OfficeSessionTerminal {
     mux_slot: Option<ObjectRef>,
     direct_exit: Option<DirectExit>,
     pty_size: Dimensions,
-    launch_timer: Option<watch::Sender<()>>,
-    compaction_timer: Option<watch::Sender<()>>,
+    timing: TerminalTiming,
     office_sweep_timer: Option<watch::Sender<()>>,
     retain_permission_recipe: bool,
     attachments: SessionAttachments,
@@ -283,8 +283,7 @@ pub fn office_create_session_controls(
             cols: 120,
             rows: 40,
         },
-        launch_timer: None,
-        compaction_timer: None,
+        timing: TerminalTiming::default(),
         office_sweep_timer: None,
         retain_permission_recipe: false,
         attachments: SessionAttachments::default(),
@@ -382,7 +381,7 @@ impl OfficeSessionTerminal {
         };
         self.release_client(env)?;
         if exit.kind != TerminalClientKind::Prompt {
-            self.launch_timer = None;
+            self.timing.cancel_launch();
         }
         Ok(Some(OfficeTerminalClientExit {
             breaker_count: exit.breaker_count,
@@ -422,31 +421,22 @@ impl OfficeSessionTerminal {
     ) -> napi::Result<bool> {
         let report = CompactionReport::parse(&report)
             .ok_or_else(|| napi::Error::from_reason("Invalid compaction report"))?;
-        let changed = self.terminal.note_compaction(report, now, monotonic);
-        if self.terminal.compacting_since().is_none() {
-            self.compaction_timer = None;
-        }
-        Ok(changed)
+        Ok(self
+            .timing
+            .note_compaction(&mut self.terminal, report, now, monotonic))
     }
 
     #[napi]
     pub fn arm_compaction_expiry(&mut self, monotonic: f64) -> Option<OfficeCompactionExpiry> {
-        if self.compaction_timer.is_some() {
-            return None;
-        }
-        let (attempt, delay) = self.terminal.compaction_expiry(monotonic)?;
-        let (timer, expiry) = OfficeCompactionExpiry::new(attempt, delay);
-        self.compaction_timer = Some(timer);
-        Some(expiry)
+        self.timing
+            .arm_compaction(&self.terminal, monotonic)
+            .map(OfficeCompactionExpiry)
     }
 
     #[napi]
     pub fn expire_compaction(&mut self, expiry: &OfficeCompactionExpiry, monotonic: f64) -> bool {
-        let expired = self.terminal.expire_compaction(&expiry.attempt, monotonic);
-        if expired {
-            self.compaction_timer = None;
-        }
-        expired
+        self.timing
+            .expire_compaction(&mut self.terminal, &expiry.0, monotonic)
     }
 
     #[napi(getter)]
@@ -478,30 +468,31 @@ impl OfficeSessionTerminal {
         now: f64,
         monotonic: f64,
     ) -> Option<OfficeLaunchSettle> {
-        self.launch_timer = None;
-        let attempt =
-            self.terminal
-                .arm_launch_settle(restored, external, detects_work, now, monotonic)?;
-        Some(self.schedule_launch_settle(attempt))
+        self.timing
+            .arm_launch(
+                &mut self.terminal,
+                LaunchStart {
+                    restored,
+                    external,
+                    detects_work,
+                    now,
+                    monotonic,
+                },
+            )
+            .map(OfficeLaunchSettle)
     }
 
     #[napi]
     pub fn arm_shell_settle(&mut self, monotonic: f64) -> Option<OfficeLaunchSettle> {
-        self.launch_timer = None;
-        let attempt = self.terminal.arm_shell_settle(monotonic)?;
-        Some(self.schedule_launch_settle(attempt))
-    }
-
-    fn schedule_launch_settle(&mut self, attempt: LaunchSettle) -> OfficeLaunchSettle {
-        let (timer, settle) = OfficeLaunchSettle::new(attempt);
-        self.launch_timer = Some(timer);
-        settle
+        self.timing
+            .arm_shell(&mut self.terminal, monotonic)
+            .map(OfficeLaunchSettle)
     }
 
     #[napi]
     pub fn cancel_launch_settle(&mut self) {
         self.terminal.cancel_launch_settle();
-        self.launch_timer = None;
+        self.timing.cancel_launch();
     }
 
     #[napi]
@@ -513,14 +504,14 @@ impl OfficeSessionTerminal {
         detects_work: bool,
         monotonic: f64,
     ) -> Option<OfficeLaunchOutcome> {
-        let outcome = self.terminal.finish_launch_settle(
-            &settle.attempt,
+        let outcome = self.timing.finish_launch(
+            &mut self.terminal,
+            &settle.0,
             busy,
             working,
             detects_work,
             monotonic,
         )?;
-        self.launch_timer = None;
         Some(outcome.into())
     }
 
@@ -792,7 +783,7 @@ impl OfficeSessionTerminal {
     #[napi]
     pub fn reset_pane(&mut self, hold_input: bool) {
         self.terminal.reset_pane(hold_input);
-        self.launch_timer = None;
+        self.timing.cancel_launch();
     }
 
     #[napi(getter)]
@@ -803,7 +794,7 @@ impl OfficeSessionTerminal {
     #[napi]
     pub fn mark_closing(&mut self, closing: bool) {
         if self.terminal.closing() != closing {
-            self.launch_timer = None;
+            self.timing.cancel_launch();
         }
         self.terminal.mark_closing(closing);
     }
@@ -816,8 +807,8 @@ impl OfficeSessionTerminal {
     #[napi]
     pub fn mark_stopped(&mut self) {
         self.terminal.mark_stopped();
-        self.launch_timer = None;
-        self.compaction_timer = None;
+        self.timing.cancel_launch();
+        self.timing.cancel_compaction();
     }
 
     #[napi(getter)]
@@ -833,7 +824,7 @@ impl OfficeSessionTerminal {
     #[napi]
     pub fn begin_lifecycle(&mut self) -> Option<OfficePaneOperation> {
         let operation = self.terminal.begin_session_lifecycle(&self.subject)?;
-        self.launch_timer = None;
+        self.timing.cancel_launch();
         Some(OfficePaneOperation { operation })
     }
 
