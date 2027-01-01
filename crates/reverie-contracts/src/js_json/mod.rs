@@ -1,9 +1,11 @@
 //! JSON with JavaScript semantics: values as ECMAScript `JSON.parse` builds them and text as V8's
 //! `JSON.stringify` writes them. Strings are UTF-16 code units, so lone surrogates survive a round
 //! trip. This is not the Python-compatible decoder in `legacy_json`; the two contracts differ.
+mod compact;
 mod parse;
 mod stringify;
 
+pub use parse::parse_utf16;
 pub use parse::{ParseError, UniqueParseError, parse, parse_unique, raw_items, raw_members};
 pub(crate) use stringify::stringify_object;
 pub use stringify::{array_index, number, quote, stringify, stringify_indented, stringify_sorted};
@@ -66,7 +68,10 @@ impl Object {
 
     pub fn insert(&mut self, key: Vec<u16>, value: Value) {
         match self.index.get(&key) {
-            Some(&position) => self.entries[position].1 = value,
+            Some(&position) => {
+                let previous = std::mem::replace(&mut self.entries[position].1, value);
+                discard(previous);
+            }
             None => {
                 self.index.insert(key.clone(), self.entries.len());
                 self.entries.push((key, value));
@@ -122,6 +127,23 @@ impl Object {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+/// Release a parsed value without nesting the native call stack.
+pub(crate) fn discard(value: Value) {
+    if !matches!(&value, Value::Array(_) | Value::Object(_)) {
+        return;
+    }
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Array(values) => pending.extend(values),
+            Value::Object(value) => {
+                pending.extend(value.into_entries().into_iter().map(|(_, value)| value));
+            }
+            _ => {}
+        }
     }
 }
 

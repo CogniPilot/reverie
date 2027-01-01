@@ -35,7 +35,6 @@ import type { ProviderHookReport } from './provider-hook-report.js';
 import {acceptProviderReport, issueSessionProviderLease, type SessionProviderLease} from './session-provider-lease.js';
 import {prepareWorkspaceHooks, workspaceHookPolicy, type WorkspaceHookPreparation, type WorkspaceHookConfiguration} from './workspace-hook-policy.js';
 import { prepareWorkspaceSummaryHooks } from './workspace-summary-hooks.js';
-import { cliConfigContent } from './cli-config-content.js';
 import { prepareSelectedClaudeProfile } from './selected-claude-profile.js';
 import { managedCodexTrust, managedCodexTrustEligible } from './managed-codex-trust.js';
 import { codexHookTrustArgument, reverieCodexHookTrust, reverieCodexHookTrustFromText } from './codex-hook-trust.js';
@@ -1514,7 +1513,9 @@ export class Session extends EventEmitter {
     }
     const contentKey = getCli(this.mode)?.env.configContentVar;
     if (contentKey) {
-      const content = cliConfigContent(this._openCodeConfig, this.#environment.get(contentKey) ?? undefined);
+      const config = this._openCodeConfig;
+      const content = nativeOffice().officeCliConfigContent(config?.configContent,
+        this.#environment.get(contentKey) ?? undefined, !!config?.autoAllowTools, config?.model);
       if (content) this.#environment.update([], [{ key: contentKey, value: content }]);
     }
     if (!launchSeed.finish(this.#runtime)) throw new Error('Original launch initialization changed');

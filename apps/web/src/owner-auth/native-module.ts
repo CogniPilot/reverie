@@ -2743,6 +2743,8 @@ interface OfficeModule {
   officeCliLegacyParameters(definition: string, raw: string): string;
   officeCliLaunchModelOptions(model: string, field?: string, saved?: string): string;
   officeCliConfigEnvironment(definition: string, raw: string, mappings: string): string;
+  officeCliConfigContent(configured: string | undefined, selected: string | undefined, allowTools: boolean,
+    model?: string): string | null | undefined;
   officeClaudeLaunchPlan(plan: string): string;
   officeMuxStartupProgram(command: string, priority?: number, local?: string): string;
   officeMuxPaneProgram(command: string, directory?: string): string;
@@ -3390,7 +3392,7 @@ export function nativeOffice(): OfficeModule {
     'officeTmuxSource', 'officeDockerPaneBinding', 'officeResolveLocalShell', 'officeShellLoginArgs',
     'officeComposerGlyphVerified', 'officeComposerBody', 'officeClaudeBackgroundComposer', 'officePaneSignedOut',
     'officeCliScreenPatternError', 'officeCliLaunchArguments', 'officeClaudeLaunchPlan', 'officeCliTokenMatches', 'officeMergeCliDefinition',
-    'officeCliLegacyParameters', 'officeCliLaunchModelOptions', 'officeCliConfigEnvironment',
+    'officeCliLegacyParameters', 'officeCliLaunchModelOptions', 'officeCliConfigEnvironment', 'officeCliConfigContent',
     'officeSameLaunchProtocol', 'OfficeLaunchProtocolAdmission',
     'officeMuxStartupProgram', 'officeMuxPaneProgram', 'officeDirectEnvironment', 'officeDirectClaudeArguments',
     'officeClaudePreferences', 'officeSanitizeCliSessionName',

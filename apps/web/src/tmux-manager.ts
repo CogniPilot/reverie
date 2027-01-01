@@ -24,7 +24,6 @@ import {
   type ViewerClient,
 } from './rust-front/tmux-effects.js';
 import {TerminalInputAttempt, TerminalPaneRefusedError} from './terminal-input-outcome.js';
-import { cliConfigContent } from './cli-config-content.js';
 /**
  * @fileoverview tmux session manager for persistent Claude sessions.
  *
@@ -1030,7 +1029,8 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
     const key = entry?.env.configContentVar;
     if (!key) return env;
     const config = legacyConfigForMode(mode, options as Record<string, unknown>) as OpenCodeConfig | undefined;
-    const content = cliConfigContent(config, env?.[key]);
+    const content = nativeOffice().officeCliConfigContent(config?.configContent, env?.[key],
+      !!config?.autoAllowTools, config?.model);
     return content ? { ...env, [key]: content } : env;
   }
 
