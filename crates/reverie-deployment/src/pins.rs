@@ -80,6 +80,31 @@ pub(super) struct Identity {
     file_generation: Option<(u64, i64, i64, i64, i64)>,
 }
 impl Identity {
+    /// An independent, unchanged directory bind on both deployments can
+    /// corroborate a device renumbering. This is never a bind grant.
+    pub(super) fn rehearsal_witness<'a>(
+        &'a self,
+        older: &[Self],
+        before: u64,
+        now: u64,
+    ) -> Result<Option<&'a std::path::Path>> {
+        if self.device != now || self.file_generation.is_some() || before == now {
+            return Ok(None);
+        }
+        let previous = Self {
+            device: before,
+            ..self.clone()
+        };
+        if !older.contains(&previous) {
+            return Ok(None);
+        }
+        require(
+            self.path.canonicalize()? == self.path && Self::capture(self.path.clone())? == *self,
+            "DEPLOYMENT_REHEARSAL_WITNESS_CHANGED",
+        )?;
+        Ok(Some(&self.path))
+    }
+
     fn capture(path: PathBuf) -> Result<Self> {
         let m = std::fs::metadata(&path)?;
         require(

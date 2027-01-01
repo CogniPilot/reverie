@@ -104,6 +104,9 @@ enum Action {
         #[arg(long, requires = "rehearsal_root", conflicts_with = "compress_backup")]
         archive_on_rehearsal_disk: bool,
     },
+    /// Check an old, superseded rehearsal against its snapshot after a device renumbering.
+    /// Reads the entire extracted copy. Does not remove or adopt it.
+    InspectRehearsal { operation: String },
     /// Report or remove the backups of closed, superseded updates.
     #[command(
         long_about = "Report the backups and restore-rehearsal copies that earlier updates left behind. With --apply, remove those of operations that ended ready, restored or refused and whose claim a later operation took over. The active operation and the --keep most recent operations holding storage are always kept. An apply that ends ready does the same by itself with the default --keep. Only directories this tool created and journaled are removed, never anything found by name; operation journals and containers are kept. A rehearsal copy made before this command existed was not journaled and is not removed."
@@ -204,6 +207,7 @@ fn main() -> ExitCode {
             Action::PruneScratch { .. }
                 | Action::PruneWorkspace { .. }
                 | Action::PruneDeployments { .. }
+                | Action::InspectRehearsal { .. }
         )
     );
     let rollback = rollback_command(&args);
@@ -512,6 +516,7 @@ fn run_action(
             }
             (root, _) => service.check_backup_storage(root, compress_backup)?,
         },
+        Action::InspectRehearsal { operation } => service.inspect_rehearsal(&operation)?,
         Action::PruneDeployments { apply, keep } => {
             service.prune_deployments(apply, usize::from(keep))?
         }

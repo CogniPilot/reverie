@@ -51,6 +51,13 @@ behaviour in full; in outline:
   backup would not fit, apply removes them before it refuses.
   `prune-deployments` reports the same storage at any time, and with
   `--apply` removes it.
+- After a device number changes, automatic retention leaves the old
+  rehearsal alone. Use `inspect-rehearsal OPERATION` to check a closed,
+  superseded extraction after its archive has been retired. The service
+  verifies the original root inode, an independent bind recorded by both
+  deployments and the complete extracted manifest against the original
+  snapshot receipt. A match is a read-only observation. It leaves the
+  operation, its recorded identity and all files in place.
 
 These are local owner commands over the shared application service. The
 standalone owner API does not yet expose them; a GUI or HTTP adapter must call

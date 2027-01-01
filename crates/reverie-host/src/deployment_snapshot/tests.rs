@@ -369,6 +369,71 @@ fn separate_rehearsal_root_retains_the_archive_in_the_operation() {
 }
 
 #[test]
+fn retained_inspection_matches_the_snapshot_and_refuses_extra_or_replaced_storage() {
+    let fixture = Fixture::new();
+    fixture.separate();
+    let source = fixture.source();
+    fs::write(source.join("console/original"), b"before").unwrap();
+    let root = fixture.0.join("restore");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let pinned = RehearsalRoot::open(
+        &root,
+        &source,
+        fixture.destination().parent().unwrap(),
+        fixture.end(),
+    )
+    .unwrap();
+    let tools = tools();
+    let mut snapshot = tools
+        .capture_console(&source, &fixture.destination(), fixture.end())
+        .unwrap();
+    snapshot.rehearse_at(Some(&pinned), fixture.end()).unwrap();
+    let identity = pinned.identity();
+    let digest = snapshot.manifest_sha256();
+    let inspect = || tools.inspect_rehearsal(&root, identity, &[&source], fixture.end());
+    let matched = inspect().unwrap();
+    assert_eq!(matched.manifest_sha256, digest);
+    assert_eq!(matched.entries, snapshot.entry_count());
+    assert_eq!(matched.regular_bytes, snapshot.regular_bytes());
+    assert!(
+        tools
+            .inspect_rehearsal(&root, identity, &[&fixture.0], fixture.end())
+            .is_err()
+    );
+    assert!(
+        tools
+            .inspect_rehearsal(&root, (identity.0, 0), &[&source], fixture.end())
+            .is_err()
+    );
+    pinned.close().unwrap();
+    snapshot.close().unwrap();
+
+    let copy = root.join("rehearsal/console/original");
+    fs::write(&copy, b"change").unwrap();
+    assert_ne!(inspect().unwrap().manifest_sha256, digest);
+    for extra in ["snapshot", "rehearsal/unrelated"] {
+        let extra = root.join(extra);
+        fs::write(&extra, b"keep").unwrap();
+        assert_eq!(
+            inspect().err().unwrap().code(),
+            "SNAPSHOT_REHEARSAL_CONTENTS"
+        );
+        assert_eq!(fs::read(&extra).unwrap(), b"keep");
+        fs::remove_file(extra).unwrap();
+    }
+    fs::hard_link(&copy, fixture.0.join("outside")).unwrap();
+    assert_eq!(
+        inspect().err().unwrap().code(),
+        "SNAPSHOT_EXTERNAL_HARDLINK"
+    );
+    fs::rename(&root, fixture.0.join("moved")).unwrap();
+    symlink(fixture.0.join("moved"), &root).unwrap();
+    assert_eq!(inspect().err().unwrap().code(), "SNAPSHOT_REHEARSAL_ROOT");
+    assert_eq!(fs::read(&copy).unwrap(), b"change");
+}
+
+#[test]
 fn separate_rehearsal_requires_private_disjoint_storage() {
     let fixture = Fixture::new();
     fixture.separate();

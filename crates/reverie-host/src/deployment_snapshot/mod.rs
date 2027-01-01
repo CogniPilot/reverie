@@ -16,6 +16,8 @@ mod observed;
 mod process;
 mod rehearsal;
 pub use rehearsal::RehearsalRoot;
+mod retained;
+pub use retained::RehearsalObservation;
 #[cfg(test)]
 mod tests;
 

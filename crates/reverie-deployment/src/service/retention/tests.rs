@@ -2,6 +2,7 @@
 //! is needed or issued.
 use super::*;
 use crate::service::rollback::network_tests::fixture::Fixture;
+mod retained;
 
 fn namespace(test: &str, scenario: fn()) {
     crate::test_namespace::run(&format!("service::retention::tests::{test}"), scenario);

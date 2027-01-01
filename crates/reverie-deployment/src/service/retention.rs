@@ -11,6 +11,7 @@
 //! Apply runs the same removal itself, so that updates cannot fill a disk:
 //! once an update has ended ready, and before it refuses a backup for space.
 use super::*;
+mod inspection;
 use crate::operation::RecordedRoot;
 use std::{
     collections::BTreeSet,

@@ -89,6 +89,19 @@ impl Observed {
     pub(super) fn disjoint(&self, source: &Path, parent: &Path) -> Result<()> {
         disjoint(source, parent, &self.table)
     }
+    /// The retained copy must be ordinary directories on the selected disk.
+    /// Reject an overmount at the root as well as any beneath it.
+    pub(super) fn unmounted_tree(&self, root: &Path) -> Result<()> {
+        let path = text(root)?;
+        require(
+            !self
+                .table
+                .rows()
+                .iter()
+                .any(|row| row.point().is_relative_to(&path)),
+            "SNAPSHOT_REHEARSAL_MOUNTED",
+        )
+    }
     /// Refuse when any mount on, above or inside an included path differs
     /// from the captured table. Unrelated mounts may come and go.
     pub(super) fn require_current(&self, end: Instant) -> Result<()> {

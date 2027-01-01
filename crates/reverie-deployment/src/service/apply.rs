@@ -684,7 +684,7 @@ impl DeploymentService {
         )
     }
 }
-fn snapshot_tools() -> Result<SnapshotTools> {
+pub(super) fn snapshot_tools() -> Result<SnapshotTools> {
     let tar = option_env!("REVERIE_DEPLOYMENT_TAR")
         .ok_or_else(|| DeploymentError::new("DEPLOYMENT_SNAPSHOT_TOOLS_UNINSTALLED"))?;
     let attr = option_env!("REVERIE_DEPLOYMENT_GETFATTR")
