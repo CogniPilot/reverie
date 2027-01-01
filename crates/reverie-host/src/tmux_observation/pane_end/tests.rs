@@ -109,6 +109,95 @@ async fn reads_a_pane_tree_and_which_of_it_outlives_an_end() {
     assert!(process_tree(pane).await.is_empty());
 }
 #[tokio::test]
+async fn a_respawn_cannot_inherit_the_selected_session_drop() {
+    if !available().await {
+        return;
+    }
+    let fixture = Fixture::new();
+    let name = "reverie-d02";
+    session(&fixture, name);
+    let original = session_identity(&fixture.0, name).await.unwrap();
+    assert!(
+        fixture
+            .command()
+            .args(["respawn-pane", "-k", "-t", name, "sleep", "60"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let replacement = active_pane_pid(&fixture.0, name).await.unwrap();
+    assert_ne!(original.pid, replacement);
+    assert!(!kill_selected_session(&fixture.0, name, &original, &|| true).await);
+    for selection in [
+        RegisteredEnd::Session(original.pid),
+        RegisteredEnd::Viewer(original.pid),
+    ] {
+        assert_eq!(
+            end_registered_if(&fixture.0, name, selection, &|| true).await,
+            PaneEnd::Unverified
+        );
+    }
+    assert_eq!(active_pane_pid(&fixture.0, name).await, Some(replacement));
+}
+
+#[tokio::test]
+async fn registered_stop_closes_a_retained_dead_pane_only_with_its_original_pid() {
+    if !available().await {
+        return;
+    }
+    let fixture = Fixture::new();
+    let name = "reverie-d03";
+    assert!(
+        fixture
+            .command()
+            .args(["new-session", "-d", "-s", name, "cat"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        fixture
+            .command()
+            .args(["set-option", "-w", "-t", name, "remain-on-exit", "on"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let original = session_identity(&fixture.0, name).await.unwrap();
+    assert!(
+        fixture
+            .command()
+            .args(["send-keys", "-t", name, "C-d"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(pane_gone(&fixture.0, name, Some(original.pid)).await);
+    assert!(session_identity(&fixture.0, name).await.unwrap().dead);
+    assert_eq!(
+        end_registered_if(
+            &fixture.0,
+            name,
+            RegisteredEnd::Session(original.pid + 1),
+            &|| true
+        )
+        .await,
+        PaneEnd::Unverified
+    );
+    assert_eq!(
+        end_registered_if(
+            &fixture.0,
+            name,
+            RegisteredEnd::Session(original.pid),
+            &|| true
+        )
+        .await,
+        PaneEnd::Ended
+    );
+    assert!(session_identity(&fixture.0, name).await.is_none());
+}
+
+#[tokio::test]
 async fn reusing_a_tmux_name_cannot_reuse_its_drop_authority() {
     if !available().await {
         return;
@@ -147,7 +236,13 @@ async fn reusing_a_tmux_name_cannot_reuse_its_drop_authority() {
     assert!(!kill_selected_session(&fixture.0, name, &old, &|| true).await);
     assert_eq!(active_pane_pid(&fixture.0, name).await, Some(replacement));
     assert_eq!(
-        detach_session_if(&fixture.0, name, &|| true).await,
+        end_registered_if(
+            &fixture.0,
+            name,
+            RegisteredEnd::Viewer(replacement),
+            &|| true
+        )
+        .await,
         PaneEnd::Ended
     );
     assert!(active_pane_pid(&fixture.0, keep).await.is_some());

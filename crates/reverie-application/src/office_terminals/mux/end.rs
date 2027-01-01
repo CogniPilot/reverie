@@ -2,11 +2,10 @@
 use super::{Claimant, MAX_ENDED, Mux, Record, Registry, truthy};
 use reverie_contracts::{
     js_json::Value,
-    terminal_lane_v1::{
-        Effect, EndScope, Ended, Mutation, Outcome, Read, Refusal, Reply, SessionId,
-    },
+    terminal_lane_v1::{EndScope, Ended, Mutation, Outcome, Read, Refusal, Reply, SessionId},
 };
 use reverie_core::terminal_reconcile::local_name_fragment;
+use reverie_host::tmux_observation::RegisteredEnd;
 use tokio::time::{Duration, timeout};
 
 const END_DEADLINE: Duration = Duration::from_secs(11);
@@ -42,7 +41,7 @@ impl Mux {
         scope: EndScope,
     ) -> Result<Outcome, Refusal> {
         let original = self.registry().sessions.mutation_target(mutation)?;
-        let effect = match stop_effect(&original.record, scope) {
+        let (name, selection) = match stop_effect(&original.record, scope) {
             Ok(effect) => effect,
             Err(status) => return Ok(Outcome::Ended(status)),
         };
@@ -54,17 +53,13 @@ impl Mux {
                 .sessions
                 .ending(mutation, &original.registration)
         };
-        let status = match effect {
-            None => Ended::Unverified,
-            Some(effect) => {
-                // Only the compatibility detach command has a boolean reply.
-                let detach = matches!(effect, Effect::Kill { .. });
-                match timeout(END_DEADLINE, self.0.host.end_selected(effect, &current)).await {
-                    Ok(Outcome::Ended(status)) => status,
-                    Ok(Outcome::Done(true)) if detach => Ended::Ended,
-                    _ => Ended::Unconfirmed,
-                }
+        let end = self.0.host.end_selected(&name, selection, &current);
+        let status = match timeout(END_DEADLINE, end).await {
+            Ok(Outcome::Ended(status)) => status,
+            Ok(Outcome::Done(true)) if matches!(selection, RegisteredEnd::Viewer(_)) => {
+                Ended::Ended
             }
+            _ => Ended::Unconfirmed,
         };
         // Both deletion paths must retain the registration on a lost reply.
         // The owner already reports a confirmed absent session as ended.
@@ -93,31 +88,30 @@ impl Drop for EndClaim<'_> {
     }
 }
 
-fn stop_effect(record: &Record, scope: EndScope) -> Result<Option<Effect>, Ended> {
+fn stop_effect(record: &Record, scope: EndScope) -> Result<(String, RegisteredEnd), Ended> {
     let name = record
         .text("muxName")
-        .filter(|name| local_name_fragment(name).is_some());
-    let remote = truthy(record.get("remote"));
-    match scope {
-        EndScope::Session if remote => Ok(name.map(|name| Effect::Kill { name })),
-        EndScope::Session => Ok(name.map(|name| Effect::End { name, only: None })),
-        EndScope::Pane => {
-            if remote || truthy(record.get("docker")) || truthy(record.get("discovered")) {
-                return Err(Ended::Unverified);
-            }
-            let name = name.ok_or(Ended::Unverified)?;
-            let Some(Value::Number(pid)) = record.get("pid") else {
-                return Err(Ended::Unverified);
-            };
-            if !(2.0..=f64::from(i32::MAX)).contains(pid) || pid.fract() != 0.0 {
-                return Err(Ended::Unverified);
-            }
-            Ok(Some(Effect::End {
-                name,
-                only: Some(*pid as i32),
-            }))
-        }
+        .filter(|name| local_name_fragment(name).is_some())
+        .ok_or(Ended::Unverified)?;
+    let Some(Value::Number(pid)) = record.get("pid") else {
+        return Err(Ended::Unverified);
+    };
+    if !(2.0..=f64::from(i32::MAX)).contains(pid) || pid.fract() != 0.0 {
+        return Err(Ended::Unverified);
     }
+    let pid = *pid as i32;
+    let remote = truthy(record.get("remote"));
+    let selection = match scope {
+        EndScope::Session if remote => RegisteredEnd::Viewer(pid),
+        EndScope::Session => RegisteredEnd::Session(pid),
+        EndScope::Pane
+            if remote || truthy(record.get("docker")) || truthy(record.get("discovered")) =>
+        {
+            return Err(Ended::Unverified);
+        }
+        EndScope::Pane => RegisteredEnd::Pane(pid),
+    };
+    Ok((name, selection))
 }
 
 pub(super) fn publish(

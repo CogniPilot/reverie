@@ -2,12 +2,15 @@
 //! session itself, signalling only processes verified under the pane (`reverie_core::pane_end`).
 //!
 //! In order: the descendants get SIGTERM, a moment to exit, and SIGKILL after the tree is
-//! read again; a pane that leads its own process group gets the group signals; the session is
-//! killed by name; the pane process gets SIGKILL. Every process signalled must then be gone.
-//! An end bound to one pane process (`only`) touches nothing unless that process is the
-//! session's live pane, never kills the session by name, and is confirmed only once tmux shows
-//! the pane dead or gone.
-use super::{DIAGNOSTIC_BYTES, absent_socket, liveness, run, server_pid};
+//! read again. A pane leading its own process group gets the group signals. A whole-session
+//! stop asks tmux to remove the session only while the selected pane still matches. The pane
+//! process gets SIGKILL. Every process signalled must then be gone. A pane-only stop leaves
+//! the session to tmux and requires the registered pane to be dead or gone. A retained
+//! viewer closes only its original session and never signals the provider's process tree.
+use super::{
+    DIAGNOSTIC_BYTES, ExpectedPane, PANE_IDENTITY, absent_socket, liveness, matches_pane_state,
+    read_identity, run, server_pid,
+};
 use crate::{
     proc_stat::read as read_stat,
     tmux_client::{EffectOutcome, guarded, issue},
@@ -36,7 +39,22 @@ const GONE_WAIT: Duration = Duration::from_millis(2_000);
 const POLL: Duration = Duration::from_millis(10);
 /// The most `/proc` entries one read of the process tree looks at.
 const MAX_PROCESSES: usize = 65_536;
-const SESSION_IDENTITY: &str = "#{pid} #{session_id} #{session_name}";
+/// Every registered end carries the PID the Office actually selected.
+/// A retained legacy viewer must never signal the provider it displays.
+#[derive(Clone, Copy, Debug)]
+pub enum RegisteredEnd {
+    Session(i32),
+    Viewer(i32),
+    Pane(i32),
+}
+
+impl RegisteredEnd {
+    fn pid(self) -> i32 {
+        match self {
+            Self::Session(pid) | Self::Viewer(pid) | Self::Pane(pid) => pid,
+        }
+    }
+}
 
 /// What ending a session came to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -179,11 +197,15 @@ async fn server_gone(socket: &str) -> bool {
 /// Whether tmux shows the session's pane dead or the session gone within [`GONE_WAIT`]. tmux
 /// learns of a pane's exit after the process is gone, so the first read may still show it live.
 /// A server that exited with its last session counts as showing it gone.
-async fn pane_gone(socket: &str, name: &str) -> bool {
+async fn pane_gone(socket: &str, name: &str, only: Option<i32>) -> bool {
     let deadline = Instant::now() + GONE_WAIT;
     loop {
-        let pane = tmux_panes::liveness(liveness(socket).await.as_deref(), name);
-        if matches!(pane, Liveness::Dead | Liveness::Missing) {
+        let report = liveness(socket).await;
+        let pane = match only {
+            Some(pid) => tmux_panes::registered_liveness(report.as_deref(), name, pid),
+            None => tmux_panes::liveness(report.as_deref(), name),
+        };
+        if pane == Liveness::Missing || only.is_some() && pane == Liveness::Dead {
             return true;
         }
         // The server exits with its last session; a socket confirmed absent holds no pane.
@@ -232,32 +254,81 @@ pub fn runs_inside(name: &str) -> bool {
 /// End session `name` on `socket`. With `only`, end it only while its live pane is that
 /// process, and leave the session itself to tmux.
 pub async fn end_pane(socket: &str, name: &str, only: Option<i32>) -> PaneEnd {
-    end_pane_if(socket, name, only, &|| true).await
+    end_target(socket, name, only.map(RegisteredEnd::Pane), &|| true).await
 }
 
-/// End the captured pane while its caller still owns the registration.
-pub async fn end_pane_if(
+/// End the original registered process, including when the user asked to
+/// close its whole session. Reusing a name never transfers this permission.
+pub async fn end_registered_if(
     socket: &str,
     name: &str,
-    only: Option<i32>,
+    selection: RegisteredEnd,
+    current: &(dyn Fn() -> bool + Sync),
+) -> PaneEnd {
+    if selection.pid() < 2 {
+        return PaneEnd::Unverified;
+    }
+    end_target(socket, name, Some(selection), current).await
+}
+
+async fn end_target(
+    socket: &str,
+    name: &str,
+    selection: Option<RegisteredEnd>,
     current: &(dyn Fn() -> bool + Sync),
 ) -> PaneEnd {
     if local_name_fragment(name).is_none() || runs_inside(name) {
         return PaneEnd::Refused;
     }
-    let own = own();
+    let pane_only = matches!(selection, Some(RegisteredEnd::Pane(_)));
     let Some(stamp) = session_identity(socket, name).await else {
-        return missing_end(socket, name, only.is_some()).await;
+        return missing_end(socket, name, pane_only).await;
     };
+    if selection.is_some_and(|original| original.pid() != stamp.pid)
+        || pane_only && stamp.dead
+        || !current()
+    {
+        return PaneEnd::Unverified;
+    }
+    if matches!(selection, Some(RegisteredEnd::Viewer(_))) {
+        return if kill_selected_session(socket, name, &stamp, current).await {
+            PaneEnd::Ended
+        } else {
+            PaneEnd::Unconfirmed
+        };
+    }
+    let own = own();
     let target = live_target(socket, name, own).await;
-    if only.is_some() && target.map(|target| target.pid) != only
+    if target.map(|target| target.pid) != (!stamp.dead).then_some(stamp.pid)
         || session_identity(socket, name).await.as_ref() != Some(&stamp)
         || !current()
     {
         return PaneEnd::Unverified;
     }
+    let signalled = signal_tree(target.as_ref(), own, current).await;
+    let killed = !pane_only && kill_selected_session(socket, name, &stamp, current).await;
+    if let Some(target) = &target
+        && current()
+        && pane_end::same_process(target, read_stat)
+    {
+        signal(target.pid, Signal::SIGKILL);
+    }
+    if !all_gone(name, &signalled).await
+        || !killed && !pane_gone(socket, name, pane_only.then_some(stamp.pid)).await
+        || !current()
+    {
+        return PaneEnd::Unconfirmed;
+    }
+    PaneEnd::Ended
+}
+
+async fn signal_tree(
+    target: Option<&PaneTarget>,
+    own: Own,
+    current: &(dyn Fn() -> bool + Sync),
+) -> Vec<(i32, u64)> {
     let mut signalled = Vec::new();
-    if let Some(target) = &target {
+    if let Some(target) = target {
         signalled.push((target.pid, target.start_time));
         signalled.extend(end_descendants(target, own, current).await);
         if target.own_group && current() && pane_end::same_process(target, read_stat) {
@@ -268,14 +339,11 @@ pub async fn end_pane_if(
             }
         }
     }
-    let killed = only.is_some() || kill_selected_session(socket, name, &stamp, current).await;
-    if let Some(target) = &target
-        && current()
-        && pane_end::same_process(target, read_stat)
-    {
-        signal(target.pid, Signal::SIGKILL);
-    }
-    let survivors = gone(&signalled, GONE_WAIT).await;
+    signalled
+}
+
+async fn all_gone(name: &str, signalled: &[(i32, u64)]) -> bool {
+    let survivors = gone(signalled, GONE_WAIT).await;
     if !survivors.is_empty() {
         let _ = reverie_diagnostics::stderr(
             format!(
@@ -284,78 +352,57 @@ pub async fn end_pane_if(
             )
             .as_bytes(),
         );
-        return PaneEnd::Unconfirmed;
+        return false;
     }
-    if !current() || (!killed || only.is_some()) && !pane_gone(socket, name).await {
-        return PaneEnd::Unconfirmed;
-    }
-    PaneEnd::Ended
-}
-
-/// A legacy viewer disconnection ends only its Office-local tmux session.
-pub async fn detach_session_if(
-    socket: &str,
-    name: &str,
-    current: &(dyn Fn() -> bool + Sync),
-) -> PaneEnd {
-    if local_name_fragment(name).is_none() || runs_inside(name) {
-        return PaneEnd::Refused;
-    }
-    let Some(stamp) = session_identity(socket, name).await else {
-        return missing_end(socket, name, false).await;
-    };
-    if kill_selected_session(socket, name, &stamp, current).await {
-        PaneEnd::Ended
-    } else {
-        PaneEnd::Unconfirmed
-    }
+    true
 }
 
 async fn missing_end(socket: &str, name: &str, strict: bool) -> PaneEnd {
     if strict {
         PaneEnd::Unverified
-    } else if pane_gone(socket, name).await {
+    } else if pane_gone(socket, name, None).await {
         PaneEnd::Ended
     } else {
         PaneEnd::Unconfirmed
     }
 }
 
-async fn session_identity(socket: &str, name: &str) -> Option<String> {
-    let target = format!("={name}:");
-    let output = run(
-        socket,
-        &["display-message", "-p", "-t", &target, SESSION_IDENTITY],
-        DIAGNOSTIC_BYTES,
-        DIAGNOSTIC_BYTES,
-    )
-    .await
-    .ok()?;
-    let stamp = std::str::from_utf8(&output.bytes)
-        .ok()?
-        .strip_suffix('\n')?;
-    let mut parts = stamp.split(' ');
-    let server = parts.next()?.parse::<u32>().ok()?;
-    let id = parts.next()?.strip_prefix('$')?;
-    (output.status.success()
-        && server > 0
-        && !id.is_empty()
-        && id.bytes().all(|digit| digit.is_ascii_digit())
-        && parts.next() == Some(name)
-        && parts.next().is_none())
-    .then(|| stamp.to_owned())
+#[derive(PartialEq, Eq)]
+struct EndStamp {
+    pid: i32,
+    dead: bool,
+    guard: String,
 }
 
+async fn session_identity(socket: &str, name: &str) -> Option<EndStamp> {
+    let stamp = read_identity(socket, &format!("={name}:")).await?;
+    let text = std::str::from_utf8(&stamp).ok()?;
+    let pid = text.split(' ').nth(4)?.parse::<i32>().ok()?;
+    let expected = ExpectedPane { name, pid };
+    let dead = matches_pane_state(&expected, &stamp, "1");
+    if pid < 2 || !dead && !matches_pane_state(&expected, &stamp, "0") {
+        return None;
+    }
+    let selected = format!("#{{==:{PANE_IDENTITY},{text}}}");
+    // A process we stop may have become a retained dead pane by the
+    // time tmux evaluates the removal. No other field may change.
+    let guard = if dead {
+        selected
+    } else {
+        let prefix = text.strip_suffix(&format!(" 0 {name}"))?;
+        format!("#{{||:{selected},#{{==:{PANE_IDENTITY},{prefix} 1 {name}}}}}")
+    };
+    Some(EndStamp { pid, dead, guard })
+}
 async fn kill_selected_session(
     socket: &str,
     name: &str,
-    stamp: &str,
+    stamp: &EndStamp,
     current: &(dyn Fn() -> bool + Sync),
 ) -> bool {
     let target = format!("={name}:");
-    let check = format!("#{{==:{SESSION_IDENTITY},{stamp}}}");
     let action = format!("kill-session -t ={name} ; display-message -p pane-applied");
-    let issued = guarded(socket, &target, &check, &action)
+    let issued = guarded(socket, &target, &stamp.guard, &action)
         .filter(|_| current())
         .and_then(|command| issue(command, None, true));
     match issued {

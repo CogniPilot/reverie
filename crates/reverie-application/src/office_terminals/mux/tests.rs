@@ -1,6 +1,6 @@
 use super::*;
 use crate::test_process::fixture_directory;
-use reverie_contracts::terminal_lane_v1::{Mutation, PaneLiveness, RequestId};
+use reverie_contracts::terminal_lane_v1::{Ended, Mutation, PaneLiveness, RequestId};
 use std::{
     path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
@@ -61,6 +61,30 @@ impl Host for Arc<FakeHost> {
 
     fn working_directory(&self) -> String {
         "/srv/console".into()
+    }
+
+    fn end_selected<'a>(
+        &'a self,
+        name: &'a str,
+        selection: tmux_observation::RegisteredEnd,
+        current: &'a (dyn Fn() -> bool + Sync),
+    ) -> Effecting<'a> {
+        use tmux_observation::RegisteredEnd;
+        Box::pin(async move {
+            if !current() {
+                return Outcome::Ended(Ended::Unverified);
+            }
+            let name = name.to_owned();
+            let effect = match selection {
+                RegisteredEnd::Session(_) => Effect::End { name, only: None },
+                RegisteredEnd::Pane(pid) => Effect::End {
+                    name,
+                    only: Some(pid),
+                },
+                RegisteredEnd::Viewer(_) => Effect::Kill { name },
+            };
+            self.tmux(effect).await
+        })
     }
 
     fn tmux(&self, effect: Effect) -> Effecting<'_> {

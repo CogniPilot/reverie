@@ -22,9 +22,9 @@ use reverie_contracts::{
     js_json::{self, Value},
     terminal_api::ProviderHookBinding,
     terminal_lane_v1::{
-        Document, Effect, Effected, Ended, Exit, Flushed, Interval, Metadata, Mux as Published,
-        Newline, Outcome, PaneLiveness, Part, Read, Reconciled, Refusal, Registration, Repaired,
-        Reply, SessionId, Text, Viewer,
+        Document, Effect, Effected, Exit, Flushed, Interval, Metadata, Mux as Published, Newline,
+        Outcome, PaneLiveness, Part, Read, Reconciled, Refusal, Registration, Repaired, Reply,
+        SessionId, Text, Viewer,
     },
     tmux_panes,
 };
@@ -89,17 +89,10 @@ pub trait Host: Send + Sync + 'static {
     /// End the selected native transport while the original claim stays current.
     fn end_selected<'a>(
         &'a self,
-        effect: Effect,
+        name: &'a str,
+        selection: tmux_observation::RegisteredEnd,
         current: &'a (dyn Fn() -> bool + Sync),
-    ) -> Effecting<'a> {
-        Box::pin(async move {
-            if current() {
-                self.tmux(effect).await
-            } else {
-                Outcome::Ended(Ended::Unverified)
-            }
-        })
-    }
+    ) -> Effecting<'a>;
     /// The name of the Office socket.
     fn socket_name(&self) -> &str;
     /// The tmux server's process id and socket path as `PID|PATH`.
@@ -194,19 +187,13 @@ impl Host for OfficeMux {
 
     fn end_selected<'a>(
         &'a self,
-        effect: Effect,
+        name: &'a str,
+        selection: tmux_observation::RegisteredEnd,
         current: &'a (dyn Fn() -> bool + Sync),
     ) -> Effecting<'a> {
         Box::pin(async move {
-            let result = match effect {
-                Effect::End { name, only } => {
-                    tmux_observation::end_pane_if(&self.socket, &name, only, current).await
-                }
-                Effect::Kill { name } => {
-                    tmux_observation::detach_session_if(&self.socket, &name, current).await
-                }
-                _ => tmux_observation::PaneEnd::Refused,
-            };
+            let result =
+                tmux_observation::end_registered_if(&self.socket, name, selection, current).await;
             Outcome::Ended(super::effects::ended(result))
         })
     }

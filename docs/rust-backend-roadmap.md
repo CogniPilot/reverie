@@ -123,6 +123,11 @@ installed in its original slot. The console supplies the physical handle
 through a per-session weak map, subscribes to output and exit, and checks
 that the selected mux row belongs to the session through teardown.
 
+Rust binds a registered stop to the pane PID selected by the Office. A
+reused name or respawned pane cannot redirect a pending stop to its new
+process. Closing a retained viewer leaves the provider's process tree alone.
+The registry keeps the original entry until the host confirms the end.
+
 At startup, Rust compares the complete set of surviving and discovered panes
 with the mux registry before selecting vacant slots. Shutdown revokes pending
 restores. The console captures each original pane before it builds the reboot

@@ -22,7 +22,7 @@ pub use pane_capture::{
     PaneCaptures, PaneFrame, RegisteredPane, capture_text, registered_live_pane,
 };
 pub use pane_end::{PaneEnd, end_pane, process_tree, runs_inside, still_running};
-pub use pane_end::{detach_session_if, end_pane_if};
+pub use pane_end::{RegisteredEnd, end_registered_if};
 pub use pane_hooks::{ProviderHookWitness, observe_provider_hooks};
 pub use pane_output::PaneOutput;
 pub use pane_replay::{RemotePaneHistory, ReplayMode};
