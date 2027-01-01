@@ -14,7 +14,6 @@ import { useStateSaveTestClock } from './helpers/state-save-clock.js';
 // Import types before mocking
 import type { AppState, SessionState } from '../src/types.js';
 import type { MuxSession } from '../src/mux-interface.js';
-import { bootSessionConfig } from '../src/rust-front/session-restore.js';
 import { LiveSessionMap, type NativeSavedDeletion, type DetachedSessionRetirement } from '../src/rust-front/live-session-map.js';
 
 // We need to import without mocking to test the actual implementation
@@ -324,7 +323,9 @@ describe('StateStore', () => {
         sessionId: retired.id, muxName: 'reverie-original', pid: 42, createdAt: retired.createdAt,
         workingDir: retired.workingDir, mode: retired.mode, attached: false,
       };
-      expect(bootSessionConfig(mux, retired)).toBeUndefined();
+      const store = new StateStore(testFilePath);
+      store.setSession(retired.id, retired);
+      expect(store.planSurvivingPane(mux)).toBeUndefined();
       for (const patch of [
         { status: 'idle' as const },
         { pid: 42 },
@@ -332,8 +333,10 @@ describe('StateStore', () => {
         { terminalInputHeld: false },
         { nativePlanRetiredBy: undefined },
         { docker: undefined },
-      ])
-        expect(bootSessionConfig(mux, { ...retired, ...patch })).toBeDefined();
+      ]) {
+        store.setSession(retired.id, { ...retired, ...patch });
+        expect(store.planSurvivingPane(mux)).toBeDefined();
+      }
     });
 
     it('should create initial state when no file exists', () => {
@@ -586,6 +589,49 @@ describe('StateStore', () => {
       expect(select(store, live, id)()).toBe('removed');
     });
 
+    it.each([
+      { owner: 'previous' }, { owner: undefined }, { owner: 5 }, { owner: null },
+      { id: 'different' }, { id: 5 },
+    ])('keeps disputed saved settings out of the surviving pane (%j)', patch => {
+      const store = new StateStore(testFilePath);
+      const id = 'surviving';
+      const mux: MuxSession = {
+        sessionId: id, muxName: 'reverie-original', pid: 42, attached: false, createdAt: 1,
+        workingDir: '/tmp', mode: 'shell', owner: 'current',
+      };
+      const saved = { ...createMockSessionState(id), owner: 'current', ...patch } as SessionState;
+      store.setSession(id, saved);
+      const original = store.getSession(id);
+      expect(() => store.planSurvivingPane(mux)).toThrow(/saved session/i);
+      expect(store.getSession(id)).toEqual(original);
+    });
+
+    it('requires the planned owner at publication even for a pane with no saved settings', async () => {
+      const store = new StateStore(testFilePath);
+      const id = 'restore-owner';
+      const live = new LiveSessionMap();
+      const mux: MuxSession = {
+        sessionId: id, muxName: 'reverie-original', pid: 42, attached: false, createdAt: 1,
+        workingDir: '/tmp', mode: 'shell', owner: 'current',
+      };
+      const refused = vi.fn();
+      const failed = vi.fn();
+      expect(await store.recoverPanes(live, { getSessions: () => [mux], getSession: () => mux }, [id], {
+        offer: vi.fn(), hooks: vi.fn(), statistics: vi.fn(), watch: vi.fn(), failed,
+        restore: async adoption => {
+          expect(adoption.config.owner).toBe('current');
+          expect(await adoption.run({
+            'restore-saved': vi.fn(),
+            publish: () => refused(adoption.publish({ id, owner: 'other' } as Session)),
+            listen: vi.fn(), attach: vi.fn(), 'record-recovery': vi.fn(),
+          })).toBe(false);
+        },
+      })).toBe(false);
+      expect(failed).not.toHaveBeenCalled();
+      expect(refused).toHaveBeenCalledExactlyOnceWith(false);
+      expect(live.protectsSavedRecord(id)).toBe(false);
+    });
+
     it('refuses to adopt a surviving pane after resetting the original saved store', async () => {
       const store = new StateStore(testFilePath);
       const id = 'restore-while-reset';
@@ -594,25 +640,31 @@ describe('StateStore', () => {
         sessionId: id, muxName: 'reverie-original', pid: 42, attached: false, createdAt: 1,
         workingDir: '/tmp', mode: 'shell', name: 'Surviving pane',
       };
-      const adoption = store.planSurvivingPane(mux)?.claim(live);
-      if (!adoption) throw new Error('The fixture failed to claim the surviving pane');
-      const publish = vi.fn(() => {
-        store.reset();
-        expect(adoption.unregistered(true)).toBe(false);
-        expect(adoption.publish({ id } as Session, true)).toBe(false);
-      });
+      const publish = vi.fn();
       const listen = vi.fn();
-      expect(await adoption.run(() => true, {
-        'restore-saved': vi.fn(),
-        publish,
-        listen,
-        attach: vi.fn(),
-        'record-recovery': vi.fn(),
+      const failed = vi.fn();
+      const source = { getSessions: () => [mux], getSession: () => mux };
+      expect(await store.recoverPanes(live, source, [id], {
+        offer: vi.fn(), hooks: vi.fn(), statistics: vi.fn(), watch: vi.fn(), failed,
+        restore: async adoption => {
+          const completed = await adoption.run({
+            'restore-saved': vi.fn(),
+            publish: () => {
+              publish();
+              store.reset();
+              expect(adoption.unregistered()).toBe(false);
+              expect(adoption.publish({ id } as Session)).toBe(false);
+            },
+            listen, attach: vi.fn(), 'record-recovery': vi.fn(),
+          });
+          expect(completed).toBe(false);
+        },
       })).toBe(false);
+      expect(failed).not.toHaveBeenCalled();
       expect(publish).toHaveBeenCalledOnce();
       expect(listen).not.toHaveBeenCalled();
       expect(live.has(id)).toBe(false);
-      expect(adoption.release()).toBe(true);
+      expect(live.protectsSavedRecord(id)).toBe(false);
     });
 
     it('leaves a byte-identical replacement after a saved owner changes back', () => {

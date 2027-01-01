@@ -9,7 +9,7 @@ import { EmployeeSchema } from '../src/company-types.js';
 import { StateStore } from '../src/state-store.js';
 import { TabLayoutService } from '../src/tab-layout-service.js';
 import { LiveSessionMap } from '../src/rust-front/live-session-map.js';
-import { Session } from '../src/session.js';
+import { ProviderDispatchUnconfirmedError, Session } from '../src/session.js';
 import { WebServer } from '../src/web/server.js';
 import { registerSystemRoutes } from '../src/web/routes/system-routes.js';
 import { createRouteTestHarness } from './routes/_route-test-utils.js';
@@ -110,6 +110,79 @@ describe('tab layout restore gate', () => {
       } finally {
         start.mockRestore();
         await sessions.get(pane.sessionId)?.stop(false);
+        store.flush();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it.each(['different owner', 'uncertain launch', 'saved during offer', 'slot during offer', 'later replacement', 'late registration', 'success'] as const)(
+    'restores independent panes and requires a complete original set before cleanup (%s)', async change => {
+      const directory = mkdtempSync(join(tmpdir(), 'recovery-batch-'));
+      const sessions = new LiveSessionMap();
+      const store = new StateStore(join(directory, 'state.json'));
+      const pane = (id: string) => ({
+        sessionId: id, muxName: `reverie-${id}`, workingDir: directory, mode: 'shell' as const,
+        pid: 42, attached: false, createdAt: 1, owner: 'current',
+      });
+      const first = pane('first');
+      const second = pane('second');
+      const rows = [first, second];
+      const saved = new Session({
+        id: 'first', mode: 'shell', workingDir: directory,
+        owner: change === 'different owner' ? 'previous' : first.owner,
+      });
+      const snapshot = saved.toState();
+      store.setSession('first', snapshot);
+      const persist = vi.fn((session: Session) => session.id);
+      const started: string[] = [];
+      const start = vi.spyOn(Session.prototype, 'startInteractive').mockImplementation(async function (this: Session) {
+        started.push(this.id);
+        if (this.id === 'first' && change === 'uncertain launch') throw new ProviderDispatchUnconfirmedError();
+        if (this.id === 'second' && change === 'later replacement') first.pid++;
+        if (this.id === 'second' && change === 'late registration') rows.push(pane('extra'));
+      });
+      const watch = vi.fn();
+      const hooks = vi.fn();
+      const server = Object.assign(Object.create(WebServer.prototype) as { restoreMuxSessions(): Promise<boolean> }, {
+        sessions, store,
+        mux: {
+          reconcileSessions: async () => ({ alive: ['first'], dead: [], discovered: ['second'] }),
+          getSessions: () => rows.slice(),
+          getSession: (id: string) => rows.find(row => row.sessionId === id),
+          updateSessionName: vi.fn(),
+          startPaneExitWatcher: watch,
+        },
+        planRebootRestoreOffer: async () => {
+          if (change === 'saved during offer') store.setSession('first', snapshot);
+          if (change === 'slot during offer') {
+            sessions.set('first', saved);
+            sessions.delete('first');
+          }
+        },
+        getClaudeModeConfig: async () => ({ claudeMode: 'default' }),
+        setupSessionListeners: vi.fn(),
+        persistSessionState: persist,
+        ensureHooksForRecoveredWorkspaces: hooks,
+        terminals: { statsStart: async () => {} },
+      });
+      try {
+        const completed = await server.restoreMuxSessions();
+        expect(started).toContain('second');
+        expect(persist).toHaveBeenCalledWith(sessions.get('second'));
+        expect(watch).toHaveBeenCalledOnce();
+        expect(hooks).toHaveBeenCalledTimes(change === 'success' ? 1 : 0);
+        if (['different owner', 'saved during offer', 'slot during offer'].includes(change)) {
+          expect(started).toEqual(['second']);
+          expect(sessions.has('first')).toBe(false);
+        }
+        if (change === 'uncertain launch') expect(persist).not.toHaveBeenCalledWith(sessions.get('first'));
+        expect(completed).toBe(change === 'success');
+        expect(sessions.protectsSavedRecord('first')).toBe(sessions.has('first'));
+      } finally {
+        start.mockRestore();
+        await saved.stop(false);
+        for (const session of sessions.values()) await session.stop(false);
         store.flush();
         rmSync(directory, { recursive: true, force: true });
       }

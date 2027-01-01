@@ -11,7 +11,7 @@ use reverie_core::{
     },
 };
 use reverie_store::office_sessions::restore::{
-    RestoreCompletion, RestoreEffects, RestorePreparation,
+    RestoreCompletion, RestoreEffects, RestorePreparation, verify_scope,
 };
 use std::{cell::RefCell, rc::Rc};
 
@@ -36,6 +36,7 @@ impl SettingsRestore {
     ) -> Result<Self, &'static str> {
         // Decode before superseding an accepted plan. A rejected record cannot
         // invalidate an outstanding endpoint read.
+        verify_scope(saved, session.id(), session.owner().as_deref())?;
         let effects = RestoreEffects::new(saved, matches!(target, RestoreTarget::SurvivingPane))?;
         let (claim, runtime) = session.reserve_restore();
         let selection = runtime.borrow().capture_selection();

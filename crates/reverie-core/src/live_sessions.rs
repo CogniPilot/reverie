@@ -7,6 +7,7 @@ mod identity;
 mod listeners;
 pub mod models;
 mod pane_adoption;
+pub mod pane_recovery;
 mod reads;
 mod removal;
 mod request;

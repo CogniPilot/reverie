@@ -1,5 +1,3 @@
-import { legacyThreadBinding } from '../legacy-thread-binding.js';
-import type { MuxSession } from '../mux-interface.js';
 import {
   nativeOffice, type NativeEnvEntry, type NativeSessionEnvironment, type NativeSessionTab,
   type NativeSessionTerminal, type RestoredSessionAutomation,
@@ -9,15 +7,6 @@ import type { Session } from '../session.js';
 import type { CustomModelBookkeeping, SessionState } from '../types/session.js';
 
 type RestoreConfig = ConstructorParameters<typeof Session>[0];
-
-export function bootSessionConfig(mux: MuxSession, saved: SessionState | null | undefined): RestoreConfig | undefined {
-  const wire = nativeOffice().officeBootSessionConfig(
-    JSON.stringify(mux),
-    JSON.stringify(saved ?? {}),
-    legacyThreadBinding(mux.mode)?.kind === 'nested-resume',
-  );
-  return wire == null ? undefined : JSON.parse(wire) as RestoreConfig;
-}
 
 export function rebootSessionConfig(saved: SessionState): RestoreConfig {
   return JSON.parse(nativeOffice().officeRebootSessionConfig(JSON.stringify(saved))) as RestoreConfig;

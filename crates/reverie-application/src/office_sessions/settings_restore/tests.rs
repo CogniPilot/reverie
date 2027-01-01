@@ -56,9 +56,34 @@ impl Fixture {
     }
 }
 
-const HISTORY: &str = r#"{"color":"red","inputTokens":41,"outputTokens":3,"pinned":true}"#;
-const MODEL: &str =
-    r#"{"imageWatcherEnabled":true,"__customModel":{"endpointId":"fixture","envKeys":["MODEL"]}}"#;
+const HISTORY: &str =
+    r#"{"owner":"\u0007","color":"red","inputTokens":41,"outputTokens":3,"pinned":true}"#;
+const MODEL: &str = r#"{"owner":"\u0007","imageWatcherEnabled":true,"__customModel":{"endpointId":"fixture","envKeys":["MODEL"]}}"#;
+
+#[test]
+fn a_foreign_record_cannot_supersede_an_admitted_restore() {
+    for target in [RestoreTarget::Launch, RestoreTarget::SurvivingPane] {
+        let mut f = Fixture::new();
+        let mut original = f.plan_for(HISTORY, target).unwrap();
+        original.prepare(&f.terminal, &f.environment).unwrap();
+        for wire in [
+            r#"{"owner":"different"}"#,
+            r#"{"id":"different","owner":"\u0007"}"#,
+            r#"{"owner":null}"#,
+            r#"{"owner":42}"#,
+            r#"{"color":"red"}"#,
+        ] {
+            assert!(f.plan_for(wire, target).is_err());
+        }
+        assert!(original.current(&f.terminal, &f.environment));
+        if matches!(target, RestoreTarget::Launch) {
+            assert!(original.complete(&f.terminal, 20.0).is_none());
+            f.terminal.bind_client(TerminalClientKind::Shell);
+        }
+        assert!(original.complete(&f.terminal, 20.0).is_some());
+        assert_eq!(f.usage.borrow().totals().input_tokens, 41.0);
+    }
+}
 
 #[test]
 fn prepared_history_requires_the_original_assignment_even_after_an_owner_round_trip() {
@@ -94,7 +119,10 @@ fn a_superseded_model_read_cannot_apply_settings_or_disable_the_current_restore(
         pending.prepare(&f.terminal, &f.environment),
         Some(RestorePreparation::RebuildModel(_))
     ));
-    assert!(f.plan(r#"{"__customModel":{"envKeys":[false]}}"#).is_err());
+    assert!(
+        f.plan(r#"{"owner":"\u0007","__customModel":{"envKeys":[false]}}"#)
+            .is_err()
+    );
     assert!(pending.current(&f.terminal, &f.environment));
     let mut accepted = f.plan(HISTORY).unwrap();
     assert!(!pending.confirm_model(&f.terminal, &mut f.environment, vec![(vec![8], vec![9])]));

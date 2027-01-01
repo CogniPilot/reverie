@@ -31,9 +31,25 @@ const SURVIVING_PANE: &[&str] = &[
     "promptCache",
 ];
 
-/// Restore observations and configured overrides only for the original mux row.
-/// The caller must still confirm that registration and resolve current owner grants.
-pub fn surviving_pane(mux: &Object, saved: &Object, nested_resume: bool) -> Option<Object> {
+/// Older snapshots can omit their embedded key. An unassigned snapshot,
+/// however, stays private and cannot become a named user's settings.
+pub fn verify_scope(saved: &Object, id: &[u16], owner: Option<&[u16]>) -> Result<(), &'static str> {
+    if saved.get("id").is_some() && row::units(saved, "id") != Some(id) {
+        return Err("The saved session identity changed");
+    }
+    let assigned = match saved.get("owner") {
+        Some(Value::String(name)) if !name.is_empty() => Some(name.as_slice()),
+        None => None,
+        _ => return Err("Invalid saved session owner"),
+    };
+    if assigned != owner {
+        return Err("The saved session owner changed");
+    }
+    Ok(())
+}
+
+/// Project the two records after the state store has verified their scope.
+pub(crate) fn surviving_pane(mux: &Object, saved: &Object, nested_resume: bool) -> Option<Object> {
     if mux.get("remote").is_some_and(truthy)
         || saved.get("remote").is_some_and(truthy)
         || row::retired_plan_source(saved)

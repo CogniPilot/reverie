@@ -3,6 +3,7 @@ mod deletion;
 mod files;
 pub mod models;
 mod pane_adoption;
+mod pane_recovery;
 mod reads;
 mod rebuild;
 mod removal;
@@ -21,8 +22,10 @@ pub use files::{
     office_prune_agent_preambles, office_retire_session_model_directory,
     office_seed_agent_preamble, office_session_model_directory,
 };
-pub use pane_adoption::{
-    OfficeAdoptionEffect, OfficePaneAdoption, OfficePaneAdoptionDriver, OfficePaneAdoptionTurn,
+pub use pane_adoption::{OfficeAdoptionEffect, OfficePaneAdoptionDriver, OfficePaneAdoptionTurn};
+pub use pane_recovery::{
+    OfficePaneRecovery, OfficePaneRecoveryDriver, OfficePaneRecoveryTurn, OfficeRecoveryAction,
+    OfficeRecoveryPane,
 };
 pub use reads::{
     OfficeListObservation, OfficeListRequest, OfficeResponseObservation, OfficeSessionCaller,

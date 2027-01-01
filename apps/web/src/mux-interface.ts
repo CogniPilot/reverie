@@ -303,10 +303,10 @@ export function captureMuxPaneTransport(
 export function captureMuxPanePlacement(
   mux: Pick<TerminalMultiplexer, 'getSession'>, sessionId: string, original: MuxSession,
 ): () => boolean {
-  const { muxName, createdAt, owner, remote, docker, discovered } = original;
+  const { muxName, createdAt, owner, workingDir, remote, docker, discovered } = original;
   return () => original.sessionId === sessionId && mux.getSession(sessionId) === original
     && original.muxName === muxName && original.createdAt === createdAt
-    && original.owner === owner && original.remote === remote
+    && original.owner === owner && original.workingDir === workingDir && original.remote === remote
     && original.docker === docker && original.discovered === discovered;
 }
 
@@ -475,6 +475,7 @@ export interface TerminalMultiplexer extends EventEmitter {
 
   /** Start polling every pane on the socket for an exited agent. */
   startPaneExitWatcher?(intervalMs?: number): void;
+  startMouseModeSync?(intervalMs?: number): void;
 
   /** Stop the pane-exit watcher. */
   stopPaneExitWatcher?(): void;

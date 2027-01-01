@@ -12,7 +12,8 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { Session } from '../src/session.js';
-import { bootSessionConfig, rebootSessionConfig } from '../src/rust-front/session-restore.js';
+import { rebootSessionConfig } from '../src/rust-front/session-restore.js';
+import { survivingPaneConfig } from './helpers/surviving-pane.js';
 import { WebServer } from '../src/web/server.js';
 import { sessionTerminal } from './helpers/session-terminal.js';
 
@@ -23,7 +24,7 @@ describe('restoreMuxSessions() hands back every persisted user setting', () => {
       sessionId: saved.id, muxName: 'reverie-original', pid: 42, attached: false, createdAt: saved.createdAt,
       workingDir: saved.workingDir, mode: saved.mode, name: 'old tmux name',
     };
-    expect(bootSessionConfig(mux, saved)).toMatchObject({ name: 'w8-case', nameSource: 'manual' });
+    expect(survivingPaneConfig(mux, saved)).toMatchObject({ name: 'w8-case', nameSource: 'manual' });
     expect(rebootSessionConfig(saved)).toMatchObject({ name: 'w8-case', nameSource: 'manual' });
   });
 
@@ -137,6 +138,27 @@ describe('restoreMuxSessions() hands back every persisted user setting', () => {
     expect(session.imageWatcherEnabled).toBe(false);
     expect(() => restore.afterSpawn()).toThrow('The original session changed during restore');
   });
+
+  it.each(['surviving-pane', 'launch'] as const)(
+    'preserves a pending %s restore when replacement settings belong to another session or owner',
+    async target => {
+      const session = new Session({ workingDir: '/tmp', mode: 'shell', owner: 'original' });
+      const server = Object.create(WebServer.prototype) as WebServer;
+      const saved = { ...session.toState(), color: 'red' as const, inputTokens: 12, outputTokens: 1 };
+      const current = server.preparePersistedSessionRestore(session, saved, { target });
+      await current.beforeSpawn();
+      for (const other of [{ id: 'other' }, { owner: 'other' }, { owner: undefined }]) {
+        expect(() => server.preparePersistedSessionRestore(session, { ...saved, ...other }, { target }))
+          .toThrow(/saved session/i);
+      }
+      if (target === 'launch') {
+        const terminal = sessionTerminal(session);
+        terminal.bindClient('shell');
+      }
+      current.afterSpawn();
+      expect(session.toState()).toMatchObject({ color: 'red', inputTokens: 12, outputTokens: 1 });
+    }
+  );
 
   it('revokes pending pane history after an ownership round trip and lets a fresh restore proceed', async () => {
     const session = new Session({ workingDir: '/tmp', mode: 'shell', owner: 'first' });
@@ -302,7 +324,7 @@ describe('the setters round-trip through toState()', () => {
     original.imageWatcherEnabled = true;
     const state = original.toState();
 
-    const rebuilt = new Session({ workingDir: '/tmp', mode: 'shell', name: state.name, nameSource: state.nameSource });
+    const rebuilt = new Session({ id: state.id, workingDir: '/tmp', mode: 'shell', name: state.name, nameSource: state.nameSource });
     const server = Object.create(WebServer.prototype) as WebServer;
     const restore = server.preparePersistedSessionRestore(rebuilt, state, { target: 'surviving-pane' });
     await restore.beforeSpawn();

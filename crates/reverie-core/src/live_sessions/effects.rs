@@ -46,6 +46,10 @@ impl<E: Copy> Turn<E> {
     pub(crate) fn reply(&self) -> Option<bool> {
         self.0.reply.get().copied()
     }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 impl<E: Copy> Driver<E> {

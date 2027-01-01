@@ -2936,7 +2936,6 @@ interface OfficeModule {
   officeNativeThreadRead(profile: string, state: string): string | null | undefined;
   officeNativeThreadLaunch(profile: string, state: string, target: string): string;
   officeNativeRebootSelection(state: string, protocol: string): string | null | undefined;
-  officeBootSessionConfig(mux: string, saved: string, nestedResume: boolean): string | null | undefined;
   officeRebootSessionConfig(saved: string): string;
   OfficeRebootPlan: {
     new (): NativeRebootPlan;
@@ -3354,7 +3353,7 @@ export function nativeOffice(): OfficeModule {
     'officeNativeThreadLaunch', 'officeNativeRebootSelection',
     'officePlanRebootRestore', 'OfficeRebootPlan',
     'officeAdmitRebootRequest',
-    'officeBootSessionConfig', 'officeRebootSessionConfig',
+    'officeRebootSessionConfig',
     'OfficeBoardIssues', 'officeLoadBoard', 'officeLoadBoardNow', 'officeBoardIssue', 'officeBoardTrack', 'officeBoardDecision', 'officeBoardEntry', 'officeBoardIdentity', 'officeBoardCapabilities', 'officeBoardDecisionExact', 'officeBoardNote',
     'officeBoardWaiting', 'officeBoardImport',
     'officeValidLocalMuxName', 'officeCanObservePaneExit',
@@ -3516,7 +3515,9 @@ export function nativeOffice(): OfficeModule {
   requireNativeMethods(candidate.OfficeDeletionReview, ['dispatch']);
   requireNativeMethods(candidate.OfficeDeletionDispatch, ['finish']);
   requireNativeMethods(candidate.OfficeLiveSessions, [
-    'selectPaneRestores', 'authorizePaneAdoptionTurn',
+    'beginPaneRecovery', 'authorizePaneRecovery', 'finishPaneRecovery', 'selectedPaneRestore',
+    'reservePaneAdoption', 'authorizePaneAdoptionTurn', 'paneAdoptionUnregistered',
+    'paneAdoptionRegistered', 'publishPaneAdoption',
     'beginModelSweep', 'finishModelSweep',
     'captureRegistration', 'publishRegisteredSnapshot', 'scheduleSnapshot', 'cancelSnapshot', 'flushSnapshots',
     'admitRebuildWorkspace', 'rebuildWorkspaceCurrent',

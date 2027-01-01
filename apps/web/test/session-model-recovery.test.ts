@@ -28,7 +28,8 @@ import { bindInitialLaunchAdmission } from '../src/initial-launch-admission.js';
 import { shellescape } from '../src/docker-hosts.js';
 import { installRecordedDockerViewer } from './helpers/recorded-docker-viewer.js';
 import { TmuxManager, buildSpawnCommand } from '../src/tmux-manager.js';
-import { bootSessionConfig, rebootSessionConfig } from '../src/rust-front/session-restore.js';
+import { rebootSessionConfig } from '../src/rust-front/session-restore.js';
+import { survivingPaneConfig } from './helpers/surviving-pane.js';
 import type { MuxSession, RespawnPaneOptions, TerminalMultiplexer } from '../src/mux-interface.js';
 import type { EffortLevel, SessionDocker } from '../src/types.js';
 
@@ -222,8 +223,7 @@ describe('a launch model and an advisor survive recovery together', () => {
       } as unknown as TerminalMultiplexer;
       // The restoreMuxSessions() constructor: an existing muxSession, whose pane is dead, so
       // startInteractive() takes the dead-pane respawn.
-      const config = bootSessionConfig(subject, state);
-      if (!config) throw new Error('The boot restore must retain the selected pane');
+      const config = survivingPaneConfig(subject, state);
       const rebuilt = new Session({
         ...config,
         mux,

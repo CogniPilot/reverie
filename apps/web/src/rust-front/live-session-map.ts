@@ -1,14 +1,14 @@
 /** Map-compatible access to native live session registrations. */
 import { nativeOffice, type NativeSessionEdit, type NativeSessionSource, type NativeSessionTerminal, type NativeSessionStop, type NativeUsageUpdate } from '../owner-auth/native-module.js';
 import type { Session } from '../session.js';
-import type { MuxSession } from '../mux-interface.js';
+import { runPaneRecovery, type NativePaneRecoveryPort, type PaneRecoveryEffects, type PaneSource } from './pane-recovery.js';
 import type { NativeSubagentRoster } from '../subagent-watcher.js';
 import { observeModels, type ModelDisplacement, type ModelReading, type ModelUse, type NativeModelSweep } from './session-models.js';
 import type { RebootAdmission, RebootRestoreEntry } from '../reboot-restore.js';
 import { sessionFileLocations, type SessionFileLocations } from '../session-files.js';
 import { sessionCaller, type SessionAccess, type SessionReadObservation, type SessionResponseRead } from './session-reads.js';
 import type { AuthUser } from '../types/user.js';
-import type { NativeSavedPaneRestore, NativeSavedSessions, NativeUsageHistory } from '../state-store.js';
+import type { NativeSavedSessions, NativeUsageHistory } from '../state-store.js';
 import { runSessionEffects, type NativeEffectDriver, type NativeEffectTurn, type SessionEffects } from './session-effects.js';
 import {
   registrationSource, sessionOwnerLimit, SessionCapacityError,
@@ -73,8 +73,6 @@ export interface SelectedCleanup {
 declare const sessionVacancy: unique symbol;
 type NativeSessionVacancy = { readonly [sessionVacancy]: true };
 type RebuildSettlement = 'restored' | 'retain-held' | 'unconfirmed' | 'discard' | 'retry';
-declare const paneAdoption: unique symbol;
-type NativePaneAdoption = { readonly [paneAdoption]: true };
 declare const fileInspection: unique symbol;
 type NativeFileInspection = { readonly [fileInspection]: true };
 declare const sessionRegistration: unique symbol;
@@ -150,7 +148,6 @@ interface TranscriptUpdate {
 
 type SessionRebuildEffect = 'register' | 'prepare' | 'listen' | 'start' | 'restore-history'
   | 'persist' | 'install-hooks' | 'seed-preamble' | 'announce';
-type PaneAdoptionEffect = 'restore-saved' | 'publish' | 'listen' | 'attach' | 'record-recovery';
 type SessionRemovalEffect = 'stop-guarded' | 'stop-subagents' | 'stop-session'
   | 'detach-observers' | 'remove-session-files' | 'retire' | 'remove-slot'
   | 'resolve-waits';
@@ -171,7 +168,7 @@ interface SessionRetirement {
   dailyWarning?: string | null;
 }
 
-export interface NativeLiveSessions {
+export interface NativeLiveSessions extends NativePaneRecoveryPort {
   beginModelSweep(rows: ModelUse[]): NativeModelSweep;
   finishModelSweep(sweep: NativeModelSweep, readings: ModelReading[], current: ModelUse[]): ModelDisplacement[];
   readonly size: number;
@@ -220,17 +217,7 @@ export interface NativeLiveSessions {
   publishNew(vacancy: NativeSessionVacancy, configuredLimit: number | undefined, source: NativeSessionSource):
     { slot?: number; refusal?: SessionCapacityState };
   releaseVacancy(vacancy: NativeSessionVacancy): boolean;
-  selectPaneRestores(survivors: string[], registered: string[]): number[] | null | undefined;
-  claimPaneAdoption(saved: NativeSavedSessions, plan: NativeSavedPaneRestore): NativePaneAdoption | null | undefined;
-  paneAdoptionUnregistered(adoption: NativePaneAdoption, saved: NativeSavedSessions, admitted: boolean): boolean;
-  paneAdoptionRegistered(adoption: NativePaneAdoption, paneCurrent: boolean): boolean;
-  reservePaneAdoption(adoption: NativePaneAdoption): NativeEffectDriver<PaneAdoptionEffect> | null | undefined;
-  authorizePaneAdoptionTurn(
-    adoption: NativePaneAdoption, saved: NativeSavedSessions,
-    turn: NativeEffectTurn<PaneAdoptionEffect>, paneCurrent: boolean,
-  ): boolean;
-  publishPaneAdoption(adoption: NativePaneAdoption, saved: NativeSavedSessions, admitted: boolean, source: NativeSessionSource): number | null | undefined;
-  releasePaneAdoption(adoption: NativePaneAdoption): boolean;
+
   beginListenerSetup(id: string): { id: number; claim?: NativeSessionListeners } | null | undefined;
   authorizeListenerInstall(listeners: NativeSessionListeners): boolean;
   finishListenerSetup(listeners: NativeSessionListeners, installed: boolean): void;
@@ -571,30 +558,11 @@ export class LiveSessionMap implements Map<string, Session> {
     };
   }
 
-  selectPaneRestores(survivors: string[], registered: MuxSession[]): MuxSession[] {
-    const selected = this.records.selectPaneRestores(survivors, registered.map(pane => pane.sessionId));
-    if (!selected) throw new Error('The mux registry changed during reconciliation');
-    return selected.map(index => registered[index]!);
-  }
-
-  claimPaneAdoption(id: string, saved: () => NativeSavedSessions, plan: NativeSavedPaneRestore) {
-    const adoption = this.records.claimPaneAdoption(saved(), plan);
-    if (!adoption) return;
-    return {
-      unregistered: (admitted: boolean) => this.records.paneAdoptionUnregistered(adoption, saved(), admitted),
-      registered: (paneCurrent: boolean) => this.records.paneAdoptionRegistered(adoption, paneCurrent),
-      run: (paneCurrent: () => boolean, effects: SessionEffects<PaneAdoptionEffect>) =>
-        runSessionEffects(this.records.reservePaneAdoption(adoption),
-          turn => this.records.authorizePaneAdoptionTurn(adoption, saved(), turn, paneCurrent()), effects),
-      publish: (session: Session, admitted: boolean) => {
-        if (session.id !== id) return false;
-        const slot = this.records.publishPaneAdoption(adoption, saved(), admitted, registrationSource(id, session));
-        if (slot == null) return false;
-        this.projections.set(slot, session);
-        return true;
-      },
-      release: () => this.records.releasePaneAdoption(adoption),
-    };
+  recoverPanes(
+    saved: () => NativeSavedSessions, mux: PaneSource,
+    survivors: string[], effects: PaneRecoveryEffects,
+  ): Promise<boolean> {
+    return runPaneRecovery(this.records, saved, mux, survivors, effects, (slot, session) => this.projections.set(slot, session));
   }
 
   cleanupPending(id: string): boolean {

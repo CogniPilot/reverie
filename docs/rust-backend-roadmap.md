@@ -127,6 +127,15 @@ offer and checks it through listener installation, attachment and publication.
 Only a confirmed dead-pane respawn can update that selection to a new PID on
 the same row. An uncertain provider launch keeps destructive cleanup closed.
 
+Rust reserves the entire surviving-pane recovery before the optional
+reboot offer. It binds saved records to the selected owner and session,
+issues each pane's restore work in order and checks the completed replies
+against the original registrations. A disputed row cannot supply another
+owner's settings or prevent a separate pane from reconnecting. The native
+sequence keeps cleanup closed if any row failed or changed and releases
+the original vacancies on cancellation. The console still supplies pane
+observations, prepares the actual session and installs its listeners.
+
 An asynchronous full-access default can update only its original session
 selection and unchanged provider settings. Workspace and hook trust travel
 with the launch whose preparation completed. A viewer reconnect cannot

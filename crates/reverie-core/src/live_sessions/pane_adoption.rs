@@ -27,6 +27,7 @@ const ADOPTION_EFFECTS: &[AdoptionEffect] = &[
 pub struct PaneAdoption {
     vacancy: SessionVacancy,
     effects: Sequence<AdoptionEffect>,
+    completion: Option<Turn<AdoptionEffect>>,
 }
 
 impl PaneAdoption {
@@ -60,6 +61,7 @@ impl PaneAdoption {
         Some(Self {
             vacancy: sessions.claim_vacancy(id)?,
             effects: Sequence::new(ADOPTION_EFFECTS[usize::from(!restore_saved)..].into()),
+            completion: None,
         })
     }
 
@@ -102,7 +104,16 @@ impl PaneAdoption {
         may_publish: bool,
     ) -> bool {
         let current = self.may_advance(sessions, pane_current, may_publish);
-        self.effects.authorize(turn, current)
+        let accepted = self.effects.authorize(turn, current);
+        if accepted && turn.effect() == AdoptionEffect::Complete {
+            self.completion = Some(turn.clone());
+        }
+        accepted
+    }
+
+    pub(super) fn completed(&self, sessions: &LiveSessions) -> bool {
+        self.completion.as_ref().and_then(Turn::reply) == Some(true)
+            && sessions.vacancy_published(&self.vacancy)
     }
 
     fn may_advance(&self, sessions: &LiveSessions, pane_current: bool, may_publish: bool) -> bool {

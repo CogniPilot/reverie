@@ -39,7 +39,7 @@ import type { TabLayout } from './tab-layout.js';
 import type { CronJob, CronJobRun } from './types/cron.js';
 import type { TabLayoutOrderProjection, TabLayoutPublication } from './tab-layout-persistence.js';
 import { Session, NativeProviderRetirementRequiredError, ProviderDispatchUnconfirmedError } from './session.js';
-import { legacyThreadBinding } from './legacy-thread-binding.js';
+import { paneInput, type PaneRecoveryEffects, type PaneSource } from './rust-front/pane-recovery.js';
 import type { MuxSession } from './mux-interface.js';
 import type { NativeRebootPaneSnapshot, NativeSavedBootOffer, RebootRegistration } from './reboot-restore.js';
 import { dockerPlanSourceRetirementMatches, requireDockerPlanSourceRetirement } from './docker-plan-source-retirement.js';
@@ -1168,15 +1168,17 @@ export class StateStore {
   }
 
   planSurvivingPane(mux: MuxSession) {
-    const plan = this.savedSessions.planSurvivingPane(
-      mux.sessionId, JSON.stringify(mux), legacyThreadBinding(mux.mode)?.kind === 'nested-resume',
-    );
+    const input = paneInput(mux);
+    const plan = this.savedSessions.planSurvivingPane(input.id, input.mux, input.nestedResume);
     if (!plan) return;
     return {
       config: JSON.parse(plan.config) as ConstructorParameters<typeof Session>[0],
       saved: storedView<AppState['sessions'][string]>(plan.saved),
-      claim: (live: LiveSessionMap) => live.claimPaneAdoption(mux.sessionId, () => this.savedSessions, plan),
     };
+  }
+
+  recoverPanes(live: LiveSessionMap, mux: PaneSource, survivors: string[], effects: PaneRecoveryEffects): Promise<boolean> {
+    return live.recoverPanes(() => this.savedSessions, mux, survivors, effects);
   }
 
   private writeSavedSession(id: string, session?: AppState['sessions'][string]): void {

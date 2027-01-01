@@ -15,15 +15,6 @@ use reverie_core::session_terminal::RestoreTarget;
 use reverie_store::office_sessions::restore;
 
 #[napi]
-pub fn office_boot_session_config(
-    mux: String,
-    saved: String,
-    nested_resume: bool,
-) -> Result<Option<String>> {
-    Ok(restore::surviving_pane(&record(&mux)?, &record(&saved)?, nested_resume).map(encode))
-}
-
-#[napi]
 pub fn office_reboot_session_config(saved: String) -> Result<String> {
     Ok(encode(restore::reboot(&record(&saved)?)))
 }

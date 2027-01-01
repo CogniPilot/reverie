@@ -154,7 +154,7 @@ import { initializeHookSecret } from '../config/hook-secret.js';
 import { EventEmitter } from 'node:events';
 import { Session, ProviderDispatchUnconfirmedError, cliTakesSessionModel, type BackgroundTask } from '../session.js';
 import type { ClaudeMode, SessionMode, SessionState, WorkflowRunInfo } from '../types.js';
-import { captureMuxPaneIdentity, type TerminalMultiplexer } from '../mux-interface.js';
+import type { TerminalMultiplexer } from '../mux-interface.js';
 import { TmuxManager } from '../tmux-manager.js';
 import { terminalOwner } from '../rust-front/terminal-owner.js';
 import { OfficeScopedActionPublisher } from '../office-scoped-action-publisher.js';
@@ -5598,136 +5598,75 @@ export class WebServer extends EventEmitter {
 
   private async restoreMuxSessions(): Promise<boolean> {
     try {
-      // Reconcile mux sessions to find which ones are still alive (also discovers unknown ones)
       const { alive, dead, discovered } = await this.mux.reconcileSessions();
-      // Capture the surviving registrations before the optional reboot offer can yield.
-      const panes = this.sessions.selectPaneRestores([...alive, ...discovered], this.mux.getSessions())
-        .map(pane => ({ pane, registration: captureMuxPaneIdentity(this.mux, pane.sessionId, pane) }));
-
-      if (discovered.length > 0) {
-        console.log(`[Server] Discovered ${discovered.length} unknown mux session(s)`);
-      }
-
-      // Build the reboot-restore offer HERE: `dead` is only known after
-      // reconciliation, and the records it reads are pruned by
-      // `cleanupStaleSessions()` as soon as `finalizeRestoredState()` runs.
-      //
-      // Guarded on its own, because this runs inside the try that decides whether
-      // RECOVERY succeeded. A throw here would otherwise be caught below, report
-      // restoration as failed, and block the stale cleanup and layout
-      // reconciliation that follow — turning an optional convenience into a
-      // failure of the thing it is supposed to help. An offer nobody gets is the
-      // correct way for this to fail.
-      try {
-        await this.planRebootRestoreOffer(dead, alive.length);
-      } catch (err) {
-        console.error('[Server] Building the reboot-restore offer failed; continuing recovery:', err);
-      }
-
-      if (alive.length > 0 || discovered.length > 0) {
-        console.log(`[Server] Found ${alive.length + discovered.length} alive mux session(s) from previous run`);
-
-        for (const { pane: muxSession, registration: initial } of panes) {
-          const id = muxSession.sessionId;
-          let paneCurrent = initial;
-          if (!paneCurrent()) throw new Error('The surviving mux registration changed before restore');
-          const plan = this.store.planSurvivingPane(muxSession);
-          if (!plan) continue;
-          const { config, saved: savedState } = plan;
-
-          const adoption = plan.claim(this.sessions);
-          if (!adoption) throw new Error('The surviving pane restore plan or session slot changed');
+      return await this.store.recoverPanes(this.sessions, this.mux, [...alive, ...discovered], {
+        // This convenience offer needs the saved dead rows before cleanup.
+        // Losing the offer must not prevent the surviving panes from serving.
+        offer: async () => {
           try {
-            // A native attach can respawn a dead pane on this exact row.
-            const current = () => adoption.registered(paneCurrent());
-            const requireVacancy = () => {
-              if (!adoption.unregistered(paneCurrent()))
-                throw new Error('The surviving pane or its saved session changed during restore');
-            };
-            const permissions = await this.getClaudeModeConfig();
-            const claudeMode = await resolveClaudeModeForUsername(permissions.claudeMode, config.owner);
-            requireVacancy();
-            const session = new Session({
-              ...config,
-              mux: this.mux,
-              useMux: true,
-              muxSession,
-              claudeMode,
-              allowedTools: permissions.allowedTools,
-            });
-            const completed = await adoption.run(() => paneCurrent(), {
-              'restore-saved': async () => {
-                if (!savedState) throw new Error('The surviving pane has no saved settings to apply');
-                const restore = this.preparePersistedSessionRestore(session, savedState, {
-                  assertCurrent: requireVacancy, target: 'surviving-pane',
-                });
-                await restore.beforeSpawn();
-                restore.afterSpawn();
-              },
-              publish: () => {
-                if (savedState?.name && muxSession.name !== savedState.name) {
-                  this.mux.updateSessionName(id, savedState.name);
-                }
-                if (!adoption.publish(session, paneCurrent()))
-                  throw new Error('The surviving pane session slot changed during restore');
-              },
-              listen: async () => {
-                await this.setupSessionListeners(session);
-              },
-              attach: async () => {
-                try {
-                  await session.startInteractive(current, undefined, verified => { paneCurrent = verified; });
-                  if (!current()) throw new Error('The session changed during attachment');
-                  console.log(`[Server] Restored and attached session ${id} from mux ${muxSession.muxName}`);
-                } catch (err) {
-                  if (!current() || err instanceof ProviderDispatchUnconfirmedError) throw err;
-                  console.error(`[Server] Failed to attach session ${id}, keeping as detached:`, err);
-                }
-              },
-              'record-recovery': () => {
-                getLifecycleLog().log({ event: 'recovered', sessionId: id, name: session.name });
-                this.persistSessionState(session);
-              },
-            });
-            if (!completed) throw new Error('The surviving pane registration changed during restore');
-          } finally {
-            adoption.release();
+            await this.planRebootRestoreOffer(dead, alive.length);
+          } catch (err) {
+            console.error('[Server] Building the reboot-restore offer failed; continuing recovery:', err);
           }
-        }
-
-        // Sessions recovered from a previous run predate the create-path hook
-        // install, and these are long-lived: by the time a server restart comes
-        // round a session may be days old and has been running hook-blind the
-        // whole time. Claude Code re-reads settings.local.json, so writing the
-        // block now arms the RUNNING CLI, no session restart needed.
-        await this.ensureHooksForRecoveredWorkspaces();
-
-        // Start stats collection for mux sessions. Without the lane the sessions still serve.
-        void this.terminals.statsStart(STATS_COLLECTION_INTERVAL_MS).catch((err) => {
-          console.warn('[Server] Process statistics did not start:', getErrorMessage(err));
-        });
-      }
-
-      // Start mouse mode sync (tmux only) — toggles mouse on/off based on pane count.
-      // Mouse off = native xterm.js selection; mouse on = tmux pane clicking (split layouts).
-      // Always start, even with no sessions — new sessions may be created later.
-      if ('startMouseModeSync' in this.mux) {
-        (this.mux as { startMouseModeSync: (ms?: number) => void }).startMouseModeSync();
-      }
-
-      // Ark0N/Codeman#446 — poll every pane for an exited agent. Always start,
-      // even with no sessions, for the same reason as the two watchers around
-      // it: sessions arrive later. Deliberately NOT folded into the stats
-      // collector above, which the browser arms and disarms with the Monitor
-      // panel and which boot skips entirely when nothing was recovered.
-      if ('startPaneExitWatcher' in this.mux) {
-        (this.mux as { startPaneExitWatcher: (ms?: number) => void }).startPaneExitWatcher();
-      }
-
-      if (dead.length > 0) {
-        console.log(`[Server] Cleaned up ${dead.length} dead mux session(s)`);
-      }
-      return true;
+        },
+        restore: async adoption => {
+          const { pane, config, saved, registered: current } = adoption;
+          const id = pane.sessionId;
+          const requireVacancy = () => {
+            if (!adoption.unregistered())
+              throw new Error('The surviving pane or its saved session changed during restore');
+          };
+          const permissions = await this.getClaudeModeConfig();
+          requireVacancy();
+          const claudeMode = await resolveClaudeModeForUsername(permissions.claudeMode, config.owner);
+          requireVacancy();
+          const session = new Session({
+            ...config, mux: this.mux, useMux: true, muxSession: pane, claudeMode, allowedTools: permissions.allowedTools,
+          });
+          const completed = await adoption.run({
+            'restore-saved': async () => {
+              if (!saved) throw new Error('The surviving pane has no saved settings to apply');
+              const restore = this.preparePersistedSessionRestore(session, saved, {
+                assertCurrent: requireVacancy, target: 'surviving-pane',
+              });
+              await restore.beforeSpawn();
+              restore.afterSpawn();
+            },
+            publish: () => {
+              if (saved?.name && pane.name !== saved.name) this.mux.updateSessionName(id, saved.name);
+              if (!adoption.publish(session)) throw new Error('The surviving pane session slot changed during restore');
+            },
+            listen: () => this.setupSessionListeners(session),
+            attach: async () => {
+              try {
+                await session.startInteractive(current, undefined, adoption.respawned);
+                if (!current()) throw new Error('The session changed during attachment');
+                console.log(`[Server] Restored and attached session ${id} from mux ${pane.muxName}`);
+              } catch (err) {
+                if (!current() || err instanceof ProviderDispatchUnconfirmedError) throw err;
+                console.error(`[Server] Failed to attach session ${id}, keeping as detached:`, err);
+              }
+            },
+            'record-recovery': () => {
+              getLifecycleLog().log({ event: 'recovered', sessionId: id, name: session.name });
+              this.persistSessionState(session);
+            },
+          });
+          if (!completed) throw new Error('The surviving pane registration changed during restore');
+        },
+        failed: err => console.error('[Server] Failed to restore a surviving mux session:', err),
+        hooks: () => this.ensureHooksForRecoveredWorkspaces(),
+        statistics: () => {
+          void this.terminals.statsStart(STATS_COLLECTION_INTERVAL_MS).catch(err => {
+            console.warn('[Server] Process statistics did not start:', getErrorMessage(err));
+          });
+        },
+        watch: () => {
+          // Future panes need these watches even when startup found no survivors.
+          this.mux.startMouseModeSync?.();
+          this.mux.startPaneExitWatcher?.();
+        },
+      });
     } catch (err) {
       console.error('[Server] Failed to restore mux sessions:', err);
       return false;
