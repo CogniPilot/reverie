@@ -10,5 +10,9 @@
     "allowJs": true,
     "checkJs": false
   },
-  "include": ["../test/company-resource-layout.browser.test.ts"]
+  "include": [
+    "../test/company-resource-layout.browser.test.ts",
+    "../src/types/heic-decode.d.ts",
+    "../test/terminal-optional-services.browser.test.ts"
+  ]
 }

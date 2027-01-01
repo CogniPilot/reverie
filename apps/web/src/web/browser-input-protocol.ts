@@ -1,8 +1,10 @@
 import type { FastifyRequest } from 'fastify';
+import { nativeOffice } from '../owner-auth/native-module.js';
 
-export const INPUT_PROTOCOL = '2';
-export const INPUT_PROTOCOL_HEADER = 'x-reverie-input-protocol';
-export const INPUT_PROTOCOL_QUERY = 'inputProtocol';
+const compatibility = nativeOffice().officeTerminalInputCompatibility();
+export const INPUT_PROTOCOL = compatibility.version;
+export const INPUT_PROTOCOL_HEADER = compatibility.header;
+export const INPUT_PROTOCOL_QUERY = compatibility.query;
 export const INPUT_RELOAD_MESSAGE =
   'This browser needs an input protocol update. Reload Reverie; saved or unconfirmed input must not be replayed automatically.';
 

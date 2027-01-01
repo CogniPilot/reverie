@@ -2827,6 +2827,7 @@ interface OfficeModule {
   officeInputReceiptQuery(json: string): { clientId: string; seq: number; fingerprint: string } | null | undefined;
   OfficeInputAttempt: new () => NativeInputAttempt;
   officePlainTerminalPrompt(input: string): boolean;
+  officeTerminalInputCompatibility(): { version: string; header: string; query: string };
   officeTerminalInputFingerprint(input: string, rawInput: string | undefined, useMux: boolean | undefined,
     ifIdle: boolean, agentInput: boolean): string;
   officeValidLocalMuxName(name: string): boolean;
@@ -3440,7 +3441,7 @@ export function nativeOffice(): OfficeModule {
     'officeCaptureWorkerViewer', 'officeWorkerMuxCommand', 'officeWorkerPtyCommand',
     'OfficeProviderLaunch', 'OfficeProviderLaunchHistory',
     'officeProviderScreenEvidence',
-    'officePlainTerminalPrompt', 'officeTerminalInputFingerprint',
+    'officePlainTerminalPrompt', 'officeTerminalInputFingerprint', 'officeTerminalInputCompatibility',
     'officeReadPaneLiveness', 'officeCaptureConsolePty', 'officeSpawnDirectPty',
     'officeTmuxPrepareViewerWindow', 'officeTmuxAvailable',
     'officeIsCleanPaneExit',

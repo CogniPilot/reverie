@@ -6,6 +6,22 @@ use reverie_contracts::terminal_api::{
     browser::{self, ClientFrame, Input, OUTPUT_INTERVAL_MS, OutputBatch},
 };
 
+#[napi(object, object_from_js = false)]
+pub struct OfficeTerminalInputCompatibility {
+    pub version: &'static str,
+    pub header: &'static str,
+    pub query: &'static str,
+}
+
+#[napi]
+pub fn office_terminal_input_compatibility() -> OfficeTerminalInputCompatibility {
+    OfficeTerminalInputCompatibility {
+        version: browser::INPUT_PROTOCOL_VERSION,
+        header: browser::INPUT_PROTOCOL_HEADER,
+        query: browser::INPUT_PROTOCOL_QUERY,
+    }
+}
+
 #[napi]
 #[derive(Default)]
 pub struct OfficeTerminalOutputBatch(OutputBatch);
