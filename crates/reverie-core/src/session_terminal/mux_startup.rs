@@ -366,6 +366,8 @@ impl SessionTerminal {
         // An attempted fallback is insufficient. Only a consumed delivery
         // for the original vacant transport can switch later dispatches.
         if delivery == MuxStartupDelivery::Direct {
+            self.input_authority.revoke();
+            self.lifecycle.replace_mux_binding(true);
             self.routing = PaneRouting::Direct;
         }
         Some(delivery)
@@ -420,6 +422,16 @@ mod tests {
         view
     }
 
+    impl SessionTerminal {
+        pub(crate) fn attach_test_shell(&mut self) {
+            let mut view = attached(self);
+            assert!(matches!(
+                self.take_mux_startup_delivery(&mut view, MuxStartupClient::Original),
+                Some(MuxStartupDelivery::Attached(_))
+            ));
+        }
+    }
+
     fn direct(session: &mut SessionTerminal) -> MuxStartup {
         let mut fresh = plan(session, None, admitted(false));
         session
@@ -471,6 +483,36 @@ mod tests {
         );
         assert!(!session.uses_mux());
         assert_eq!(session.take_mux_startup_delivery(&mut fresh, Vacant), None);
+    }
+
+    #[test]
+    fn a_consumed_fallback_can_only_publish_its_first_direct_client() {
+        use crate::session_terminal::{
+            TerminalClientKind,
+            startup::{SessionLaunchRoute, SessionStartKind},
+        };
+        let mut session = terminal();
+        let original = session.capture_transport();
+        let binding = session.binding();
+        let mut fresh = direct(&mut session);
+        assert_eq!(
+            session.take_mux_startup_delivery(&mut fresh, MuxStartupClient::Vacant),
+            Some(MuxStartupDelivery::Direct)
+        );
+        assert!(!binding.current());
+        let ready = |session: &SessionTerminal| {
+            session.workspace_launch_ready(
+                &original,
+                SessionLaunchRoute::Mux,
+                SessionStartKind::Shell,
+            )
+        };
+        assert!(!ready(&session));
+        session.stage_client();
+        session.bind_client(TerminalClientKind::Shell);
+        assert!(ready(&session));
+        session.replace_mux_binding();
+        assert!(!ready(&session));
     }
 
     #[test]

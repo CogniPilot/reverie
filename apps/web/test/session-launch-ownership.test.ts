@@ -18,6 +18,35 @@ describe('native session launch ownership', () => {
     expect(session.usesMux).toBe(useMux);
   });
 
+  it.each(['original', 'absent', 'wrong-kind', 'replaced', 'cleared', 'after-dispatch', 'exiting'])(
+    'settles only the shell installed by the launch (%s)', async outcome => {
+      const { terminal, hooks } = sessionTerminalFixture();
+      const start = hooks.beginWorkspaceStart('shell')!;
+      expect(hooks.configureWorkspaceStart(start, 'prepared')).toBe(true);
+      const ticket = hooks.stage(start, { dockerLaunch: false }, terminal);
+      const driver = hooks.reserveTerminalLaunch(start, terminal, observed);
+      if (typeof driver === 'string') throw new Error(driver);
+      const complete = await driver.run(async turn => {
+        const admitted = hooks.authorizeTerminalLaunch(start, turn, terminal,
+          turn.effect === 'complete' ? undefined : observed);
+        if (admitted !== true) return false;
+        if (turn.effect === 'direct' && outcome !== 'absent') {
+          const slot = terminal.stageClient();
+          const client = terminal.bindClient(outcome === 'wrong-kind' ? 'interactive' : 'shell', slot);
+          if (outcome === 'replaced') terminal.bindClient('shell', terminal.stageClient());
+          if (outcome === 'cleared') terminal.clearClient(slot);
+          if (outcome === 'exiting') terminal.beginClientExit(client);
+        }
+        return true;
+      });
+      if (outcome === 'after-dispatch') terminal.bindClient('shell', terminal.stageClient());
+      expect(complete).toBe(outcome === 'original' || outcome === 'after-dispatch');
+      expect(hooks.current(ticket)).toBe(outcome === 'original');
+      expect(hooks.reserveWorkspaceCompletion(start).step).toBe(outcome === 'original' ? 'complete' : 'changed');
+      expect(hooks.finishWorkspaceStart(start)).toBe(true);
+    },
+  );
+
   it('refuses a direct launch if the original mux is unavailable despite a stale request flag', () => {
     const { identity, runtime } = sessionTerminalFixture();
     const placement = { ...local, useMux: true };

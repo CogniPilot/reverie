@@ -3313,8 +3313,10 @@ export class Session extends EventEmitter {
         const delivery = terminal.takeMuxStartupDelivery(plan,
           !unchanged ? 'changed' : viewer ? 'original' : 'vacant');
         if (delivery.kind === 'direct') {
+          const key = terminal.muxSlot;
+          if (!key) throw new MuxMutationRefusedError('changed');
+          this.#muxHandles.set(key, { mux, pane: null });
           this.clearPaneExitForNewPane(this.viewerInputHeld);
-          this._muxSession = null;
           return delivery;
         }
         if (delivery.kind !== 'attached' || !viewer) throw new MuxMutationRefusedError('changed');

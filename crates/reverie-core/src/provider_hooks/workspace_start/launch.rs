@@ -1,6 +1,6 @@
 //! Bind workspace preparation and dispatch to the original terminal.
 
-use super::{Authority, Completion, WorkspaceStart};
+use super::{Authority, Completion, Delivery, WorkspaceStart};
 use crate::{
     live_sessions::effects::{Driver, Sequence, Turn},
     session_terminal::{
@@ -25,14 +25,9 @@ pub(super) struct WorkspaceLaunch {
     route: SessionLaunchRoute,
     transport: TransportCapture,
     sequence: Sequence<WorkspaceLaunchEffect>,
-    completed: bool,
 }
 
 impl WorkspaceLaunch {
-    pub(super) fn completed(&self) -> bool {
-        self.completed
-    }
-
     pub(super) fn retained_pane(&self) -> bool {
         self.route == SessionLaunchRoute::RetainedPane
     }
@@ -69,13 +64,22 @@ impl WorkspaceStart {
         let Some(launch) = &self.launch else {
             return Ok(false);
         };
-        if !authority.terminal.owns(terminal) || !matches!(self.completion, Completion::Launching) {
+        if !authority.terminal.owns(terminal)
+            || !matches!(*self.key.completion(), Completion::Launching)
+        {
             return Ok(false);
         }
         // Dispatch can legitimately install a client or restart the retained pane.
         // Only the original terminal and selection may finish that dispatch.
         let selected = match effect {
-            Complete => return Ok(authority.workspace_start_current(self, false)),
+            Complete => {
+                return Ok(authority.workspace_start_current(self, false)
+                    && terminal.workspace_launch_ready(
+                        &launch.transport,
+                        launch.route,
+                        self.kind(),
+                    ));
+            }
             Mux | Direct => self.preparation_current(authority),
             Prepare | RetainedPane => self.may_prepare(authority),
         };
@@ -120,7 +124,6 @@ impl Authority {
             route,
             transport: terminal.capture_transport(),
             sequence,
-            completed: false,
         });
         Ok(driver)
     }
@@ -137,11 +140,20 @@ impl Authority {
             return Ok(false);
         };
         // Consume a denied turn even when the new observation gives a specific refusal.
-        let authorized = launch.sequence.authorize(turn, current == Ok(true));
-        current?;
-        if authorized {
-            launch.completed = turn.effect() == WorkspaceLaunchEffect::Complete;
+        if !launch.sequence.owns_next(turn) {
+            return Ok(false);
         }
+        let authorized = launch.sequence.authorize(turn, current == Ok(true));
+        if !authorized {
+            start.key.delivery.get_or_init(|| Delivery::Refused);
+        } else if turn.effect() == WorkspaceLaunchEffect::Complete {
+            return Ok(start
+                .key
+                .delivery
+                .set(Delivery::Installed(terminal.binding()))
+                .is_ok());
+        }
+        current?;
         Ok(authorized)
     }
 }
@@ -358,8 +370,83 @@ mod tests {
     }
 
     #[test]
+    fn the_dispatch_and_final_hook_settlement_must_share_the_original_shell() {
+        for replace_before_delivery in [true, false] {
+            let mut terminal = test_terminal();
+            let mut office = authority(&terminal);
+            let mut start = office.begin_workspace_start(false).unwrap();
+            let driver = office
+                .reserve_workspace_launch(&mut start, &terminal, &direct())
+                .unwrap();
+            let mut turns = driver.take_turns().unwrap();
+            let dispatch = turns.next().unwrap();
+            let finish = turns.next().unwrap();
+            assert!(
+                office
+                    .authorize_workspace_launch(&mut start, &dispatch, &terminal, Some(&direct()))
+                    .unwrap()
+            );
+            terminal.bind_client(TerminalClientKind::Shell);
+            if replace_before_delivery {
+                terminal.bind_client(TerminalClientKind::Shell);
+            }
+            assert_eq!(
+                office
+                    .authorize_workspace_launch(&mut start, &finish, &terminal, None)
+                    .unwrap(),
+                !replace_before_delivery
+            );
+            if !replace_before_delivery {
+                terminal.clear_client();
+            }
+            assert_eq!(
+                office
+                    .reserve_workspace_completion(&mut start, None, None)
+                    .0,
+                WorkspaceStartStep::Changed
+            );
+            assert!(office.finish_workspace_start(&start));
+        }
+    }
+
+    #[test]
+    fn a_retained_restart_cannot_complete_on_a_replacement_pane() {
+        let mut terminal = SessionTerminal::test_mux();
+        terminal.bind_client(TerminalClientKind::Interactive);
+        let mut office = authority(&terminal);
+        let mut start = office.begin_workspace_start(true).unwrap();
+        let observed = SessionStartObservation {
+            client: true,
+            ..mux()
+        };
+        let driver = office
+            .reserve_workspace_launch(&mut start, &terminal, &observed)
+            .unwrap();
+        let mut turns = driver.take_turns().unwrap();
+        let dispatch = turns.next().unwrap();
+        assert!(
+            office
+                .authorize_workspace_launch(&mut start, &dispatch, &terminal, Some(&observed))
+                .unwrap()
+        );
+        terminal.replace_mux_binding();
+        assert!(
+            !office
+                .authorize_workspace_launch(&mut start, &turns.next().unwrap(), &terminal, None)
+                .unwrap()
+        );
+        assert_eq!(
+            office
+                .reserve_workspace_completion(&mut start, None, None)
+                .0,
+            WorkspaceStartStep::Changed
+        );
+    }
+
+    #[test]
     fn retained_pane_restart_can_settle_once_after_publishing_its_own_provider() {
-        let terminal = SessionTerminal::test_mux();
+        let mut terminal = SessionTerminal::test_mux();
+        terminal.bind_client(TerminalClientKind::Interactive);
         let mut office = authority(&terminal);
         let mut start = office.begin_workspace_start(true).unwrap();
         let observed = SessionStartObservation {
@@ -377,6 +464,10 @@ mod tests {
                 .authorize_workspace_launch(&mut start, &restart, &terminal, Some(&observed))
                 .unwrap()
         );
+        let permit = terminal
+            .begin_session_lifecycle(&SessionSubject::fixture())
+            .unwrap();
+        assert!(terminal.finish_lifecycle(&permit, 1.0));
         office.fence();
         assert!(
             office

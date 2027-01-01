@@ -1,6 +1,7 @@
 //! Exclusive workspace startup and the custody of its asynchronous callbacks.
 
 use super::{Authority, Configuration, Dispatch};
+use crate::session_terminal::TerminalBinding;
 use crate::{
     live_sessions::{
         SessionSelection,
@@ -11,18 +12,51 @@ use crate::{
         preparation::{PreparationEffect, ProviderPreparation},
     },
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 mod launch;
 pub use launch::WorkspaceLaunchEffect;
 
+// A dispatch may already exist when the output subscription arrives.
+// Both the ticket and the caller must see the same one-way result.
+pub(super) struct WorkspaceSelection {
+    subject: SessionSelection,
+    delivery: OnceLock<Delivery>,
+    completion: Mutex<Completion>,
+}
+
+enum Delivery {
+    Installed(TerminalBinding),
+    Refused,
+}
+
+impl WorkspaceSelection {
+    fn completion(&self) -> MutexGuard<'_, Completion> {
+        self.completion
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn may_publish(&self, ticket: &Dispatch) -> bool {
+        matches!(&*self.completion(), Completion::Publishing(id) if Arc::ptr_eq(id, ticket.identity()))
+    }
+
+    fn current(&self) -> bool {
+        self.subject.current()
+            && match self.delivery.get() {
+                None => true,
+                Some(Delivery::Installed(binding)) => binding.current(),
+                Some(Delivery::Refused) => false,
+            }
+    }
+}
+
 /// One shell or interactive startup on the original hook authority.
 pub struct WorkspaceStart {
     authority: Arc<()>,
-    key: Arc<SessionSelection>,
+    key: Arc<WorkspaceSelection>,
     epoch: u64,
     retired: bool,
-    completion: Completion,
     completion_effects: Option<Sequence<WorkspaceCompletionEffect>>,
     preparation: Option<ProviderPreparation>,
     configuration: Option<Configuration>,
@@ -32,6 +66,7 @@ pub struct WorkspaceStart {
 enum Completion {
     Launching,
     Observing(Arc<()>),
+    Ready(Arc<()>),
     Publishing(Arc<()>),
     Finished,
 }
@@ -39,7 +74,7 @@ enum Completion {
 impl Completion {
     fn owns(&self, ticket: &Dispatch) -> bool {
         match self {
-            Self::Observing(identity) | Self::Publishing(identity) => {
+            Self::Observing(identity) | Self::Ready(identity) | Self::Publishing(identity) => {
                 Arc::ptr_eq(identity, ticket.identity())
             }
             _ => false,
@@ -77,12 +112,12 @@ impl WorkspaceStart {
         self.retired
     }
 
-    pub(super) fn key(&self) -> &Arc<SessionSelection> {
+    pub(super) fn key(&self) -> &Arc<WorkspaceSelection> {
         &self.key
     }
 
     fn may_prepare(&self, authority: &Authority) -> bool {
-        matches!(self.completion, Completion::Launching)
+        matches!(*self.key.completion(), Completion::Launching)
             && self.epoch == authority.epoch
             && authority.workspace_selection_current(self.key())
     }
@@ -101,14 +136,17 @@ impl Authority {
         if self.active_start.is_some() {
             return None;
         }
-        let key = Arc::new(self.subject.select());
+        let key = Arc::new(WorkspaceSelection {
+            subject: self.subject.select(),
+            delivery: OnceLock::new(),
+            completion: Mutex::new(Completion::Launching),
+        });
         self.active_start = Some(Arc::clone(&key));
         Some(WorkspaceStart {
             authority: Arc::clone(&self.instance),
             key,
             epoch: self.epoch,
             retired: false,
-            completion: Completion::Launching,
             completion_effects: None,
             preparation: prepare_provider.then(ProviderPreparation::default),
             configuration: None,
@@ -187,12 +225,12 @@ impl Authority {
         self.workspace_selection_current(start.key()) && (!preparing || start.epoch == self.epoch)
     }
 
-    pub(super) fn workspace_selection_current(&self, key: &Arc<SessionSelection>) -> bool {
+    pub(super) fn workspace_selection_current(&self, key: &Arc<WorkspaceSelection>) -> bool {
         key.current() && self.owns_workspace_start(key)
     }
 
     // Revocation blocks effects, never the original attempt's abort or release.
-    fn owns_workspace_start(&self, key: &Arc<SessionSelection>) -> bool {
+    fn owns_workspace_start(&self, key: &Arc<WorkspaceSelection>) -> bool {
         self.active_start
             .as_ref()
             .is_some_and(|active| Arc::ptr_eq(active, key))
@@ -230,7 +268,7 @@ impl Authority {
         if start.retired() {
             return WorkspaceStartStep::Stopped;
         }
-        if !start.completion.owns(ticket) || !ticket.matches_publication(publication) {
+        if !start.key.completion().owns(ticket) || !ticket.matches_publication(publication) {
             return WorkspaceStartStep::Changed;
         }
         let effect = turn.effect();
@@ -245,7 +283,7 @@ impl Authority {
         match effect {
             WorkspaceCompletionEffect::ObservePane => WorkspaceStartStep::ObservePane,
             WorkspaceCompletionEffect::Publish => {
-                start.completion = Completion::Publishing(Arc::clone(ticket.identity()));
+                *start.key.completion() = Completion::Publishing(Arc::clone(ticket.identity()));
                 WorkspaceStartStep::Publish
             }
             WorkspaceCompletionEffect::Complete => {
@@ -261,9 +299,9 @@ impl Authority {
         effect: WorkspaceCompletionEffect,
     ) -> bool {
         use WorkspaceCompletionEffect::{Complete, ObservePane, Publish};
-        match (effect, &start.completion) {
+        match (effect, &*start.key.completion()) {
             (Complete, Completion::Publishing(_)) => return true,
-            (ObservePane, Completion::Observing(_)) | (Publish, Completion::Publishing(_)) => {}
+            (ObservePane, Completion::Observing(_)) | (Publish, Completion::Ready(_)) => {}
             (Publish, Completion::Observing(_)) if ticket.pane_observed() => {}
             _ => return false,
         }
@@ -279,11 +317,8 @@ impl Authority {
         if start.retired() {
             return WorkspaceStartStep::Stopped;
         }
-        if !matches!(start.completion, Completion::Launching)
-            || start
-                .launch
-                .as_ref()
-                .is_some_and(|launch| !launch.completed())
+        if !matches!(*start.key.completion(), Completion::Launching)
+            || start.key.delivery.get().is_none()
             || !self.workspace_start_current(start, false)
         {
             return WorkspaceStartStep::Changed;
@@ -301,7 +336,7 @@ impl Authority {
             if publication.is_some() || (!restarted && !start.preparation_current(self)) {
                 return WorkspaceStartStep::Changed;
             }
-            start.completion = Completion::Finished;
+            *start.key.completion() = Completion::Finished;
             return WorkspaceStartStep::Complete;
         };
         if !ticket.belongs_to_start(start)
@@ -311,15 +346,15 @@ impl Authority {
             return WorkspaceStartStep::Changed;
         }
         if !ticket.execution_issued(publication) {
-            start.completion = Completion::Finished;
+            *start.key.completion() = Completion::Finished;
             return Self::unconfirmed(ticket, publication);
         }
         let identity = Arc::clone(ticket.identity());
         if ticket.needs_pane_observation() {
-            start.completion = Completion::Observing(identity);
+            *start.key.completion() = Completion::Observing(identity);
             WorkspaceStartStep::ObservePane
         } else {
-            start.completion = Completion::Publishing(identity);
+            *start.key.completion() = Completion::Ready(identity);
             WorkspaceStartStep::Publish
         }
     }
@@ -330,7 +365,7 @@ impl Authority {
         ticket: &Dispatch,
         publication: Option<&Publication>,
     ) -> WorkspaceStartStep {
-        start.completion = Completion::Finished;
+        *start.key.completion() = Completion::Finished;
         if self.workspace_start_current(start, false)
             && ticket.current(self)
             && ticket.succeeded()
@@ -358,7 +393,7 @@ impl Authority {
         if start.retired() || !self.owns_workspace_start(start.key()) {
             return WorkspaceStartFailure::Stopped;
         }
-        start.completion = Completion::Finished;
+        *start.key.completion() = Completion::Finished;
         if ticket.is_some_and(|ticket| {
             ticket.belongs_to_start(start)
                 && ticket.matches_publication(publication)
@@ -383,7 +418,7 @@ impl Authority {
     pub fn workspace_start_retirement_current(&self, start: Option<&WorkspaceStart>) -> bool {
         match start {
             Some(start) => {
-                start.key.current()
+                start.key.subject.current()
                     && Arc::ptr_eq(&self.instance, &start.authority)
                     && (self.active_start.is_none() || self.owns_workspace_start(start.key()))
             }

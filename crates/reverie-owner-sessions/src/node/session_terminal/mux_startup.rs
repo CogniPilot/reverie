@@ -369,9 +369,10 @@ impl OfficeSessionTerminal {
     #[napi]
     pub fn take_mux_startup_delivery(
         &mut self,
+        env: &Env,
         plan: &OfficeMuxStartup,
         client: OfficeMuxStartupClient,
-    ) -> OfficeMuxStartupDelivery {
+    ) -> Result<OfficeMuxStartupDelivery> {
         let client = match client {
             OfficeMuxStartupClient::Original => MuxStartupClient::Original,
             OfficeMuxStartupClient::Vacant => MuxStartupClient::Vacant,
@@ -379,18 +380,26 @@ impl OfficeSessionTerminal {
         };
         let mut execution = plan.execution();
         if execution.issued.is_some() {
-            return OfficeMuxStartupDelivery::Changed;
+            return Ok(OfficeMuxStartupDelivery::Changed);
         }
-        match self
-            .terminal
-            .take_mux_startup_delivery(&mut execution.plan, client)
-        {
-            Some(MuxStartupDelivery::Direct) => OfficeMuxStartupDelivery::Direct,
-            Some(MuxStartupDelivery::Attached(viewer)) => OfficeMuxStartupDelivery::Attached {
-                restored: viewer.restored,
-                respawned: viewer.respawned,
+        Ok(
+            match self
+                .terminal
+                .take_mux_startup_delivery(&mut execution.plan, client)
+            {
+                Some(MuxStartupDelivery::Direct) => {
+                    let slot = Object::new(env)?.create_ref()?;
+                    if let Some(previous) = self.mux_slot.replace(slot) {
+                        previous.unref(env)?;
+                    }
+                    OfficeMuxStartupDelivery::Direct
+                }
+                Some(MuxStartupDelivery::Attached(viewer)) => OfficeMuxStartupDelivery::Attached {
+                    restored: viewer.restored,
+                    respawned: viewer.respawned,
+                },
+                None => OfficeMuxStartupDelivery::Changed,
             },
-            None => OfficeMuxStartupDelivery::Changed,
-        }
+        )
     }
 }

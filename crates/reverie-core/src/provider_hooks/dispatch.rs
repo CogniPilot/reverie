@@ -62,7 +62,7 @@ pub struct Dispatch {
     path: LaunchPath,
     publication_key: Option<Arc<HookReceipt>>,
     pane_check: PaneCheck,
-    workspace_start: Option<Arc<crate::live_sessions::SessionSelection>>,
+    workspace_start: Option<Arc<super::workspace_start::WorkspaceSelection>>,
     phase: Phase,
 }
 
@@ -343,7 +343,14 @@ impl Dispatch {
             return Settlement::Rejected { fenced: false };
         }
         let issued = self.execution_issued(publication.as_deref());
-        let result = self.settle_current(authority, success, current_transport && issued);
+        // A provider reply is evidence of execution only. Its own publication
+        // turn follows terminal delivery and any required pane observation.
+        let publish = self
+            .workspace_start
+            .as_ref()
+            .is_none_or(|start| start.may_publish(self));
+        let result =
+            self.settle_current(authority, success, current_transport && issued && publish);
         self.finish_publication(publication, result.succeeded());
         result
     }

@@ -172,10 +172,133 @@ fn provider_replacement_revokes_reserved_execution_even_after_preparation() {
     }
 }
 
+struct ShellClient {
+    terminal: crate::session_terminal::SessionTerminal,
+    finish: crate::live_sessions::effects::Turn<WorkspaceLaunchEffect>,
+}
+
+impl ShellClient {
+    fn reserve(subject: &SessionSubject, mux: bool) -> (Authority, WorkspaceStart, Self) {
+        use crate::session_terminal::{SessionTerminal, startup::SessionStartObservation};
+
+        let terminal = if mux {
+            SessionTerminal::test_mux()
+        } else {
+            test_terminal()
+        };
+        let mut office = Authority::for_terminal(subject, &terminal);
+        let mut start = office.begin_workspace_start(false).unwrap();
+        let observed = SessionStartObservation {
+            admitted: true,
+            mux_available: mux,
+            ..Default::default()
+        };
+        let driver = office
+            .reserve_workspace_launch(&mut start, &terminal, &observed)
+            .unwrap();
+        let mut turns = driver.take_turns().unwrap();
+        let dispatch = turns.next().unwrap();
+        assert!(
+            office
+                .authorize_workspace_launch(&mut start, &dispatch, &terminal, Some(&observed))
+                .unwrap()
+        );
+        let finish = turns.next().unwrap();
+        (office, start, Self { terminal, finish })
+    }
+
+    fn publish(
+        &mut self,
+        office: &Authority,
+        start: &mut WorkspaceStart,
+        ticket: &Dispatch,
+        launch: &Publication,
+    ) {
+        self.install(office, start);
+        let (step, driver) = office.reserve_workspace_completion(start, Some(ticket), Some(launch));
+        assert_eq!(step, WorkspaceStartStep::Publish);
+        let publish = driver.unwrap().take_turns().unwrap().next().unwrap();
+        assert_eq!(
+            office.authorize_workspace_completion(start, ticket, Some(launch), &publish),
+            WorkspaceStartStep::Publish
+        );
+    }
+
+    fn install(&mut self, office: &Authority, start: &mut WorkspaceStart) {
+        use crate::session_terminal::TerminalClientKind;
+        if self.terminal.uses_mux() {
+            self.terminal.attach_test_shell();
+        }
+        self.terminal.bind_client(TerminalClientKind::Shell);
+        assert!(
+            office
+                .authorize_workspace_launch(start, &self.finish, &self.terminal, None)
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn issuing_a_provider_does_not_authorize_early_or_aborted_publication() {
+    for point in ["issued", "subscribed", "reserved", "aborted"] {
+        let (mut office, mut start, mut shell) =
+            ShellClient::reserve(&SessionSubject::fixture(), true);
+        let mut ticket = dispatch(&office, "early");
+        assert!(ticket.bind_workspace_start(&office, &start));
+        let mut launch = armed_publication(&office, &mut ticket);
+        assert_eq!(ticket.begin(&mut office, Some(&mut launch), true), Ok(true));
+        issue_mux(&mut office, &mut ticket, &mut launch);
+        if point != "issued" {
+            shell.install(&office, &mut start);
+        }
+        if matches!(point, "reserved" | "aborted") {
+            let (step, driver) =
+                office.reserve_workspace_completion(&mut start, Some(&ticket), Some(&launch));
+            assert_eq!(step, WorkspaceStartStep::Publish);
+            if point == "aborted" {
+                let publish = driver.unwrap().take_turns().unwrap().next().unwrap();
+                assert_eq!(
+                    office.authorize_workspace_completion(
+                        &mut start,
+                        &ticket,
+                        Some(&launch),
+                        &publish
+                    ),
+                    WorkspaceStartStep::Publish
+                );
+                assert_eq!(
+                    office.abort_workspace_completion(&mut start, Some(&ticket), Some(&launch)),
+                    WorkspaceStartFailure::ProviderUnconfirmed
+                );
+            }
+        }
+        assert!(
+            !ticket
+                .settle(&mut office, true, true, Some(&mut launch), None)
+                .succeeded(),
+            "{point}"
+        );
+        assert!(!launch.returned());
+        assert!(office.finish_workspace_start(&start));
+    }
+}
+
+#[test]
+fn a_shell_cannot_report_completion_without_reserving_or_running_a_driver() {
+    let mut office = Authority::default();
+    let mut start = office.begin_workspace_start(false).unwrap();
+    assert_eq!(
+        office
+            .reserve_workspace_completion(&mut start, None, None)
+            .0,
+        WorkspaceStartStep::Changed
+    );
+}
+
 #[test]
 fn provider_success_without_issuing_the_terminal_command_stays_unconfirmed() {
-    let mut authority = Authority::default();
-    let mut start = authority.begin_workspace_start(false).unwrap();
+    let (mut authority, mut start, mut shell) =
+        ShellClient::reserve(&SessionSubject::fixture(), true);
     let mut ticket = dispatch(&authority, "original");
     assert!(ticket.bind_workspace_start(&authority, &start));
     let mut launch = armed_publication(&authority, &mut ticket);
@@ -187,6 +310,7 @@ fn provider_success_without_issuing_the_terminal_command_stays_unconfirmed() {
     assert!(!ticket.prepare(&mut authority, Some(&mut launch), true));
     assert!(!ticket.dispatched());
     assert!(!ticket.adopt(&authority));
+    shell.install(&authority, &mut start);
     let (step, driver) =
         authority.reserve_workspace_completion(&mut start, Some(&ticket), Some(&launch));
     assert_eq!(step, WorkspaceStartStep::ProviderUnconfirmed);
@@ -208,8 +332,8 @@ fn provider_success_without_issuing_the_terminal_command_stays_unconfirmed() {
 
 #[test]
 fn direct_execution_and_workspace_publication_are_both_single_use() {
-    let mut authority = Authority::default();
-    let start = authority.begin_workspace_start(false).unwrap();
+    let (mut authority, mut start, mut shell) =
+        ShellClient::reserve(&SessionSubject::fixture(), false);
     let mut ticket = Dispatch::new(
         &authority,
         Configuration::OptedOut,
@@ -235,6 +359,7 @@ fn direct_execution_and_workspace_publication_are_both_single_use() {
         launch.take_reserved_direct_pty([19; 32], &reservation),
         Err(Denial::DirectPtyIssued)
     );
+    shell.publish(&authority, &mut start, &ticket, &launch);
     assert_eq!(
         ticket.settle(&mut authority, true, true, Some(&mut launch), None),
         Settlement::Published {
@@ -246,6 +371,60 @@ fn direct_execution_and_workspace_publication_are_both_single_use() {
         ticket.settle(&mut authority, true, true, Some(&mut launch), None),
         Settlement::Confirmed
     );
+}
+
+#[test]
+fn client_replacement_during_publication_keeps_an_issued_provider_unconfirmed() {
+    use crate::session_terminal::TerminalClientKind;
+
+    for replace in [false, true] {
+        let (mut office, mut start, mut shell) =
+            ShellClient::reserve(&SessionSubject::fixture(), false);
+
+        let mut ticket =
+            Dispatch::new(&office, Configuration::OptedOut, LaunchPath::LocalPty, None);
+        assert!(ticket.bind_workspace_start(&office, &start));
+        let mut launch = armed_publication(&office, &mut ticket);
+        let reservation = launch.reserve_direct_pty([19; 32]).unwrap();
+        assert_eq!(ticket.begin(&mut office, Some(&mut launch), true), Ok(true));
+        assert!(ticket.prepare(&mut office, Some(&mut launch), true));
+        launch
+            .take_reserved_direct_pty([19; 32], &reservation)
+            .unwrap();
+        shell.install(&office, &mut start);
+
+        let (step, driver) =
+            office.reserve_workspace_completion(&mut start, Some(&ticket), Some(&launch));
+        assert_eq!(step, WorkspaceStartStep::Publish);
+        let mut turns = driver.unwrap().take_turns().unwrap();
+        let publish = turns.next().unwrap();
+        assert_eq!(
+            office.authorize_workspace_completion(&mut start, &ticket, Some(&launch), &publish),
+            WorkspaceStartStep::Publish
+        );
+        if replace {
+            shell.terminal.bind_client(TerminalClientKind::Shell);
+        }
+        assert_eq!(ticket.current(&office), !replace);
+        assert_eq!(
+            ticket
+                .settle(&mut office, true, true, Some(&mut launch), None)
+                .succeeded(),
+            !replace
+        );
+        assert_eq!(launch.returned(), !replace);
+        let complete = turns.next().unwrap();
+        assert_eq!(
+            office.authorize_workspace_completion(&mut start, &ticket, Some(&launch), &complete),
+            if replace {
+                WorkspaceStartStep::ProviderUnconfirmed
+            } else {
+                WorkspaceStartStep::Complete
+            }
+        );
+        assert!(office.workspace_start_retirement_current(Some(&start)));
+        assert!(office.finish_workspace_start(&start));
+    }
 }
 
 #[test]
@@ -622,8 +801,7 @@ fn the_original_workspace_start_remains_required_through_dispatch_settlement() {
 
 #[test]
 fn workspace_start_completion_requires_its_worker_observation_and_durable_publication() {
-    let mut office = Authority::default();
-    let mut start = office.begin_workspace_start(false).unwrap();
+    let (mut office, mut start, mut shell) = ShellClient::reserve(&SessionSubject::fixture(), true);
     let mut unrelated = dispatch(&office, "unrelated");
     assert!(unrelated.bind_workspace_start(&office, &start));
     let other_publication = armed_publication(&office, &mut unrelated);
@@ -637,6 +815,7 @@ fn workspace_start_completion_requires_its_worker_observation_and_durable_public
     let mut launch = armed_publication(&office, &mut ticket);
     assert_eq!(ticket.begin(&mut office, Some(&mut launch), true), Ok(true));
     issue_mux(&mut office, &mut ticket, &mut launch);
+    shell.install(&office, &mut start);
     let (step, driver) =
         office.reserve_workspace_completion(&mut start, Some(&ticket), Some(&other_publication));
     assert_eq!(step, WorkspaceStartStep::Changed);
@@ -695,13 +874,13 @@ fn workspace_start_completion_requires_its_worker_observation_and_durable_public
 
 #[test]
 fn workspace_start_abandonment_keeps_a_claimed_provider_held_until_original_retirement() {
-    let mut office = Authority::default();
-    let mut start = office.begin_workspace_start(false).unwrap();
+    let (mut office, mut start, mut shell) = ShellClient::reserve(&SessionSubject::fixture(), true);
     let mut ticket = dispatch(&office, "original");
     assert!(ticket.bind_workspace_start(&office, &start));
     let mut launch = armed_publication(&office, &mut ticket);
     assert_eq!(ticket.begin(&mut office, Some(&mut launch), true), Ok(true));
     issue_mux(&mut office, &mut ticket, &mut launch);
+    shell.install(&office, &mut start);
     let (step, driver) =
         office.reserve_workspace_completion(&mut start, Some(&ticket), Some(&launch));
     assert_eq!(step, WorkspaceStartStep::Publish);
@@ -732,8 +911,7 @@ fn workspace_start_abandonment_keeps_a_claimed_provider_held_until_original_reti
 
 #[test]
 fn a_missing_pane_observation_closes_the_completion_driver() {
-    let mut office = Authority::default();
-    let mut start = office.begin_workspace_start(false).unwrap();
+    let (mut office, mut start, mut shell) = ShellClient::reserve(&SessionSubject::fixture(), true);
     let mut ticket = Dispatch::new(
         &office,
         Configuration::OptedOut,
@@ -744,6 +922,7 @@ fn a_missing_pane_observation_closes_the_completion_driver() {
     let mut launch = armed_publication(&office, &mut ticket);
     assert_eq!(ticket.begin(&mut office, Some(&mut launch), true), Ok(true));
     issue_mux(&mut office, &mut ticket, &mut launch);
+    shell.install(&office, &mut start);
     let (_, driver) = office.reserve_workspace_completion(&mut start, Some(&ticket), Some(&launch));
     let driver = driver.unwrap();
     let mut turns = driver.take_turns().unwrap();
@@ -787,15 +966,15 @@ fn confirmed_workspace_provider_settlement_completes_the_initial_admission() {
                 crate::session_terminal::runtime::Runtime::new(vec![1], false, None),
             )),
         );
-        let mut office = Authority::new(&subject);
+        let (mut office, mut start, mut shell) = ShellClient::reserve(&subject, true);
         let mut original = office.capture_publication(PublicationScope::Runtime);
         assert!(office.bind_initial_launch(&mut original));
-        let start = office.begin_workspace_start(false).unwrap();
         let mut ticket = dispatch(&office, "workspace");
         assert!(ticket.bind_workspace_start(&office, &start));
         let mut launch = armed_publication(&office, &mut ticket);
         assert_eq!(ticket.begin(&mut office, Some(&mut launch), true), Ok(true));
         issue_mux(&mut office, &mut ticket, &mut launch);
+        shell.publish(&office, &mut start, &ticket, &launch);
         if owner_changed {
             session.set_owner(Some(vec![2]));
             session.set_owner(None);
@@ -824,14 +1003,14 @@ fn confirmed_workspace_provider_settlement_completes_the_initial_admission() {
 
 #[test]
 fn attaching_a_workspace_viewer_keeps_the_initial_admission_pending() {
-    let mut office = Authority::default();
+    let (mut office, mut start, mut shell) = ShellClient::reserve(&SessionSubject::fixture(), true);
     let mut original = office.capture_publication(PublicationScope::Runtime);
     assert!(office.bind_initial_launch(&mut original));
-    let mut start = office.begin_workspace_start(false).unwrap();
     let mut viewer = Dispatch::new(&office, Configuration::OptedOut, LaunchPath::Viewer, None);
     assert!(viewer.bind_workspace_start(&office, &start));
     assert_eq!(viewer.begin(&mut office, None, false), Ok(false));
     assert!(viewer.prepare(&mut office, None, true));
+    shell.install(&office, &mut start);
     let (step, driver) = office.reserve_workspace_completion(&mut start, Some(&viewer), None);
     assert_eq!(step, WorkspaceStartStep::Publish);
     let driver = driver.unwrap();

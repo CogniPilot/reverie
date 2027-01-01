@@ -109,9 +109,13 @@ On the port branch, Rust reserves the launch route on the terminal that
 owns the session's hook authority. It checks that terminal before each
 provider preparation step and before dispatch. A short-lived client or an
 intervening pane operation invalidates the reservation even if the original
-route becomes available again. Dispatch can install a client. Restarting
-a retained pane publishes its provider once and completes on the original
-session. The console supplies live observations and runs the selected effects.
+route becomes available again. A launch must deliver the first client of
+the requested kind. The dispatch ticket and the caller share that binding
+through hook publication. Only the selected publication turn can confirm
+an issued provider. Abandoning that turn or losing its client keeps an
+issued provider unconfirmed. Restarting a retained pane publishes its
+provider once and completes on the original pane and client. The console
+supplies live observations and runs the selected effects.
 
 The Rust terminal issues a fresh key when a client arrives and accepts a
 single output and exit subscription for that installation. Rebinding an
@@ -122,6 +126,16 @@ before emitting output. A mux startup may deliver only the first client
 installed in its original slot. The console supplies the physical handle
 through a per-session weak map, subscribes to output and exit, and checks
 that the selected mux row belongs to the session through teardown.
+
+Replacing a mux manager or pane retires the old binding, even if the
+console later reinstalls the same object. Rust lets the creating operation
+adopt its own new pane or a confirmed fallback to a direct client. Pending
+input, rollback and publication stay bound to the previous selection.
+
+The Office tmux server disables indexed scrolling for its xterm-256color
+attachments. Normal line scrolling retains history in the browser. The
+split-pane test follows the same terminal job and unfinished edit through
+a closed tab and a new narrow viewer, checking each numbered line in order.
 
 Rust binds a registered stop to the pane PID selected by the Office. A
 reused name or respawned pane cannot redirect a pending stop to its new

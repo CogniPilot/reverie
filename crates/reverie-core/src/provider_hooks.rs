@@ -129,7 +129,7 @@ pub struct Authority {
     stopped_publication: Option<u64>,
     evidence: ReportEvidence,
     instance: Arc<()>,
-    active_start: Option<Arc<SessionSelection>>,
+    active_start: Option<Arc<workspace_start::WorkspaceSelection>>,
     workspace_preparation: Option<WorkspacePreparation>,
     initial_launch: initial_launch::InitialLaunch,
     supervised: SupervisedSequence,

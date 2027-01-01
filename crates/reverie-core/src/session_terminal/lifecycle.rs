@@ -1,7 +1,8 @@
 use std::{collections::HashSet, sync::Arc};
 
+use super::startup::{SessionLaunchRoute, SessionStartKind};
 use super::stop::{StopPlan, StopRequest};
-use crate::live_sessions::{SessionSelection, SessionSubject};
+use crate::live_sessions::{Revision, SessionSelection, SessionSubject};
 use crate::terminal_control::TerminalFocusFilter;
 
 #[derive(Default, Eq, PartialEq)]
@@ -35,9 +36,12 @@ pub(crate) struct TransportCapture {
 
 /// Denies a late callback after replacement or withdrawal. A routine pane
 /// inspection can finish on the same binding without retiring a publication.
-pub struct TerminalBinding {
-    capture: TransportCapture,
-    occupied: bool,
+pub struct TerminalBinding(Revision);
+
+impl TerminalBinding {
+    pub(crate) fn current(&self) -> bool {
+        self.0.current()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,22 +104,25 @@ pub(super) struct Lifecycle {
     sequence: u32,
     started_at: f64,
     client: Option<TerminalClient>,
+    // Publication must observe withdrawal even without a later subscription.
+    binding: Revision,
     // The adapter has installed a client but has not subscribed to it yet.
     // Remember which vacancy it filled for mux delivery and restore.
     staged_from: Option<Arc<()>>,
     // Survives natural exit, but changes on client installation and stop release.
     transport_generation: Arc<()>,
     mux: Arc<()>,
-    // Only a confirmed creation may take its own operation from the old
-    // registration to the new one. Remember at most one such transition.
+    // Only a confirmed creation or delivered direct fallback can move its
+    // own operation to a new binding. Remember at most one such transition.
     adopted_mux: Option<(u32, Arc<()>)>,
     startup_clear: Option<Arc<()>>,
 }
 
 impl Lifecycle {
-    pub(super) fn replace_mux_binding(&mut self, created: bool) {
+    pub(super) fn replace_mux_binding(&mut self, adopted: bool) {
+        self.binding.replace();
         let previous = std::mem::take(&mut self.mux);
-        self.adopted_mux = created.then_some((self.sequence, previous));
+        self.adopted_mux = adopted.then_some((self.sequence, previous));
     }
 
     fn own_mux_or_adoption(&self, original: &Arc<()>) -> bool {
@@ -152,6 +159,7 @@ impl Lifecycle {
     }
 
     pub(super) fn bind_client(&mut self, kind: TerminalClientKind) -> TerminalClientObservation {
+        self.binding.replace();
         // Startup arms before the first output subscription is installed.
         if self.client.is_some() {
             self.cancel_startup_clear();
@@ -170,6 +178,7 @@ impl Lifecycle {
     }
 
     pub(super) fn clear_client(&mut self) {
+        self.binding.replace();
         self.cancel_startup_clear();
         self.staged_from = None;
         self.client = None;
@@ -243,6 +252,7 @@ impl Lifecycle {
             return false;
         }
         client.exiting = true;
+        self.binding.replace();
         self.cancel_startup_clear();
         true
     }
@@ -254,6 +264,7 @@ impl Lifecycle {
         if !self.client_exit_current(claim) {
             return None;
         }
+        self.binding.replace();
         self.client.take().map(|client| client.kind)
     }
 
@@ -291,8 +302,7 @@ impl Lifecycle {
     /// A direct PTY binds without a pane permit. A mux launch uses one.
     /// Only the first client installed from the captured generation can publish
     /// history, even if it exits before another client takes the same slot.
-    fn restore_launch_ready(&self, restore: &RestoreTransport) -> bool {
-        let original = &restore.capture;
+    fn launch_ready(&self, original: &TransportCapture) -> bool {
         self.phase == Phase::Live
             && !self.in_flight()
             && Arc::ptr_eq(&self.owner, &original.owner)
@@ -305,16 +315,51 @@ impl Lifecycle {
             })
     }
 
+    pub(super) fn workspace_launch_ready(
+        &self,
+        original: &TransportCapture,
+        route: SessionLaunchRoute,
+        kind: SessionStartKind,
+    ) -> bool {
+        let expected = match kind {
+            SessionStartKind::Interactive => TerminalClientKind::Interactive,
+            SessionStartKind::Shell => TerminalClientKind::Shell,
+        };
+        if !self.stop_available()
+            || !self
+                .client
+                .as_ref()
+                .is_some_and(|client| !client.exiting && client.kind == expected)
+        {
+            return false;
+        }
+        let started = original.sequence.checked_add(1) == Some(self.sequence);
+        match route {
+            SessionLaunchRoute::Direct => {
+                self.sequence == original.sequence && self.launch_ready(original)
+            }
+            SessionLaunchRoute::Mux => {
+                started && self.mux_activation == Some(self.sequence) && self.launch_ready(original)
+            }
+            SessionLaunchRoute::RetainedPane => {
+                started
+                    && self.phase == Phase::Live
+                    && !self.in_flight()
+                    && self.same_binding(original)
+            }
+        }
+    }
+
     pub(super) fn restore_transport_current(&self, restore: &RestoreTransport) -> bool {
         self.restore_transport_original(restore)
             || (matches!(restore.target, RestoreTarget::Launch)
-                && self.restore_launch_ready(restore))
+                && self.launch_ready(&restore.capture))
     }
 
     pub(super) fn restore_transport_ready(&self, restore: &RestoreTransport) -> bool {
         match restore.target {
             RestoreTarget::SurvivingPane => self.restore_transport_original(restore),
-            RestoreTarget::Launch => self.restore_launch_ready(restore),
+            RestoreTarget::Launch => self.launch_ready(&restore.capture),
         }
     }
 
@@ -327,6 +372,7 @@ impl Lifecycle {
             return false;
         }
         self.phase = Phase::Stopped;
+        self.binding.replace();
         self.cancel_startup_clear();
         true
     }
@@ -350,19 +396,12 @@ impl Lifecycle {
             && Arc::ptr_eq(&self.mux, &capture.mux)
     }
 
-    fn occupied(&self) -> bool {
-        self.client.is_some() || self.staged_from.is_some()
-    }
-
     pub(super) fn binding(&self) -> TerminalBinding {
-        TerminalBinding {
-            capture: self.capture_transport(),
-            occupied: self.occupied(),
-        }
+        TerminalBinding(self.binding.clone())
     }
 
     pub(super) fn bound(&self, binding: &TerminalBinding) -> bool {
-        self.same_binding(&binding.capture) && self.occupied() == binding.occupied
+        self.binding.same(&binding.0)
     }
 
     pub(super) fn stop_available(&self) -> bool {
@@ -374,6 +413,7 @@ impl Lifecycle {
             return None;
         }
         self.sequence = self.sequence.checked_add(1)?;
+        self.binding.replace();
         self.stopping = Some(Stopping {
             sequence: self.sequence,
             plan: request.into(),
@@ -421,6 +461,7 @@ impl Lifecycle {
         // A request captured while this stop was pending must not become
         // eligible for a retry when the slot is released.
         self.transport_generation = Arc::new(());
+        self.binding.replace();
         true
     }
 
@@ -433,6 +474,7 @@ impl Lifecycle {
             return false;
         }
         self.phase = if closing { Phase::Closing } else { Phase::Live };
+        self.binding.replace();
         true
     }
 

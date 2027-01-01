@@ -66,6 +66,15 @@ impl SessionTerminal {
         self.lifecycle.direct_slot_available() && self.capture_current(&original.0)
     }
 
+    pub(crate) fn workspace_launch_ready(
+        &self,
+        original: &TransportCapture,
+        route: SessionLaunchRoute,
+        kind: SessionStartKind,
+    ) -> bool {
+        self.lifecycle.workspace_launch_ready(original, route, kind)
+    }
+
     pub fn session_start_route(
         &self,
         kind: SessionStartKind,
