@@ -10,6 +10,7 @@ use std::{cell::RefCell, rc::Rc};
 
 pub mod change;
 pub mod display_model;
+pub mod initialization;
 pub mod launch;
 pub mod launch_inspection;
 pub mod mode_switch;

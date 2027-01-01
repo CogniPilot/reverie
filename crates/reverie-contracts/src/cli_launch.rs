@@ -22,7 +22,7 @@ pub use direct_environment::{DirectEnvironment, render_direct_environment};
 pub use legacy_config::{config_environment, launch_model_override, legacy_parameters};
 pub use merge::merge_stock;
 pub use preferences::{ClaudePreferences, claude_preferences, sanitize_session_name};
-pub(crate) use preferences::{valid_claude_advisor, valid_claude_effort};
+pub use preferences::{valid_claude_advisor, valid_claude_effort};
 pub use protocol::LaunchProtocolAdmission;
 pub use session_options::project_session_launch_options;
 pub use startup::{CliEnvironment, LocalMuxStartup, render_mux_pane_program, render_mux_startup};

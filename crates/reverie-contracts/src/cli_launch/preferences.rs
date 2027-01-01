@@ -15,11 +15,11 @@ static ADVISOR: LazyLock<Regex> = LazyLock::new(|| {
 static EXCLUDED_NAME_CHARACTERS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^\p{L}\p{N} ._:-]").expect("fixed session-name pattern"));
 
-pub(crate) fn valid_claude_advisor(model: &str) -> bool {
+pub fn valid_claude_advisor(model: &str) -> bool {
     model.len() <= 64 && ADVISOR.is_match(model)
 }
 
-pub(crate) fn valid_claude_effort(effort: &str) -> bool {
+pub fn valid_claude_effort(effort: &str) -> bool {
     EFFORT_LEVELS.contains(&effort)
 }
 

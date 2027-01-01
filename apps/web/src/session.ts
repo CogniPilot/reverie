@@ -87,8 +87,6 @@ import {
   NiceConfig,
   ApiErrorCode,
   getErrorMessage,
-  isAdvisorModel,
-  isEffortLevel,
   type ClaudeMode,
   type SessionMode,
   type OpenCodeConfig,
@@ -1493,25 +1491,20 @@ export class Session extends EventEmitter {
       || (config.remote?.owned === false && config.remote.remoteSessionName))
       this.#hooks.restoreAttachment();
 
-    if (config.model) this.#runtime.setLaunchText('model', config.model);
-    if (config.claudeMode) this.#runtime.setLaunchText('claude-mode', config.claudeMode);
-    if (config.allowedTools) this.#runtime.setLaunchText('allowed-tools', config.allowedTools);
-    for (const field of legacyProviderFields) {
-      const options = config[field];
-      if (options) this.#runtime.setProviderOptions(field, JSON.stringify(options));
-    }
-
-    // Restore launch overrides. The native environment selects the disk-safe subset.
-    // Legacy migration: pre-0.7.2 carried effort as the CLAUDE_CODE_EFFORT_LEVEL env var,
-    // which hard-locks /effort switching. Extract it as a --settings soft default
-    // and never export it as an env var again. Explicit config.effort wins over legacy.
-    if (config.envOverrides && Object.keys(config.envOverrides).length > 0) {
-      const { CLAUDE_CODE_EFFORT_LEVEL: legacyEffort, ...restOverrides } = config.envOverrides;
-      this.#environment.update([], environmentEntries(restOverrides));
-      if (legacyEffort && isEffortLevel(legacyEffort)) {
-        this.#runtime.setLaunchText('effort', legacyEffort);
-      }
-    }
+    const launchSeed = nativeOffice().officeSeedSessionLaunch(this.#runtime, this.#environment, {
+      model: config.model,
+      claudeMode: config.claudeMode,
+      allowedTools: config.allowedTools,
+      providers: legacyProviderFields.flatMap(field => {
+        const options = config[field];
+        return options ? [{ field, json: JSON.stringify(options) }] : [];
+      }),
+      overrides: Object.entries(config.envOverrides ?? {}).map(([key, value]) => ({
+        key, value: typeof value === 'string' ? value : undefined,
+      })),
+      effort: typeof config.effort === 'string' ? config.effort : undefined,
+      advisorModel: typeof config.advisorModel === 'string' ? config.advisorModel : undefined,
+    });
     if (
       this.subscriptionProfile?.provider === 'openai' &&
       getCli(this.mode)?.capabilities.customModelInjection.kind === 'configContentEnv' &&
@@ -1524,12 +1517,7 @@ export class Session extends EventEmitter {
       const content = cliConfigContent(this._openCodeConfig, this.#environment.get(contentKey) ?? undefined);
       if (content) this.#environment.update([], [{ key: contentKey, value: content }]);
     }
-    if (config.effort && isEffortLevel(config.effort)) {
-      this.#runtime.setLaunchText('effort', config.effort);
-    }
-    if (isAdvisorModel(config.advisorModel)) {
-      this.#runtime.setLaunchText('advisor-model', config.advisorModel);
-    }
+    if (!launchSeed.finish(this.#runtime)) throw new Error('Original launch initialization changed');
     this._remote = config.remote;
     this._docker = config.docker;
     // Restored so a record that says the agent exited survives a server restart
