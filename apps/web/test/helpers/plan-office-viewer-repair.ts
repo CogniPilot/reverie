@@ -692,7 +692,15 @@ export function planOfficeViewerParentCommand(
 
 export function requirePlanOfficeViewerAttachment(website: { parent: number; args: string[] }, muxName: string) {
   assert.equal(website.parent, 1);
-  assert.deepEqual(website.args, ['tmux', '-N', '-L', 'reverie', 'attach-session', '-t', '=' + muxName]);
+  // The native front configures line scrolling for this exact session before
+  // attaching. Accept that fixed command, not arbitrary tmux command prefixes.
+  assert.deepEqual(website.args, [
+    'tmux', '-N', '-L', 'reverie',
+    'if-shell', '-F', '-t', '=' + muxName + ':',
+    '#{&&:#{==:#{session_name},' + muxName + '},#{!=:#{m:* xterm-256color:indn@ *, #{terminal-overrides} },1}}',
+    'set-option -as terminal-overrides ,xterm-256color:indn@', ';',
+    'attach-session', '-t', '=' + muxName,
+  ]);
 }
 /** The control restart reattaches to the caller. Only the replacement starts a new provider. */
 export function requirePlanOfficeViewerTransport(

@@ -370,7 +370,13 @@ it('verifies the command running as PID 1 after the control entrypoint execs the
 
 it('accepts only the native front’s exact attach-only tmux client for the selected session', () => {
   const { muxName } = website();
-  const args = ['tmux', '-N', '-L', 'reverie', 'attach-session', '-t', '=' + muxName];
+  const args = [
+    'tmux', '-N', '-L', 'reverie',
+    'if-shell', '-F', '-t', '=' + muxName + ':',
+    '#{&&:#{==:#{session_name},' + muxName + '},#{!=:#{m:* xterm-256color:indn@ *, #{terminal-overrides} },1}}',
+    'set-option -as terminal-overrides ,xterm-256color:indn@', ';',
+    'attach-session', '-t', '=' + muxName,
+  ];
   requirePlanOfficeViewerAttachment({ parent: 1, args }, muxName);
   expect(() => requirePlanOfficeViewerAttachment({ parent: 7, args }, muxName)).toThrow();
   for (const changed of [
@@ -378,6 +384,11 @@ it('accepts only the native front’s exact attach-only tmux client for the sele
     [...args.slice(0, -1), muxName],
     [...args.slice(0, -1), '=' + muxName + '0'],
     args.map(arg => arg === 'reverie' ? 'other' : arg),
+    [...args.slice(0, 4), ...args.slice(-3)],
+    args.map(arg => arg === '=' + muxName + ':' ? '=other:' : arg),
+    args.map(arg => arg.replace('session_name},' + muxName, 'session_name},other')),
+    args.map(arg => arg.replace('indn@ *,', 'indn@*,')),
+    args.map(arg => arg.startsWith('set-option ') ? arg + ',other' : arg),
     [...args, '-d'],
   ]) expect(() => requirePlanOfficeViewerAttachment({ parent: 1, args: changed }, muxName)).toThrow();
 });
