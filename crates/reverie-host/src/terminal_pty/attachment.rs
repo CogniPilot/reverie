@@ -76,27 +76,40 @@ pub(super) fn spawn_on_pty(
     Ok((terminal, child))
 }
 
+const TERM: &str = "xterm-256color";
+
+/// xterm.js discards the top rows on CSI S. Ask the Office tmux server
+/// to advance by ordinary lines on this terminal type instead. This also
+/// applies when the Office reattaches to a server that survived an upgrade.
+fn preserve_history(command: &mut Command, session: &MuxName) {
+    let name = session.as_str();
+    let entry = format!("{TERM}:indn@");
+    // if-shell can evaluate with no target. Check the literal session name
+    // before adding the entry, and match a whole item in the server array.
+    let original = format!("#{{==:#{{session_name}},{name}}}");
+    let present = format!("#{{m:* {entry} *, #{{terminal-overrides}} }}");
+    command
+        .args(["if-shell", "-F", "-t"])
+        .arg(format!("={name}:"))
+        .arg(format!("#{{&&:{original},#{{!=:{present},1}}}}"))
+        .arg(format!("set-option -as terminal-overrides ,{entry}"))
+        .arg(";");
+}
+
 fn attach_command(socket: &str, session: &MuxName, directory: &Path, truecolor: bool) -> Command {
     // A newly spawned child inherits its parent's process group, so its PID
     // differs from that group ID. setsid can exec in that exact child.
     // tmux's -N disallows starting a server, and '=' requires the exact name.
     let mut command = Command::new("setsid");
+    command.args(["--ctty", "--", "tmux", "-N", "-L", socket]);
+    preserve_history(&mut command, session);
     command
-        .args([
-            "--ctty",
-            "--",
-            "tmux",
-            "-N",
-            "-L",
-            socket,
-            "attach-session",
-            "-t",
-        ])
+        .args(["attach-session", "-t"])
         .arg(format!("={}", session.as_str()))
         .current_dir(directory)
         .env("LANG", "C.UTF-8")
         .env("LC_ALL", "C.UTF-8")
-        .env("TERM", "xterm-256color")
+        .env("TERM", TERM)
         .env_remove("TMUX")
         .env_remove("TMUX_PANE")
         .env_remove("CLAUDECODE");

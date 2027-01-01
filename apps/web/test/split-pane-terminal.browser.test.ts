@@ -2,6 +2,9 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { tmpdir } from 'node:os';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { WebServer } from '../src/web/server.js';
 
 import { createBehindFront } from './helpers/front.js';
@@ -193,6 +196,77 @@ describe('TerminalTile in a real browser', () => {
     }, sessionId);
 
     expect(hasMarker).toBe(true);
+  });
+
+  async function openViewer(viewer: Page, id: string) {
+    await viewer.goto(`http://localhost:${server.boundPort}`, { waitUntil: 'domcontentloaded' });
+    await viewer.waitForFunction(() => (window as any).app?.terminal);
+    await viewer.evaluate(async session => {
+      const mount = document.createElement('div');
+      mount.style.cssText = 'position:fixed;inset:0;z-index:100000';
+      document.body.appendChild(mount);
+      const tile = new (window as any).TerminalTile(session, mount, { mode: 'shell' });
+      (window as any).jobTile = tile;
+      await tile.connect();
+    }, id);
+    await viewer.waitForFunction(() => (window as any).jobTile._wsReady);
+  }
+
+  async function see(viewer: Page, marker: string) {
+    const visible = await viewer.waitForFunction(needle => {
+      const buffer = (window as any).jobTile.terminal.buffer.active;
+      const lines = Array.from({ length: buffer.length }, (_, i) => buffer.getLine(i)?.translateToString(true) ?? '');
+      const text = lines.join('\n');
+      return text.includes(needle) ? text : undefined;
+    }, marker, { timeout: 10_000 });
+    try {
+      return await visible.jsonValue() as string;
+    } finally {
+      await visible.dispose();
+    }
+  }
+
+  function type(viewer: Page, bytes: string) {
+    return viewer.evaluate(text => (window as any).jobTile.terminal.input(text, true), bytes);
+  }
+
+  it('preserves an unfinished edit and every numbered line across a closed offline tab and a narrow viewer', async () => {
+    const id = await startShell();
+    const directory = await mkdtemp(join(tmpdir(), 'tile-job-'));
+    const job = fileURLToPath(new URL('./helpers/numbered-terminal.mjs', import.meta.url));
+    const command = [process.execPath, job, directory].map(value => "'" + value.replaceAll("'", "'\\''") + "'").join(' ');
+    let viewer: Page | undefined;
+    try {
+      viewer = await browser.newPage({ viewport: { width: 1280, height: 760 } });
+      await openViewer(viewer, id);
+      await type(viewer, command + '\r');
+      const initial = await see(viewer, 'JOB_START_');
+      const pid = /JOB_START_(\d+)/.exec(initial)?.[1];
+      expect(pid).toBeTruthy();
+      await type(viewer, 'first-');
+      await see(viewer, 'first-');
+      await viewer.context().setOffline(true);
+      await viewer.close();
+      await writeFile(join(directory, 'continue'), '');
+      await page.waitForFunction(async session => {
+        const response = await fetch(`/api/sessions/${session}/terminal?full=1`);
+        return (await response.json()).data.terminalBuffer.includes('JOB_ROW_48');
+      }, id, { timeout: 10_000 });
+
+      viewer = await browser.newPage({ viewport: { width: 390, height: 760 } });
+      await openViewer(viewer, id);
+      const recovered = await see(viewer, 'JOB_ROW_48');
+      expect(recovered).toContain('first-');
+      await type(viewer, 'second\r');
+      await see(viewer, 'JOB_EDIT_first-second');
+      await type(viewer, 'finish\r');
+      const final = await see(viewer, 'JOB_END_' + pid);
+      expect(await readFile(join(directory, 'effects'), 'utf8')).toBe('first-second\n');
+      expect(final.match(/JOB_ROW_\d+/g)).toEqual(Array.from({ length: 64 }, (_, i) => 'JOB_ROW_' + (i + 1)));
+    } finally {
+      await viewer?.close();
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it('gates app-level chords out of Pane B instead of forwarding their raw bytes', async () => {

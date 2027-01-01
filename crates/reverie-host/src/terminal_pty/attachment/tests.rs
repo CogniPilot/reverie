@@ -84,6 +84,83 @@ async fn the_owned_tty_attaches_writes_resizes_and_leaves_the_pane_running() {
 }
 
 #[tokio::test]
+async fn repeated_attachments_keep_existing_settings_and_add_one_history_entry() {
+    let fixture = Fixture::new();
+    assert!(
+        fixture
+            .command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                NAME,
+                "sleep 90",
+                ";",
+                "set-option",
+                "-as",
+                "terminal-overrides",
+                ",screen*:Tc"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let overrides = || {
+        let out = fixture
+            .command()
+            .args(["show-options", "-s", "terminal-overrides"])
+            .stdout(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let before = overrides();
+    let size = TerminalSize::try_new(80, 24).unwrap();
+    let attach = |name| {
+        AttachedTerminal::attach(
+            &fixture.0,
+            &MuxName::parse(name).unwrap(),
+            Path::new("/"),
+            size,
+            false,
+        )
+        .unwrap()
+    };
+    let (_reader, mut missing) = attach("reverie-abcd123").into_parts();
+    assert!(
+        !timeout(Duration::from_secs(3), missing.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(overrides(), before);
+    for _ in 0..2 {
+        let client = attach(NAME);
+        let tty = client.tty().to_str().unwrap().to_owned();
+        timeout(
+            Duration::from_secs(5),
+            wait_for_client(&fixture.0, client.pid().unwrap(), &tty),
+        )
+        .await
+        .unwrap();
+        let (_terminal, mut client) = client.into_parts();
+        let active = overrides();
+        assert!(active.starts_with(&before));
+        assert_eq!(active.matches(" xterm-256color:indn@\n").count(), 1);
+        assert!(tmux_observation::detach_client(&fixture.0, &tty).await);
+        assert!(
+            timeout(Duration::from_secs(3), client.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_attachment_cannot_start_a_server() {
     let fixture = Fixture::new();
     let name = MuxName::parse(NAME).unwrap();
