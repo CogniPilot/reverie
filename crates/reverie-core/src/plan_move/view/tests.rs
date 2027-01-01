@@ -102,3 +102,40 @@ fn handoff_status_starts_at_company_publication() {
         Some("delivered")
     );
 }
+
+#[test]
+fn routine_input_waits_for_the_published_active_handoff() {
+    for phase in [
+        Phase::Waiting,
+        Phase::Creating,
+        Phase::Stopping,
+        Phase::Starting,
+        Phase::Checking,
+        Phase::RecoveryRequired,
+    ] {
+        let mut facts = observation(phase);
+        facts.docker = Some(docker());
+        assert!(!facts.project().docker.unwrap().automatic_input_held);
+        facts.docker.as_mut().unwrap().company_published = true;
+        assert!(facts.project().docker.unwrap().automatic_input_held);
+        facts.docker.as_mut().unwrap().handoff_submitted = Some(false);
+        assert!(facts.project().docker.unwrap().automatic_input_held);
+        facts.docker.as_mut().unwrap().handoff_submitted = Some(true);
+        assert!(!facts.project().docker.unwrap().automatic_input_held);
+    }
+}
+
+#[test]
+fn closed_moves_leave_compensating_handoffs_to_their_own_service() {
+    for phase in [Phase::Completed, Phase::Failed] {
+        let mut facts = observation(phase);
+        facts.docker = Some(docker());
+        facts.docker.as_mut().unwrap().company_published = true;
+        assert!(!facts.project().docker.unwrap().automatic_input_held);
+        facts.in_flight = true;
+        assert_eq!(
+            facts.project().docker.unwrap().automatic_input_held,
+            phase == Phase::Completed
+        );
+    }
+}

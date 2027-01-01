@@ -125,6 +125,8 @@ export interface DeliveryDeps {
    * is delivered to meanwhile.
    */
   restoring?: (sessionId: string) => boolean;
+  /** Read-only admission from the existing plan-move owner. */
+  handoffPending?: (sessionId: string) => Promise<boolean>;
   /** Opened before delivery starts; only message identities are persisted. */
   pendingStore?: () => PendingDeliveryStore | undefined;
   onPersistenceError?: (error: unknown) => void;
@@ -850,6 +852,11 @@ export class ChatroomDelivery {
     try {
       for (let wait = hook.wake.nextCheck(); wait != null; wait = hook.wake.nextCheck()) {
         if (!current() || !requestCurrent() || signal.aborted) return 'closed';
+        if (this.deps.handoffPending && await this.deps.handoffPending(session.id)) {
+          await delay(wait, undefined, { signal });
+          continue;
+        }
+        if (!current() || !requestCurrent() || signal.aborted) return 'closed';
         if (this.offerHookWake(session, hook)) return 'wake';
         await delay(wait, undefined, { signal });
       }
@@ -1159,6 +1166,10 @@ export class ChatroomDelivery {
 
   /** Write the session's queue as one line if its pane is up and not mid-turn. */
   async flush(sessionId: string): Promise<boolean> {
+    if (this.deps.handoffPending && await this.deps.handoffPending(sessionId)) {
+      this.noteWait(sessionId, 'paused');
+      return false;
+    }
     if (this.promptPauses.has(sessionId)) {
       this.noteWait(sessionId, 'paused');
       return false;

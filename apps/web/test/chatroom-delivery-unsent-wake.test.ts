@@ -27,7 +27,7 @@ type Options = Parameters<DeliverySession['writeViaMux']>[1];
 const DELIVERY_SPACING_MS = 8_000;
 
 /** A Claude pane as delivery sees it: what its composer holds, and whether a turn is running. */
-function fixture(composer = WAKE_LINE, docker?: DeliverySession['docker']) {
+function fixture(composer = WAKE_LINE, docker?: DeliverySession['docker'], handoffPending?: (id: string) => Promise<boolean>) {
   const clock = { now: 1_000_000 };
   const pane = { composer, working: false, canResubmit: true };
   const typed: string[] = [];
@@ -57,7 +57,7 @@ function fixture(composer = WAKE_LINE, docker?: DeliverySession['docker']) {
     },
   };
   const stalls: DeliveryStall[] = [];
-  const delivery = new ChatroomDelivery({ getSession: () => session, now: () => clock.now, onStalled: (_id, stall) => stalls.push(stall) });
+  const delivery = new ChatroomDelivery({ getSession: () => session, now: () => clock.now, onStalled: (_id, stall) => stalls.push(stall), handoffPending });
   delivery.enqueue('s', { id: 'office', name: 'office' }, '@Ada please look at the build', { messageId: 'm-1' });
   /** One delivery attempt, later than the spacing between two lines. */
   const poll = async () => {
@@ -68,6 +68,31 @@ function fixture(composer = WAKE_LINE, docker?: DeliverySession['docker']) {
 }
 
 describe('a wake line left unsent in the composer', () => {
+  it('rechecks the exact hook after waiting for the plan handoff read', async () => {
+    let release!: (held: boolean) => void;
+    let entered = false;
+    const guard = new Promise<boolean>((resolve) => { release = resolve; });
+    const f = fixture('', undefined, async () => { entered = true; return guard; });
+    const controller = new AbortController();
+    let current = true;
+    const pending = f.delivery.waitForHookWake(f.session, 'original', () => current, () => true, controller.signal);
+    try {
+      await vi.waitFor(() => expect(entered).toBe(true));
+      expect(f.typed).toEqual([]);
+      expect(f.delivery.pendingFor('s')).toBe(1);
+      current = false;
+      release(false);
+      expect(await pending).toBe('closed');
+      expect(f.delivery.pendingFor('s')).toBe(1);
+      expect(f.entered).toEqual([]);
+    } finally {
+      current = false;
+      release(true);
+      controller.abort();
+      await pending;
+    }
+  });
+
   it('keeps a managed continuation on the hook channel before its first poll', async () => {
     const f = fixture('', { continuation: {
       operationId: 'launch', employeeId: 'employee', sessionGeneration: 1,

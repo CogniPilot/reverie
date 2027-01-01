@@ -3068,6 +3068,7 @@ interface OfficeModule {
     resourcePhase?: 'verifying';
     backend?: 'docker';
     handoffState?: 'owed' | 'unconfirmed' | 'delivered';
+    automaticInputHeld: boolean;
     allowedActions?: ('continue-original' | 'abandon')[];
   };
   officePlanMoveComposerWait(elapsedMs: number, answeringFirstRun: boolean): boolean;

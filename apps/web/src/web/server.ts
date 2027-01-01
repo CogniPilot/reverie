@@ -545,6 +545,7 @@ export class WebServer extends EventEmitter {
   private supervisorEscalations?: SupervisorEscalations;
   /** Each employee's goal set from their open Board assignments, and the rules-room reminder. */
   private assignmentGoals?: AssignmentGoalService;
+  private planMoves?: PlanMoves;
   /** The office model server loaded on demand (local-model-on-demand.ts), when this office manages one. */
   private localModel?: LocalModelOnDemand;
   /** The model container that holds the GPU, where the office container requests none (office-model-container.ts). */
@@ -1685,6 +1686,7 @@ export class WebServer extends EventEmitter {
       files: chatroomFiles,
       getSession: (id) => this.sessions.get(id),
       restoring: (id) => this.dockerEmployeeRuntime?.viewRestoringSession(id) === true,
+      handoffPending: (id) => this.planMoves?.automaticInputHeld(id) ?? Promise.resolve(true),
       // A seat that stalls while the plan fallback is moving its employee off a plan at its limit says so.
       officeHandles: (id) => {
         const employee = this.companyService?.registeredEmployees().find((e) => e.sessionId === id);
@@ -2078,6 +2080,7 @@ export class WebServer extends EventEmitter {
       },
       // As chat delivery: nothing is typed into a terminal the office is still attaching after it started.
       restoring: (id) => this.dockerEmployeeRuntime?.viewRestoringSession(id) === true,
+      handoffPending: (id) => this.planMoves?.automaticInputHeld(id) ?? Promise.resolve(true),
     });
     registerEmployeeModelRoutes(this.app, { ctx, company: this.companyService, models: employeeModels, verifiedOwner });
     employeeModels.start();
@@ -2205,6 +2208,7 @@ export class WebServer extends EventEmitter {
     // to reread the rules room; both typed only at an idle empty composer (assignment-goal-service.ts).
     const assignmentGoals = new AssignmentGoalService({
       store: new AssignmentGoalStore(getDataDir()),
+      handoffPending: (id) => this.planMoves?.automaticInputHeld(id) ?? Promise.resolve(true),
       employees: () => this.companyService.registeredEmployees().map(modelEmployee),
       session: (id) => this.sessions.get(id),
       assignments: employeeId => boardStore.held ? undefined : boardStore.openAssignments(employeeId),
@@ -2725,6 +2729,7 @@ export class WebServer extends EventEmitter {
         abandonOwner: (...args) => planMoveStore.abandonOwnerDockerMove(...args),
       },
     });
+    this.planMoves = planMoves;
     dockerRuntime?.bindPlanMoves(planMoves);
     dockerRuntime?.bindSeatAccounts(this.planService);
     // What the office decided about its own laptop image, where that is not the configured one, told once in the

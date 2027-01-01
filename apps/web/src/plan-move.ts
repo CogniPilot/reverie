@@ -494,23 +494,44 @@ export class PlanMoves {
       ...record
     } = source;
     const retirement = docker && this.sourceRetirement(source);
-    const projection = nativeOffice().officePlanMoveView({
-      phase: record.phase,
-      inFlight: this.activity.busy(record.id),
-      resourceIntent: Boolean(record.resourceIntent),
-      adoptingExisting: record.recoveryAction === 'adopt-existing',
+    const { automaticInputHeld: _automaticInputHeld, ...projection } =
+      this.inputProjection(source, retirement !== undefined && retirement.state !== 'completed');
+    // The journal can still contain the last refusal while the original move is being checked.
+    if (docker && (projection.phase ?? record.phase) === 'checking') setPlanMoveFailure(record);
+    return { ...record, ...projection, ...(retirement && { sourceViewRetirement: retirement }) };
+  }
+
+  private inputProjection(source: PlanMoveRecord, retirementPending: boolean) {
+    const docker = source.dockerReplacement;
+    return nativeOffice().officePlanMoveView({
+      phase: source.phase,
+      inFlight: this.activity.busy(source.id),
+      resourceIntent: Boolean(source.resourceIntent),
+      adoptingExisting: source.recoveryAction === 'adopt-existing',
       docker: docker
         ? {
             companyPublished: Boolean(docker.companyPublication),
             handoffSubmitted: docker.handoff ? docker.handoff.phase === 'submitted' : undefined,
-            retirementPending: retirement !== undefined && retirement.state !== 'completed',
+            retirementPending,
             canAbandon: Boolean(this.port.dockerJournal?.abandonOwner),
           }
         : undefined,
     });
-    // The journal can still contain the last refusal while the original move is being checked.
-    if (docker && (projection.phase ?? record.phase) === 'checking') setPlanMoveFailure(record);
-    return { ...record, ...projection, ...(retirement && { sourceViewRetirement: retirement }) };
+  }
+
+  /** Routine automation waits behind the active target handoff. Read only;
+   * never types, releases a journal hold, or grants recovery authority. */
+  async automaticInputHeld(sessionId: string): Promise<boolean> {
+    try {
+      await this.init();
+      return [...this.records.values()].some((record) =>
+        record.newSession === sessionId && this.inputProjection(record, false).automaticInputHeld !== false
+      );
+    } catch {
+      // An unreadable move journal cannot prove the composer is free. The next
+      // background pass retries its read; interactive owner input is unchanged.
+      return true;
+    }
   }
 
   /** A viewer flight never completes/unlocks a move or permits provider creation. */
