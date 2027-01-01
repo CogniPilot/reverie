@@ -22,18 +22,23 @@ impl InputOwner {
         let flight = self.flights.begin(session.as_str()).ok_or(INVALID)?;
         let root = self.flight_root(&flight)?;
         let leaf = format!("{session}.json");
-        document(&leaf).update_from(prepare(root)?, Duration::ZERO, |snapshot| {
-            need(
-                decode(snapshot.existing())?.pending.is_none()
-                    && !OwnerStopJournal::new(root.join("owner-stops")).pending(session.as_str()),
-                StoreFault::Changed,
-            )?;
-            let journal = Journal::new(root, session);
-            let attempt = match completed {
-                Some(prior) => journal.reserve_after(original, prior),
-                None => journal.reserve(original),
-            }?;
-            Ok(Edit::Confirm(attempt))
-        })
+        document(&leaf, &format!(".terminal-input-{leaf}.lock")).update_from(
+            prepare(root)?,
+            Duration::ZERO,
+            |snapshot| {
+                need(
+                    decode(snapshot.existing())?.pending.is_none()
+                        && !OwnerStopJournal::new(root.join("owner-stops"))
+                            .pending(session.as_str()),
+                    StoreFault::Changed,
+                )?;
+                let journal = Journal::new(root, session);
+                let attempt = match completed {
+                    Some(prior) => journal.reserve_after(original, prior),
+                    None => journal.reserve(original),
+                }?;
+                Ok(Edit::Confirm(attempt))
+            },
+        )
     }
 }

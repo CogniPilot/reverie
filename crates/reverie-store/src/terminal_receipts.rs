@@ -141,26 +141,30 @@ impl InputOwner {
         )?;
         let root = self.flight_root(flight)?;
         let leaf = format!("{}.json", flight.session());
-        document(&leaf).update_from(prepare(root)?, Duration::ZERO, |before| {
-            if boxed_recovery::input_held(root, flight.session()) {
-                return Ok(Edit::Keep(None));
-            }
-            let mut ledger = decode(before.existing())?;
-            if ledger.pending.is_some()
-                || !ledger.latest(&prior.receipt.tag, &prior.receipt.subject)
-            {
-                return Ok(Edit::Keep(None));
-            }
-            let retry = Reservation {
-                id: random_uuid()?.replace('-', ""),
-                receipt: prior.receipt.clone(),
-            };
-            ledger.pending = Some(Reservation {
-                id: retry.id.clone(),
-                receipt: retry.receipt.clone(),
-            });
-            Ok(Edit::Replace(encode(&ledger)?, Some(retry)))
-        })
+        document(&leaf, &format!(".terminal-input-{leaf}.lock")).update_from(
+            prepare(root)?,
+            Duration::ZERO,
+            |before| {
+                if boxed_recovery::input_held(root, flight.session()) {
+                    return Ok(Edit::Keep(None));
+                }
+                let mut ledger = decode(before.existing())?;
+                if ledger.pending.is_some()
+                    || !ledger.latest(&prior.receipt.tag, &prior.receipt.subject)
+                {
+                    return Ok(Edit::Keep(None));
+                }
+                let retry = Reservation {
+                    id: random_uuid()?.replace('-', ""),
+                    receipt: prior.receipt.clone(),
+                };
+                ledger.pending = Some(Reservation {
+                    id: retry.id.clone(),
+                    receipt: retry.receipt.clone(),
+                });
+                Ok(Edit::Replace(encode(&ledger)?, Some(retry)))
+            },
+        )
     }
 
     fn reserve_input(&self, flight: &InputFlight, tag: Tag, prefix: &str) -> Result<Admission> {
@@ -416,7 +420,7 @@ fn read_ledger(root: &Path, session: &str) -> Result<Ledger> {
         Err(error) => return Err(error),
     };
     let leaf = format!("{session}.json");
-    let snapshot = document(&leaf).read_from(dir)?;
+    let snapshot = document(&leaf, &format!(".terminal-input-{leaf}.lock")).read_from(dir)?;
     decode(snapshot.existing())
 }
 
@@ -445,38 +449,42 @@ fn reserve_following(
 ) -> Result<Admission> {
     validate(session, &tag, &subject)?;
     let leaf = format!("{session}.json");
-    document(&leaf).update_from(prepare(root)?, Duration::ZERO, |before| {
-        if boxed_recovery::input_held(root, session) {
-            return Ok(Edit::Keep(Admission::Held));
-        }
-        let mut ledger = decode(before.existing())?;
-        match ledger.lookup(&tag, &subject) {
-            State::Confirmed => return Ok(Edit::Keep(Admission::Confirmed)),
-            State::TypedUnsent => return Ok(Edit::Keep(Admission::TypedUnsent)),
-            State::Reserved | State::Held => return Ok(Edit::Keep(Admission::Held)),
-            State::Unknown => {}
-        }
-        if ledger.pending.is_some() {
-            return Ok(Edit::Keep(Admission::Busy));
-        }
-        if predecessor.is_some_and(|prior| !ledger.latest(prior, &subject)) {
-            return Ok(Edit::Keep(Admission::Held));
-        }
-        if !tag.internal()
-            && !ledger.watermarks.contains_key(&tag.client_id)
-            && ledger.watermarks.len() >= MAX_CLIENTS
-        {
-            return Ok(Edit::Keep(Admission::Capacity));
-        }
-        let id = random_uuid()?.replace('-', "");
-        let receipt = Receipt { tag, subject };
-        ledger.pending = Some(Reservation {
-            id: id.clone(),
-            receipt: receipt.clone(),
-        });
-        let result = Admission::Reserved(Reservation { id, receipt });
-        Ok(Edit::Replace(encode(&ledger)?, result))
-    })
+    document(&leaf, &format!(".terminal-input-{leaf}.lock")).update_from(
+        prepare(root)?,
+        Duration::ZERO,
+        |before| {
+            if boxed_recovery::input_held(root, session) {
+                return Ok(Edit::Keep(Admission::Held));
+            }
+            let mut ledger = decode(before.existing())?;
+            match ledger.lookup(&tag, &subject) {
+                State::Confirmed => return Ok(Edit::Keep(Admission::Confirmed)),
+                State::TypedUnsent => return Ok(Edit::Keep(Admission::TypedUnsent)),
+                State::Reserved | State::Held => return Ok(Edit::Keep(Admission::Held)),
+                State::Unknown => {}
+            }
+            if ledger.pending.is_some() {
+                return Ok(Edit::Keep(Admission::Busy));
+            }
+            if predecessor.is_some_and(|prior| !ledger.latest(prior, &subject)) {
+                return Ok(Edit::Keep(Admission::Held));
+            }
+            if !tag.internal()
+                && !ledger.watermarks.contains_key(&tag.client_id)
+                && ledger.watermarks.len() >= MAX_CLIENTS
+            {
+                return Ok(Edit::Keep(Admission::Capacity));
+            }
+            let id = random_uuid()?.replace('-', "");
+            let receipt = Receipt { tag, subject };
+            ledger.pending = Some(Reservation {
+                id: id.clone(),
+                receipt: receipt.clone(),
+            });
+            let result = Admission::Reserved(Reservation { id, receipt });
+            Ok(Edit::Replace(encode(&ledger)?, result))
+        },
+    )
 }
 
 /// Settle only the reservation that dispatched the effect. An unknown result stays pending.
@@ -502,26 +510,30 @@ pub fn settle_effect(
     )?;
     let leaf = format!("{session}.json");
     let dir = Directory::open(&root.join(DIRECTORY))?;
-    document(&leaf).update_from(dir, Duration::ZERO, |before| {
-        let mut ledger = decode(before.existing())?;
-        let prior = ledger.pending.take().ok_or(INVALID)?;
-        need(&prior == reservation, StoreFault::Changed)?;
-        ledger.staged_goal = None;
-        let mut receipt = prior.receipt;
-        match effect {
-            SettledEffect::Confirmed if !ledger.latest(&receipt.tag, &receipt.subject) => {
-                ledger.record(receipt)
+    document(&leaf, &format!(".terminal-input-{leaf}.lock")).update_from(
+        dir,
+        Duration::ZERO,
+        |before| {
+            let mut ledger = decode(before.existing())?;
+            let prior = ledger.pending.take().ok_or(INVALID)?;
+            need(&prior == reservation, StoreFault::Changed)?;
+            ledger.staged_goal = None;
+            let mut receipt = prior.receipt;
+            match effect {
+                SettledEffect::Confirmed if !ledger.latest(&receipt.tag, &receipt.subject) => {
+                    ledger.record(receipt)
+                }
+                SettledEffect::Refused | SettledEffect::Confirmed => {}
+                SettledEffect::TypedUnsent => {
+                    // Keep the v1 layout. A reader that predates this outcome sees
+                    // the spent sequence and treats it as held.
+                    receipt.subject.insert_str(0, TYPED_UNSENT);
+                    ledger.record(receipt);
+                }
             }
-            SettledEffect::Refused | SettledEffect::Confirmed => {}
-            SettledEffect::TypedUnsent => {
-                // Keep the v1 layout. A reader that predates this outcome sees
-                // the spent sequence and treats it as held.
-                receipt.subject.insert_str(0, TYPED_UNSENT);
-                ledger.record(receipt);
-            }
-        }
-        Ok(Edit::Replace(encode(&ledger)?, ()))
-    })
+            Ok(Edit::Replace(encode(&ledger)?, ()))
+        },
+    )
 }
 
 /// Release the hold while keeping the original sequence spent and its delivery unconfirmed.
@@ -538,22 +550,26 @@ fn retire_exact(root: &Path, session: &str, expected: &Reservation) -> Result<()
     validate(session, &expected.receipt.tag, &expected.receipt.subject)?;
     let leaf = format!("{session}.json");
     let dir = Directory::open(&root.join(DIRECTORY))?;
-    document(&leaf).update_from(dir, Duration::ZERO, |before| {
-        let mut ledger = decode(before.existing())?;
-        let pending = ledger.pending.take().ok_or(INVALID)?;
-        need(&pending == expected, StoreFault::Changed)?;
-        ledger.staged_goal = None;
-        // A retired input might have reached the provider. Keep its place in
-        // the sequence, with a subject that cannot validate as a confirmation.
-        if !ledger.latest(&pending.receipt.tag, &pending.receipt.subject) {
-            ledger.record(Receipt {
-                tag: pending.receipt.tag,
-                subject: RETIRED_SUBJECT.to_owned(),
-            });
-        }
-        ledger.last_retired = Some(id.to_owned());
-        Ok(Edit::Replace(encode(&ledger)?, ()))
-    })
+    document(&leaf, &format!(".terminal-input-{leaf}.lock")).update_from(
+        dir,
+        Duration::ZERO,
+        |before| {
+            let mut ledger = decode(before.existing())?;
+            let pending = ledger.pending.take().ok_or(INVALID)?;
+            need(&pending == expected, StoreFault::Changed)?;
+            ledger.staged_goal = None;
+            // A retired input might have reached the provider. Keep its place in
+            // the sequence, with a subject that cannot validate as a confirmation.
+            if !ledger.latest(&pending.receipt.tag, &pending.receipt.subject) {
+                ledger.record(Receipt {
+                    tag: pending.receipt.tag,
+                    subject: RETIRED_SUBJECT.to_owned(),
+                });
+            }
+            ledger.last_retired = Some(id.to_owned());
+            Ok(Edit::Replace(encode(&ledger)?, ()))
+        },
+    )
 }
 
 impl Ledger {
@@ -682,10 +698,10 @@ fn valid_client(client: &str, seq: u64) -> bool {
         })
 }
 
-fn document(leaf: &str) -> Document<'_> {
+fn document<'a>(leaf: &'a str, lock: &'a str) -> Document<'a> {
     Document {
         name: leaf,
-        lock: ".terminal-input.lock",
+        lock,
         temporary: ".terminal-input-",
         bound: 512 * 1024,
         stamp: private_stamp,

@@ -8,6 +8,27 @@ use reverie_contracts::terminal_api::receipt_query::ReceiptQuery;
 
 const SESSION: &str = "session-1";
 
+#[test]
+fn a_busy_terminal_receipt_does_not_hold_another_terminal() {
+    let tree = Tree::new();
+    let subject = "a".repeat(64);
+    let first = reservation(reserve(&tree.root, SESSION, tag(1), subject.clone()).unwrap());
+    let directory =
+        crate::private_fs::Directory::open(&tree.root.join("terminal-input-receipts")).unwrap();
+    let lock = directory
+        .lock_named(".terminal-input-session-1.json.lock")
+        .unwrap();
+    assert!(settle(&tree.root, SESSION, &first, true).is_err());
+    let second = reservation(reserve(&tree.root, "session-2", tag(1), subject.clone()).unwrap());
+    settle(&tree.root, "session-2", &second, true).unwrap();
+    assert_eq!(
+        lookup(&tree.root, "session-2", &tag(1), &subject).unwrap(),
+        State::Confirmed
+    );
+    drop(lock);
+    settle(&tree.root, SESSION, &first, true).unwrap();
+}
+
 fn tag(seq: u64) -> Tag {
     Tag {
         client_id: "receipt-client".into(),

@@ -95,21 +95,25 @@ fn edit(root: &Path, session: &str, staged: &StagedGoal, claim: bool) -> Result<
     )?;
     let leaf = format!("{session}.json");
     let dir = Directory::open(&root.join(DIRECTORY))?;
-    document(&leaf).update_from(dir, Duration::ZERO, |before| {
-        let mut ledger = decode(before.existing())?;
-        if ledger.pending.as_ref() != Some(&staged.reservation) {
-            return Err(INVALID);
-        }
-        if claim {
-            need(
-                ledger.staged_goal.as_ref() == Some(&staged.draft),
-                StoreFault::Changed,
-            )?;
-            ledger.staged_goal = None;
-        } else {
-            need(ledger.staged_goal.is_none(), StoreFault::Changed)?;
-            ledger.staged_goal = Some(staged.draft.clone());
-        }
-        Ok(Edit::Replace(encode(&ledger)?, ()))
-    })
+    document(&leaf, &format!(".terminal-input-{leaf}.lock")).update_from(
+        dir,
+        Duration::ZERO,
+        |before| {
+            let mut ledger = decode(before.existing())?;
+            if ledger.pending.as_ref() != Some(&staged.reservation) {
+                return Err(INVALID);
+            }
+            if claim {
+                need(
+                    ledger.staged_goal.as_ref() == Some(&staged.draft),
+                    StoreFault::Changed,
+                )?;
+                ledger.staged_goal = None;
+            } else {
+                need(ledger.staged_goal.is_none(), StoreFault::Changed)?;
+                ledger.staged_goal = Some(staged.draft.clone());
+            }
+            Ok(Edit::Replace(encode(&ledger)?, ()))
+        },
+    )
 }
