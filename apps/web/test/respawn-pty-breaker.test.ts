@@ -121,11 +121,11 @@ describe('interactive PTY recovery', () => {
 
   it('does not join a split control from a retired client to the next output', () => {
     const terminal = sessionTerminal(new Session({ workingDir: '/tmp' }));
-    terminal.bindClient('interactive');
+    terminal.bindClient('interactive', terminal.stageClient());
     terminal.filterOutput('\x1b[?1000h', 'strip-full');
     expect(terminal.mouseTracking).toBe(true);
     expect(terminal.filterOutput('\x1b[?104', 'strip-full').deferred).toBe(true);
-    terminal.bindClient('interactive');
+    terminal.bindClient('interactive', terminal.stageClient());
     const result = terminal.filterOutput('9hcurrent', 'strip-full');
     expect(result.text ?? '9hcurrent').toBe('9hcurrent');
     expect(terminal.mouseTracking).toBe(true);

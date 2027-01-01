@@ -153,7 +153,7 @@ describe('restoreMuxSessions() hands back every persisted user setting', () => {
       }
       if (target === 'launch') {
         const terminal = sessionTerminal(session);
-        terminal.bindClient('shell');
+        terminal.bindClient('shell', terminal.stageClient());
       }
       current.afterSpawn();
       expect(session.toState()).toMatchObject({ color: 'red', inputTokens: 12, outputTokens: 1 });
@@ -216,10 +216,11 @@ describe('restoreMuxSessions() hands back every persisted user setting', () => {
       const restore = server.preparePersistedSessionRestore(session, saved, { target });
       await restore.beforeSpawn();
       if (target === 'launch') {
-        terminal.bindClient('shell');
-        terminal.clearClient();
+        const slot = terminal.stageClient();
+        terminal.bindClient('shell', slot);
+        terminal.clearClient(slot);
       }
-      terminal.bindClient('shell');
+      terminal.bindClient('shell', terminal.stageClient());
       expect(() => restore.afterSpawn()).toThrow(/original session changed|completion is not available/);
       expect(session.inputTokens).toBe(0);
       expect(session.outputTokens).toBe(0);
@@ -238,8 +239,9 @@ describe('restoreMuxSessions() hands back every persisted user setting', () => {
     const saved = { ...session.toState(), imageWatcherEnabled: true };
     const terminal = sessionTerminal(session);
     const restore = server.preparePersistedSessionRestore(session, saved, { target: 'launch' });
-    terminal.bindClient('shell');
-    terminal.clearClient();
+    const slot = terminal.stageClient();
+    terminal.bindClient('shell', slot);
+    terminal.clearClient(slot);
     await expect(restore.beforeSpawn()).rejects.toThrow(/original session changed|preparation was already taken/);
     expect(session.imageWatcherEnabled).toBe(false);
   });

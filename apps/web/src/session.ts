@@ -518,18 +518,21 @@ export class Session extends EventEmitter {
    * (`startMode: 'shell'`), so a shell tab is not renamed after every `ls`.
    */
   private readonly _submittedPromptTracker = new (nativeOffice().OfficeSubmittedPromptTracker)();
-  #ptyProcess: SessionClient | null = null;
+  // Only the native terminal retains the current slot. Scope the handle map
+  // to this session so a client listener cannot keep its own session alive.
+  readonly #clients = new WeakMap<object, SessionClient>();
 
   private get ptyProcess(): SessionClient | null {
-    return this.#ptyProcess;
+    const key = this.terminalState.clientSlot;
+    return key ? this.#clients.get(key) ?? null : null;
   }
 
   private set ptyProcess(client: SessionClient | null) {
-    if (this.#ptyProcess === client) return;
+    const key = this.terminalState.clientSlot;
+    if (key ? this.#clients.get(key) === client : !client) return;
     this._endClaudeStartup();
-    if (client) this.terminalState.stageClient();
-    else this.terminalState.clearClient();
-    this.#ptyProcess = client;
+    if (client) this.#clients.set(this.terminalState.stageClient(), client);
+    else if (key) this.terminalState.clearClient(key);
   }
   readonly #consolePtys = new WeakMap<pty.IPty, NativeConsolePty>();
   #dockerPlanLocalClient?: DockerPlanLocalClient | FrontDockerPlanLocalClient;
@@ -4474,7 +4477,10 @@ export class Session extends EventEmitter {
 
   /** An unconfirmed dispatch retains output and exit without startup automation. */
   private _bindInteractivePty(binding: 'start' | 'reconnect' | 'observe' = 'start'): void {
-    const client = this.ptyProcess!;
+    const key = this.terminalState.clientSlot;
+    const client = key && this.#clients.get(key);
+    if (!key || !client) throw new MuxMutationRefusedError('changed');
+    if (binding === 'reconnect') this.#clients.set(this.terminalState.reconnectClient(key), client);
     const detach = this.#captureMuxDetach();
     this._sessionOutput.discardInteractive();
     this._pid = client.pid;
@@ -4493,10 +4499,8 @@ export class Session extends EventEmitter {
       this._dispatchInteractiveParserData(data, current);
     }, (exitCode, blockedCount) => {
       console.log('[Session] Interactive PTY exited with code:', exitCode);
-      this.ptyProcess = null;
       this._activityStreak.clear();
       this._discardPaneObservations();
-      this._endClaudeStartup();
       this._sessionOutput.discardInteractive();
       // If using mux, mark the session as detached but don't kill it
       detach?.();
@@ -5364,7 +5368,6 @@ export class Session extends EventEmitter {
     const detach = this.#captureMuxDetach();
     this.#subscribePty(client, 'shell', undefined, (exitCode) => {
       console.log('[Session] Shell PTY exited with code:', exitCode);
-      this.ptyProcess = null;
       this._discardPaneObservations();
       // If using mux, mark the session as detached but don't kill it
       detach?.();
@@ -5512,7 +5515,6 @@ export class Session extends EventEmitter {
         console.log('[Session] PTY exited with code:', exitCode);
         const tail = this._sessionOutput.finishPrompt();
         if (tail) this._textOutput.append(tail);
-        this.ptyProcess = null;
         this._settlePrompt(run, exitCode);
         this.emit('exit', exitCode);
       });
@@ -6653,10 +6655,10 @@ export class Session extends EventEmitter {
     afterOutput: ((data: string, current: () => boolean) => void) | undefined,
     onExit: (code: number, breakerCount?: number | null) => void
   ): void {
-    if (this.ptyProcess !== client) return;
-    const claim = client instanceof DirectConsolePty
-      ? this.terminalState.bindDirectClient(kind, client.stopAuthority)
-      : this.terminalState.bindClient(kind);
+    const key = this.terminalState.clientSlot;
+    if (!key || this.#clients.get(key) !== client) throw new MuxMutationRefusedError('changed');
+    const claim = this.terminalState.bindClient(kind, key,
+      client instanceof DirectConsolePty ? client.stopAuthority : undefined);
     const current = () => this.terminalState.clientOutputCurrent(claim);
     const draining = () => this.terminalState.clientExitCurrent(claim);
     const publish = (data: string, live: () => boolean, display?: AttachmentDisplay) => {
@@ -6680,7 +6682,10 @@ export class Session extends EventEmitter {
       } finally {
         const exit = this.terminalState.finishClientExit(claim,
           !!this._docker?.continuation, !!this._muxSession, exitCode, performance.now());
-        if (exit) onExit(exitCode, exit.breakerCount);
+        if (exit) {
+          this._endClaudeStartup();
+          onExit(exitCode, exit.breakerCount);
+        }
       }
     };
     if (client instanceof DirectConsolePty) {

@@ -114,7 +114,7 @@ it.each(['before', 'after'] as const)('refuses a direct launch after a temporary
   const terminal = sessionTerminal(original);
   const prepare = vi.spyOn(original, 'applyFullAccessDefault').mockImplementationOnce(async () => {
     Object.assign(original, { ptyProcess: { pid: 123 } });
-    if (when === 'after') terminal.bindClient('shell');
+    if (when === 'after') terminal.bindClient('shell', terminal.clientSlot!);
     Object.assign(original, { ptyProcess: null });
     return false;
   });

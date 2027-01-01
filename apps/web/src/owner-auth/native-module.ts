@@ -1061,6 +1061,10 @@ interface NativeTerminalClientObservation {
   readonly _terminalClientObservation: unique symbol;
 }
 
+interface NativeTerminalClientSlot {
+  readonly _terminalClientSlot: unique symbol;
+}
+
 interface NativeStartupClear {
   readonly _startupClear: unique symbol;
 }
@@ -1129,10 +1133,11 @@ export interface NativeSessionTerminal {
   persistedSnapshot<State extends object>(state: State, facts: NativeSessionPersistence): State;
   directPtyVacancy(): NativeDirectPtyVacancy | null | undefined;
   directPtyVacancyCurrent(vacancy: NativeDirectPtyVacancy): boolean;
-  stageClient(): void;
-  bindClient(kind: NativeTerminalClientKind): NativeTerminalClientObservation;
-  bindDirectClient(kind: NativeTerminalClientKind, original?: NativeConsolePty): NativeTerminalClientObservation;
-  clearClient(): void;
+  readonly clientSlot: NativeTerminalClientSlot | null | undefined;
+  stageClient(): NativeTerminalClientSlot;
+  reconnectClient(slot: NativeTerminalClientSlot): NativeTerminalClientSlot;
+  bindClient(kind: NativeTerminalClientKind, slot: NativeTerminalClientSlot, original?: NativeConsolePty): NativeTerminalClientObservation;
+  clearClient(slot: NativeTerminalClientSlot): void;
   armStartupClear(): NativeStartupClear | null | undefined;
   finishStartupClear(ticket: NativeStartupClear, ready: boolean): boolean | null | undefined;
   cancelStartupClear(): void;
@@ -3489,7 +3494,7 @@ export function nativeOffice(): OfficeModule {
   requireNativeMethods(candidate.OfficeSessionTerminal, [
     'captureLaunchRetention', 'retainProviderLaunch',
     'takeMuxStartupDelivery', 'directPtyVacancy', 'directPtyVacancyCurrent',
-    'stageClient', 'bindClient', 'bindDirectClient', 'clearClient', 'platformOutput', 'clientOutputCurrent', 'beginClientExit', 'clientExitCurrent', 'finishClientExit',
+    'stageClient', 'reconnectClient', 'bindClient', 'clearClient', 'platformOutput', 'clientOutputCurrent', 'beginClientExit', 'clientExitCurrent', 'finishClientExit',
   ]);
   requireNativeMethods(candidate.OfficeSaveWake, ['listen', 'consume']);
   requireNativeMethods(candidate.OfficeMainStatePublication, [

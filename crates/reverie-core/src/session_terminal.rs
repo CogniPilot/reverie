@@ -34,8 +34,8 @@ use input::{InputAuthority, InputIdentity};
 pub use launch_settle::{LaunchSettle, LaunchSettleOutcome};
 use lifecycle::StopStage;
 pub use lifecycle::{
-    PaneOperation, RestoreTarget, RestoreTransport, StartupClear, TerminalClientKind,
-    TerminalClientObservation,
+    PaneOperation, RestoreTarget, RestoreTransport, StartupClear, TerminalClientInstallation,
+    TerminalClientKind, TerminalClientObservation,
 };
 pub(crate) use lifecycle::{PaneStop, TransportCapture};
 pub use mux_writes::MuxWrite;
@@ -524,8 +524,24 @@ impl SessionTerminal {
     }
 
     /// Record the change of transport before returning control to the event loop.
-    pub fn stage_client(&mut self) {
-        self.lifecycle.stage_client();
+    pub fn stage_client(&mut self) -> TerminalClientInstallation {
+        self.lifecycle.stage_client()
+    }
+
+    pub fn subscribe_client(
+        &mut self,
+        installation: &TerminalClientInstallation,
+        kind: TerminalClientKind,
+    ) -> Option<TerminalClientObservation> {
+        self.lifecycle
+            .staged(installation)
+            .then(|| self.bind_client(kind))
+    }
+
+    /// Reconnecting a bound viewer, including while draining its last
+    /// output, requires a new slot. A first attachment retains its grant.
+    pub fn can_rebind_interactive_client(&self) -> bool {
+        self.lifecycle.interactive_binding()
     }
 
     pub fn bind_client(&mut self, kind: TerminalClientKind) -> TerminalClientObservation {

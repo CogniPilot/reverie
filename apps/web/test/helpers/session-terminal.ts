@@ -22,7 +22,7 @@ export function sessionTerminal(session: Session): NativeSessionTerminal {
 /** Report a synthetic client exit for a fixture with a registered pane. */
 export function exitInteractiveClient(session: Session, exitCode: number, monotonic: number): void {
   const terminal = sessionTerminal(session);
-  const claim = terminal.bindClient('interactive');
+  const claim = terminal.bindClient('interactive', terminal.stageClient());
   if (!terminal.beginClientExit(claim) ||
       !terminal.finishClientExit(claim, !!session.docker?.continuation, true, exitCode, monotonic)) {
     throw new Error('Fixture failed to settle its interactive exit');

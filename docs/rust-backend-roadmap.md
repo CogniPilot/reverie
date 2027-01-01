@@ -113,12 +113,15 @@ route becomes available again. Dispatch can install a client. Restarting
 a retained pane publishes its provider once and completes on the original
 session. The console supplies live observations and runs the selected effects.
 
-The terminal records a client when the console installs it, before the
-output subscription is ready. An earlier stop or launch stays revoked
-even if that client disappears before emitting output. A mux startup may
-deliver only the first client installed in its original slot. The console
-still holds the client handle and subscribes to output and exit. It also
-checks that the selected mux row belongs to the session through teardown.
+The Rust terminal issues a fresh key when a client arrives and accepts a
+single output and exit subscription for that installation. Rebinding an
+existing viewer replaces its key, even on the same handle. Withdrawing or
+finishing the client removes the key before the console observes the exit.
+An earlier stop or launch stays revoked even if that client disappears
+before emitting output. A mux startup may deliver only the first client
+installed in its original slot. The console supplies the physical handle
+through a per-session weak map, subscribes to output and exit, and checks
+that the selected mux row belongs to the session through teardown.
 
 At startup, Rust compares the complete set of surviving and discovered panes
 with the mux registry before selecting vacant slots. Shutdown revokes pending

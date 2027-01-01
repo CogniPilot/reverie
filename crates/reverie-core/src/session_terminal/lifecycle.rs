@@ -48,6 +48,9 @@ struct Stopping {
 /// The output and exit subscription for one installed terminal client.
 pub struct TerminalClientObservation(Arc<()>);
 
+/// The one subscription offered to a newly installed client.
+pub struct TerminalClientInstallation(Arc<()>);
+
 /// One pending startup clear on the original terminal transport.
 pub struct StartupClear(Arc<()>);
 
@@ -101,9 +104,23 @@ impl Lifecycle {
         &self.owner
     }
 
-    pub(super) fn stage_client(&mut self) {
+    pub(super) fn stage_client(&mut self) -> TerminalClientInstallation {
         self.clear_client();
         self.staged_from = Some(std::mem::take(&mut self.transport_generation));
+        TerminalClientInstallation(Arc::clone(&self.transport_generation))
+    }
+
+    pub(super) fn staged(&self, installation: &TerminalClientInstallation) -> bool {
+        self.staged_from.is_some() && Arc::ptr_eq(&self.transport_generation, &installation.0)
+    }
+
+    pub(super) fn interactive_binding(&self) -> bool {
+        self.phase == Phase::Live
+            && self.stopping.is_none()
+            && self
+                .client
+                .as_ref()
+                .is_some_and(|client| client.kind == TerminalClientKind::Interactive)
     }
 
     pub(super) fn bind_client(&mut self, kind: TerminalClientKind) -> TerminalClientObservation {
@@ -444,6 +461,22 @@ impl Lifecycle {
 mod tests {
     use super::super::stop::{StopClient, StopRequest, StopTarget};
     use super::{Lifecycle, RestoreTarget, TerminalClientKind};
+
+    #[test]
+    fn only_one_subscription_can_consume_the_original_client_installation() {
+        let mut lifecycle = Lifecycle::default();
+        let first = lifecycle.stage_client();
+        assert!(lifecycle.staged(&first));
+        assert!(!Lifecycle::default().staged(&first));
+        let second = lifecycle.stage_client();
+        assert!(!lifecycle.staged(&first));
+        assert!(lifecycle.staged(&second));
+        lifecycle.bind_client(TerminalClientKind::Interactive);
+        assert!(!lifecycle.staged(&second));
+        let withdrawn = lifecycle.stage_client();
+        lifecycle.clear_client();
+        assert!(!lifecycle.staged(&withdrawn));
+    }
 
     #[test]
     fn startup_clear_is_single_use_and_preserves_the_initial_client_bind() {

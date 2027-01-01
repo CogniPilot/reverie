@@ -79,12 +79,59 @@ describe('Session State Management', () => {
     expect(shellSession.mode).toBe('shell');
   });
 
+  it.each(['withdrawn', 'exited', 'replaced'] as const)(
+    'stops returning the transport when the native client is %s', change => {
+      const session = new Session({ workingDir: testDir, mode: 'shell' });
+      const adapter = session as unknown as { ptyProcess: object | null };
+      const terminal = sessionTerminal(session);
+      const client = { pid: 52 };
+      adapter.ptyProcess = client;
+      expect(adapter.ptyProcess).toBe(client);
+      const slot = terminal.clientSlot!;
+      if (change === 'withdrawn') terminal.clearClient(slot);
+      if (change === 'exited') {
+        const claim = terminal.bindClient('shell', slot);
+        expect(terminal.beginClientExit(claim)).toBeTruthy();
+        expect(adapter.ptyProcess).toBe(client);
+        expect(terminal.finishClientExit(claim, false, false, 0, performance.now())).toBeTruthy();
+      }
+      if (change === 'replaced') terminal.stageClient();
+      expect(adapter.ptyProcess).toBeNull();
+    },
+  );
+
+  it('refuses late observation and withdrawal even when the same client is installed again', () => {
+    const session = new Session({ workingDir: testDir });
+    const terminal = sessionTerminal(session);
+    const adapter = session as unknown as { ptyProcess: object | null };
+    const client = { pid: 41 };
+    adapter.ptyProcess = client;
+    const original = terminal.clientSlot!;
+    const claim = terminal.bindClient('interactive', original);
+    expect(terminal.beginClientExit(claim)).toBeTruthy();
+    adapter.ptyProcess = null;
+    adapter.ptyProcess = client;
+    const current = terminal.clientSlot!;
+    expect(current).not.toBe(original);
+    expect(() => terminal.reconnectClient(original)).toThrow(/changed/);
+    expect(terminal.reconnectClient(current)).toBe(current);
+    expect(() => terminal.bindClient('shell', original)).toThrow(/changed/);
+    const replacement = terminal.bindClient('shell', current);
+    expect(terminal.reconnectClient(current)).toBe(current);
+    expect(() => terminal.bindClient('shell', current)).toThrow(/expired/);
+    expect(() => terminal.clearClient(original)).toThrow(/changed/);
+    expect(terminal.finishClientExit(claim, false, true, 1, performance.now())).toBeFalsy();
+    expect(terminal.clientOutputCurrent(replacement)).toBe(true);
+    expect(adapter.ptyProcess).toBe(client);
+    terminal.clearClient(current);
+  });
+
   it('uses the native stream filter for platform PTY chunks', () => {
     const state = sessionTerminal(new Session({ workingDir: testDir }));
-    const interactive = state.bindClient('interactive');
+    const interactive = state.bindClient('interactive', state.stageClient());
     expect(state.platformOutput(interactive, '\x0c\x1b[?100')).toBe('');
     expect(state.platformOutput(interactive, '4h\x1b[?1049h')).toBe('\x1b[?1049h');
-    const shell = state.bindClient('shell');
+    const shell = state.bindClient('shell', state.stageClient());
     expect(state.platformOutput(interactive, 'late')).toBeFalsy();
     expect(state.platformOutput(shell, '\x0c\x1b[')).toBe('\x0c');
     expect(state.platformOutput(shell, 'O\x1b')).toBe('');

@@ -444,8 +444,9 @@ it.each(['interactive', 'shell', 'prompt'] as const)(
     vi.spyOn(ProviderLaunchPublication.prototype, 'prepare').mockImplementationOnce(
       async function (this: ProviderLaunchPublication, subject, execution) {
         await prepare.call(this, subject, execution);
-        terminalState.bindClient('shell');
-        terminalState.clearClient();
+        const slot = terminalState.stageClient();
+        terminalState.bindClient('shell', slot);
+        terminalState.clearClient(slot);
         intervened();
       },
     );

@@ -8,7 +8,7 @@ use super::{
     session_runtime::OfficeSessionRuntime,
     terminal_panes::OfficePaneExit,
 };
-use napi::bindgen_prelude::Utf16String;
+use napi::bindgen_prelude::{Env, Utf16String};
 use napi_derive::napi;
 use reverie_application::office_sessions::attachments::SessionAttachments;
 use reverie_core::live_sessions::SessionSubject;
@@ -26,6 +26,7 @@ mod attachments;
 mod automation;
 mod boxed_viewer;
 mod candidate;
+mod client_slot;
 mod compaction_expiry;
 mod composer_custody;
 mod launch_settle;
@@ -93,10 +94,11 @@ pub struct OfficeSessionPlacement {
     pub restored_unconfirmed_input: Option<bool>,
 }
 
-#[napi]
+#[napi(custom_finalize)]
 pub struct OfficeSessionTerminal {
     pub(super) subject: SessionSubject,
     pub(super) terminal: SessionTerminal,
+    client_slot: Option<client_slot::ClientSlot>,
     direct_exit: Option<DirectExit>,
     pty_size: Dimensions,
     launch_timer: Option<watch::Sender<()>>,
@@ -278,6 +280,7 @@ pub fn office_create_session_controls(
     let terminal = OfficeSessionTerminal {
         subject,
         terminal,
+        client_slot: None,
         direct_exit: None,
         pty_size: Dimensions {
             cols: 120,
@@ -309,38 +312,6 @@ impl OfficeSessionTerminal {
         hooks
             .placement
             .bind_boxed_viewer(&hooks.authority, &mut self.terminal)
-    }
-
-    #[napi]
-    pub fn stage_client(&mut self) {
-        self.direct_exit = None;
-        self.terminal.stage_client();
-    }
-
-    #[napi]
-    pub fn bind_client(
-        &mut self,
-        kind: OfficeTerminalClientKind,
-    ) -> OfficeTerminalClientObservation {
-        self.direct_exit = None;
-        OfficeTerminalClientObservation(self.terminal.bind_client(kind.into()))
-    }
-
-    #[napi]
-    pub fn bind_direct_client(
-        &mut self,
-        kind: OfficeTerminalClientKind,
-        original: Option<&OfficeConsolePty>,
-    ) -> OfficeTerminalClientObservation {
-        let observation = self.bind_client(kind);
-        self.direct_exit = original.and_then(OfficeConsolePty::direct_exit);
-        observation
-    }
-
-    #[napi]
-    pub fn clear_client(&mut self) {
-        self.direct_exit = None;
-        self.terminal.clear_client();
     }
 
     #[napi]
@@ -396,25 +367,29 @@ impl OfficeSessionTerminal {
     #[napi]
     pub fn finish_client_exit(
         &mut self,
+        env: &Env,
         claim: &OfficeTerminalClientObservation,
         docker_continuation: bool,
         has_pane: bool,
         exit_code: i32,
         monotonic: f64,
-    ) -> Option<OfficeTerminalClientExit> {
-        let exit = self.terminal.finish_client_exit(
+    ) -> napi::Result<Option<OfficeTerminalClientExit>> {
+        let Some(exit) = self.terminal.finish_client_exit(
             &claim.0,
             docker_continuation,
             has_pane,
             exit_code,
             monotonic,
-        )?;
+        ) else {
+            return Ok(None);
+        };
+        self.release_client(env)?;
         if exit.kind != TerminalClientKind::Prompt {
             self.launch_timer = None;
         }
-        Some(OfficeTerminalClientExit {
+        Ok(Some(OfficeTerminalClientExit {
             breaker_count: exit.breaker_count,
-        })
+        }))
     }
 
     #[napi(getter)]
