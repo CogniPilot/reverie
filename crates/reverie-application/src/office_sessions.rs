@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 use tokio::runtime::Handle;
 
 pub mod attachments;
+#[cfg(target_os = "linux")]
+pub mod console_terminal;
+pub mod controls;
+pub mod conversation;
 pub mod deletion;
 pub mod history_index;
 pub mod laptop_reconnect;
@@ -13,6 +17,7 @@ pub mod pane_waits;
 pub mod reboot_offer;
 pub mod reboot_panes;
 pub mod reboot_request;
+pub mod runtime;
 pub mod settings_restore;
 pub mod state_writes;
 pub mod subagent_descriptions;

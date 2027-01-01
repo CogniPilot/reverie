@@ -1,5 +1,4 @@
-//! The console's direct Linux terminal and the retained legacy stop adapter.
-
+//! Node transport for the application-owned direct terminal.
 mod observation;
 mod output;
 mod stop;
@@ -10,65 +9,24 @@ use napi::{
     bindgen_prelude::{Buffer, within_runtime_if_available},
 };
 use napi_derive::napi;
-use observation::{DirectPtyExitCallback, Observation};
-use output::{DirectPtyOutput, forward_output};
-use reverie_contracts::js_json::{self, Value};
-use reverie_core::worker_launch::TerminalSize;
-use reverie_host::{
-    console_pty::ConsolePty,
-    terminal_pty::{DirectPty, DirectPtyLaunch},
+use observation::DirectPtyExitCallback;
+use output::{DirectPtyOutput, NodeTerminalEvents};
+pub(super) use reverie_application::office_sessions::console_terminal::DirectExit;
+use reverie_application::office_sessions::console_terminal::{
+    self, ConsoleTerminal, DirectTerminal, ObserveError,
 };
-use std::sync::Arc;
-use stop::{StopAdmission, stop_console_child};
+use reverie_core::worker_launch::TerminalSize;
+use reverie_host::terminal_pty::DirectPtyLaunch;
+use stop::{ConsoleAdmission, StopAdmission, stop_error};
 
 #[napi]
 pub struct OfficeConsolePty {
-    child: Arc<ConsolePty>,
-    exit: ConsoleExit,
-}
-
-enum ConsoleExit {
-    Legacy(Observation),
-    Direct(Arc<Observation>),
-}
-
-/// The child and its one output observer belong to the same native launch.
-/// Retain both through a stop, including an exit that clears the client slot.
-#[derive(Clone)]
-pub(super) struct DirectExit {
-    child: Arc<ConsolePty>,
-    observer: Arc<Observation>,
-}
-
-impl DirectExit {
-    pub(super) fn matches(&self, original: &OfficeConsolePty) -> bool {
-        Arc::ptr_eq(&self.child, &original.child)
-            && matches!(&original.exit, ConsoleExit::Direct(exit) if Arc::ptr_eq(&self.observer, exit))
-    }
-
-    pub(super) fn confirmed(&self) -> bool {
-        self.observer.delivered() && self.child.reaped()
-    }
+    pub(super) child: ConsoleTerminal,
 }
 
 impl OfficeConsolePty {
     pub(super) fn direct_exit(&self) -> Option<DirectExit> {
-        let ConsoleExit::Direct(observer) = &self.exit else {
-            return None;
-        };
-        Some(DirectExit {
-            child: Arc::clone(&self.child),
-            observer: Arc::clone(observer),
-        })
-    }
-}
-
-impl ConsoleExit {
-    fn observation(&self) -> &Observation {
-        match self {
-            Self::Legacy(observation) => observation,
-            Self::Direct(observation) => observation,
-        }
+        self.child.direct_exit()
     }
 }
 
@@ -77,10 +35,7 @@ pub fn office_capture_console_pty(pid: f64) -> Option<OfficeConsolePty> {
     if !(2.0..=f64::from(i32::MAX)).contains(&pid) || pid.fract() != 0.0 {
         return None;
     }
-    ConsolePty::capture(pid as i32).map(|child| OfficeConsolePty {
-        child: Arc::new(child),
-        exit: ConsoleExit::Legacy(Observation::new()),
-    })
+    ConsoleTerminal::capture(pid as i32).map(|child| OfficeConsolePty { child })
 }
 
 #[napi]
@@ -95,29 +50,22 @@ impl OfficeConsolePty {
         self.child.reaped()
     }
 
-    /// Report completion of the original legacy transport's exit callback.
     #[napi]
     pub fn observe_exit(&self) {
-        if let ConsoleExit::Legacy(observation) = &self.exit {
-            observation.acknowledge();
-        }
+        self.child.observe_exit();
     }
 
     #[napi]
     pub fn exit_confirmed(&self) -> bool {
-        self.exit.observation().delivered() && self.reaped()
+        self.child.exit_confirmed()
     }
 
     #[napi]
     pub async fn stop(&self, admit: StopAdmission, require_exit: Option<bool>) -> Result<bool> {
-        let observed = require_exit
-            .unwrap_or(false)
-            .then(|| self.exit.observation().confirm());
-        let drain = match self.exit {
-            ConsoleExit::Legacy(_) => std::time::Duration::ZERO,
-            ConsoleExit::Direct(_) => reverie_host::terminal_pty::DIRECT_EXIT_DRAIN,
-        };
-        stop_console_child(&self.child, &admit, observed, drain).await
+        self.child
+            .stop(&ConsoleAdmission(&admit), require_exit.unwrap_or(false))
+            .await
+            .map_err(stop_error)
     }
 }
 
@@ -137,62 +85,19 @@ pub fn office_spawn_direct_pty(
         publication.take_direct_pty(&wire)?;
         launch
     };
-    within_runtime_if_available(|| DirectPty::spawn(launch))
-        .map(|pty| OfficeDirectPty {
-            pty,
-            observation: Arc::new(Observation::new()),
-        })
+    within_runtime_if_available(|| DirectTerminal::spawn(launch))
+        .map(|terminal| OfficeDirectPty { terminal })
         .map_err(io_error)
 }
 
 pub(super) fn prepare_direct_launch(wire: &str) -> Result<DirectPtyLaunch> {
-    direct_launch(wire).ok_or_else(|| Error::from_reason("Invalid direct terminal recipe"))
-}
-
-fn direct_launch(wire: &str) -> Option<DirectPtyLaunch> {
-    let Value::Object(recipe) = js_json::parse(wire, 8).ok()? else {
-        return None;
-    };
-    if text(recipe.get("kind")?)? != "pty" {
-        return None;
-    }
-    let Value::Array(command) = js_json::parse(&text(recipe.get("command")?)?, 4).ok()? else {
-        return None;
-    };
-    let [binary, Value::Array(args)] = <[Value; 2]>::try_from(command).ok()? else {
-        return None;
-    };
-    let Value::Object(environment) = recipe.get("environment")? else {
-        return None;
-    };
-    Some(DirectPtyLaunch {
-        binary: text(&binary)?.into(),
-        args: args
-            .iter()
-            .map(|arg| text(arg).map(Into::into))
-            .collect::<Option<_>>()?,
-        cwd: text(recipe.get("cwd")?)?.into(),
-        environment: environment
-            .entries()
-            .iter()
-            .map(|(key, value)| Some((String::from_utf16_lossy(key).into(), text(value)?.into())))
-            .collect::<Option<_>>()?,
-        size: size(120, 40).ok()?,
-    })
-}
-
-// Match Node's conversion to operating-system strings, including lone UTF-16 code units.
-fn text(value: &Value) -> Option<String> {
-    match value {
-        Value::String(units) => Some(String::from_utf16_lossy(units)),
-        _ => None,
-    }
+    console_terminal::prepare_launch(wire)
+        .ok_or_else(|| Error::from_reason("Invalid direct terminal recipe"))
 }
 
 #[napi]
 pub struct OfficeDirectPty {
-    pty: DirectPty,
-    observation: Arc<Observation>,
+    terminal: DirectTerminal,
 }
 
 #[napi(object, object_from_js = false)]
@@ -205,15 +110,14 @@ pub struct OfficeDirectPtyExit {
 impl OfficeDirectPty {
     #[napi(getter)]
     pub fn pid(&self) -> u32 {
-        self.pty.pid()
+        self.terminal.pid()
     }
 
     #[napi]
     pub fn stop_authority(&self) -> Option<OfficeConsolePty> {
-        self.pty.stop_authority().map(|child| OfficeConsolePty {
-            child,
-            exit: ConsoleExit::Direct(Arc::clone(&self.observation)),
-        })
+        self.terminal
+            .stop_authority()
+            .map(|child| OfficeConsolePty { child })
     }
 
     #[napi]
@@ -223,37 +127,35 @@ impl OfficeDirectPty {
         exit: DirectPtyExitCallback,
         strip_form_feed: Option<bool>,
     ) -> Result<()> {
-        self.observation.begin()?;
-        let output_error = forward_output(&self.pty, &output, strip_form_feed.unwrap_or(false))
-            .await
-            .err()
-            .map(|error| error.to_string());
-        let exit_code = match self.pty.exit_code().await {
-            Ok(code) => code,
-            Err(error) => {
-                self.observation.unconfirmed();
-                return Err(io_error(error));
-            }
-        };
-        self.observation
-            .publish(
-                &exit,
-                OfficeDirectPtyExit {
-                    exit_code,
-                    output_error,
+        self.terminal
+            .observe(
+                &NodeTerminalEvents {
+                    output: &output,
+                    exit: &exit,
                 },
+                strip_form_feed.unwrap_or(false),
             )
             .await
+            .map_err(|error| match error {
+                ObserveError::AlreadyObserved => {
+                    Error::from_reason("Direct terminal already has an observer")
+                }
+                ObserveError::Io(error) => io_error(error),
+                ObserveError::Publication(error) => error,
+                ObserveError::ExitUnconfirmed => {
+                    Error::from_reason("Direct terminal exit publication did not settle")
+                }
+            })
     }
 
     #[napi]
     pub fn write(&self, bytes: Buffer) -> Result<()> {
-        self.pty.write(bytes.to_vec()).map_err(io_error)
+        self.terminal.write(bytes.to_vec()).map_err(io_error)
     }
 
     #[napi]
     pub fn resize(&self, cols: u32, rows: u32) -> Result<()> {
-        self.pty.resize(size(cols, rows)?).map_err(io_error)
+        self.terminal.resize(size(cols, rows)?).map_err(io_error)
     }
 }
 
@@ -268,32 +170,4 @@ fn size(cols: u32, rows: u32) -> Result<TerminalSize> {
 
 fn io_error(error: std::io::Error) -> Error {
     Error::from_reason(format!("Direct terminal: {error}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::ffi::OsString;
-
-    #[test]
-    fn direct_terminal_uses_the_acknowledged_arguments_directory_and_environment() {
-        let wire = r#"{"kind":"pty","command":"[\"/synthetic/claude\",[\"one two\",\"\\ud800\"]]","cwd":"/synthetic/case","environment":{"LAUNCH_MARKER":"value with spaces"}}"#;
-        let launch = direct_launch(wire).unwrap();
-        assert_eq!(launch.binary, "/synthetic/claude");
-        assert_eq!(
-            launch.args,
-            [OsString::from("one two"), OsString::from("\u{fffd}")]
-        );
-        assert_eq!(launch.cwd, std::path::Path::new("/synthetic/case"));
-        assert_eq!(
-            launch.environment,
-            [(
-                OsString::from("LAUNCH_MARKER"),
-                OsString::from("value with spaces")
-            )]
-        );
-        assert_eq!((launch.size.cols(), launch.size.rows()), (120, 40));
-        assert!(direct_launch(&wire.replace("\"pty\"", "\"mux\"")).is_none());
-        assert!(direct_launch(&wire.replace("\"value with spaces\"", "true")).is_none());
-    }
 }

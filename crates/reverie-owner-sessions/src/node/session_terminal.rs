@@ -10,11 +10,14 @@ use super::{
 };
 use napi::bindgen_prelude::{Env, ObjectRef, Utf16String};
 use napi_derive::napi;
-use reverie_application::office_sessions::attachments::SessionAttachments;
+use reverie_application::office_sessions::{
+    attachments::SessionAttachments,
+    controls::{SessionConfiguration, SessionControls},
+};
 use reverie_core::live_sessions::SessionSubject;
 use reverie_core::session_terminal::{
-    LaunchSettle, MuxWrite, PaneOperation, PanePlacement, PaneRouting, RuntimeHealth,
-    SessionTerminal, StartupClear, TerminalClientKind, TerminalClientObservation,
+    LaunchSettle, MuxWrite, PaneOperation, RuntimeHealth, SessionTerminal, StartupClear,
+    TerminalClientKind, TerminalClientObservation,
     context::{CompactionReport, ResetCause},
     sizing::{Dimensions, Viewport},
 };
@@ -245,39 +248,30 @@ pub fn office_create_session_controls(
     source: &OfficeSessionSource,
     runtime: &OfficeSessionRuntime,
 ) -> OfficeSessionControls {
-    let placement = PanePlacement::select(
-        config.docker,
-        config.remote,
-        config
-            .worker_socket
-            .as_ref()
-            .is_some_and(|socket| !socket.is_empty()),
-    );
-    let mut terminal = SessionTerminal::with_routing(
-        placement,
-        config.discovered,
-        config.docker_continuation,
-        config.restored_hold,
-        if config.use_mux {
-            PaneRouting::Mux
-        } else {
-            PaneRouting::Direct
+    let SessionControls {
+        subject,
+        terminal,
+        hooks: authority,
+        launch,
+    } = SessionControls::bind(
+        SessionConfiguration {
+            use_mux: config.use_mux,
+            docker: config.docker,
+            remote: config.remote,
+            worker_socket: config.worker_socket,
+            resource_launch: config.resource_launch,
+            remote_viewer: config.remote_viewer,
+            discovered: config.discovered,
+            docker_continuation: config.docker_continuation,
+            restored_hold: config.restored_hold,
+            restored_unconfirmed_input: config.restored_unconfirmed_input == Some(true),
         },
+        source.shared(),
+        runtime.shared(),
     );
-    if config.restored_unconfirmed_input == Some(true) {
-        terminal.hold_unconfirmed_input();
-    }
-    let (subject, authority) =
-        SessionSubject::with_provider(source.shared(), runtime.shared(), &terminal);
     let hooks = OfficeHookAuthority {
         authority,
-        placement: reverie_core::provider_launch::LaunchPlacement::new(
-            placement,
-            config.worker_socket,
-            source.shared().origin().worker_attach_only || config.remote_viewer,
-            config.resource_launch,
-            config.docker_continuation,
-        ),
+        placement: launch,
     };
     let terminal = OfficeSessionTerminal {
         subject,

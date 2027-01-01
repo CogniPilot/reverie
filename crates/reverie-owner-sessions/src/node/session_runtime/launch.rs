@@ -1,15 +1,9 @@
-//! Native binding for the runtime's stored provider launch options.
+//! Node values for the application-owned provider launch settings.
 use super::OfficeSessionRuntime;
 use crate::node::session_environment::{OfficeEnvEntry, OfficeSessionEnvironment, entries};
 use napi::{Error, Result, bindgen_prelude::Utf16String};
 use napi_derive::napi;
-use reverie_contracts::{cli_launch::project_session_launch_options, js_json};
-use reverie_core::session_terminal::runtime::launch::{
-    LaunchText,
-    source::{LocalModel, Subscription},
-};
-use reverie_store::office_sessions::launch_source;
-use std::sync::Arc;
+use reverie_core::session_terminal::runtime::launch::LaunchText;
 
 #[napi(string_enum = "kebab-case")]
 pub enum OfficeLaunchText {
@@ -42,28 +36,18 @@ impl From<OfficeLaunchText> for LaunchText {
 impl OfficeSessionRuntime {
     #[napi]
     pub fn launch_text(&self, field: OfficeLaunchText) -> Option<Utf16String> {
-        self.runtime
-            .borrow()
-            .launch()
-            .text(field.into())
-            .map(|units| units.to_vec().into())
+        self.owner.launch_text(field.into()).map(Into::into)
     }
 
     #[napi]
     pub fn set_launch_text(&mut self, field: OfficeLaunchText, value: Option<Utf16String>) {
-        self.runtime
-            .borrow_mut()
-            .launch_mut()
-            .set_text(field.into(), value.map(|value| value.to_vec()));
+        self.owner
+            .set_launch_text(field.into(), value.map(|value| value.to_vec()));
     }
 
     #[napi]
     pub fn provider_options(&self, field: Utf16String) -> Option<String> {
-        self.runtime
-            .borrow()
-            .launch()
-            .provider(&field)
-            .map(str::to_owned)
+        self.owner.provider_options(&field)
     }
 
     #[napi]
@@ -72,28 +56,21 @@ impl OfficeSessionRuntime {
         use_custom_model: bool,
         field: Option<Utf16String>,
     ) -> Result<String> {
-        let runtime = self.runtime.borrow();
-        project_session_launch_options(runtime.launch(), use_custom_model, field.as_deref())
-            .map_err(|_| invalid())
+        self.owner
+            .provider_launch_options(use_custom_model, field.as_deref())
+            .map_err(|error| Error::from_reason(error.message()))
     }
 
     #[napi]
     pub fn set_provider_options(&mut self, field: Utf16String, json: Option<String>) -> Result<()> {
-        let value = json.map(valid_json).transpose()?;
-        self.runtime
-            .borrow_mut()
-            .launch_mut()
-            .set_provider(field.to_vec(), value);
-        Ok(())
+        self.owner
+            .set_provider_options(field.to_vec(), json)
+            .map_err(|error| Error::from_reason(error.message()))
     }
 
     #[napi(getter)]
     pub fn custom_model_options(&self) -> Option<String> {
-        self.runtime
-            .borrow()
-            .launch()
-            .custom_model()
-            .map(|model| model.document().to_owned())
+        self.owner.custom_model_options()
     }
 
     #[napi]
@@ -103,12 +80,10 @@ impl OfficeSessionRuntime {
         json: Option<String>,
         assign: Vec<OfficeEnvEntry>,
     ) -> Result<OfficeCustomModelRemoval> {
-        let value = json.map(decode_local_model).transpose()?;
-        let previous = self.runtime.borrow_mut().launch_mut().replace_custom_model(
-            environment.state_mut(),
-            value,
-            entries(assign),
-        );
+        let previous = self
+            .owner
+            .replace_custom_model(environment.state_mut(), json, entries(assign))
+            .map_err(|error| Error::from_reason(error.message()))?;
         Ok(OfficeCustomModelRemoval {
             removed_env_keys: previous.as_ref().map_or_else(Vec::new, |model| {
                 model
@@ -127,119 +102,13 @@ impl OfficeSessionRuntime {
 
     #[napi(getter)]
     pub fn subscription_profile(&self) -> Option<String> {
-        self.runtime
-            .borrow()
-            .launch()
-            .subscription()
-            .map(str::to_owned)
+        self.owner.subscription_profile()
     }
 
     #[napi]
     pub fn set_subscription_profile(&mut self, json: Option<String>) -> Result<()> {
-        let subscription = json.map(decode_subscription).transpose()?;
-        self.runtime
-            .borrow_mut()
-            .launch_mut()
-            .set_subscription(subscription);
-        Ok(())
-    }
-}
-
-pub(super) fn decode_local_model(json: String) -> Result<LocalModel> {
-    launch_source::local_model(json).ok_or_else(invalid)
-}
-
-pub(super) fn decode_subscription(json: String) -> Result<Subscription> {
-    launch_source::subscription(json).ok_or_else(invalid)
-}
-
-fn invalid() -> Error {
-    Error::from_reason("Invalid provider launch options")
-}
-
-fn valid_json(json: String) -> Result<Arc<str>> {
-    js_json::parse_unique(&json, 128).map_err(|_| invalid())?;
-    Ok(json.into())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn text(value: &str) -> Utf16String {
-        value.encode_utf16().collect::<Vec<_>>().into()
-    }
-
-    #[test]
-    fn the_custom_model_changes_only_the_original_respawn_projection() {
-        let mut runtime = OfficeSessionRuntime::new(text("pi"), true, None, None);
-        let mut environment = OfficeSessionEnvironment::new();
-        let saved = r#"{"model":"user-model","thinking":"low"}"#;
-        runtime
-            .set_provider_options(text("piConfig"), Some(saved.to_owned()))
-            .unwrap();
-        let initial = runtime.provider_launch_options(false, None).unwrap();
-        runtime
-            .replace_custom_model(
-                &mut environment,
-                Some(r#"{"endpointId":"local","launchModel":"custom/q"}"#.to_owned()),
-                Vec::new(),
-            )
-            .unwrap();
-        let respawn = runtime
-            .provider_launch_options(true, Some(text("piConfig")))
-            .unwrap();
-
-        assert_eq!(
-            runtime.provider_launch_options(false, None).unwrap(),
-            initial
-        );
-        assert!(respawn.contains(r#""piConfig":{"model":"custom/q","thinking":"low"}"#));
-        assert_eq!(
-            runtime.provider_options(text("piConfig")).as_deref(),
-            Some(saved)
-        );
-        runtime
-            .replace_custom_model(&mut environment, None, Vec::new())
-            .unwrap();
-        assert_eq!(
-            runtime
-                .provider_launch_options(true, Some(text("piConfig")))
-                .unwrap(),
-            initial
-        );
-    }
-
-    #[test]
-    fn invalid_custom_model_keeps_the_previous_selection_and_environment() {
-        let mut runtime = OfficeSessionRuntime::new(text("claude"), true, None, None);
-        let mut environment = OfficeSessionEnvironment::new();
-        let old = r#"{"endpointId":"original","envKeys":["HOME"],"configDir":"\ud800"}"#;
-        let set_home = |value| {
-            vec![OfficeEnvEntry {
-                key: text("HOME"),
-                value: text(value),
-            }]
-        };
-        runtime
-            .replace_custom_model(&mut environment, Some(old.to_owned()), set_home("/old"))
-            .unwrap();
-        let invalid = r#"{"endpointId":"new","envKeys":[false]}"#;
-        assert!(
-            runtime
-                .replace_custom_model(&mut environment, Some(invalid.to_owned()), set_home("/new"))
-                .is_err()
-        );
-        assert_eq!(runtime.custom_model_options().as_deref(), Some(old));
-        assert_eq!(
-            environment.get(text("HOME")).unwrap().to_vec(),
-            text("/old").to_vec()
-        );
-        let removed = runtime
-            .replace_custom_model(&mut environment, None, Vec::new())
-            .unwrap();
-        assert_eq!(removed.previous_config_dir.unwrap().to_vec(), vec![0xd800]);
-        assert_eq!(removed.removed_env_keys[0].to_vec(), text("HOME").to_vec());
-        assert!(environment.get(text("HOME")).is_none());
+        self.owner
+            .set_subscription_profile(json)
+            .map_err(|error| Error::from_reason(error.message()))
     }
 }

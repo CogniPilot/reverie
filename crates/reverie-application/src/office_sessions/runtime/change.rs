@@ -1,0 +1,167 @@
+//! Keep runtime, environment and conversation rollback in one application transaction.
+mod recipe;
+#[cfg(test)]
+mod tests;
+pub use recipe::{LegacyRecipe, RecipeRequest, decode_local_model, decode_subscription};
+
+use super::RuntimeOwner;
+use crate::office_sessions::conversation::ConversationOwner;
+use recipe::PreparedRecipe;
+use reverie_core::{
+    session_environment::{
+        EnvEntry, EnvironmentLaunchCheck, EnvironmentRollback, SessionEnvironment,
+    },
+    session_terminal::runtime::{Runtime, RuntimeSelection, RuntimeSnapshot},
+};
+
+pub struct RuntimeChange {
+    before: RuntimeSnapshot,
+    conversation: ConversationOwner,
+    stage: Stage,
+}
+
+enum Stage {
+    Captured {
+        runtime: RuntimeSelection,
+        environment: EnvironmentLaunchCheck,
+    },
+    Selected {
+        runtime: RuntimeSelection,
+        environment: EnvironmentRollback,
+    },
+    RolledBack,
+}
+
+pub struct AccountRefresh {
+    pub mode: Vec<u16>,
+    pub source: Vec<u16>,
+    pub subscription: Option<String>,
+    pub environment: Vec<EnvEntry>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RuntimeChangeError {
+    OriginalChanged,
+    InvalidOptions,
+    WrongConversation,
+    SourceChanged,
+}
+
+impl RuntimeChangeError {
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::OriginalChanged => "The original runtime selection changed",
+            Self::InvalidOptions => "Invalid provider launch options",
+            Self::WrongConversation => "The previous conversation belongs to another session",
+            Self::SourceChanged => "Saved runtime source changed",
+        }
+    }
+}
+
+impl RuntimeOwner {
+    pub fn begin_runtime_change(
+        &self,
+        environment: &SessionEnvironment,
+        conversation: &ConversationOwner,
+    ) -> RuntimeChange {
+        let runtime = self.runtime.borrow();
+        RuntimeChange {
+            before: runtime.snapshot(),
+            conversation: conversation.clone(),
+            stage: Stage::Captured {
+                runtime: runtime.capture_selection(),
+                environment: environment.capture_launch(Vec::new()),
+            },
+        }
+    }
+}
+
+impl RuntimeChange {
+    pub fn replace_recipe(
+        &mut self,
+        owner: &mut RuntimeOwner,
+        environment: &mut SessionEnvironment,
+        conversation: &mut ConversationOwner,
+        recipe: RecipeRequest,
+    ) -> Result<(), RuntimeChangeError> {
+        let mut runtime = owner.runtime.borrow_mut();
+        self.require_original(&runtime, environment)?;
+        let prepared = PreparedRecipe::prepare(
+            &runtime,
+            &self.before,
+            &self.conversation,
+            conversation,
+            recipe,
+        )?;
+        let rollback = environment.capture_rollback();
+        prepared.commit(&mut runtime, environment, conversation);
+        self.stage = Stage::Selected {
+            runtime: runtime.capture_selection(),
+            environment: rollback,
+        };
+        Ok(())
+    }
+
+    pub fn refresh_account(
+        &mut self,
+        owner: &RuntimeOwner,
+        environment: &mut SessionEnvironment,
+        request: AccountRefresh,
+    ) -> Result<(), RuntimeChangeError> {
+        let runtime = owner.runtime.borrow();
+        self.require_original(&runtime, environment)?;
+        let subscription = request.subscription.map(decode_subscription).transpose()?;
+        if !runtime.keeps_launch_source(&request.mode, &request.source, subscription.as_ref()) {
+            return Err(RuntimeChangeError::SourceChanged);
+        }
+        let rollback = environment.capture_rollback();
+        environment.select_account(request.environment);
+        self.stage = Stage::Selected {
+            runtime: runtime.capture_selection(),
+            environment: rollback,
+        };
+        Ok(())
+    }
+
+    pub fn rollback(
+        &mut self,
+        owner: &mut RuntimeOwner,
+        environment: &mut SessionEnvironment,
+        conversation: &mut ConversationOwner,
+    ) -> bool {
+        let Stage::Selected {
+            runtime: selected,
+            environment: rollback,
+        } = &self.stage
+        else {
+            return false;
+        };
+        if !owner.runtime.borrow().selection_current(selected)
+            || !conversation.same_session(&self.conversation)
+            || !environment.restore(rollback)
+        {
+            return false;
+        }
+        self.stage = Stage::RolledBack;
+        owner.restore(&self.before);
+        *conversation = self.conversation.clone();
+        true
+    }
+
+    fn require_original(
+        &self,
+        runtime: &Runtime,
+        environment: &SessionEnvironment,
+    ) -> Result<(), RuntimeChangeError> {
+        if let Stage::Captured {
+            runtime: selected,
+            environment: scope,
+        } = &self.stage
+            && runtime.selection_current(selected)
+            && environment.launch_current(scope, &[])
+        {
+            return Ok(());
+        }
+        Err(RuntimeChangeError::OriginalChanged)
+    }
+}
