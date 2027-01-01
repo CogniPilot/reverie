@@ -724,6 +724,31 @@ it('refuses held storage for another phase, missing authority or a changed origi
   }
 });
 
+it('waits for the published original flight to finish without continuing or accepting its busy hold as ready', async () => {
+  const published = originalSelection('ready', 'held', ['observe']);
+  const busy = { ...published, operation: { ...published.operation, code: 'DOCKER_CONTINUATION_BUSY' } };
+  for (const knownReply of [true, false]) {
+    const ports = recoveryPorts([busy, busy, originalSelection('ready', 'ready', ['observe'])]);
+    expect((await completePlanOfficeOriginal(expectedRecovery, knownReply, ports)).state).toBe('ready');
+    expect(ports.observe).toHaveBeenCalledTimes(3);
+    expect(ports.pause).toHaveBeenCalledTimes(2);
+    expect(ports.continueOriginal).not.toHaveBeenCalled();
+  }
+  const stalled = recoveryPorts([busy]);
+  await expect(completePlanOfficeOriginal(expectedRecovery, true, stalled)).rejects.toThrow('not confirmed Ready');
+  expect(stalled.observe).toHaveBeenCalledTimes(180);
+  expect(stalled.continueOriginal).not.toHaveBeenCalled();
+  for (const operation of [
+    { ...busy.operation, phase: 'provider-issued' },
+    { ...busy.operation, allowedActions: ['observe', 'continue'] },
+    { ...busy.operation, code: 'DOCKER_CONTINUATION_FOREIGN_PROVIDER' },
+  ]) {
+    const refused = recoveryPorts([{ ...busy, operation }]);
+    await expect(completePlanOfficeOriginal(expectedRecovery, true, refused)).rejects.toThrow('Original recovery held');
+    expect(refused.continueOriginal).not.toHaveBeenCalled();
+  }
+});
+
 it('never repeats a continuation phase and bounds all original observation attempts', async () => {
   const ports = recoveryPorts([originalSelection()]);
   await expect(completePlanOfficeOriginal(expectedRecovery, true, ports)).rejects.toThrow('not confirmed Ready');
