@@ -1156,7 +1156,7 @@ async function planLayoutFixture(page: Page, respond: (route: Route) => Promise<
   await page.addScriptTag({
     content: `const B={planBurn:${JSON.stringify(accounts)}};
       let planAllocations={employees:[${JSON.stringify(planEmployee)}],accounts:[]};
-      let pendingPlanRequests=[],planMembersBusy=false,planMembersError=false,planMoveActivityBusy=false;
+      let pendingPlanRequests=[],planMembersBusy=false,planMembersError=false,planMoveActivityBusy=false,planMoveActivityScope={};
       const fmt=()=>'', esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
       ${methods}
       window.__openPlanMove=openPlanMove;

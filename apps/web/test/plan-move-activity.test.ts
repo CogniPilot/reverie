@@ -19,9 +19,11 @@ function harness() {
   const request = vi.fn().mockResolvedValue([move]);
   const show = vi.fn();
   const context = {
+    B: { planBurn: [] as unknown[] | undefined },
     document: dom.window.document,
     window: dom.window,
     planMoveActivityBusy: false,
+    planMoveActivityScope: {},
     planMoveRequest: request,
     showPlanMoveProgress: show,
   };
@@ -32,6 +34,72 @@ function harness() {
 }
 
 describe('background plan move feedback', () => {
+  it('does not read move activity before the feed offers plan visibility', async () => {
+    const h = harness();
+    try {
+      h.context.B.planBurn = undefined;
+      await h.refresh();
+      expect(h.request).not.toHaveBeenCalled();
+      expect(h.panel.hidden).toBe(true);
+      expect(h.list.textContent).toBe('');
+      h.context.B.planBurn = [];
+      await h.refresh();
+      expect(h.request).toHaveBeenCalledTimes(1);
+      expect(h.list.textContent).toContain('Casey');
+    } finally {
+      h.dom.window.close();
+    }
+  });
+
+  it.each(['resolve', 'reject'])('discards an in-flight %s after plan visibility changes', async (outcome) => {
+    const h = harness();
+    try {
+      await h.refresh();
+      let resolve!: (value: unknown) => void;
+      let reject!: (error: Error) => void;
+      h.request.mockReturnValueOnce(
+        new Promise((done, fail) => {
+          resolve = done;
+          reject = fail;
+        })
+      );
+      const pending = h.refresh();
+      h.context.B.planBurn = undefined;
+      await h.refresh();
+      expect(h.panel.hidden).toBe(true);
+      expect(h.list.textContent).toBe('');
+      h.context.B.planBurn = [];
+      if (outcome === 'resolve') resolve([move]);
+      else reject(new Error('offline'));
+      await pending;
+      expect(h.panel.hidden).toBe(true);
+      expect(h.list.textContent).toBe('');
+      expect(h.context.planMoveActivityBusy).toBe(false);
+      expect(h.request).toHaveBeenCalledTimes(2);
+      await h.refresh();
+      expect(h.list.textContent).toContain('Casey');
+    } finally {
+      h.dom.window.close();
+    }
+  });
+
+  it('does not reopen a retained inspector button after visibility is lost', async () => {
+    const h = harness();
+    try {
+      const dialog = h.dom.window.document.getElementById('moveDlg') as HTMLDialogElement;
+      dialog.showModal = vi.fn();
+      await h.refresh();
+      const button = h.list.querySelector('button')!;
+      h.context.B.planBurn = undefined;
+      await h.refresh();
+      button.click();
+      expect(dialog.showModal).not.toHaveBeenCalled();
+      expect(h.show).not.toHaveBeenCalled();
+    } finally {
+      h.dom.window.close();
+    }
+  });
+
   it.each(['owed', 'unconfirmed'])('keeps completed-but-%s handoffs among active operations', async (handoffState) => {
     const h = harness();
     try {

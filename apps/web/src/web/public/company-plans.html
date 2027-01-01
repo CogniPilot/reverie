@@ -138,6 +138,7 @@
         planMembersError = false;
       let pendingPlanRequests = [];
       let planMoveActivityBusy = false;
+      let planMoveActivityScope = {};
       let localPlans = [],
         localGpu = null,
         localSessions = [],
@@ -323,6 +324,7 @@
           const next = j && j.data ? j.data : j;
           if (!next || !Array.isArray(next.issues)) throw new Error('unexpected reply');
           B = next;
+          void refreshPlanMoveActivity();
           TZ = B.timeZone || TZ;
           failures = 0;
           banner.hidden = true;
@@ -1423,15 +1425,34 @@
         );
       }
 
+      function clearPlanMoveActivity(panel) {
+        planMoveActivityScope = {};
+        const list = panel.querySelector('[data-move-activity-list]');
+        list.replaceChildren();
+        delete list.dataset.snapshot;
+        panel.querySelector('[data-move-activity-status]').textContent = '';
+        panel.hidden = true;
+      }
+
       async function refreshPlanMoveActivity() {
         const panel = document.getElementById('planMoveActivity');
-        if (!panel || planMoveActivityBusy || document.hidden) return;
+        if (!panel) return;
+        if (!B?.planBurn) {
+          clearPlanMoveActivity(panel);
+          return;
+        }
+        if (planMoveActivityBusy || document.hidden) return;
         if (window.frameElement && !window.frameElement.getClientRects().length) return;
         planMoveActivityBusy = true;
+        const scope = planMoveActivityScope;
         const status = panel.querySelector('[data-move-activity-status]'),
           list = panel.querySelector('[data-move-activity-list]');
         try {
           const records = await planMoveRequest('/api/plans/moves/recent');
+          if (scope !== planMoveActivityScope || !B?.planBurn) {
+            clearPlanMoveActivity(panel);
+            return;
+          }
           if (!Array.isArray(records)) throw new Error('Invalid move status');
           const active = records.filter(planMoveHasPendingWork),
             recent = records.filter((record) => !planMoveHasPendingWork(record)).slice(0, 5),
@@ -1464,6 +1485,7 @@
               detail.textContent = record.error || '';
               detail.hidden = !record.error;
               button.onclick = () => {
+                if (scope !== planMoveActivityScope || !B?.planBurn) return;
                 const dialog = document.getElementById('moveDlg');
                 if (!dialog || dialog.open) return;
                 dialog.showModal();
@@ -1477,10 +1499,8 @@
               [...list.querySelectorAll('[data-move-id]')].find((button) => button.dataset.moveId === focused)?.focus();
           }
         } catch (error) {
-          if (error.status === 401 || error.status === 403) {
-            list.replaceChildren();
-            delete list.dataset.snapshot;
-            panel.hidden = true;
+          if (scope !== planMoveActivityScope || !B?.planBurn || error.status === 401 || error.status === 403) {
+            clearPlanMoveActivity(panel);
           } else {
             panel.hidden = false;
             status.textContent =
@@ -2046,7 +2066,6 @@
       });
       setInterval(tick, 30e3);
       load().then(tick);
-      void refreshPlanMoveActivity();
     </script>
   </body>
 </html>
