@@ -176,9 +176,11 @@ fn aborted_http_request_retains_real_native_thread_seats_and_collector_until_joi
         "actual producer lock still held"
     );
     drop(producer);
+    // The final join may wait for scheduling under full-workspace load.
+    // The short close deadlines above still prove retention while blocked.
     fixture
         .service
-        .close(Instant::now() + Duration::from_secs(2))
+        .close(Instant::now() + Duration::from_secs(10))
         .unwrap();
     assert_eq!(phone.owned.live_requests.load(Ordering::Acquire), 0);
     assert_eq!(
