@@ -1,17 +1,16 @@
 /**
- * Unit tests for the docker launch/kill command builders in tmux-manager.ts
+ * Unit tests for the Docker launch and teardown builders in tmux-manager.ts
  * (mirror of test/remote-ssh-options.test.ts). Pure string assertions: the
  * escaping must survive bash -c -> docker exec -> sh -lc -> tmux.
  */
 import { describe, it, expect } from 'vitest';
 import {
   buildDockerLaunchCommand,
-  buildDockerKillCommand,
   buildDockerStopCommand,
   buildDockerRemoveCommand,
-  dockerTmuxSessionName,
   type DockerLaunchOptions,
 } from '../src/tmux-manager.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { DEFAULT_AGENT_IMAGE, toSessionDocker, type DockerCreateContext } from '../src/docker-hosts.js';
 import type { DockerCase, DockerHost, SessionMode } from '../src/types.js';
 
@@ -50,13 +49,13 @@ function launchOpts(overrides: Partial<DockerLaunchOptions> = {}): DockerLaunchO
   };
 }
 
-describe('dockerTmuxSessionName', () => {
+describe('in-container tmux name', () => {
   it('is stable from the first 8 chars of the sessionId', () => {
-    expect(dockerTmuxSessionName('1a2b3c4d5e6f')).toBe('reverie-dkr-1a2b3c4d');
+    expect(nativeOffice().officeDockerPaneBinding('1a2b3c4d5e6f', false).target).toBe('reverie-dkr-1a2b3c4d');
   });
   it('deliberately FAILS the in-container adopt guard', () => {
     // 'k'/'r' are not hex, so an in-container Reverie never adopts our session
-    expect(SAFE_MUX_NAME_PATTERN.test(dockerTmuxSessionName('1a2b3c4d5e6f'))).toBe(false);
+    expect(SAFE_MUX_NAME_PATTERN.test(nativeOffice().officeDockerPaneBinding('1a2b3c4d5e6f', false).target)).toBe(false);
   });
 });
 
@@ -213,15 +212,25 @@ describe('buildDockerLaunchCommand', () => {
   });
 });
 
-describe('buildDockerKillCommand (multi-session safe)', () => {
-  it('kills ONLY this session in-container tmux, never the shared container', () => {
-    const docker = toSessionDocker(HOST, CASE);
-    const cmd = buildDockerKillCommand({ docker, sessionId: '1a2b3c4d5e6f' });
-    expect(cmd).toBe(
-      "docker exec 'reverie-case-myproj' tmux -L 'reverie-docker' kill-session -t 'reverie-dkr-1a2b3c4d'"
-    );
-    expect(cmd).not.toContain('docker stop');
-    expect(cmd).not.toContain('docker rm');
+describe('in-container pane identity', () => {
+  it('uses one key per new launch and reuses it only on a reconnect', () => {
+    const key = (program: string) => /REVERIE_DOCKER_PANE_KEY=([a-f0-9]{32})/.exec(program)?.[1];
+    const first = buildDockerLaunchCommand(launchOpts());
+    const original = key(first);
+    expect(original).toHaveLength(32);
+    expect(key(buildDockerLaunchCommand(launchOpts()))).not.toBe(original);
+    expect(buildDockerLaunchCommand(launchOpts({ paneKey: original }))).toBe(first);
+    expect(first).toContain('=reverie-dkr-1a2b3c4d:');
+    expect(first).toContain('-poqF');
+    expect(first).toContain('@reverie_docker_pane');
+    expect(first).toContain('#{REVERIE_DOCKER_PANE_KEY}:#{session_name}:#{session_id}:#{pane_id}:#{pane_pid}');
+    expect(first.indexOf('@reverie_docker_pane')).toBeGreaterThan(first.indexOf('new-session -A'));
+    expect(first).not.toMatch(/kill-session|docker stop|docker rm/);
+  });
+
+  it('rejects a malformed receipt or a nonliteral session name', () => {
+    expect(() => buildDockerLaunchCommand(launchOpts({ paneKey: 'old' }))).toThrow();
+    expect(() => buildDockerLaunchCommand(launchOpts({ sessionId: 'name:other' }))).toThrow();
   });
 });
 

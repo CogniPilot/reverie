@@ -27,7 +27,6 @@ import {
   buildDockerLaunchCommand,
   buildDockerStopCommand,
   buildDockerRemoveCommand,
-  buildDockerKillCommand,
 } from '../src/tmux-manager.js';
 import type { DockerCase, DockerHost, SessionDocker } from '../src/types.js';
 
@@ -217,12 +216,12 @@ describe('adopted container: mutating verbs fail closed at the builder', () => {
     await expect(removeDockerContainer(docker)).rejects.toThrow(/does not own its lifecycle/);
   });
 
-  it('still allows killing THIS session in-container tmux, never the container', () => {
-    const kill = buildDockerKillCommand({ docker, sessionId: '00000033-003e-4000-8000-000000000058' });
-    expect(kill).toContain('tmux');
-    expect(kill).toContain('kill-session');
-    expect(kill).not.toContain('docker stop');
-    expect(kill).not.toContain('docker rm');
+  it('marks the inner pane without managing the adopted container', () => {
+    const program = launchFor(docker);
+    expect(program).toContain('REVERIE_DOCKER_PANE_KEY=');
+    expect(program).toContain('@reverie_docker_pane');
+    expect(program).not.toContain('docker stop');
+    expect(program).not.toContain('docker rm');
   });
 
   it('still permits every verb for an owned container', () => {

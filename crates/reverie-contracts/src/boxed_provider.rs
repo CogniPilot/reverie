@@ -10,7 +10,7 @@ mod work;
 
 use crate::js_json::{self, Object, Value};
 pub use activity::PlanActivity;
-pub use command::{ENVIRONMENT, Namespace, PROBE_LABEL, PROGRAM, Probe, ProbeMode};
+pub use command::{ENVIRONMENT, Namespace, PROBE_LABEL, PROGRAM, Probe, ProbeMode, TMUX};
 pub use decision::DecisionSelection;
 pub use exit::{EXIT_LINE_UNITS, EXIT_LINES, Exit, exit_lines, redact_output};
 pub use goals::{GoalObservation, IdleEvidence};

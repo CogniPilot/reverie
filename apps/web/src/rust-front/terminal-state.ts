@@ -63,7 +63,9 @@ export interface OwnerMuxSession {
   generation: number;
   /** The generation at which this row was registered. A respawn keeps it. */
   born: number;
-  /** The saved row, with its properties in the order the console wrote them. */
+  /** The original inner launch, separate from the row used for console events. */
+  readonly dockerPaneKey?: string;
+  /** The visible properties in the order the console wrote them. */
   row: Record<string, unknown>;
 }
 
@@ -140,7 +142,12 @@ function session(value: unknown): OwnerMuxSession | undefined {
   const row = item && shaped(item.row, Object.keys(item.row ?? {}));
   if (!item || !row || typeof item.sessionId !== 'string' || row.sessionId !== item.sessionId) return undefined;
   if (!counter(item.generation, 1) || !counter(item.born, 1) || item.born > item.generation) return undefined;
-  return { sessionId: item.sessionId, generation: item.generation, born: item.born, row };
+  const key = row.dockerPaneKey;
+  delete row.dockerPaneKey;
+  return {
+    sessionId: item.sessionId, generation: item.generation, born: item.born, row,
+    ...(typeof key === 'string' ? { dockerPaneKey: key } : {}),
+  };
 }
 
 function mutation(value: unknown): OwnerMuxMutation | undefined {

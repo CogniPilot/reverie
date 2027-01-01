@@ -1,5 +1,5 @@
 //! Create under a registry claim before and after the caller's provider dispatch admission.
-use super::{Mux, Registry, new_record};
+use super::{DOCKER_PANE, Mux, Registry, end, new_record};
 use crate::office_terminals::effects::SESSION_SETUP;
 use reverie_contracts::{
     js_json::Value,
@@ -56,6 +56,14 @@ impl Mux {
             return Err(Refusal::INVALID);
         };
         let mut row = new_record(&Document::parse(row).ok_or(Refusal::INVALID)?)?;
+        if row.get(DOCKER_PANE).is_some() {
+            let key = row.text(DOCKER_PANE).ok_or(Refusal::INVALID)?;
+            if end::inner(&row).is_none()
+                || !program.contains(&format!("REVERIE_DOCKER_PANE_KEY={key}"))
+            {
+                return Err(Refusal::INVALID);
+            }
+        }
         let launch = PaneLaunch {
             program,
             boxed: request.boxed,

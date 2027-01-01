@@ -506,7 +506,8 @@ async fn standalone_loads_existing_terminal_inventory_for_the_owner() {
     let original = json!([
         {"sessionId":"restored-a","muxName":"reverie-a","pid":10,"discovered":true},
         {"sessionId":"saved-a","muxName":"reverie-a","pid":11,"workingDir":"/workspace",
-          "remote":{"host":"synthetic.test","owned":false},"tmuxSocket":"old"},
+          "remote":{"host":"synthetic.test","owned":false},"tmuxSocket":"old",
+          "dockerPaneKey":"a".repeat(32)},
         {"sessionId":"restored-b","muxName":"reverie-b","pid":12,"discovered":true}
     ]);
     data.write("mux-sessions.json", original.clone());

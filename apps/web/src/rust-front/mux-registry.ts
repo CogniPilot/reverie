@@ -22,7 +22,11 @@ import type { Ended, EndScope, PaneLaunch, PaneRestart, TmuxEffects, ViewerRegis
 export type MuxClaim = object;
 
 /** Slots for the owner's timestamps and pane PID preserve the saved record's property order. */
-export type MuxCreation = Omit<MuxSession, 'pid' | 'createdAt'> & {pid: null; createdAt: null};
+export type MuxCreation = Omit<MuxSession, 'pid' | 'createdAt'> & {
+  pid: null;
+  createdAt: null;
+  dockerPaneKey?: string;
+};
 
 /** What the mux manager needs of a registry, whoever holds it. */
 export interface MuxRegistry {
@@ -37,6 +41,7 @@ export interface MuxRegistry {
   current(registration: NativeMuxRegistration, name: string | undefined, pid: number | undefined): boolean;
   /** The owner's registration of `row` while it is the row registered under `id`. */
   registration(id: string, row: MuxSession): ViewerRegistration | undefined;
+  dockerPaneKey(row: MuxSession): string | undefined;
   beginMutation(id: string): MuxClaim | null;
   mutating(id: string): boolean;
   ownsMutation(claim: MuxClaim): boolean;
@@ -242,6 +247,14 @@ export class LaneRegistry implements MuxRegistry {
     this.sync();
     const entry = this.entries.get(id);
     return entry?.row === row ? { sessionId: id, generation: entry.generation } : undefined;
+  }
+
+  /** Only the owner's original publication can supply a key for a respawn. */
+  dockerPaneKey(row: MuxSession): string | undefined {
+    const { sessions } = this.sync();
+    const entry = this.entries.get(row.sessionId);
+    if (entry?.row !== row) return undefined;
+    return sessions.find(item => item.sessionId === row.sessionId && item.generation === entry.generation)?.dockerPaneKey;
   }
 
   beginMutation(id: string): MuxClaim | null {

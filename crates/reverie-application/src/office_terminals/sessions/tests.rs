@@ -5,6 +5,39 @@ const CHANGED: &str = include_str!("../../../tests/fixtures/mux-sessions/changed
 const EMPTY: &str = include_str!("../../../tests/fixtures/mux-sessions/empty.json");
 
 #[test]
+fn a_restart_only_keeps_its_own_publication_through_viewer_confirmation() {
+    let (mut sessions, [original, ..]) = created();
+    let id = original.session_id.clone();
+    let claim = sessions.begin(id.clone()).unwrap();
+    let target = sessions.mutation_target(&claim).unwrap();
+    sessions.begin_respawn(&claim, &target).unwrap();
+    let published = sessions.respawned(&claim, &target, 4242).unwrap();
+    assert_ne!(published, original);
+    sessions
+        .change(&published, |row| {
+            row.set("attached", value("true"));
+        })
+        .unwrap();
+    assert_eq!(sessions.owned().as_slice(), std::slice::from_ref(&claim));
+    let owner = sessions.get(&id).unwrap().record.get("owner").cloned();
+    sessions
+        .change(&published, |row| {
+            row.set("owner", value(r#""other""#));
+        })
+        .unwrap();
+    sessions
+        .change(&published, |row| {
+            row.set("owner", owner);
+        })
+        .unwrap();
+    assert!(sessions.owned().is_empty());
+    assert!(sessions.mutating(&id));
+    sessions.release(&claim, Claimant::Console);
+    assert!(!sessions.mutating(&id));
+    assert_eq!(sessions.get(&id).unwrap().registration, published);
+}
+
+#[test]
 fn an_owner_change_invalidates_the_restart_even_if_old_metadata_is_restored() {
     let (mut sessions, [registration, ..]) = created();
     let claim = sessions.begin(registration.session_id.clone()).unwrap();

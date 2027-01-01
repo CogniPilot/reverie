@@ -17,11 +17,8 @@ import {
   TmuxManager,
   buildDockerLaunchCommand,
   buildSpawnCommand,
-  buildDockerKillCommand,
-  dockerProviderExitEvidenceCommands,
-  DOCKER_PROVIDER_EXIT_EVIDENCE_SECONDS,
-  DOCKER_PROVIDER_LAUNCH_WINDOW_SECONDS,
 } from '../src/tmux-manager.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { dockerProviderSocketLabel } from '../src/docker-employee-provider-view-native.js';
 import { rebootRestoreLaunchConfig, rebootResumeTarget } from '../src/utils/native-thread-profile.js';
 import { tmuxSourceCommands } from '../src/tmux-source-command.js';
@@ -158,9 +155,9 @@ describe('boxed original provider publication', () => {
       expect(command).toContain('start-server');
       expect(command).toContain('attach-session');
       expect(command.split(label)).toHaveLength(3);
-      expect(buildDockerKillCommand({ docker: f.place, sessionId: sid })).toContain(
-        '-L ' + shellescape(label) + ' kill-session'
-      );
+      expect(command).toMatch(/REVERIE_DOCKER_PANE_KEY=[a-f0-9]{32}/);
+      expect(command).toContain('reverie_docker_pane');
+      expect(command).toContain('=reverie-dkr-' + sid + ':');
       expect(() => buildDockerLaunchCommand({ ...f.opts, continuationLaunch: owner })).toThrow('already held');
     }
   );
@@ -285,6 +282,7 @@ describe('boxed original provider publication', () => {
     buildDockerLaunchCommand({
       ...f.opts,
       canonicalCommand,
+      paneKey: 'f'.repeat(32),
       execEnvNames,
       continuationLaunch: owner,
       captureExecution: (command) => {
@@ -307,7 +305,8 @@ describe('boxed original provider publication', () => {
       '/bin/reverie-model-relay >/dev/null 2>&1 & } ; ';
     expect(hands.script).toContain(
       tmuxSourceCommands([
-        ['new-session', '-d', '-s', hands.target, '-c', hands.f.place.containerWorkdir, relay + 'reverie-hands'],
+        ['new-session', '-d', '-s', hands.target, '-e', 'REVERIE_DOCKER_PANE_KEY=' + 'f'.repeat(32),
+          '-c', hands.f.place.containerWorkdir, relay + 'reverie-hands'],
       ])
     );
     // A CLI on a subscription asks for no relay and gets no harness names.
@@ -318,36 +317,32 @@ describe('boxed original provider publication', () => {
   it('keeps the pane of a provider that dies at once, before that provider can start', () => {
     for (const mode of ['hands', 'claude'] as const) {
       const run = launched(mode, mode === 'hands' ? 'reverie-hands' : 'claude --resume x');
-      const evidence = dockerProviderExitEvidenceCommands(run.target).map((command) => tmuxSourceCommands([command]));
+      const binding = nativeOffice().officeDockerPaneBinding(sid, true, 'f'.repeat(32));
+      const evidence = binding.exitEvidence.map((command) => tmuxSourceCommands([command]));
       const session = run.script.indexOf('"new-session"');
       expect(session).toBeGreaterThan(0);
+      expect(run.script.indexOf(tmuxSourceCommands([binding.record]))).toBeGreaterThan(session);
+      expect(evidence).toHaveLength(2);
       for (const line of evidence) {
         const at = run.script.indexOf(line);
         expect(at, line).toBeGreaterThan(0);
         expect(at).toBeLessThan(session);
       }
     }
-    expect(dockerProviderExitEvidenceCommands('reverie-dkr-' + sid)).toEqual([
-      ['set-option', '-g', 'remain-on-exit', 'failed'],
-      [
-        'set-hook',
-        '-g',
-        'pane-died',
-        'if-shell -F "#{e|<:#{e|-:#{pane_dead_time},#{session_created}},' +
-          DOCKER_PROVIDER_LAUNCH_WINDOW_SECONDS +
-          '}" "run-shell -d ' +
-          DOCKER_PROVIDER_EXIT_EVIDENCE_SECONDS +
-          " -C 'kill-session -t reverie-dkr-" +
-          sid +
-          '\'" "kill-session -t reverie-dkr-' +
-          sid +
-          '"',
-      ],
-    ]);
-    expect(DOCKER_PROVIDER_LAUNCH_WINDOW_SECONDS).toBeGreaterThanOrEqual(60);
-    expect(DOCKER_PROVIDER_EXIT_EVIDENCE_SECONDS).toBeLessThanOrEqual(3600);
-    for (const target of ['reverie-dkr-x', 'other-' + sid, 'reverie-dkr-' + sid + '"; kill-server'])
-      expect(() => dockerProviderExitEvidenceCommands(target)).toThrow('Fixed boxed provider session required');
+    const binding = nativeOffice().officeDockerPaneBinding(sid, true);
+    const [option, hook] = binding.exitEvidence;
+    expect(option).toEqual(['set-option', '-g', 'remain-on-exit', 'failed']);
+    expect(hook!.slice(0, 3)).toEqual(['set-hook', '-g', 'pane-died']);
+    expect(hook![3]).toContain('#{e|<:#{e|-:#{pane_dead_time},#{session_created}},120}');
+    expect(hook![3]).toContain('run-shell -b -d 900 -C');
+    expect(hook![3]).toContain('##{pane_dead}');
+    expect(hook![3]).toContain('##{REVERIE_DOCKER_PANE_KEY}');
+    expect(hook![3]).toContain('kill-session -t #{pane_id}');
+    const other = nativeOffice().officeDockerPaneBinding('11111111-1111-4111-8111-111111111111', true);
+    expect(other.exitEvidence).toEqual(binding.exitEvidence);
+    for (const id of ['x', 'other-' + sid, sid + '"; kill-server'])
+      expect(() => nativeOffice().officeDockerPaneBinding(id, true)).toThrow('Invalid container launch identity');
+    expect(nativeOffice().officeDockerPaneBinding(sid, false).exitEvidence).toEqual([]);
   });
   it('saved Docker placement cannot admit an existing provider viewer or a first provider', () => {
     const f = fixture();

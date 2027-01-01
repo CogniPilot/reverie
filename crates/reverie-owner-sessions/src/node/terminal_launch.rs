@@ -3,7 +3,44 @@
 use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
 use reverie_contracts::tmux_source;
+use reverie_core::docker_pane::DockerPane;
 use reverie_host::local_shell;
+
+#[napi(object)]
+pub struct OfficeDockerPane {
+    pub key: String,
+    pub target: String,
+    pub environment: String,
+    pub record: Vec<String>,
+    pub exit_evidence: Vec<Vec<String>>,
+}
+
+/// Only new launches receive a fresh marker. A reattachment can present
+/// its original session key without replacing an existing pane's receipt.
+#[napi]
+pub fn office_docker_pane_binding(
+    id: String,
+    employee: bool,
+    previous: Option<String>,
+) -> napi::Result<OfficeDockerPane> {
+    let key = if let Some(key) = previous {
+        key
+    } else {
+        let mut bytes = [0; 16];
+        getrandom::getrandom(&mut bytes)
+            .map_err(|_| napi::Error::from_reason("Container launch identity unavailable"))?;
+        format!("{:032x}", u128::from_ne_bytes(bytes))
+    };
+    let pane = DockerPane::checked(&id, employee, &key)
+        .ok_or_else(|| napi::Error::from_reason("Invalid container launch identity"))?;
+    Ok(OfficeDockerPane {
+        key,
+        target: pane.target().to_owned(),
+        environment: pane.environment(),
+        record: pane.record(),
+        exit_evidence: pane.exit_evidence(),
+    })
+}
 
 #[napi]
 pub fn office_resolve_local_shell(configured: Option<String>) -> String {

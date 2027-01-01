@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) const TMUX: &str = "/opt/reverie-worker-tools/bin/tmux";
+pub(super) use reverie_contracts::boxed_provider::TMUX;
 
 fn worker_tools_directory() -> Result<()> {
     for path in ["/", "/opt", "/opt/reverie-worker-tools"] {

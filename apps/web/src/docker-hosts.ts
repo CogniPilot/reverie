@@ -14,8 +14,8 @@
  *  - `buildDockerBaseArgs()` / `buildDockerCreateArgs()` (mirror of `buildSshConnectionArgs`)
  *  - `checkDockerAvailable()` / `checkDockerTmuxAvailable()` (mirror of `checkRemoteTmuxAvailable`)
  *
- * The launch/kill command orchestration (`buildDockerLaunchCommand`,
- * `buildDockerKillCommand`, `dockerTmuxSessionName`) lives in `tmux-manager.ts`.
+ * The launch renderer lives in `tmux-manager.ts`. The Rust terminal owner
+ * ends the original inner pane after publishing the local removal.
  *
  * @module docker-hosts
  */
@@ -298,7 +298,7 @@ export function toSessionDocker(host: DockerHost, dockerCase: DockerCase): Sessi
  * One container may back SEVERAL adopted cases, each pointing at a different
  * directory inside it — that is the whole reason to adopt the same container
  * twice, and it is safe because the in-container tmux session is named per
- * SESSION (`dockerTmuxSessionName`, `reverie-dkr-<id8>`) and not per case, so a
+ * SESSION (`reverie-dkr-<id8>`) and not per case, so a
  * session teardown kills exactly one session and its siblings on the shared
  * in-container tmux server are untouched. Nothing else reaches an adopted
  * container's lifecycle either: stop/remove throw at the builder, recreate

@@ -12,7 +12,7 @@ use reverie_core::{ids::NativeOperationId, provider_hooks::Generation};
 
 pub(super) mod release;
 
-pub(super) const START_MARKER: &str = "@reverie-provider-recovery-start";
+pub(super) use reverie_core::docker_pane::RECOVERY_START as START_MARKER;
 const ISSUED: &str = "reverie-fresh-start-issued";
 const FIELDS: [&str; 9] = [
     "pid",

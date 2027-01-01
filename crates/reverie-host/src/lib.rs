@@ -13,6 +13,7 @@ pub mod console_pty;
 pub mod creation_budget;
 pub mod deployment_snapshot;
 pub mod device_policy;
+pub mod docker_pane;
 pub mod docker_viewer_evidence;
 pub mod embeddings;
 pub mod engine_metadata;

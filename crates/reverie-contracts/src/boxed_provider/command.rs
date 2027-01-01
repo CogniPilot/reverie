@@ -4,6 +4,7 @@ use crate::cli_launch::FreshClaudeLaunch;
 use reverie_core::ids::{ContainerId, NativeOperationId, ProfileSessionId};
 
 pub const PROGRAM: &str = "/opt/reverie-worker-tools/reverie-docker-resources";
+pub const TMUX: &str = "/opt/reverie-worker-tools/bin/tmux";
 pub const PROBE_LABEL: &str = "org.reverie.worker-provider-probe";
 pub const ENVIRONMENT: &[&str] = &[
     "TMUX=",

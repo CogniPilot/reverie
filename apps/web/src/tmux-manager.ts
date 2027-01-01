@@ -351,15 +351,7 @@ export function buildSpawnCommand(options: {
  * adopts, resizes or respawns our session.
  */
 const DOCKER_TMUX_SOCKET = 'reverie-docker';
-/**
- * Deterministic, reattach-stable in-container tmux session name. Derived from the
- * same stable field the local muxName uses (first 8 chars of the sessionId), so a
- * reconnect re-issues the exact same `new-session -A` and lands back in the SAME
- * in-container session. The `dkr` letters make it fail SAFE_MUX_NAME_PATTERN.
- */
-export function dockerTmuxSessionName(sessionId: string): string {
-  return `reverie-dkr-${sessionId.slice(0, 8)}`;
-}
+
 
 /** Resume ids are UUID-ish; reject anything with shell metacharacters (defensive). */
 const RESUME_ID_SAFE = /^[A-Za-z0-9._-]+$/;
@@ -398,7 +390,7 @@ export function claudeDockerPaneCommand(modeCommand: string, sessionId: string, 
   return renderClaudeLaunch(ids.map((id) => ({ id, command: leg(`--resume ${id}`) })), leg(`--session-id ${sessionId}`));
 }
 
-/** Fully-resolved inputs for buildDockerLaunchCommand (pure). */
+/** Fully resolved inputs for the container launch renderer. */
 export interface DockerLaunchOptions {
   mode: SessionMode;
   docker: SessionDocker;
@@ -421,34 +413,50 @@ export interface DockerLaunchOptions {
   canonicalCommand?: string;
   continuationLaunch?: DockerEmployeeProviderLaunch;
   continuationView?: DockerEmployeeProviderView;
+  /** Original in-container launch, supplied only by the mux owner. */
+  paneKey?: string;
+  capturePaneKey?: (key: string) => void;
   /** Private Manager issuance metadata; never supplied by HTTP or saved JSON. */
   captureExecution?: (command: DockerViewerCommand) => void;
 }
 
-/** One boxed renderer for the actual dispatcher and its recording test port. */
-function boxedMuxCommand(options: CreateSessionOptions | RespawnPaneOptions,
-  captureExecution: (command: DockerViewerCommand) => void, statusLineCommand?: string): string {
-  const docker = options.docker;
-  if (!docker?.continuation) throw Error('Original boxed placement required');
-  const launch = options.dockerContinuationLaunch;
-  const freshClaudeConversation = launch && DockerEmployeeProviderLaunch.prototype.freshConversationForCommand.call(
-    launch, options.sessionId, docker,
-  );
-  const command = buildSpawnCommand({ ...options, boxedWorkerHooks: true,
-    sessionName: options.cliName, statusLineCommand, freshClaudeConversation });
-  return buildDockerLaunchCommand({
-    ...resolveDockerLaunchOptions(options.mode, docker, options.sessionId, options.resumeSessionId, options.claudeResumeCandidates),
+/** Share the original arguments, registration and execution evidence between
+ * initial launches and respawns. Only an actual launch has a pane key. */
+function dockerMuxCommand(
+  options: CreateSessionOptions | RespawnPaneOptions,
+  baseCommand: string,
+  statusLineCommand?: string,
+  previousKey?: string,
+) {
+  const { docker, mode, sessionId, dockerContinuationLaunch: launch } = options;
+  if (!docker) return undefined;
+  let command = baseCommand;
+  if (docker.continuation) {
+    const freshClaudeConversation = launch && DockerEmployeeProviderLaunch.prototype.freshConversationForCommand.call(
+      launch, sessionId, docker,
+    );
+    command = buildSpawnCommand({ ...options, boxedWorkerHooks: true,
+      sessionName: options.cliName, statusLineCommand, freshClaudeConversation });
+  }
+  let execution: DockerViewerCommand | undefined;
+  let paneKey: string | undefined;
+  const program = buildDockerLaunchCommand({
+    ...resolveDockerLaunchOptions(mode, docker, sessionId, options.resumeSessionId, options.claudeResumeCandidates),
     canonicalCommand: muxStartupProgram(command, options.niceConfig),
-    continuationLaunch: options.dockerContinuationLaunch, continuationView: options.dockerContinuationView,
-    execEnvNames: [...new Set([...(getCli(options.mode)?.env.dockerExecEnvNames ?? []), ...Object.keys(options.envOverrides ?? {})])],
-    captureExecution,
+    continuationLaunch: launch,
+    continuationView: options.dockerContinuationView,
+    execEnvNames: [...new Set([...(getCli(mode)?.env.dockerExecEnvNames ?? []), ...Object.keys(options.envOverrides ?? {})])],
+    paneKey: previousKey,
+    captureExecution: current => { execution = current; },
+    capturePaneKey: key => { paneKey = key; },
   });
+  return { program, execution, paneKey };
 }
 
 /**
  * Build the ONE `bash -c` launch string for a docker session: image-check ->
  * ensure (inspect-or-create) -> start -> `exec docker exec -it` into the durable
- * in-container tmux (resume-aware). PURE and unit-testable. The escaping survives
+ * in-container tmux (resume-aware). The escaping survives
  * four layers: shell-escaped outer `bash -c` argument -> the joined
  * command -> `docker exec … sh -lc '<tmux>'` -> tmux `'<paneCommand>'`.
  */
@@ -472,7 +480,9 @@ export function buildDockerLaunchCommand(opts: DockerLaunchOptions): string {
   const name = shellescape(docker.containerName);
   const workdir = shellescape(docker.containerWorkdir);
   const image = shellescape(docker.image);
-  const dkrName = dockerTmuxSessionName(sessionId);
+  const pane = nativeOffice().officeDockerPaneBinding(sessionId, false, opts.paneKey);
+  const dkrName = pane.target;
+  opts.capturePaneKey?.(pane.key);
   const sid = sessionId.slice(0, 8);
 
   let modeCommand =
@@ -493,7 +503,8 @@ export function buildDockerLaunchCommand(opts: DockerLaunchOptions): string {
   const tmuxInvocation = [
     `tmux -L ${DOCKER_TMUX_SOCKET} setenv -g REVERIE_SESSION_ID ${shellescape(sid)}`,
     'setenv -g REVERIE_MUX 1',
-    `new-session -A -s ${dkrName} -c ${workdir} ${shellescape(paneCommand)}`,
+    `new-session -A -s ${dkrName} -e ${shellescape(pane.environment)} -c ${workdir} ${shellescape(paneCommand)}`,
+    pane.record.map(shellescape).join(' '),
     `set -t ${dkrName} status off`,
     `set -t ${dkrName} mouse off`,
     `set -t ${dkrName} prefix C-q`,
@@ -585,31 +596,7 @@ function replacementExecutionEnvironment(opts: DockerLaunchOptions) {
     env.REVERIE_HOOK_GENERATION = opts.execEnv.REVERIE_HOOK_GENERATION;
   return { env, names: opts.execEnvNames.filter(key => names.has(key) || key === 'REVERIE_HOOK_GENERATION'), identityFile: paths.identityFile };
 }
-/** A provider that exits non-zero within this long of its launch keeps its pane. */
-export const DOCKER_PROVIDER_LAUNCH_WINDOW_SECONDS = 120;
-/** How long that dead pane, with the provider's last screen, is kept in the laptop. */
-export const DOCKER_PROVIDER_EXIT_EVIDENCE_SECONDS = 900;
-/**
- * tmux commands, run before the provider's session exists, that keep evidence
- * of a launch that dies at once. Without them the laptop's tmux server exits
- * with the provider and nothing it printed survives.
- *
- * Only a non-zero exit inside the launch window is kept, as a dead pane holding
- * the last screen and the exit status, and only for a bounded time; the session
- * is then closed exactly as it always was. A clean exit, and any exit after the
- * window, closes at once as before. The options are global because they must
- * be in force before the pane can die; this server hosts this one provider.
- */
-export function dockerProviderExitEvidenceCommands(target: string): string[][] {
-  if (!/^reverie-dkr-[0-9a-f-]{36}$/.test(target)) throw Error('Fixed boxed provider session required');
-  const close = 'kill-session -t ' + target;
-  const early = '#{e|<:#{e|-:#{pane_dead_time},#{session_created}},' + DOCKER_PROVIDER_LAUNCH_WINDOW_SECONDS + '}';
-  const keep = "run-shell -d " + DOCKER_PROVIDER_EXIT_EVIDENCE_SECONDS + " -C '" + close + "'";
-  return [
-    ['set-option', '-g', 'remain-on-exit', 'failed'],
-    ['set-hook', '-g', 'pane-died', 'if-shell -F "' + early + '" "' + keep + '" "' + close + '"'],
-  ];
-}
+
 /** First provider is private one-attempt authority; normal restores only attach. */
 function buildDockerEmployeeContinuationCommand(opts:DockerLaunchOptions):string {
  const {docker,sessionId}=opts,placement=docker.continuation!;
@@ -621,7 +608,7 @@ function buildDockerEmployeeContinuationCommand(opts:DockerLaunchOptions):string
  const selectedEnvironment=replacementExecutionEnvironment(opts);
  if(docker.engine!=='docker'||docker.context!==undefined||docker.daemonHost!=='unix:///run/reverie-engine/docker.sock')throw Error('Fixed boxed Docker command required');
  const rawBase=['/bin/docker','--host','unix:///run/reverie-engine/docker.sock'];
- const base=rawBase.map(shellescape).join(' '),name=shellescape(docker.containerName),target='reverie-dkr-'+sessionId;
+ const base=rawBase.map(shellescape).join(' '),name=shellescape(docker.containerName);
  const runtimeNamespace=placement.planReplacement?.runtimeNamespace, socket=shellescape(dockerProviderSocketLabel(sessionId,runtimeNamespace));
  const env={...selectedEnvironment.env,LD_PRELOAD:'',LD_AUDIT:'',LD_LIBRARY_PATH:'',GCONV_PATH:'',LOCPATH:'',GLIBC_TUNABLES:'',OPENSSL_CONF:'',OPENSSL_MODULES:'',OPENSSL_ENGINES:'',LOCALE_ARCHIVE:'/opt/reverie-worker-tools/share/locale/locale-archive',LC_ALL:'C.UTF-8',TMUX:'',TMUX_TMPDIR:'/tmp',TERMINFO:'/opt/reverie-worker-tools/share/terminfo',TERMINFO_DIRS:'/opt/reverie-worker-tools/share/terminfo',REVERIE_SESSION_ID:sessionId,REVERIE_MUX:'1',REVERIE_DOCKER_OPERATION_ID:placement.operationId,
    REVERIE_WORKER_IDENTITY_FILE:selectedEnvironment.identityFile,REVERIE_CLI:'/opt/reverie-worker-client/bin/reverie',REVERIE_API_URL:placement.apiUrl};
@@ -644,9 +631,13 @@ function buildDockerEmployeeContinuationCommand(opts:DockerLaunchOptions):string
    const modelRelay = takesBoxedModelEndpoint(getCli(opts.mode))
      ? '{ [ -S ' + BOXED_MODEL_SOCKET + ' ] && REVERIE_MODEL_SOCKET=' + BOXED_MODEL_SOCKET + ' /bin/reverie-model-relay >/dev/null 2>&1 & } ; '
      : '';
+   const pane = nativeOffice().officeDockerPaneBinding(sessionId, true, opts.paneKey);
+   const target = pane.target;
+   opts.capturePaneKey?.(pane.key);
    const source = tmuxSourceCommands([
-    ...dockerProviderExitEvidenceCommands(target),
-    ['new-session', '-d', '-s', target, '-c', docker.containerWorkdir, cwdCheck + modelRelay + opts.canonicalCommand],
+    ...pane.exitEvidence,
+    ['new-session', '-d', '-s', target, '-e', pane.environment, '-c', docker.containerWorkdir, cwdCheck + modelRelay + opts.canonicalCommand],
+    pane.record,
     ['setenv', '-t', target, 'REVERIE_SESSION_ID', sessionId],
     ['setenv', '-t', target, 'REVERIE_DOCKER_OPERATION_ID', placement.operationId],
     ['set', '-t', target, 'status', 'off'],
@@ -669,20 +660,6 @@ function buildDockerEmployeeContinuationCommand(opts:DockerLaunchOptions):string
  opts.captureExecution?.(Object.freeze({argv:Object.freeze(argv),shellCommand:command}));
  opts.continuationLaunch?.claim(sessionId,docker);
  return command;
-}
-
-/**
- * Kill ONLY this session's in-container tmux session. The container is shared by
- * the case's other sessions, so this NEVER `docker stop`s it — stopping/removing
- * the container is an explicit teardown (buildDockerStopCommand) or case-delete
- * (buildDockerRemoveCommand). Fired best-effort on session kill.
- */
-export function buildDockerKillCommand(options: { docker: SessionDocker; sessionId: string }): string {
-  const { docker, sessionId } = options;
-  const base = buildDockerBaseArgs(docker).join(' ');
-  const dkrName = docker.continuation?'reverie-dkr-'+sessionId:dockerTmuxSessionName(sessionId);
-  const socket = docker.continuation ? dockerProviderSocketLabel(sessionId, docker.continuation.planReplacement?.runtimeNamespace) : DOCKER_TMUX_SOCKET;
-  return `${base} exec ${shellescape(docker.containerName)} tmux -L ${shellescape(socket)} kill-session -t ${shellescape(dkrName)}`;
 }
 
 /**
@@ -1375,13 +1352,11 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
     try {
       // Build the full command to run inside tmux
       const localProgram = () => muxStartupProgram(baseCmd, niceConfig, localStartup);
-      let boxedCommand: DockerViewerCommand | undefined;
-      const fullCmd = docker?.continuation
-        ? boxedMuxCommand(options, command => { boxedCommand = command; }, statusLineCommand)
-        : docker
-        ? buildDockerLaunchCommand({...resolveDockerLaunchOptions(mode, docker, sessionId, resumeSessionId, options.claudeResumeCandidates), canonicalCommand:muxStartupProgram(baseCmd, niceConfig),continuationLaunch:options.dockerContinuationLaunch,continuationView:options.dockerContinuationView,execEnvNames:[...new Set([...(getCli(mode)?.env.dockerExecEnvNames??[]),...Object.keys(envOverrides??{})])]})
-        : attachOnly && viewerEndpoint ? viewerEndpoint.command(localProgram(), workingDir, sessionId)
-          : workerLaunchCommand(localProgram(), workingDir, sessionId, attachOnly, options.workerResourceLaunch, publication);
+      const container = dockerMuxCommand(options, baseCmd, statusLineCommand);
+      const dockerPaneKey = attachOnly ? undefined : container?.paneKey;
+      const fullCmd = container?.program ?? (attachOnly && viewerEndpoint
+        ? viewerEndpoint.command(localProgram(), workingDir, sessionId)
+        : workerLaunchCommand(localProgram(), workingDir, sessionId, attachOnly, options.workerResourceLaunch, publication));
 
       const cleanEnv = { ...process.env };
       delete cleanEnv.TMUX;
@@ -1423,6 +1398,7 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
         createdAt: null,
         workingDir,
         docker,
+        ...(dockerPaneKey ? { dockerPaneKey } : {}),
         owner,
         mode,
         attached: false,
@@ -1461,9 +1437,11 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
       // to complete before the session is usable. Errors are already swallowed.
       void Promise.all(configPromises);
 
-      await this.captureDockerViewerPane(session, boxedCommand, mutation.current);
+      await this.captureDockerViewerPane(session, container?.execution, mutation.current);
+      if (!mutation.current()) throw new MuxMutationRefusedError('changed');
       if (viewerEndpoint) this.#workerViewerEndpoints.set(session, Object.freeze({endpoint: viewerEndpoint, sessionId, owner, muxName, workingDir}));
       this.saveSessions();
+      if (!mutation.current()) throw new MuxMutationRefusedError('changed');
       this.emit('sessionCreated', session);
       if (!mutation.current()) throw new MuxMutationRefusedError('changed');
 
@@ -1629,13 +1607,11 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
         sessionName: cliName,
       });
       const localProgram = () => muxStartupProgram(baseCmd, niceConfig, localStartup);
-      let boxedCommand: DockerViewerCommand | undefined;
-      const fullCmd = docker?.continuation
-        ? boxedMuxCommand(options, command => { boxedCommand = command; }, statusLineCommand)
-        : docker
-        ? buildDockerLaunchCommand({...resolveDockerLaunchOptions(mode, docker, sessionId, resumeSessionId, options.claudeResumeCandidates),canonicalCommand:muxStartupProgram(baseCmd, niceConfig),continuationLaunch:options.dockerContinuationLaunch,continuationView:options.dockerContinuationView,execEnvNames:[...new Set([...(getCli(mode)?.env.dockerExecEnvNames??[]),...Object.keys(envOverrides??{})])]})
-        : viewer ? viewer.endpoint.command(localProgram(), workingDir, sessionId)
-          : workerLaunchCommand(localProgram(), workingDir, sessionId, attachOnly, undefined, publication);
+      const paneKey = docker ? this.sessions.dockerPaneKey(session) : undefined;
+      const container = dockerMuxCommand(options, baseCmd, statusLineCommand, paneKey);
+      const fullCmd = container?.program ?? (viewer
+        ? viewer.endpoint.command(localProgram(), workingDir, sessionId)
+        : workerLaunchCommand(localProgram(), workingDir, sessionId, attachOnly, undefined, publication));
 
       if (!dispatchCurrent()) return null;
       const launchEnvironment = { ...process.env };
@@ -1676,8 +1652,10 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
           session.statusLine = statusLine;
           this.saveSessions();
         }
-        await this.captureDockerViewerPane(session, boxedCommand, dispatchCurrent);
-        return pid;
+        await this.captureDockerViewerPane(session, container?.execution, dispatchCurrent);
+        // Admission for dispatch can end when our own PID is published.
+        // Only the original registry claim can acknowledge the new pane.
+        return mutation.current() ? pid : null;
       } catch (err) {
         console.error('[TmuxManager] Failed to respawn pane:', err);
         return null;
@@ -1761,18 +1739,7 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
     }
   }
 
-  /**
-   * End the Docker session's in-container tmux pane, best effort. Other sessions can share the container.
-   */
-  private endElsewhere(session: MuxSession, sessionId: string): void {
-    try {
-      if (session.docker) this.#owner.endExternalPane(buildDockerKillCommand({ docker: session.docker, sessionId }));
-    } catch {
-      // Best-effort — never affects the local kill result.
-    }
-  }
-
-  /** The terminal owner removed the registration. Close any external viewer and announce it. */
+  /** Removal is an announcement. The owner already selected any inner stop. */
   private sessionEnded(sessionId: string, session: MuxSession): void {
     this.#dockerViewerPanes.delete(session);
     // An ended notification can arrive after a new registration took the id.
@@ -1781,7 +1748,6 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
     } catch {
       return;
     }
-    this.endElsewhere(session, sessionId);
     this.emit('sessionKilled', { sessionId });
   }
 

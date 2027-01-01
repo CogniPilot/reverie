@@ -6,8 +6,6 @@
  * every tmux effect. The console keeps no second registry, writes no `mux-sessions.json` and runs no tmux command of
  * its own: a console without the front's terminal lanes has no terminal owner and refuses to build a manager.
  */
-import { exec } from 'node:child_process';
-import { EXEC_TIMEOUT_MS } from '../config/exec-timeout.js';
 import type { MuxSession } from '../mux-interface.js';
 import { resolveCliBinDir } from '../utils/cli-resolver.js';
 import { LanePublication, type MuxPublication } from './mux-publication.js';
@@ -35,8 +33,6 @@ export interface TerminalOwner {
   readonly effects: EffectTransport;
   readonly registry: MuxRegistry;
   readonly publication: MuxPublication;
-  /** Legacy cleanup outside the Office tmux socket. */
-  endExternalPane(command: string): void;
   resolveCliBinDir: typeof resolveCliBinDir;
   /** Note each registered session's pane, drop the ones whose tmux session is gone and register unknown ones. */
   reconcile(): Promise<MuxReconciliation>;
@@ -64,9 +60,6 @@ export function laneOwner(lane: TerminalLane): TerminalOwner {
     effects,
     registry,
     publication: new LanePublication(registry, lane),
-    endExternalPane: (command) => {
-      exec(command, { timeout: EXEC_TIMEOUT_MS }, () => {});
-    },
     resolveCliBinDir,
     reconcile: () => lane.muxReconcile(),
     paneExit: (muxName) => registry.exit(muxName),

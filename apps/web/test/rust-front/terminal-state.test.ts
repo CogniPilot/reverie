@@ -4,6 +4,8 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { terminalState, useTerminalStateFile, type TerminalStateFile } from '../../src/rust-front/terminals.js';
+import { LaneRegistry } from '../../src/rust-front/mux-registry.js';
+import { TmuxEffects } from '../../src/rust-front/tmux-effects.js';
 
 const HEADER = 24;
 const SLOTS = [4096, 4096 + 16 * 1024 * 1024];
@@ -71,6 +73,29 @@ describe('the published terminal state', () => {
     }
     return undefined;
   };
+
+  it('keeps the inner launch key off console rows and tied to the original registration', () => {
+    const unexpected = () => { throw new Error('A projection issued an effect'); };
+    const registry = new LaneRegistry(new TmuxEffects({ run: unexpected, runSync: unexpected, maxPart: 8192 }));
+    const sessionId = '1111aaaa', key = 'a'.repeat(32);
+    const publish = (generation: number, dockerPaneKey?: string) => file.publish({
+      version: 1, generation, sampling: null,
+      mux: {
+        sessions: [{ sessionId, generation, born: generation, row: { sessionId, dockerPaneKey, future: 42 } }],
+        mutations: [], exits: [], ended: [], metadata: { resourceId: 'fixture', status: {} },
+      },
+    });
+    publish(1, key);
+    const original = registry.get(sessionId)!;
+    expect(original).toEqual({ sessionId, future: 42 });
+    expect(registry.dockerPaneKey(original)).toBe(key);
+    expect(registry.dockerPaneKey({ ...original })).toBeUndefined();
+    publish(2, 'b'.repeat(32));
+    expect(registry.dockerPaneKey(original)).toBeUndefined();
+    expect(registry.dockerPaneKey(registry.get(sessionId)!)).toBe('b'.repeat(32));
+    publish(3);
+    expect(registry.dockerPaneKey(registry.get(sessionId)!)).toBeUndefined();
+  });
 
   it('returns the document the header names, and takes only the header again while it stands', () => {
     file.publish({ version: 1, generation: 1, sampling: null });

@@ -12,7 +12,7 @@ use super::sessions::Session;
 use super::{
     effects::{Effecting, HeldTexts, Installed},
     metadata::{MetadataPublisher, Unreconciled, Unsaved},
-    sessions::{Claimant, LOCAL_HOOKS, Record, Sessions},
+    sessions::{Claimant, DOCKER_PANE, LOCAL_HOOKS, Record, Sessions},
     viewer::{Evidence as ViewerEvidence, Proofs},
 };
 use reverie_contracts::docker_viewer::Observation;
@@ -32,7 +32,7 @@ use reverie_core::{
     terminal_pane::{PaneExits, can_observe_exit},
     terminal_reconcile::{self, TrackedSession},
 };
-use reverie_host::{docker_viewer_evidence, tmux_input, tmux_observation};
+use reverie_host::{docker_pane::InnerEnd, docker_viewer_evidence, tmux_input, tmux_observation};
 use reverie_pane_activity::activity::signed_out_pane;
 use reverie_store::mux_metadata::{SavedMuxSessions, SavedPaneBinding, queue::Status};
 use std::{
@@ -86,6 +86,8 @@ pub trait Host: Send + Sync + 'static {
         binding: &'a SavedPaneBinding,
         generation: &'a str,
     ) -> Pin<Box<dyn Future<Output = Option<ProviderHookBinding>> + Send + 'a>>;
+    /// Issue the best-effort inner stop once, after publishing the removal.
+    fn end_inner(&self, command: InnerEnd);
     /// End the selected native transport while the original claim stays current.
     fn end_selected<'a>(
         &'a self,
@@ -142,6 +144,10 @@ impl ViewerEvidence for PackagedEvidence {
 }
 
 impl Host for OfficeMux {
+    fn end_inner(&self, command: InnerEnd) {
+        command.issue();
+    }
+
     fn reconciliation(&self) -> Reading<'_> {
         Box::pin(tmux_observation::reconciliation_snapshot(&self.socket))
     }
@@ -473,6 +479,7 @@ impl Mux {
 
     fn read_for(&self, claimant: Claimant, read: Read) -> Option<Result<Reply, Refusal>> {
         let ends_session = matches!(read, Read::MuxEndPublish { .. });
+        let mut inner = None;
         let mut registry = self.registry();
         let (answer, saved) = match read {
             Read::Status
@@ -492,9 +499,13 @@ impl Mux {
             Read::MuxCreatePublish { mutation } => {
                 (create::publish(&mut registry, &mutation), true)
             }
-            Read::MuxEndPublish { mutation } => {
-                (end::publish(&mut registry, &mutation, claimant), true)
-            }
+            Read::MuxEndPublish { mutation } => (
+                end::publish(&mut registry, &mutation, claimant).map(|effect| {
+                    inner = effect;
+                    Reply::MuxDone
+                }),
+                true,
+            ),
             Read::MuxRelease { mutation } => {
                 self.discard_placeholder(registry.sessions.release(&mutation, claimant));
                 (Ok(Reply::MuxDone), false)
@@ -525,6 +536,9 @@ impl Mux {
         }
         drop(registry);
         if answer.is_ok() {
+            if let Some(command) = inner {
+                self.0.host.end_inner(command);
+            }
             self.changed();
             if ends_session {
                 self.0.ends.send_modify(|ends| *ends = ends.wrapping_add(1));
@@ -1197,10 +1211,9 @@ fn begin(
 }
 
 fn register(registry: &mut Registry, row: &Document) -> Result<Reply, Refusal> {
-    let registration = registry
-        .sessions
-        .register(new_record(row)?)
-        .ok_or(Refusal::INVALID)?;
+    let mut row = new_record(row)?;
+    row.delete(DOCKER_PANE);
+    let registration = registry.sessions.register(row).ok_or(Refusal::INVALID)?;
     Ok(Reply::MuxRegistered { registration })
 }
 

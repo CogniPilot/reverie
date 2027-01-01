@@ -16,6 +16,7 @@ pub mod decimal;
 pub mod device_policy;
 pub mod diagnostic_text;
 pub mod docker_owner_resources;
+pub mod docker_pane;
 pub mod employee_recovery;
 pub mod gpu_access;
 pub mod host_scope;

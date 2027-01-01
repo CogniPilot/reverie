@@ -21,6 +21,7 @@ pub(in crate::office_terminals) struct FakeHost {
     during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Each effect carried out, and what the next one comes to.
     effects: Mutex<Vec<Effect>>,
+    inner: Mutex<Vec<InnerEnd>>,
     outcome: Mutex<Option<Outcome>>,
     outcomes: Mutex<VecDeque<Outcome>>,
     during_effect: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -32,6 +33,10 @@ pub(in crate::office_terminals) struct FakeHost {
 }
 
 impl Host for Arc<FakeHost> {
+    fn end_inner(&self, command: InnerEnd) {
+        self.inner.lock().unwrap().push(command);
+    }
+
     fn reconciliation(&self) -> Reading<'_> {
         Box::pin(async move {
             self.asked.fetch_add(1, Ordering::SeqCst);
@@ -799,6 +804,59 @@ async fn front_deletion_requires_an_end_reply_for_a_local_session() {
         assert!(fixture.mux.published().unwrap().ended.is_empty());
         assert!(fixture.saved().await.contains(LOCAL));
     }
+}
+
+#[tokio::test]
+async fn only_a_confirmed_published_removal_can_issue_one_inner_stop() {
+    let mut saved: serde_json::Value = serde_json::from_str(CREATED).unwrap();
+    let key = "1".repeat(32);
+    saved[1]["docker"]["engine"] = "docker".into();
+    saved[1][DOCKER_PANE] = key.clone().into();
+    let fixture = fixture(Some(&saved.to_string()));
+    let id = SessionId::parse(BOXED).unwrap();
+    let expected = end::inner(&record(&row(&fixture.row(BOXED))).unwrap()).unwrap();
+    *fixture.host.outcome.lock().unwrap() = Some(Outcome::Ended(Ended::Unconfirmed));
+    assert!(!fixture.mux.end(&id).await);
+    assert!(fixture.host.inner.lock().unwrap().is_empty());
+    let registration = fixture.registration(BOXED);
+    saved[1][DOCKER_PANE] = "b".repeat(32).into();
+    fixture
+        .read(Read::MuxPut {
+            registration,
+            row: row(&saved[1].to_string()),
+        })
+        .unwrap();
+    assert_eq!(
+        record(&row(&fixture.row(BOXED))).unwrap().text(DOCKER_PANE),
+        Some(key)
+    );
+    assert!(fixture.mux.end(&id).await);
+    assert!(!fixture.mux.end(&id).await);
+    assert_eq!(fixture.host.inner.lock().unwrap().as_slice(), [expected]);
+}
+
+#[tokio::test]
+async fn compatibility_registration_or_an_edited_placement_cannot_grant_an_inner_stop() {
+    let mut saved: serde_json::Value = serde_json::from_str(CREATED).unwrap();
+    saved[1]["docker"]["engine"] = "docker".into();
+    saved[1][DOCKER_PANE] = "1".repeat(32).into();
+    let id = SessionId::parse(BOXED).unwrap();
+    let new = fixture(None);
+    new.read(Read::MuxRegister {
+        row: row(&saved[1].to_string()),
+    })
+    .unwrap();
+    assert!(new.mux.end(&id).await);
+    assert!(new.host.inner.lock().unwrap().is_empty());
+    let old = fixture(Some(&saved.to_string()));
+    saved[1]["docker"]["containerName"] = "other".into();
+    old.read(Read::MuxPut {
+        registration: old.registration(BOXED),
+        row: row(&saved[1].to_string()),
+    })
+    .unwrap();
+    assert!(old.mux.end(&id).await);
+    assert!(old.host.inner.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -2824,6 +2824,9 @@ interface OfficeModule {
   officeMuxInputIntent(input: string, opencode: boolean, idleOnly: boolean, gated: boolean):
     { text: string; enter: boolean } | null | undefined;
   officeTmuxSource(commands: readonly (readonly string[])[]): string;
+  officeDockerPaneBinding(id: string, employee: boolean, previous?: string): {
+    key: string; target: string; environment: string; record: string[]; exitEvidence: string[][];
+  };
   officeResolveLocalShell(configured?: string): string;
   officeShellLoginArgs(shell: string): string[];
   officeReadPaneLiveness(output: string | null, session: string): PaneLiveness;
@@ -3365,7 +3368,7 @@ export function nativeOffice(): OfficeModule {
     'officeValidLocalMuxName', 'officeCanObservePaneExit',
     'OfficeTerminalReplay', 'officeParseBrowserTerminalFrame', 'OfficeTerminalOutputBatch',
     'officeMuxInputIntent',
-    'officeTmuxSource', 'officeResolveLocalShell', 'officeShellLoginArgs',
+    'officeTmuxSource', 'officeDockerPaneBinding', 'officeResolveLocalShell', 'officeShellLoginArgs',
     'officeComposerGlyphVerified', 'officeComposerBody', 'officeClaudeBackgroundComposer', 'officePaneSignedOut',
     'officeCliScreenPatternError', 'officeCliLaunchArguments', 'officeClaudeLaunchPlan', 'officeCliTokenMatches', 'officeMergeCliDefinition',
     'officeCliLegacyParameters', 'officeCliLaunchModelOptions', 'officeCliConfigEnvironment',

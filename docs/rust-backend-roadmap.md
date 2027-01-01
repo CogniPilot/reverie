@@ -128,6 +128,14 @@ reused name or respawned pane cannot redirect a pending stop to its new
 process. Closing a retained viewer leaves the provider's process tree alone.
 The registry keeps the original entry until the host confirms the end.
 
+For a container launch, Rust marks the original inner tmux pane with a
+launch key, session, pane and process ID. After publishing removal of the
+outer registration, the mux owner can request one best-effort stop of that
+inner pane. An attach-only viewer or a legacy record without the key
+cannot request it. An early provider failure leaves a short window for
+inspection. The expiry timer checks the dead pane again after the wait
+and leaves replacements, extra panes and provider recovery alone.
+
 At startup, Rust compares the complete set of surviving and discovered panes
 with the mux registry before selecting vacant slots. Shutdown revokes pending
 restores. The console captures each original pane before it builds the reboot

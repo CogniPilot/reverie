@@ -11,7 +11,7 @@ use super::{
     json_reply,
 };
 use hyper::{HeaderMap, Method};
-use reverie_application::office_terminals::ProcessStatistics;
+use reverie_application::office_terminals::{ProcessStatistics, sessions::DOCKER_PANE};
 use reverie_contracts::{
     js_json::{self, Object, Value},
     terminal_api::{INVENTORY_PATH, RECONCILE_PATH, STATS_START_PATH, STATS_STOP_PATH},
@@ -209,7 +209,7 @@ impl Office {
 }
 
 /// The saved rows, each with the statistics the terminal owner confirms for its registered
-/// pane. A saved `stats` field is never passed on.
+/// pane. Saved statistics and private launch receipts are never passed on.
 async fn inventory_rows(
     mut rows: Vec<Object>,
     statistics: Option<&ProcessStatistics>,
@@ -228,6 +228,7 @@ async fn inventory_rows(
     for row in &mut rows {
         let pane = registered_pane(row);
         row.remove_named("stats");
+        row.remove_named(DOCKER_PANE);
         let stats = sample
             .as_slice()
             .iter()

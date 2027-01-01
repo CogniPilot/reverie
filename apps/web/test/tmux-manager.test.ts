@@ -151,7 +151,6 @@ describe('TmuxManager (unit)', () => {
     resolveCliBinDir.mockReset().mockImplementation(mode => mode === 'shell' ? null : '/usr/local/bin');
     restoreEffects = useTerminalOwner(() => fakeTerminalOwner({
       effects: owner('reverie'),
-      endExternalPane: (command) => { mockedExec(command); },
       resolveCliBinDir,
     }));
     // Default: which claude returns /usr/local/bin/claude
@@ -296,6 +295,39 @@ describe('TmuxManager (unit)', () => {
   async function ownedRespawn(instance: TmuxManager, options: RespawnPaneOptions) {
     return instance.respawnPane(await publicationOptions(options));
   }
+
+  it.each(['create', 'respawn'] as const)('withholds a stale %s while the viewer observation is pending', async action => {
+    const options: CreateSessionOptions = {
+      sessionId: '73300000-0000-4000-8000-000000000001', workingDir: '/synthetic/workspace', mode: 'shell',
+    };
+    const original = {
+      ...options, mode: 'shell' as const, muxName: 'reverie-73300000', pid: 12345, createdAt: 1, attached: false,
+    };
+    if (action === 'respawn') manager.registerSession(original);
+    const replacement = { ...original, pid: 4242 };
+    const created = vi.fn();
+    manager.on('sessionCreated', created);
+    panePid.mockResolvedValueOnce(replacement.pid);
+    const observer = vi.spyOn(
+      manager as unknown as { captureDockerViewerPane(): Promise<void> }, 'captureDockerViewerPane'
+    ).mockImplementationOnce(async () => {
+      await Promise.resolve();
+      manager.registerSession(replacement);
+    });
+    try {
+      if (action === 'create') {
+        await expect(ownedCreate(manager, options)).rejects.toThrow(/changed/i);
+      } else {
+        await expect(ownedRespawn(manager, options)).resolves.toBeNull();
+      }
+      expect(observer).toHaveBeenCalledOnce();
+      expect(manager.getSession(options.sessionId)).toBe(replacement);
+      expect(startPane).toHaveBeenCalledOnce();
+      expect(created).not.toHaveBeenCalled();
+    } finally {
+      observer.mockRestore();
+    }
+  });
 
   it.each(['create', 'respawn'] as const)('binds the one-use %s receipt to the exact pane program', async (action) => {
     const options: CreateSessionOptions = await publicationOptions({

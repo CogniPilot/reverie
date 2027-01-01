@@ -1,11 +1,15 @@
 //! End the exact registration and publish only an eligible original result.
-use super::{Claimant, MAX_ENDED, Mux, Record, Registry, truthy};
+use super::{Claimant, DOCKER_PANE, InnerEnd, MAX_ENDED, Mux, Record, Registry, truthy};
 use reverie_contracts::{
+    boxed_provider::Namespace,
     js_json::Value,
     terminal_lane_v1::{EndScope, Ended, Mutation, Outcome, Read, Refusal, Reply, SessionId},
 };
 use reverie_core::terminal_reconcile::local_name_fragment;
-use reverie_host::tmux_observation::RegisteredEnd;
+use reverie_host::{
+    docker_pane::{Engine, Placement},
+    tmux_observation::RegisteredEnd,
+};
 use tokio::time::{Duration, timeout};
 
 const END_DEADLINE: Duration = Duration::from_secs(11);
@@ -118,7 +122,7 @@ pub(super) fn publish(
     registry: &mut Registry,
     mutation: &Mutation,
     claimant: Claimant,
-) -> Result<Reply, Refusal> {
+) -> Result<Option<InnerEnd>, Refusal> {
     let (registration, record) = registry.sessions.remove_ended(mutation, claimant)?;
     if let Some(name) = record.text("muxName") {
         registry.exits.clear(&name);
@@ -127,5 +131,56 @@ pub(super) fn publish(
         registry.ended.pop_front();
     }
     registry.ended.push_back(registration);
-    Ok(Reply::MuxDone)
+    Ok(inner(&record))
+}
+
+/// The registered launch, never a console notification, selects the original
+/// Engine and the exact in-container pane. Skip unmarked legacy viewers.
+pub(super) fn inner(record: &Record) -> Option<InnerEnd> {
+    if truthy(record.get("remote")) || truthy(record.get("discovered")) {
+        return None;
+    }
+    let key = record.text(DOCKER_PANE)?;
+    let docker = object(record.get("docker")?)?;
+    let engine = match docker.text("engine")?.as_str() {
+        "docker" => Engine::Docker,
+        "podman" => Engine::Podman,
+        _ => return None,
+    };
+    let context = optional_text(&docker, "context")?;
+    let daemon = optional_text(&docker, "daemonHost")?;
+    let continuation = docker.get("continuation");
+    let placement = Placement {
+        container: &docker.text("containerName")?,
+        engine,
+        context: context.as_deref(),
+        daemon_host: daemon.as_deref(),
+        employee: match continuation {
+            Some(value) => Some(namespace(value)?),
+            None => None,
+        },
+    };
+    placement.registered_end(&record.text("sessionId")?, &key)
+}
+
+fn object(value: &Value) -> Option<Record> {
+    match value {
+        Value::Object(fields) => Some(Record::from_object(fields.clone())),
+        _ => None,
+    }
+}
+
+fn optional_text(record: &Record, key: &str) -> Option<Option<String>> {
+    match record.get(key) {
+        None => Some(None),
+        Some(_) => Some(Some(record.text(key)?)),
+    }
+}
+
+fn namespace(value: &Value) -> Option<Namespace> {
+    let placement = object(value)?;
+    let Some(plan) = placement.get("planReplacement") else {
+        return Some(Namespace::Shared);
+    };
+    Namespace::parse(optional_text(&object(plan)?, "runtimeNamespace")?.as_deref()).ok()
 }

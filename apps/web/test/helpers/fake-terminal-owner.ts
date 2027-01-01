@@ -31,6 +31,7 @@ function memoryRegistry(
   const stopped = new WeakMap<object, MuxSession>();
   const prepared = new WeakMap<object, string>();
   const observed = new WeakMap<object, MuxSession>();
+  const paneKeys = new WeakMap<MuxSession, string>();
   let lastGeneration = 0;
   type Claim = Parameters<typeof registry.ownsMutation>[0];
   return {
@@ -45,6 +46,7 @@ function memoryRegistry(
     set: (id, row) => registry.set(id, row),
     keys: () => registry.keys(),
     values: () => registry.values(),
+    dockerPaneKey: row => registry.get(row.sessionId) === row ? paneKeys.get(row) : undefined,
     observe: (id, name, pid) => registry.observe(id, name, pid),
     current: (registration, name, pid) => registry.current(registration, name, pid),
     // Without an owner each row object stands for one registration.
@@ -83,7 +85,10 @@ function memoryRegistry(
         pid = await effects.panePid(draft.muxName);
       }
       if (!pid || !current()) return false;
-      observed.set(claim, { ...draft, pid, createdAt: Date.now() });
+      const { dockerPaneKey, ...fields } = draft;
+      const row = { ...fields, pid, createdAt: Date.now() };
+      if (dockerPaneKey) paneKeys.set(row, dockerPaneKey);
+      observed.set(claim, row);
       return true;
     },
     publishCreated: (claim) => {
@@ -139,7 +144,6 @@ export interface FakeOwnerOptions {
   effects?: EffectTransport;
   publication?: MuxPublication;
   registry?: MuxRegistry;
-  endExternalPane?: TerminalOwner['endExternalPane'];
   resolveCliBinDir?: TerminalOwner['resolveCliBinDir'];
   /**
    * The answer to a reconciliation. By default every registered session is alive and nothing is discovered, and, as
@@ -161,7 +165,6 @@ export function fakeTerminalOwner(options: FakeOwnerOptions = {}): FakeTerminalO
     effects,
     registry,
     publication,
-    endExternalPane: options.endExternalPane ?? (() => undefined),
     resolveCliBinDir: options.resolveCliBinDir ?? ((mode) => mode === 'shell' ? null : '/test-bin'),
     exits,
     events,

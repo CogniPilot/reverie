@@ -18,7 +18,7 @@ use rustix::{
 };
 use std::io;
 
-pub(super) const MARKER: &str = "@reverie-provider-recovery";
+pub(super) use reverie_core::docker_pane::RECOVERY as MARKER;
 pub(super) const KEEP_HOOK: &str = "display-message -p reverie-recovery-retained";
 const ARMED: &str = "reverie-recovery-armed";
 

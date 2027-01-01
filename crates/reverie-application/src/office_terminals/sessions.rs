@@ -22,6 +22,8 @@ use std::collections::HashMap;
 mod local_hooks;
 
 pub(super) use local_hooks::FIELD as LOCAL_HOOKS;
+/// Saved launch receipt for the terminal owner. Exclude it from public inventories.
+pub const DOCKER_PANE: &str = "dockerPaneKey";
 
 /// One session's saved properties, in the order a JavaScript object would list them.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -77,27 +79,32 @@ impl Record {
         }
     }
 
-    /// A compatibility row update cannot change the owner's hook publication.
+    /// A compatibility update cannot mint or transfer a launch receipt.
     pub(super) fn replace_console_fields(&mut self, mut replacement: Self) {
-        let field = units(LOCAL_HOOKS);
+        self.preserve(&mut replacement, LOCAL_HOOKS);
+        self.preserve(&mut replacement, DOCKER_PANE);
+        *self = replacement;
+    }
+
+    fn preserve(&self, replacement: &mut Self, name: &str) {
+        let field = units(name);
         let old = self
             .0
             .iter()
             .enumerate()
             .find(|(_, (key, _))| *key == field);
         match old {
-            Some((position, property)) if replacement.get(LOCAL_HOOKS) != property.1.as_ref() => {
-                replacement.delete(LOCAL_HOOKS);
+            Some((position, property)) if replacement.get(name) != property.1.as_ref() => {
+                replacement.delete(name);
                 replacement
                     .0
                     .insert(position.min(replacement.0.len()), property.clone());
             }
             None => {
-                replacement.delete(LOCAL_HOOKS);
+                replacement.delete(name);
             }
             Some(_) => {}
         }
-        *self = replacement;
     }
 
     /// What `JSON.stringify` writes of the record: its defined properties.
@@ -219,14 +226,6 @@ impl Sessions {
         }
     }
 
-    fn revoke_open(&mut self, id: &SessionId) {
-        if let Some(claim) = self.claims.get_mut(id)
-            && !matches!(claim.phase, Phase::Published | Phase::Revoked)
-        {
-            claim.phase = Phase::Revoked;
-        }
-    }
-
     /// Register a session under the id its record carries, as `sessions.set(id, row)` did:
     /// a session already registered under that id is replaced where it stands, and a new one
     /// is added last. A claim held on that id is revoked. `None` when the record has no sound
@@ -289,6 +288,20 @@ impl Sessions {
         registration: &Registration,
         change: impl FnOnce(&mut Record),
     ) -> Result<(), Refusal> {
+        // Publication can still be awaiting a viewer observation. Any outside
+        // transport edit permanently invalidates that reply, even after a
+        // second edit restores the original values.
+        if self.change_record(registration, change)? {
+            self.revoke(&registration.session_id);
+        }
+        Ok(())
+    }
+
+    fn change_record(
+        &mut self,
+        registration: &Registration,
+        change: impl FnOnce(&mut Record),
+    ) -> Result<bool, Refusal> {
         let (_, session) = self.admitted(registration)?;
         let mut changed = session.record.clone();
         change(&mut changed);
@@ -308,24 +321,30 @@ impl Sessions {
         let transport_changed = launch_fields
             .iter()
             .any(|field| session.record.get(field) != changed.get(field));
+        if ["owner", "muxName", "remote", "docker", "discovered"]
+            .iter()
+            .any(|field| session.record.get(field) != changed.get(field))
+        {
+            changed.delete(DOCKER_PANE);
+        }
         session.record = changed;
         if transport_changed {
             session.local_hooks = None;
-            self.revoke_open(&registration.session_id);
         }
-        Ok(())
+        Ok(transport_changed)
     }
 
     /// Record that the pane behind the session was replaced, with `change` applied to its
     /// record. The session's generation advances: nothing prepared against the old pane is
     /// admitted any more.
-    pub fn replace_pane(
+    fn replace_pane(
         &mut self,
         registration: &Registration,
         change: impl FnOnce(&mut Record),
     ) -> Result<Registration, Refusal> {
-        self.change(registration, change)?;
-        self.revoke_open(&registration.session_id);
+        // This is the owner's own confirmed respawn. The caller has just
+        // checked and spent that claim in this exclusive turn.
+        self.change_record(registration, change)?;
         let generation = self.next(&registration.session_id);
         let (_, session) = self.admitted(registration)?;
         session.registration.generation = generation;
