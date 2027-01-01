@@ -106,6 +106,19 @@
     "src/web/public/workspace-files.js"
   ],
   "scenarios": {
+    "plans.background-activity.original-progress": {
+      "test": "test/company-resource-layout.browser.test.ts",
+      "title": "keeps background plan activity visible outside the dialog at ${width}px",
+      "assertions": [
+        "await activity.getByRole('button').click()",
+        "await dialog.getByRole('button', { name: 'Hide progress', exact: true }).click()",
+        "expect(await activity.isVisible()).toBe(true)",
+        "expect(await activity.textContent()).toContain('Plan moved')",
+        "expect(await dialog.isVisible()).toBe(false)",
+        "expect(calls.every((path) => path.endsWith('/recent') || path.endsWith('/status') || path.endsWith('/allocations'))).toBe(true)"
+      ],
+      "outcome": "At phone and desktop widths, the activity button opens the original recorded move, hiding its dialog retains inline progress, and a later service read displays completion. The closed synthetic API fixture issues only status reads; it does not qualify real backend effects, authorization or persistence."
+    },
     "office.optional-timings": {
       "test": "test/debug-terminal-view.browser.test.ts",
       "title": "core action timings for terminal keys while the optional timing script is stalled",
@@ -1426,6 +1439,11 @@
     }
   },
   "mappings": [
+    {
+      "declaration": "src/web/public/company-plans.html#inline-2::refreshPlanMoveActivity::button::button:[binding label]",
+      "scenarios": ["plans.background-activity.original-progress"],
+      "remaining": "Real backend execution, recovery and physical-device continuity remain separate acceptance."
+    },
     {
       "declaration": "src/web/public/action-timing.js::show::refresh::button:Refresh",
       "scenarios": ["office.action-timings"],
