@@ -8,6 +8,36 @@ use super::{
 const FOOT: &str = "qwen3-coder:30b default · ~/work";
 
 #[test]
+fn codex_accepts_the_matching_frame_with_crlf_capture_rows() {
+    let border = format!("\x1b[38;2;128;128;128m{}", "─".repeat(120));
+    for ending in ["\n", "\r\n"] {
+        let pane = format!(
+            "{border}\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n{border}\n{FOOT}\n"
+        )
+        .replace('\n', ending);
+        assert_eq!(body(&pane, "›").as_deref(), Some(""), "{ending:?}");
+    }
+}
+
+#[test]
+fn codex_crlf_frame_keeps_drafts_and_refuses_mismatched_rows() {
+    let border = "\x1b[38;5;244m────────";
+    let pane = format!("{border}\r\n› draft ─\r\n  wrapped draft\r\n{border}\r\n{FOOT}\r\n");
+    assert_eq!(
+        body(&pane, "›").as_deref(),
+        Some("draft ─\r\n  wrapped draft")
+    );
+    for top in [
+        "────────",
+        "\x1b[38;5;244m───────",
+        "\x1b[38;5;244m────────\r",
+    ] {
+        let pane = format!("{top}\r\n›\r\n{border}\r\n{FOOT}\r\n");
+        assert_ne!(body(&pane, "›").as_deref(), Some(""));
+    }
+}
+
+#[test]
 fn codex_requires_one_footer_and_keeps_literal_rules_and_glyphs() {
     let pane = format!("› hello\n  › there\n───\n{FOOT}");
     assert_eq!(body(&pane, "›").as_deref(), Some("hello\n  › there\n───"));
