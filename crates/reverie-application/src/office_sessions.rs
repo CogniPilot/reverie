@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use tokio::runtime::Handle;
 
 pub mod attachments;
+pub mod composer_sweep;
 #[cfg(target_os = "linux")]
 pub mod console_terminal;
 pub mod controls;

@@ -4,7 +4,7 @@ use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
 use reverie_core::{
     chat_message::trim,
-    session_terminal::office_text::{OfficeComposerRefusal, SweepTicket},
+    session_terminal::office_text::OfficeComposerRefusal,
     terminal_composer::{MAX_PROMPT_UNITS, MAX_SCREEN_UNITS},
 };
 
@@ -67,10 +67,9 @@ impl OfficeSessionTerminal {
         seen: bool,
         now: f64,
     ) -> Option<OfficePaneDeadline> {
-        let ticket = self
-            .terminal
-            .note_office_composer_text(&text, seen, now as u64)?;
-        Some(self.start_office_sweep_timer(ticket))
+        self.office_sweep
+            .note_text(&mut self.terminal, &text, seen, now as u64)
+            .map(OfficePaneDeadline::from_sweep)
     }
 
     #[napi]
@@ -80,19 +79,16 @@ impl OfficeSessionTerminal {
         submitted: bool,
         now: f64,
     ) -> Option<OfficePaneDeadline> {
-        if submitted {
-            self.office_sweep_timer = None;
-        }
-        let ticket = self
-            .terminal
-            .note_office_composer_outcome(&text, submitted, now as u64)?;
-        Some(self.start_office_sweep_timer(ticket))
+        self.office_sweep
+            .note_outcome(&mut self.terminal, &text, submitted, now as u64)
+            .map(OfficePaneDeadline::from_sweep)
     }
 
     #[napi]
     pub fn begin_office_composer_sweep(&mut self, id: u32, now: f64) -> Option<OfficeSweepVisit> {
-        let visit = self.terminal.begin_office_composer_sweep(id, now as u64)?;
-        self.office_sweep_timer = None;
+        let visit = self
+            .office_sweep
+            .begin(&mut self.terminal, id, now as u64)?;
         Some(OfficeSweepVisit {
             candidate: visit.candidate.map(Into::into),
         })
@@ -105,23 +101,13 @@ impl OfficeSessionTerminal {
         attempted: bool,
         now: f64,
     ) -> Option<OfficePaneDeadline> {
-        let ticket = self
-            .terminal
-            .finish_office_composer_sweep(id, attempted, now as u64)?;
-        Some(self.start_office_sweep_timer(ticket))
+        self.office_sweep
+            .finish(&mut self.terminal, id, attempted, now as u64)
+            .map(OfficePaneDeadline::from_sweep)
     }
 
     #[napi]
     pub fn cancel_office_composer_sweep(&mut self) {
-        self.terminal.cancel_office_composer_sweep();
-        self.office_sweep_timer = None;
-    }
-}
-
-impl OfficeSessionTerminal {
-    fn start_office_sweep_timer(&mut self, ticket: SweepTicket) -> OfficePaneDeadline {
-        let (cancel, deadline) = OfficePaneDeadline::start(ticket.id, ticket.delay_ms);
-        self.office_sweep_timer = Some(cancel);
-        deadline
+        self.office_sweep.cancel(&mut self.terminal);
     }
 }

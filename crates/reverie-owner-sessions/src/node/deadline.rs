@@ -55,6 +55,17 @@ pub struct OfficePaneDeadline {
 }
 
 impl OfficePaneDeadline {
+    pub(super) fn from_sweep(
+        sweep: reverie_application::office_sessions::composer_sweep::ScheduledSweep,
+    ) -> Self {
+        let (id, delay_ms, deadline) = sweep.into_parts();
+        Self {
+            id,
+            delay_ms,
+            deadline: Some(Deadline::from_core(deadline)),
+        }
+    }
+
     pub(super) fn start(id: u32, delay_ms: u64) -> (watch::Sender<()>, Self) {
         let (cancel, deadline) = Deadline::start(Duration::from_millis(delay_ms));
         (

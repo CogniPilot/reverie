@@ -12,6 +12,7 @@ use napi::bindgen_prelude::{Env, ObjectRef, Utf16String};
 use napi_derive::napi;
 use reverie_application::office_sessions::{
     attachments::SessionAttachments,
+    composer_sweep::ComposerSweep,
     controls::{SessionConfiguration, SessionControls},
     terminal_timing::{LaunchStart, TerminalTiming},
 };
@@ -24,7 +25,6 @@ use reverie_core::session_terminal::{
 };
 use reverie_core::terminal_control::{ControlPolicy, LiveTerminalOutput};
 use reverie_core::terminal_input_receipts::watermarks::InputSequence;
-use tokio::sync::watch;
 
 mod attachments;
 mod automation;
@@ -108,7 +108,7 @@ pub struct OfficeSessionTerminal {
     direct_exit: Option<DirectExit>,
     pty_size: Dimensions,
     timing: TerminalTiming,
-    office_sweep_timer: Option<watch::Sender<()>>,
+    office_sweep: ComposerSweep,
     retain_permission_recipe: bool,
     attachments: SessionAttachments,
     screen_replies: pane_reads::ScreenReplies,
@@ -284,7 +284,7 @@ pub fn office_create_session_controls(
             rows: 40,
         },
         timing: TerminalTiming::default(),
-        office_sweep_timer: None,
+        office_sweep: ComposerSweep::default(),
         retain_permission_recipe: false,
         attachments: SessionAttachments::default(),
         screen_replies: pane_reads::ScreenReplies::default(),
