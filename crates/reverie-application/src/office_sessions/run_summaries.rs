@@ -1,4 +1,5 @@
 //! The live Office's run-summary registry. The console supplies session observations.
+pub mod lane;
 mod timeline;
 
 use hashlink::LinkedHashMap;

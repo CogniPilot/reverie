@@ -93,6 +93,7 @@ struct Owner {
     statistics: ProcessStatistics,
     recordings: Arc<recordings::Recordings>,
     connections: std::sync::Mutex<reverie_core::terminal_connections::Registry>,
+    summaries: Mutex<crate::office_sessions::run_summaries::lane::SummaryLane>,
     waits: Arc<waits::WaitLane>,
     #[cfg(target_os = "linux")]
     input_waits: Arc<wait_reservations::WaitReservations<AttachedSignalWait>>,
@@ -177,6 +178,7 @@ impl OfficeTerminals {
                 statistics: ProcessStatistics::new(host, generations.clone(), Arc::new(changed)),
                 recordings: recordings.clone(),
                 connections: std::sync::Mutex::default(),
+                summaries: Mutex::default(),
                 #[cfg(target_os = "linux")]
                 attachments: attachment::Attachments::new(recordings, waits.clone()),
                 #[cfg(target_os = "linux")]
@@ -439,6 +441,13 @@ impl OfficeTerminals {
     /// stalled, and while the console is blocked waiting for exactly this answer.
     pub fn read(&self, read: Read) -> Answer {
         let reply = match read {
+            Read::RunSummaries { request } => self
+                .0
+                .summaries
+                .lock()
+                .map_err(|_| Refusal::UNAVAILABLE)
+                .and_then(|mut owner| owner.read(request))
+                .map(|outcome| Reply::RunSummaries { outcome }),
             Read::Status => Ok(Reply::Status {
                 sampling: self.0.statistics.interval(),
             }),

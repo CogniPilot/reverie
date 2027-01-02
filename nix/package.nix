@@ -393,7 +393,7 @@ let
         test/rust-front/http-body.test.ts test/rust-front/owner-sessions.test.ts test/front-in-process.test.ts \
         test/owner-session-sweep.test.ts test/rust-front/terminals.test.ts test/rust-front/terminals-front.test.ts \
         test/rust-front/terminal-reads.test.ts test/rust-front/terminal-state.test.ts test/rust-front/mux-registry-front.test.ts \
-        test/rust-front/tmux-effects.test.ts
+        test/rust-front/tmux-effects.test.ts test/rust-front/run-summaries.test.ts
       npm test -- test/board-permissions.test.ts \
         test/publication-credentials.test.ts test/publication-routes.test.ts test/credential-status.test.ts \
         test/employee-context.test.ts test/employee-context-routes.test.ts \

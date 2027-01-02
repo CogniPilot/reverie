@@ -34,6 +34,7 @@ mod mux;
 mod mux_input;
 mod recording;
 mod registration;
+pub mod run_summaries;
 mod state;
 mod stats;
 #[cfg(test)]
@@ -193,6 +194,9 @@ pub enum Operation {
     deny_unknown_fields
 )]
 pub enum Read {
+    RunSummaries {
+        request: run_summaries::Transfer,
+    },
     /// What the owner holds for this console now: its generation and the running sampler.
     Status,
     Recording {
@@ -327,6 +331,9 @@ impl<O: DeserializeOwned + Serialize> Request<O> {
     deny_unknown_fields
 )]
 pub enum Reply {
+    RunSummaries {
+        outcome: run_summaries::TransferReply,
+    },
     StatsStarted {
         interval_ms: Interval,
     },

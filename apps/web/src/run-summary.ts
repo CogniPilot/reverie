@@ -1,8 +1,10 @@
 /** Observe session activity and read the native run-summary registry. */
 import { nativeOffice } from './owner-auth/native-module.js';
+import { FrontRunSummaries } from './rust-front/run-summaries.js';
+import { terminalReadsInFront } from './rust-front/terminal-reads.js';
 import type { RunSummary, RunSummaryEvent } from './types/run-summary.js';
 
-interface NativeRunSummary {
+export interface NativeRunSummary {
   summaryJson(now: number): string;
   recentJson(count: number): string;
   setName(name: string): void;
@@ -80,7 +82,7 @@ export class RunSummaries {
   }
 
   open(id: string, name: string, replace = false): RunSummaryTracker {
-    this.native ??= new (nativeOffice().OfficeRunSummaries)();
+    this.native ??= terminalReadsInFront() ? new FrontRunSummaries() : new (nativeOffice().OfficeRunSummaries)();
     return new RunSummaryTracker(this.native.open(id, name, Date.now(), replace));
   }
 
