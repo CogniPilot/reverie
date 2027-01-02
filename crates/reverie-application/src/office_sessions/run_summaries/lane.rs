@@ -74,23 +74,25 @@ impl SummaryLane {
             } => self.append(handle, offset, units),
             Transfer::Commit { handle } => self.commit(handle),
             Transfer::Part { handle, offset } => self.part(handle, offset),
-            Transfer::Release { handle, accepted } => {
-                if let Some(Document::Download { returned, .. }) = self.documents.remove(&handle)
-                    && !accepted
-                {
-                    match returned {
-                        Returned::Registry(id) => {
-                            self.owners.remove(&id);
-                        }
-                        Returned::Run(id) => {
-                            self.runs.remove(&id);
-                        }
-                        Returned::None => {}
-                    }
-                }
-                Ok(TransferReply::Released)
-            }
+            Transfer::Release { handle, accepted } => Ok(self.release(handle, accepted)),
         }
+    }
+
+    fn release(&mut self, handle: RequestId, accepted: bool) -> TransferReply {
+        let returned = match self.documents.remove(&handle) {
+            Some(Document::Download { returned, .. }) if !accepted => returned,
+            _ => return TransferReply::Released,
+        };
+        match returned {
+            Returned::Registry(id) => {
+                self.owners.remove(&id);
+            }
+            Returned::Run(id) => {
+                self.runs.remove(&id);
+            }
+            Returned::None => {}
+        }
+        TransferReply::Released
     }
 
     fn expire(&mut self, now: Instant) {

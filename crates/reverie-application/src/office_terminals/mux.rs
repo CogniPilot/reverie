@@ -482,7 +482,8 @@ impl Mux {
         let mut inner = None;
         let mut registry = self.registry();
         let (answer, saved) = match read {
-            Read::Status
+            Read::RunSummaries { .. }
+            | Read::Status
             | Read::Tmux { .. }
             | Read::Recording { .. }
             | Read::Wait { .. }
