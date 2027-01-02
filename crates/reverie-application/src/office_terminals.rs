@@ -427,6 +427,7 @@ impl OfficeTerminals {
                 rows: statistics.read(&panes).await,
             }),
             Operation::WaitCompletion { token } => self.0.waits.complete(token).await,
+            Operation::SessionPane { request } => self.pane_document(request),
             Operation::AwaitSessionPaneDeadline { handle, deadline } => {
                 session_activity::pane_deadline(&self.0.activity, handle, deadline)
                     .await
@@ -453,10 +454,7 @@ impl OfficeTerminals {
                 None => Err(Refusal::UNAVAILABLE),
             },
         };
-        Answer {
-            generation: self.generation(),
-            reply,
-        }
+        self.observed_answer(reply)
     }
 
     /// Serve one read of the synchronous lane, on the caller's thread. It takes the owner's
@@ -464,9 +462,7 @@ impl OfficeTerminals {
     /// stalled, and while the console is blocked waiting for exactly this answer.
     pub fn read(&self, read: Read) -> Answer {
         let reply = match read {
-            Read::SessionPane { request } => {
-                session_activity::panes_answer(&self.0.pane_documents, &self.0.activity, request)
-            }
+            Read::SessionPane { request } => self.pane_document(request),
             Read::SessionDialogs { request } => session_activity::dialogs_answer(
                 &self.0.dialog_documents,
                 &self.0.activity,
@@ -544,10 +540,21 @@ impl OfficeTerminals {
                 .and_then(|mux| mux.read(registry))
                 .unwrap_or(Err(Refusal::UNAVAILABLE)),
         };
+        self.observed_answer(reply)
+    }
+
+    fn observed_answer(&self, reply: Result<Reply, Refusal>) -> Answer {
         Answer {
             generation: self.generation(),
             reply,
         }
+    }
+
+    fn pane_document(
+        &self,
+        request: reverie_contracts::terminal_lane_v1::document::Transfer,
+    ) -> Result<Reply, Refusal> {
+        session_activity::panes_answer(&self.0.pane_documents, &self.0.activity, request)
     }
 
     fn release_connection(
@@ -663,6 +670,7 @@ async fn registry_answer(mux: &mux::Mux, operation: Operation) -> Result<Reply, 
         | Operation::AwaitSessionDialog { .. }
         | Operation::AwaitSessionPaneDeadline { .. }
         | Operation::AwaitSessionProbe { .. }
+        | Operation::SessionPane { .. }
         | Operation::Attach { .. }
         | Operation::EndAttachment { .. }
         | Operation::AttachmentInput { .. }

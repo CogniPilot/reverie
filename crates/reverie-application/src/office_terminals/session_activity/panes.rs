@@ -204,7 +204,17 @@ fn dispatch(subject: &mut Activity, action: Action) -> Result<Reply, Refusal> {
             }
             Reply::Done
         }
+        Action::FeedSubmitted { input, gap } => submitted(subject, &input, gap),
     })
+}
+
+fn submitted(subject: &mut Activity, input: &[u16], gap: bool) -> Reply {
+    if gap {
+        subject.submitted.missed_input();
+    }
+    Reply::Submitted {
+        prompts: subject.submitted.feed(input),
+    }
 }
 
 fn snapshot(subject: &Activity) -> Reply {

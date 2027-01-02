@@ -3,9 +3,11 @@ import { nativeOffice, type NativeSessionClock, type NativePaneActivity } from '
 import { terminalReads, terminalReadsInFront } from './terminal-reads.js';
 import { numberFromWire, scalar } from './wire-number.js';
 import { FrontPaneActivity, type PaneWaiters } from './session-pane.js';
+import { FrontSubmittedPromptTracker } from './session-submitted.js';
 import { FrontPaneDialogs, type DialogWatch, type DialogAwaiter } from './session-dialogs.js';
 
 export type ActivityStreak = InstanceType<ReturnType<typeof nativeOffice>['OfficeActivityStreak']>;
+export interface SubmittedPromptTracker { feed(input: string): string[] | Promise<string[]> }
 let nextHandle = 0;
 
 function object(value: unknown): Record<string, unknown> {
@@ -30,6 +32,7 @@ const retained = new FinalizationRegistry<number>(release);
 export class FrontSessionActivity implements NativeSessionClock, ActivityStreak {
   private readonly handle: number;
   private paneView?: FrontPaneActivity;
+  private submittedView?: FrontSubmittedPromptTracker;
 
   constructor(now: number, restored?: number, private readonly waitDialog?: DialogAwaiter, private readonly paneWaiters?: PaneWaiters) {
     if (nextHandle === Number.MAX_SAFE_INTEGER) throw new Error('Session activity handles exhausted');
@@ -76,18 +79,21 @@ export class FrontSessionActivity implements NativeSessionClock, ActivityStreak 
   }
   clear(): void { this.done('clearStreak'); }
   pane(): FrontPaneActivity { return this.paneView ??= new FrontPaneActivity(() => this.handle, this.paneWaiters); }
+  submitted(): FrontSubmittedPromptTracker { return this.submittedView ??= new FrontSubmittedPromptTracker(() => this.handle, this.paneWaiters?.document); }
   dialogs(): DialogWatch { return new FrontPaneDialogs(() => this.handle, this.waitDialog); }
 }
 
-export function sessionActivity(now: number, restored?: number, wait?: DialogAwaiter, paneWaiters?: PaneWaiters): { clock: NativeSessionClock; streak: ActivityStreak; dialog: DialogWatch; pane: NativePaneActivity } {
+export function sessionActivity(now: number, restored?: number, wait?: DialogAwaiter, paneWaiters?: PaneWaiters): { clock: NativeSessionClock; streak: ActivityStreak; dialog: DialogWatch; pane: NativePaneActivity; submitted: SubmittedPromptTracker } {
   if (terminalReadsInFront()) {
     const owner = new FrontSessionActivity(now, restored, wait, paneWaiters);
-    return { clock: owner, streak: owner, dialog: owner.dialogs(), pane: owner.pane() };
+    const pane = owner.pane();
+    return { clock: owner, streak: owner, dialog: owner.dialogs(), pane, submitted: owner.submitted() };
   }
   return {
     clock: new (nativeOffice().OfficeSessionClock)(now, restored),
     streak: new (nativeOffice().OfficeActivityStreak)(),
     dialog: new (nativeOffice().OfficePaneDialogWatch)(),
     pane: new (nativeOffice().OfficePaneActivity)(),
+    submitted: new (nativeOffice().OfficeSubmittedPromptTracker)(),
   };
 }

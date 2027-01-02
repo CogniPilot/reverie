@@ -55,6 +55,10 @@ pub enum Action {
     },
     Observed(Observation),
     DiscardReads,
+    FeedSubmitted {
+        input: Vec<u16>,
+        gap: bool,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -127,6 +131,9 @@ pub enum Reply {
     },
     Step {
         step: Option<IdleStep>,
+    },
+    Submitted {
+        prompts: Vec<Vec<u16>>,
     },
     Done,
 }

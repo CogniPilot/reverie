@@ -1,6 +1,7 @@
 /** Actual front pane state and shared probe delivery, including stale-result retirement. */
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { FrontSessionActivity } from '../../src/rust-front/session-activity.js';
+import type { AsyncDocumentWire } from '../../src/rust-front/document-transfer.js';
 import type { ProbeResult, TerminalLane } from '../../src/rust-front/terminals.js';
 import { WebServer } from '../../src/web/server.js';
 import { createBehindFront } from '../helpers/front.js';
@@ -8,9 +9,10 @@ import { createBehindFront } from '../helpers/front.js';
 let server: WebServer | undefined;
 beforeAll(async () => { server = await createBehindFront(() => new WebServer(0, false, true)); }, 60_000);
 afterAll(async () => { await server?.stop(); });
-function owner() {
+function owner(document?: AsyncDocumentWire) {
   const lane = (server as unknown as { terminals: TerminalLane }).terminals;
   return new FrontSessionActivity(1, undefined, undefined, {
+    document: document ?? ((request) => lane.sessionPaneDocument(request)),
     deadline: (handle, id, delayMs) => lane.awaitSessionPaneDeadline(handle, id, delayMs),
     probe: (handle, id) => lane.awaitSessionProbe(handle, id),
   });
@@ -99,3 +101,31 @@ it('uses native idle evidence and suppresses a discarded timer callback', async 
   await new Promise((resolve) => setTimeout(resolve, 20));
   expect(called).toBe(false);
 }, 10_000);
+
+it('retains composer drafts in the front across complete input writes and bounded document frames', async () => {
+  const original = owner().submitted(), other = owner().submitted();
+  expect(await original.feed('first \x1b[')).toEqual([]);
+  expect(await original.feed('200~line\r')).toEqual([]);
+  expect(await other.feed('separate\r')).toEqual(['separate']);
+  expect(await original.feed('two\x1b[201~\r')).toEqual(['first line two']);
+  expect(await original.feed('\r')).toEqual([]);
+  const long = '😀'.repeat(3000) + '\ud800';
+  expect(await original.feed(long)).toEqual([]);
+  expect(await original.feed('\r')).toEqual([long]);
+  expect(await original.feed('recalled\x1b[A fragment\r')).toEqual([]);
+  expect(await original.feed('fresh\r')).toEqual(['fresh']);
+});
+
+it('discards an uncertain draft after an interrupted optional observation and then tracks fresh input', async () => {
+  const lane = (server as unknown as { terminals: TerminalLane }).terminals;
+  let interrupt = false;
+  const tracker = owner(async (request) => {
+    if (interrupt) { interrupt = false; throw new Error('Synthetic optional observation interruption'); }
+    return lane.sessionPaneDocument(request);
+  }).submitted();
+  expect(await tracker.feed('original draft')).toEqual([]);
+  interrupt = true;
+  expect(await tracker.feed('missing write')).toEqual([]);
+  expect(await tracker.feed('unrelated fragment\r')).toEqual([]);
+  expect(await tracker.feed('fresh prompt\r')).toEqual(['fresh prompt']);
+});

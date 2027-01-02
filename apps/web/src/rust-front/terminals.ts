@@ -385,6 +385,10 @@ export class TerminalLane {
     return this.awaitOriginalDeadline({ awaitSessionPaneDeadline: { handle, deadline } }, delayMs, 'sessionPaneElapsed');
   }
 
+  sessionPaneDocument(request: Record<string, unknown>): Promise<unknown> {
+    return this.request({ sessionPane: { request } });
+  }
+
   private async retryOriginalRead(error: unknown): Promise<void> {
     if (this.lost || !(error instanceof TerminalLaneFault) || ![429, 503].includes(error.statusCode)) throw error;
     await new Promise<void>((resolve) => setTimeout(resolve, FRAME_DEADLINE));

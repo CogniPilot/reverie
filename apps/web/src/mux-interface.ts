@@ -376,6 +376,7 @@ export interface TerminalMultiplexer extends EventEmitter {
   attachClient?(pane: MuxSession, cols: number, rows: number, truecolor: boolean, display?: AttachmentOptions): Promise<FrontAttachment | undefined>;
   readonly awaitSessionPaneDeadline?: (handle: number, deadline: number, delayMs: number) => Promise<boolean>;
   readonly awaitSessionProbe?: (handle: number, probe: number) => Promise<ProbeResult>;
+  readonly sessionPaneDocument?: (request: Record<string, unknown>) => Promise<unknown>;
   readonly awaitClaudeStartup?: (recording: number, attempt: number) => Promise<boolean>;
   readonly awaitSessionDialog?: (handle: number, deadline: number, delayMs: number) => Promise<boolean>;
 

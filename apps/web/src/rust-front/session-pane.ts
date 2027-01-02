@@ -1,13 +1,13 @@
 /** Stable pane view: flags and probe authority remain in the front's session subject. */
 import type { NativePaneActivity, NativePaneDeadline } from '../owner-auth/native-module.js';
-import { documentCall, units } from './document-transfer.js';
+import { documentCall, units, type AsyncDocumentWire } from './document-transfer.js';
 import { scalar } from './wire-number.js';
 import { observationDeadline, type ObservationWait } from './observation-deadline.js';
 import { TerminalLaneFault } from './terminal-lane-fault.js';
 import type { ProbeResult } from './terminals.js';
 import { terminalReads } from './terminal-reads.js';
 
-export interface PaneWaiters { deadline: ObservationWait; probe: (handle: number, probe: number) => Promise<ProbeResult> }
+export interface PaneWaiters { deadline: ObservationWait; probe: (handle: number, probe: number) => Promise<ProbeResult>; document?: AsyncDocumentWire }
 type ProbeValue = boolean | null | undefined;
 type NativePaneIdleStep = NonNullable<ReturnType<NativePaneActivity['elapsed']>>;
 interface Pending { promise?: Promise<ProbeValue>; cause: { set: boolean; value: unknown } }

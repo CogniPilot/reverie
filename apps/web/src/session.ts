@@ -8,7 +8,7 @@ import type { CapacityObservation, NativeCapacityRetry, NativeComposerHold } fro
 import type { MaintenanceMode, NativeAutomationTurn, NativeResumeSchedule } from './owner-auth/native-module.js';
 import { runNativeTurns, runSessionEffects } from './rust-front/session-effects.js';
 import { FrontTerminalRecording, stageReplayCapture, terminalRecording } from './rust-front/terminal-recording.js';
-import { sessionActivity, type ActivityStreak } from './rust-front/session-activity.js';
+import { sessionActivity, type ActivityStreak, type SubmittedPromptTracker } from './rust-front/session-activity.js';
 import type { DialogWatch } from './rust-front/session-dialogs.js';
 import { DirectConsolePty, directPtyExecution, spawnDirectPty } from './rust-front/direct-pty.js';
 import type { PersistedSessionRestore, SessionRestoreOptions } from './web/ports/session-port.js';
@@ -517,7 +517,7 @@ export class Session extends EventEmitter {
    * for a CLI whose Enter runs a command rather than submitting a prompt
    * (`startMode: 'shell'`), so a shell tab is not renamed after every `ls`.
    */
-  private readonly _submittedPromptTracker = new (nativeOffice().OfficeSubmittedPromptTracker)();
+  private readonly _submittedPromptTracker: SubmittedPromptTracker;
   // Only the native terminal retains the current slot. Scope the handle map
   // to this session so a client listener cannot keep its own session alive.
   readonly #clients = new WeakMap<object, SessionClient>();
@@ -1325,6 +1325,8 @@ export class Session extends EventEmitter {
       nameSource?: SessionNameSource;
       /** Terminal multiplexer instance (tmux) */
       mux?: TerminalMultiplexer;
+      /** The existing front lane for sessions that do not use tmux wrapping. */
+      sessionPaneDocument?: TerminalMultiplexer['sessionPaneDocument'];
       /** Whether to use multiplexer wrapping */
       useMux?: boolean;
       /** Existing mux session for restored sessions */
@@ -1464,11 +1466,17 @@ export class Session extends EventEmitter {
         if (!wait) throw new TerminalLaneFault(503, 'Office pane replies are unavailable');
         return wait(handle, probe);
       },
+      document: (request) => {
+        const send = config.sessionPaneDocument ?? mux?.sessionPaneDocument;
+        if (!send) return Promise.reject(new TerminalLaneFault(503, 'Office submitted-prompt observations are unavailable'));
+        return send(request);
+      },
     });
     this.#clock = activity.clock;
     this._activityStreak = activity.streak;
     this._paneDialogWatch = activity.dialog;
     this._paneActivity = activity.pane;
+    this._submittedPromptTracker = activity.submitted;
     // Set claudeSessionId — when resuming, the Claude conversation ID is the resumed one.
     // For omp and codex, `claudeSessionId` doubles as the generic "external
     // transcript id" alias key mergeUnifiedSessions() folds a history row into
@@ -5950,7 +5958,7 @@ export class Session extends EventEmitter {
    * launches, automatic `/clear`s, approval answers and the
    * trust-dialog keys all arrive without `fromUser` and so can never name a tab.
    */
-  private _trackSubmit(data: string, options: SessionWriteOptions): string[] {
+  private _trackSubmit(data: string, options: SessionWriteOptions): string[] | Promise<string[]> {
     if (options.fromUser) this.terminalState.recordPersonInput(performance.now());
     const submitted = options.fromUser && this.#runtime.acceptsPrompts ? this._submittedPromptTracker.feed(data) : [];
     if (data.includes('\r') || data.includes('\n')) this.markPromptSubmitted();
@@ -5969,7 +5977,12 @@ export class Session extends EventEmitter {
     this._emitSubmittedPrompt(this._submittedPromptTracker.feed(data));
   }
 
-  private _emitSubmittedPrompt(prompts: string[]): void {
+  private _emitSubmittedPrompt(prompts: string[] | Promise<string[]>): void {
+    if (!Array.isArray(prompts)) {
+      void prompts.then((observed) => this._emitSubmittedPrompt(observed))
+        .catch(() => console.warn('[terminal] Submitted-prompt notification could not be delivered.'));
+      return;
+    }
     for (const prompt of prompts) {
       this.emit('promptSubmitted', prompt);
     }

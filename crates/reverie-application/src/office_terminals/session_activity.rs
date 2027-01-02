@@ -11,6 +11,7 @@ use reverie_contracts::terminal_lane_v1::{
     Refusal, RequestId,
     session_activity::{Reply, Request},
 };
+use reverie_core::session_auto_name::SubmittedPromptTracker;
 use reverie_core::session_clock::SessionClock;
 use reverie_pane_activity::activity::ActivityTracker;
 use std::{collections::HashMap, sync::Mutex};
@@ -21,6 +22,7 @@ struct Activity {
     dialog: crate::office_sessions::dialog_watch::DialogWatch,
     pane: crate::office_sessions::pane_activity::PaneOwner,
     probes: probe_replies::ProbeReplies,
+    submitted: SubmittedPromptTracker,
 }
 
 #[derive(Default)]
@@ -136,6 +138,7 @@ impl SessionActivities {
                 dialog: crate::office_sessions::dialog_watch::DialogWatch::default(),
                 pane: crate::office_sessions::pane_activity::PaneOwner::default(),
                 probes: probe_replies::ProbeReplies::default(),
+                submitted: SubmittedPromptTracker::default(),
             },
         );
         Ok(Reply::Created)

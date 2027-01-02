@@ -13,6 +13,14 @@ pub struct SubmittedPromptTracker {
 }
 
 impl SubmittedPromptTracker {
+    /// A missing input write makes the current composer unknowable until its
+    /// next submission or explicit clear. Never report its remaining fragment.
+    pub fn missed_input(&mut self) {
+        self.sequence.clear();
+        self.in_paste = false;
+        self.draft.taint();
+    }
+
     pub fn feed(&mut self, units: &[u16]) -> Vec<Vec<u16>> {
         let mut submitted = Vec::new();
         for point in points(units) {

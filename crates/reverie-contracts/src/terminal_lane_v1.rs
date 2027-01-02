@@ -201,6 +201,9 @@ pub enum Operation {
         handle: RequestId,
         probe: u32,
     },
+    SessionPane {
+        request: document::Transfer,
+    },
 }
 
 /// What the console asks on the synchronous lane. The console is blocked until the answer

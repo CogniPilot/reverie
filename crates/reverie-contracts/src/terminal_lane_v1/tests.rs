@@ -48,6 +48,36 @@ fn requests_keep_the_documented_wire_shape() {
 }
 
 #[test]
+fn asynchronous_pane_documents_use_the_existing_bounded_transfer_contract() {
+    let operation = json!({"sessionPane":{"request":{"kind":"append","handle":7,"offset":0,"units":[0xd800,13]}}});
+    let frame = json!({"version":1,"id":9,"op":operation});
+    let decoded = request(frame.clone()).unwrap();
+    assert_eq!(
+        decoded.operation,
+        Operation::SessionPane {
+            request: document::Transfer::Append {
+                handle: id(7),
+                offset: 0,
+                units: vec![0xd800, 13]
+            },
+        }
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&decoded.encode().unwrap()).unwrap(),
+        frame
+    );
+    for bad in [
+        json!({"sessionPane":{"request":{"kind":"append","handle":7,"offset":0,"units":[65536]}}}),
+        json!({"sessionPane":{"request":{"kind":"commit","handle":7,"replay":true}}}),
+    ] {
+        assert_eq!(
+            request(json!({"version":1,"id":9,"op":bad})),
+            Err(Malformed::Operation(id(9)))
+        );
+    }
+}
+
+#[test]
 fn an_unsound_envelope_ends_the_lane_and_an_unserved_operation_is_refused_by_id() {
     for envelope in [
         json!({"version":2,"id":1,"op":"statsStop"}),

@@ -1,4 +1,5 @@
 use super::*;
+mod submitted;
 use reverie_contracts::terminal_lane_v1::{
     document::{PART_UNITS, TransferReply},
     session_activity,
