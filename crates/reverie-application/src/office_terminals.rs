@@ -38,6 +38,7 @@ pub mod metadata;
 pub mod mux;
 mod page;
 mod recordings;
+mod session_activity;
 pub mod sessions;
 mod statistics;
 #[cfg(test)]
@@ -94,6 +95,7 @@ struct Owner {
     recordings: Arc<recordings::Recordings>,
     connections: std::sync::Mutex<reverie_core::terminal_connections::Registry>,
     summaries: Mutex<crate::office_sessions::run_summaries::lane::SummaryLane>,
+    activity: Mutex<session_activity::SessionActivities>,
     waits: Arc<waits::WaitLane>,
     #[cfg(target_os = "linux")]
     input_waits: Arc<wait_reservations::WaitReservations<AttachedSignalWait>>,
@@ -179,6 +181,7 @@ impl OfficeTerminals {
                 recordings: recordings.clone(),
                 connections: std::sync::Mutex::default(),
                 summaries: Mutex::default(),
+                activity: Mutex::default(),
                 #[cfg(target_os = "linux")]
                 attachments: attachment::Attachments::new(recordings, waits.clone()),
                 #[cfg(target_os = "linux")]
@@ -441,6 +444,9 @@ impl OfficeTerminals {
     /// stalled, and while the console is blocked waiting for exactly this answer.
     pub fn read(&self, read: Read) -> Answer {
         let reply = match read {
+            Read::SessionActivity { request } => {
+                session_activity::answer(&self.0.activity, request)
+            }
             Read::RunSummaries { request } => self
                 .0
                 .summaries

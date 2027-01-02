@@ -1,15 +1,10 @@
 /** Chunk complete run-summary requests and answers over the existing private lane. */
 import { terminalReads } from './terminal-reads.js';
+export { scalar } from './wire-number.js';
 
 const PART_UNITS = 4096;
 
 export const units = (text: string): number[] => Array.from({ length: text.length }, (_, i) => text.charCodeAt(i));
-
-export function scalar(value: number): number[] {
-  const bytes = Buffer.allocUnsafe(8);
-  bytes.writeDoubleLE(value);
-  return Array.from(bytes);
-}
 
 function object(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid run-summary reply');

@@ -8,6 +8,7 @@ import type { CapacityObservation, NativeCapacityRetry, NativeComposerHold } fro
 import type { MaintenanceMode, NativeAutomationTurn, NativeResumeSchedule } from './owner-auth/native-module.js';
 import { runNativeTurns, runSessionEffects } from './rust-front/session-effects.js';
 import { FrontTerminalRecording, stageReplayCapture, terminalRecording } from './rust-front/terminal-recording.js';
+import { sessionActivity, type ActivityStreak } from './rust-front/session-activity.js';
 import { DirectConsolePty, directPtyExecution, spawnDirectPty } from './rust-front/direct-pty.js';
 import type { PersistedSessionRestore, SessionRestoreOptions } from './web/ports/session-port.js';
 import { environmentEntries, sessionRestoreEffects, type RestoreModelEnvironment } from './rust-front/session-restore.js';
@@ -547,7 +548,7 @@ export class Session extends EventEmitter {
   readonly #usage = new (nativeOffice().OfficeSessionUsage)();
   private readonly _sessionOutput = new (nativeOffice().OfficeSessionOutput)(MAX_MESSAGES);
   private readonly _paneActivity = new (nativeOffice().OfficePaneActivity)();
-  private readonly _activityStreak = new (nativeOffice().OfficeActivityStreak)();
+  private readonly _activityStreak: ActivityStreak;
   private readonly _paneDialogWatch = new (nativeOffice().OfficePaneDialogWatch)();
   /** Last `prompt_cache` report from the statusline exporter; null until Claude sends one. */
   private _paneRules?: {
@@ -1447,7 +1448,9 @@ export class Session extends EventEmitter {
     this.subscriptionProfile = config.subscriptionProfile;
     this.tab = new (nativeOffice().OfficeSessionTab)(config.name || '', config.nameSource);
     const restoredActivity = typeof config.lastActivityAt === 'number' ? config.lastActivityAt : undefined;
-    this.#clock = new (nativeOffice().OfficeSessionClock)(Date.now(), restoredActivity);
+    const activity = sessionActivity(Date.now(), restoredActivity);
+    this.#clock = activity.clock;
+    this._activityStreak = activity.streak;
     // Set claudeSessionId — when resuming, the Claude conversation ID is the resumed one.
     // For omp and codex, `claudeSessionId` doubles as the generic "external
     // transcript id" alias key mergeUnifiedSessions() folds a history row into

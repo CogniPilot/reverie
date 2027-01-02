@@ -1,20 +1,10 @@
 //! Run summaries use bounded frames without restricting the original document size.
+pub use super::Number;
 use super::RequestId;
 use serde::{Deserialize, Serialize};
 
 /// Even the longest decimal UTF-16 units leave room for the enclosing frame.
 pub const PART_UNITS: usize = 4096;
-
-/// Preserve every JavaScript number, including non-finite values and negative zero.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct Number(pub [u8; 8]);
-
-impl Number {
-    pub fn value(self) -> f64 {
-        f64::from_le_bytes(self.0)
-    }
-}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]

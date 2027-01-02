@@ -32,14 +32,17 @@ mod effects;
 mod framing;
 mod mux;
 mod mux_input;
+mod number;
 mod recording;
 mod registration;
 pub mod run_summaries;
+pub mod session_activity;
 mod state;
 mod stats;
 #[cfg(test)]
 mod tests;
 mod waits;
+pub use number::Number;
 
 pub use attachment::{
     AttachmentBytes, AttachmentDisplayOptions, AttachmentInputOutcome, AttachmentInputTag,
@@ -194,6 +197,9 @@ pub enum Operation {
     deny_unknown_fields
 )]
 pub enum Read {
+    SessionActivity {
+        request: session_activity::Request,
+    },
     RunSummaries {
         request: run_summaries::Transfer,
     },
@@ -331,6 +337,9 @@ impl<O: DeserializeOwned + Serialize> Request<O> {
     deny_unknown_fields
 )]
 pub enum Reply {
+    SessionActivity {
+        outcome: session_activity::Reply,
+    },
     RunSummaries {
         outcome: run_summaries::TransferReply,
     },
