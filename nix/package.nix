@@ -397,7 +397,8 @@ let
         test/rust-front/session-activity.test.ts test/rust-front/session-activity-client.test.ts \
         test/rust-front/session-dialogs.test.ts test/rust-front/session-dialog-client.test.ts test/rust-front/session-dialog-await.test.ts \
         test/rust-front/session-pane.test.ts test/rust-front/session-pane-client.test.ts test/rust-front/session-pane-await.test.ts \
-        test/rust-front/session-submitted-client.test.ts test/rust-front/document-transfer-client.test.ts
+        test/rust-front/session-submitted-client.test.ts test/rust-front/document-transfer-client.test.ts \
+        test/rust-front/session-graph.test.ts test/rust-front/session-graph-client.test.ts
       npm test -- test/board-permissions.test.ts \
         test/publication-credentials.test.ts test/publication-routes.test.ts test/credential-status.test.ts \
         test/employee-context.test.ts test/employee-context-routes.test.ts \

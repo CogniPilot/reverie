@@ -39,6 +39,7 @@ mod registration;
 pub mod run_summaries;
 pub mod session_activity;
 pub mod session_dialogs;
+pub mod session_graph;
 pub mod session_pane;
 mod state;
 mod stats;
@@ -117,6 +118,9 @@ impl From<RequestId> for u64 {
     deny_unknown_fields
 )]
 pub enum Operation {
+    SessionGraph {
+        request: document::Transfer,
+    },
     /// Attach the owner of the terminal to an already registered tmux session.
     Attach {
         registration: Registration,
@@ -215,6 +219,9 @@ pub enum Operation {
     deny_unknown_fields
 )]
 pub enum Read {
+    SessionGraph {
+        request: document::Transfer,
+    },
     SessionPane {
         request: document::Transfer,
     },
@@ -361,6 +368,9 @@ impl<O: DeserializeOwned + Serialize> Request<O> {
     deny_unknown_fields
 )]
 pub enum Reply {
+    SessionGraph {
+        outcome: document::TransferReply,
+    },
     SessionPane {
         outcome: document::TransferReply,
     },

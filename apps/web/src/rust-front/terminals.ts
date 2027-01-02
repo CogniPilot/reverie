@@ -14,7 +14,7 @@
  */
 import { Socket } from 'node:net';
 import type { ProcessStats } from '../types.js';
-import { TerminalLaneFault } from './terminal-lane-fault.js';
+import { OUTCOME_UNKNOWN, TerminalLaneFault } from './terminal-lane-fault.js';
 import { ASK, Deframer, FRAME_DEADLINE, MARK, framed, parsed } from './terminal-lane-framing.js';
 import { terminalState } from './terminal-state.js';
 import type { OwnerRegistration } from './terminal-state.js';
@@ -367,7 +367,7 @@ export class TerminalLane {
     for (const requests of [this.pending, this.waitReplies]) {
       for (const pending of requests.values()) {
         clearTimeout(pending.timeout);
-        pending.reject(this.unavailable());
+        pending.reject(this.unavailable(true));
       }
       requests.clear();
     }
@@ -387,6 +387,10 @@ export class TerminalLane {
 
   sessionPaneDocument(request: Record<string, unknown>): Promise<unknown> {
     return this.request({ sessionPane: { request } });
+  }
+
+  sessionGraphDocument(request: Record<string, unknown>): Promise<unknown> {
+    return this.request({ sessionGraph: { request } });
   }
 
   private async retryOriginalRead(error: unknown): Promise<void> {
@@ -447,7 +451,7 @@ export class TerminalLane {
       // A request the owner did not answer in time fails alone. Its late answer is ignored.
       const timeout = setTimeout(() => {
         requests.delete(id);
-        reject(this.unavailable());
+        reject(this.unavailable(true));
       }, (waitMs ?? 0) + REPLY_TIMEOUT);
       requests.set(id, { resolve, reject, timeout });
       this.write(frame);
@@ -569,8 +573,8 @@ export class TerminalLane {
     const refused = record(answer.refused, ['status', 'error']);
     pending.reject(
       refused && counter(refused.status, 400, 599) && typeof refused.error === 'string'
-        ? new TerminalLaneFault(refused.status, refused.error)
-        : this.unavailable()
+        ? new TerminalLaneFault(refused.status, refused.error, refused.error === OUTCOME_UNKNOWN)
+        : this.unavailable(true)
     );
   }
 
@@ -580,7 +584,7 @@ export class TerminalLane {
     const pending = typeof id === 'number' ? this.takePending(id) : undefined;
     if (!pending) return;
     clearTimeout(pending.timeout);
-    pending.reject(this.unavailable());
+    pending.reject(this.unavailable(true));
   }
 
   private takePending(id: number): Pending | undefined {
@@ -590,8 +594,8 @@ export class TerminalLane {
     return pending;
   }
 
-  private unavailable(): TerminalLaneFault {
-    return new TerminalLaneFault(503, 'Office terminals are unavailable');
+  private unavailable(outcomeUnknown = false): TerminalLaneFault {
+    return new TerminalLaneFault(503, 'Office terminals are unavailable', outcomeUnknown);
   }
 }
 

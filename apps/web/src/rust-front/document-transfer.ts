@@ -6,6 +6,16 @@ const PART_UNITS = 4096;
 
 export const units = (text: string): number[] => Array.from({ length: text.length }, (_, i) => text.charCodeAt(i));
 
+export function textFromUnits(value: unknown): string {
+  if (!Array.isArray(value) || value.some((unit) => typeof unit !== 'number' || !Number.isInteger(unit) || unit < 0 || unit > 0xffff))
+    throw new Error('Invalid terminal UTF-16 text');
+  const checked = value as number[];
+  const parts: string[] = [];
+  for (let offset = 0; offset < checked.length; offset += PART_UNITS)
+    parts.push(String.fromCharCode(...checked.slice(offset, offset + PART_UNITS)));
+  return parts.join('');
+}
+
 function object(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid terminal document reply');
   return value as Record<string, unknown>;
@@ -22,7 +32,7 @@ function outcome(channel: DocumentChannel, value: unknown): Record<string, unkno
   return object(object(reply[channel]).outcome);
 }
 
-export type DocumentChannel = 'runSummaries' | 'sessionDialogs' | 'sessionPane';
+export type DocumentChannel = 'runSummaries' | 'sessionDialogs' | 'sessionPane' | 'sessionGraph';
 export type AsyncDocumentWire = (request: Record<string, unknown>) => Promise<unknown>;
 type Step = Record<string, unknown>;
 

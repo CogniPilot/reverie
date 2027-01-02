@@ -99,6 +99,8 @@ struct Owner {
     activity: Mutex<session_activity::SessionActivities>,
     dialog_documents: Mutex<session_activity::DialogDocuments>,
     pane_documents: Mutex<session_activity::PaneDocuments>,
+    graph: OnceLock<crate::office_sessions::graph::GraphLane>,
+    graph_start: Mutex<()>,
     waits: Arc<waits::WaitLane>,
     #[cfg(target_os = "linux")]
     input_waits: Arc<wait_reservations::WaitReservations<AttachedSignalWait>>,
@@ -187,6 +189,8 @@ impl OfficeTerminals {
                 activity: Mutex::default(),
                 dialog_documents: Mutex::default(),
                 pane_documents: Mutex::default(),
+                graph: OnceLock::new(),
+                graph_start: Mutex::new(()),
                 #[cfg(target_os = "linux")]
                 attachments: attachment::Attachments::new(recordings, waits.clone()),
                 #[cfg(target_os = "linux")]
@@ -428,6 +432,7 @@ impl OfficeTerminals {
             }),
             Operation::WaitCompletion { token } => self.0.waits.complete(token).await,
             Operation::SessionPane { request } => self.pane_document(request),
+            Operation::SessionGraph { request } => self.graph_document_async(request).await,
             Operation::AwaitSessionPaneDeadline { handle, deadline } => {
                 session_activity::pane_deadline(&self.0.activity, handle, deadline)
                     .await
@@ -463,6 +468,7 @@ impl OfficeTerminals {
     pub fn read(&self, read: Read) -> Answer {
         let reply = match read {
             Read::SessionPane { request } => self.pane_document(request),
+            Read::SessionGraph { request } => self.graph_document(request),
             Read::SessionDialogs { request } => session_activity::dialogs_answer(
                 &self.0.dialog_documents,
                 &self.0.activity,
@@ -555,6 +561,43 @@ impl OfficeTerminals {
         request: reverie_contracts::terminal_lane_v1::document::Transfer,
     ) -> Result<Reply, Refusal> {
         session_activity::panes_answer(&self.0.pane_documents, &self.0.activity, request)
+    }
+
+    fn graph(&self) -> Result<&crate::office_sessions::graph::GraphLane, Refusal> {
+        if self.0.graph.get().is_none() {
+            let _start = self
+                .0
+                .graph_start
+                .lock()
+                .map_err(|_| Refusal::UNAVAILABLE)?;
+            if self.0.graph.get().is_none() {
+                // Retry a failed spawn only before an owner exists. Never replace one
+                // whose original graphs or receipts might already have changed.
+                let lane = crate::office_sessions::graph::GraphLane::start()
+                    .map_err(|_| Refusal::UNAVAILABLE)?;
+                self.0.graph.set(lane).map_err(|_| Refusal::UNAVAILABLE)?;
+            }
+        }
+        self.0.graph.get().ok_or(Refusal::UNAVAILABLE)
+    }
+
+    fn graph_document(
+        &self,
+        request: reverie_contracts::terminal_lane_v1::document::Transfer,
+    ) -> Result<Reply, Refusal> {
+        self.graph()?
+            .read(request)
+            .map(|outcome| Reply::SessionGraph { outcome })
+    }
+
+    async fn graph_document_async(
+        &self,
+        request: reverie_contracts::terminal_lane_v1::document::Transfer,
+    ) -> Result<Reply, Refusal> {
+        self.graph()?
+            .read_async(request)
+            .await
+            .map(|outcome| Reply::SessionGraph { outcome })
     }
 
     fn release_connection(
@@ -671,6 +714,7 @@ async fn registry_answer(mux: &mux::Mux, operation: Operation) -> Result<Reply, 
         | Operation::AwaitSessionPaneDeadline { .. }
         | Operation::AwaitSessionProbe { .. }
         | Operation::SessionPane { .. }
+        | Operation::SessionGraph { .. }
         | Operation::Attach { .. }
         | Operation::EndAttachment { .. }
         | Operation::AttachmentInput { .. }

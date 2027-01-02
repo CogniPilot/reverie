@@ -14,6 +14,7 @@ pub mod conversation;
 pub mod creation;
 pub mod deletion;
 pub mod dialog_watch;
+pub mod graph;
 pub mod history_index;
 pub mod laptop_reconnect;
 pub mod pane_activity;

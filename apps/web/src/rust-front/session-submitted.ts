@@ -1,21 +1,11 @@
 /** Asynchronous observations of user writes; no input receipt awaits optional naming. */
-import { documentCallAsync, units, type AsyncDocumentWire } from './document-transfer.js';
-
-function promptText(value: unknown): string {
-  if (!Array.isArray(value)) throw new Error('Invalid submitted prompt');
-  const parts: string[] = [];
-  for (const unit of value) {
-    if (typeof unit !== 'number' || !Number.isInteger(unit) || unit < 0 || unit > 0xffff) throw new Error('Invalid submitted prompt');
-    parts.push(String.fromCharCode(unit));
-  }
-  return parts.join('');
-}
+import { documentCallAsync, units, textFromUnits, type AsyncDocumentWire } from './document-transfer.js';
 
 function prompts(value: unknown): string[] {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid submitted prompts');
   const row = value as Record<string, unknown>;
   if (row.kind !== 'submitted' || !Array.isArray(row.prompts)) throw new Error('Invalid submitted prompts');
-  return row.prompts.map(promptText);
+  return row.prompts.map(textFromUnits);
 }
 
 export class FrontSubmittedPromptTracker {
