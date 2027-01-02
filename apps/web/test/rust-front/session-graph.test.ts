@@ -18,6 +18,48 @@ function setup(id: string): NativeSessionCreation {
   };
 }
 
+it('retains a single original conversation and account across runtime replacement and rollback', () => {
+  const original = new FrontSessionGraph(setup('runtime'));
+  const before = original.snapshot();
+  const change = original.beginRuntimeChange();
+  change.replaceRecipe({
+    mode: 'codex', acceptsPrompts: true, source: 'subscription:next',
+    subscription: JSON.stringify({ id: 'next', provider: 'openai' }),
+    legacy: { field: 'codexConfig', threadKey: 'resume-session-id' },
+    environment: [{ key: 'CODEX_HOME', value: 'new\udfff' }],
+  });
+  expect(original.snapshot().mode).toBe('codex');
+  expect(original.environment.get('CODEX_HOME')).toBe('new\udfff');
+  expect(change.rollback()).toBe(true);
+  expect(change.rollback()).toBe(false);
+  expect(original.snapshot()).toEqual(before);
+  expect(original.environment.get('CODEX_HOME')).toBeNull();
+  change.release();
+  original.release();
+});
+
+it('refuses a stale change after reassignment and keeps later refreshes intact', () => {
+  const original = new FrontSessionGraph(setup('account-change'));
+  const account = { mode: 'claude' as const, source: 'subscription:', environment: [{ key: 'CODEX_HOME', value: 'new' }] };
+  const stale = original.beginRuntimeChange();
+  original.assignOwner('other');
+  original.assignOwner('original-owner');
+  expect(() => stale.refreshAccount(account)).toThrow('The original runtime selection changed');
+  const first = original.beginRuntimeChange();
+  first.refreshAccount(account);
+  const second = original.beginRuntimeChange();
+  second.refreshAccount({ ...account, environment: [{ key: 'CODEX_HOME', value: 'latest' }] });
+  expect(first.rollback()).toBe(false);
+  expect(original.environment.get('CODEX_HOME')).toBe('latest');
+  expect(second.rollback()).toBe(true);
+  expect(original.environment.get('CODEX_HOME')).toBe('new');
+  original.release();
+  const replacement = new FrontSessionGraph(setup('account-change'));
+  expect(() => first.rollback()).toThrow();
+  expect(replacement.environment.get('CODEX_HOME')).toBeNull();
+  replacement.release();
+});
+
 it('keeps the same original graph across synchronous and asynchronous lane reads', async () => {
   const config = setup('first'), original = new FrontSessionGraph(config), other = new FrontSessionGraph(setup('second'));
   const fence = original.captureSelection();

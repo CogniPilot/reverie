@@ -2,6 +2,7 @@
 use crate::js_json::{Object, Value, parse};
 use std::ops::RangeInclusive;
 
+pub mod change;
 pub mod legacy_options;
 
 type Decode<T> = Result<T, &'static str>;

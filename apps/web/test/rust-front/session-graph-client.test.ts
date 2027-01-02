@@ -36,6 +36,23 @@ it('releases the originally known graph identity after an uncertain creation wit
   expect(wire.calls[0].handle).toBe(wire.calls[1].handle);
 });
 
+it('validates change custody and sends no caller-supplied session ID or rollback snapshot', () => {
+  const graph = new FrontSessionGraph(setup());
+  wire.reply = () => ({ kind: 'change', id: 0 });
+  expect(() => graph.beginRuntimeChange()).toThrow('Invalid terminal document counter');
+  expect(wire.accepted.at(-1)).toBe(false);
+  wire.reply = () => ({ kind: 'change', id: 7 });
+  const change = graph.beginRuntimeChange();
+  wire.reply = () => ({ kind: 'done' });
+  const recipe = { mode: 'codex' as const, acceptsPrompts: true, source: 'subscription:', environment: [], sessionId: 'other' };
+  change.replaceRecipe(recipe);
+  expect(wire.calls.at(-1)).toMatchObject({ kind: 'change', id: 7, request: { kind: 'replaceRecipe' } });
+  expect(JSON.stringify(wire.calls.at(-1))).not.toContain('sessionId');
+  wire.reply = () => ({ kind: 'changed', value: true });
+  expect(change.rollback()).toBe(true);
+  expect(wire.calls.at(-1)?.request).toEqual({ kind: 'rollback' });
+});
+
 it('validates a returned selection before acknowledging its custody', () => {
   const graph = new FrontSessionGraph(setup());
   wire.reply = () => ({ kind: 'selection', id: 0 });

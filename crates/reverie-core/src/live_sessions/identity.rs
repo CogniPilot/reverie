@@ -49,13 +49,17 @@ pub struct SessionIdentity {
 /// Capturing the assignment object prevents a round trip through another
 /// username from restoring a former reader's or writer's authority.
 #[derive(Clone)]
-pub(super) struct Assignment {
+pub struct Assignment {
     session: Rc<SessionIdentity>,
     owner: Revision,
 }
 
 impl Assignment {
-    pub(super) fn current(&self) -> bool {
+    pub fn id(&self) -> &[u16] {
+        self.session.id()
+    }
+
+    pub fn current(&self) -> bool {
         self.owner.current()
     }
 }
@@ -117,7 +121,7 @@ impl SessionIdentity {
         self.owner.borrow().revision.clone()
     }
 
-    pub(super) fn assignment(self: &Rc<Self>) -> Assignment {
+    pub fn assignment(self: &Rc<Self>) -> Assignment {
         Assignment {
             session: Rc::clone(self),
             owner: self.owner_revision(),

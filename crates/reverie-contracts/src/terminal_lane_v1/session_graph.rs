@@ -3,6 +3,7 @@ mod creation;
 mod environment;
 mod tab;
 use super::{Number, RequestId};
+use crate::session_runtime_api::change::{AccountRefresh, RecipeRequest};
 pub use creation::{
     Conversation, Creation, Identity, InitialLaunchSettings, InitialOverride, InitialProvider,
     Placement, Priority, Runtime, Tab, Thread,
@@ -29,6 +30,16 @@ macro_rules! identity {
 identity!(SessionHandle);
 identity!(SelectionId);
 identity!(EnvironmentId);
+identity!(ChangeId);
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ChangeRequest {
+    ReplaceRecipe { recipe: Box<RecipeRequest> },
+    RefreshAccount { account: AccountRefresh },
+    Rollback,
+    Release,
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(
@@ -59,6 +70,14 @@ pub enum Request {
     },
     CaptureSelection {
         handle: SessionHandle,
+    },
+    BeginChange {
+        handle: SessionHandle,
+    },
+    Change {
+        handle: SessionHandle,
+        id: ChangeId,
+        request: ChangeRequest,
     },
     SelectionCurrent {
         handle: SessionHandle,
@@ -105,6 +124,8 @@ pub enum Reply {
     Created,
     Snapshot { value: Box<Snapshot> },
     Selection { id: SelectionId },
+    Change { id: ChangeId },
+    Failure { failure: String },
     Current { value: bool },
     Changed { value: bool },
     Tab { value: TabSnapshot },

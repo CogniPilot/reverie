@@ -2,19 +2,22 @@
 mod recipe;
 #[cfg(test)]
 mod tests;
-pub use recipe::{LegacyRecipe, RecipeRequest, decode_local_model, decode_subscription};
+pub use recipe::{decode_local_model, decode_subscription};
+pub use reverie_contracts::session_runtime_api::change::{
+    AccountRefresh, LegacyRecipe, RecipeRequest,
+};
 
 use super::RuntimeOwner;
 use crate::office_sessions::conversation::ConversationOwner;
 use recipe::PreparedRecipe;
 use reverie_core::{
-    session_environment::{
-        EnvEntry, EnvironmentLaunchCheck, EnvironmentRollback, SessionEnvironment,
-    },
+    live_sessions::Assignment,
+    session_environment::{EnvironmentLaunchCheck, EnvironmentRollback, SessionEnvironment},
     session_terminal::runtime::{Runtime, RuntimeSelection, RuntimeSnapshot},
 };
 
 pub struct RuntimeChange {
+    assignment: Assignment,
     before: RuntimeSnapshot,
     conversation: ConversationOwner,
     stage: Stage,
@@ -30,13 +33,6 @@ enum Stage {
         environment: EnvironmentRollback,
     },
     RolledBack,
-}
-
-pub struct AccountRefresh {
-    pub mode: Vec<u16>,
-    pub source: Vec<u16>,
-    pub subscription: Option<String>,
-    pub environment: Vec<EnvEntry>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,11 +57,13 @@ impl RuntimeChangeError {
 impl RuntimeOwner {
     pub fn begin_runtime_change(
         &self,
+        assignment: Assignment,
         environment: &SessionEnvironment,
         conversation: &ConversationOwner,
     ) -> RuntimeChange {
         let runtime = self.runtime.borrow();
         RuntimeChange {
+            assignment,
             before: runtime.snapshot(),
             conversation: conversation.clone(),
             stage: Stage::Captured {
@@ -89,6 +87,7 @@ impl RuntimeChange {
         let prepared = PreparedRecipe::prepare(
             &runtime,
             &self.before,
+            self.assignment.id(),
             &self.conversation,
             conversation,
             recipe,
@@ -136,7 +135,8 @@ impl RuntimeChange {
         else {
             return false;
         };
-        if !owner.runtime.borrow().selection_current(selected)
+        if !self.assignment.current()
+            || !owner.runtime.borrow().selection_current(selected)
             || !conversation.same_session(&self.conversation)
             || !environment.restore(rollback)
         {
@@ -157,6 +157,7 @@ impl RuntimeChange {
             runtime: selected,
             environment: scope,
         } = &self.stage
+            && self.assignment.current()
             && runtime.selection_current(selected)
             && environment.launch_current(scope, &[])
         {

@@ -1,7 +1,7 @@
 //! Prepare all replacement values before the single runtime commit.
-use super::RuntimeChangeError;
+use super::{RecipeRequest, RuntimeChangeError};
 use crate::office_sessions::conversation::ConversationOwner;
-use reverie_contracts::session_runtime_api::legacy_options::{self, Departure, Rebind, ThreadKey};
+use reverie_contracts::session_runtime_api::legacy_options::{self, Departure, Rebind};
 use reverie_core::{
     session_environment::{EnvEntry, SessionEnvironment},
     session_terminal::{
@@ -17,26 +17,6 @@ use reverie_core::{
 };
 use reverie_store::office_sessions::launch_source;
 use std::sync::Arc;
-
-pub struct RecipeRequest {
-    pub session_id: Vec<u16>,
-    pub mode: Vec<u16>,
-    pub accepts_prompts: bool,
-    pub source: Vec<u16>,
-    pub previous_legacy_field: Option<Vec<u16>>,
-    pub legacy: Option<LegacyRecipe>,
-    pub subscription: Option<String>,
-    pub custom_model: Option<String>,
-    pub model: Option<Vec<u16>>,
-    pub effort: Option<Vec<u16>>,
-    pub effort_field: Option<Vec<u16>>,
-    pub environment: Vec<EnvEntry>,
-}
-
-pub struct LegacyRecipe {
-    pub field: Vec<u16>,
-    pub thread_key: ThreadKey,
-}
 
 pub(super) struct PreparedRecipe {
     conversation: ConversationOwner,
@@ -54,11 +34,12 @@ impl PreparedRecipe {
     pub(super) fn prepare(
         runtime: &Runtime,
         before: &RuntimeSnapshot,
+        session_id: &[u16],
         previous: &ConversationOwner,
         conversation: &ConversationOwner,
         recipe: RecipeRequest,
     ) -> Result<Self, RuntimeChangeError> {
-        let change = conversation_change(before, &recipe)?;
+        let change = conversation_change(before, session_id, &recipe)?;
         let source = RecipeSource::select(
             &recipe.source,
             recipe.subscription.map(decode_subscription).transpose()?,
@@ -121,6 +102,7 @@ impl PreparedRecipe {
 
 fn conversation_change(
     before: &RuntimeSnapshot,
+    session_id: &[u16],
     recipe: &RecipeRequest,
 ) -> Result<RuntimeSwitch, RuntimeChangeError> {
     let previous = recipe
@@ -135,7 +117,7 @@ fn conversation_change(
         Departure::LegacyValueWithoutThread => (None, false),
     };
     Ok(RuntimeSwitch {
-        session_id: recipe.session_id.clone(),
+        session_id: session_id.to_vec(),
         from: RuntimeScope::new(before.mode().to_vec(), &before.launch().source_key()),
         to: RuntimeScope::new(recipe.mode.clone(), &recipe.source),
         configured_thread,

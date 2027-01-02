@@ -5,6 +5,15 @@ fn text(value: &str) -> Vec<u16> {
     value.encode_utf16().collect()
 }
 
+fn identity() -> std::rc::Rc<reverie_core::live_sessions::SessionIdentity> {
+    reverie_core::live_sessions::SessionIdentity::new(
+        text("office-session"),
+        Default::default(),
+        Some(text("owner")),
+        Default::default(),
+    )
+}
+
 fn conversation() -> ConversationOwner {
     ConversationOwner::new(
         LaunchAliases {
@@ -29,7 +38,6 @@ fn world() -> (RuntimeOwner, SessionEnvironment, ConversationOwner) {
 
 fn request() -> RecipeRequest {
     RecipeRequest {
-        session_id: text("office-session"),
         mode: text("codex"),
         accepts_prompts: true,
         source: text("subscription:"),
@@ -58,7 +66,7 @@ fn replacement_and_one_rollback_preserve_the_original_conversation_and_cache() {
     conversation
         .restore_prompt_cache(r#"{"warm":true,"compactedAt":123}"#)
         .unwrap();
-    let mut change = owner.begin_runtime_change(&env, &conversation);
+    let mut change = owner.begin_runtime_change(identity().assignment(), &env, &conversation);
     change
         .replace_recipe(&mut owner, &mut env, &mut conversation, request())
         .unwrap();
@@ -81,7 +89,7 @@ fn replacement_and_one_rollback_preserve_the_original_conversation_and_cache() {
 #[test]
 fn a_runtime_round_trip_rejects_the_original_before_decoding_new_options() {
     let (mut owner, mut env, mut conversation) = world();
-    let mut change = owner.begin_runtime_change(&env, &conversation);
+    let mut change = owner.begin_runtime_change(identity().assignment(), &env, &conversation);
     owner.select(text("shell"), false);
     owner.select(text("claude"), true);
     let mut invalid = request();
@@ -96,7 +104,7 @@ fn a_runtime_round_trip_rejects_the_original_before_decoding_new_options() {
 #[test]
 fn invalid_options_or_a_foreign_conversation_do_not_partially_replace_the_recipe() {
     let (mut owner, mut env, mut original) = world();
-    let mut change = owner.begin_runtime_change(&env, &original);
+    let mut change = owner.begin_runtime_change(identity().assignment(), &env, &original);
     let mut invalid = request();
     invalid.subscription = Some("{".into());
     assert_eq!(
@@ -119,7 +127,7 @@ fn invalid_options_or_a_foreign_conversation_do_not_partially_replace_the_recipe
 #[test]
 fn a_later_environment_transaction_prevents_rollback_from_overwriting_it() {
     let (mut owner, mut env, mut conversation) = world();
-    let mut change = owner.begin_runtime_change(&env, &conversation);
+    let mut change = owner.begin_runtime_change(identity().assignment(), &env, &conversation);
     change
         .replace_recipe(&mut owner, &mut env, &mut conversation, request())
         .unwrap();
@@ -133,7 +141,7 @@ fn a_later_environment_transaction_prevents_rollback_from_overwriting_it() {
 #[test]
 fn account_refresh_keeps_the_original_mode_and_source_and_rejects_a_changed_environment() {
     let (owner, mut env, conversation) = world();
-    let mut change = owner.begin_runtime_change(&env, &conversation);
+    let mut change = owner.begin_runtime_change(identity().assignment(), &env, &conversation);
     env.select_account(vec![(text("CODEX_HOME"), text("later"))]);
     assert_eq!(
         change.refresh_account(

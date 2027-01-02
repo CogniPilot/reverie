@@ -2596,7 +2596,7 @@ export class Session extends EventEmitter {
   }, originalCurrent: () => boolean = () => true): () => boolean {
     this._assertProviderEffectAdmission();
     const selection = JSON.stringify(options.selection);
-    const change = this.#runtime.beginRuntimeChange(this.#environment, this.#conversation);
+    const change = this.#runtime.beginAssignedRuntimeChange(this.registrationSource, this.#environment, this.#conversation);
     const rollback = () => {
       const replacedMode = this.mode;
       if (!change.rollback(this.#runtime, this.#environment, this.#conversation)) return false;
@@ -2620,7 +2620,6 @@ export class Session extends EventEmitter {
       const applied = this._applyModeSelection(options.mode, (acceptsPrompts) => {
         if (!originalCurrent() || !this._providerEffectsAdmitted()) return false;
         change.replaceRecipe(this.#runtime, this.#environment, this.#conversation, {
-          sessionId: this.id,
           mode: options.mode,
           acceptsPrompts,
           source: options.sourceKey,

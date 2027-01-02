@@ -4,8 +4,8 @@ use reverie_contracts::terminal_lane_v1::{
     Refusal,
     document::{Transfer, TransferReply},
     session_graph::{
-        Creation, EnvironmentId, EnvironmentRequest, Priority, Reply, Request, SelectionId,
-        SessionHandle, Snapshot,
+        ChangeId, Creation, EnvironmentId, EnvironmentRequest, Priority, Reply, Request,
+        SelectionId, SessionHandle, Snapshot,
     },
 };
 use reverie_core::{live_sessions::RegisteredUsage, session_terminal::runtime::RuntimeSelection};
@@ -15,6 +15,7 @@ pub(super) enum Returned {
     None,
     Session(SessionHandle),
     Selection(SessionHandle, SelectionId),
+    Change(SessionHandle, ChangeId),
     Environment(SessionHandle, EnvironmentId),
 }
 
@@ -25,6 +26,7 @@ pub(super) struct Memory {
     sessions: HashMap<SessionHandle, SessionParts>,
     selections: HashMap<SelectionId, (SessionHandle, RuntimeSelection)>,
     environments: super::environment::Views,
+    changes: super::change::Changes,
 }
 
 impl Memory {
@@ -39,6 +41,7 @@ impl Memory {
                 Returned::None => {}
                 Returned::Session(handle) => self.release(handle),
                 Returned::Selection(handle, id) => self.release_selection(handle, id),
+                Returned::Change(handle, id) => self.changes.release(handle, id),
                 Returned::Environment(handle, id) => self.environments.release(handle, id),
             }
         }
@@ -68,6 +71,19 @@ impl Memory {
                 Reply::Done
             }
             Request::CaptureSelection { handle } => return self.capture(handle),
+            Request::BeginChange { handle } => {
+                let subject = self.sessions.get(&handle).ok_or(Refusal::REPLACED)?;
+                let id = self.changes.begin(handle, subject)?;
+                return Ok((Reply::Change { id }, Returned::Change(handle, id)));
+            }
+            Request::Change {
+                handle,
+                id,
+                request,
+            } => {
+                let subject = self.sessions.get_mut(&handle).ok_or(Refusal::REPLACED)?;
+                self.changes.dispatch(handle, subject, id, request)?
+            }
             Request::SelectionCurrent { handle, selection } => {
                 let subject = self.sessions.get(&handle).ok_or(Refusal::REPLACED)?;
                 Reply::Current {
@@ -142,6 +158,7 @@ impl Memory {
         self.sessions.remove(&handle);
         self.selections.retain(|_, (owner, _)| *owner != handle);
         self.environments.release_owner(handle);
+        self.changes.release_owner(handle);
     }
 
     fn release_selection(&mut self, handle: SessionHandle, selection: SelectionId) {

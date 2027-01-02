@@ -42,6 +42,35 @@ const makeSession = (id = 'expert-id', useMux = false) => new Session({ publicat
 afterEach(() => vi.restoreAllMocks());
 
 describe('owner runtime transaction', () => {
+  it('refuses an old rollback after the original owner leaves and returns', () => {
+    const session = makeSession();
+    session.owner = 'original';
+    const rollback = session.configureRuntime({
+      mode: 'codex', selection: { id: 'second', label: 'Second', provider: 'openai' },
+      env: { CODEX_HOME: '/accounts/second' }, sourceKey: 'subscription:second',
+    });
+    session.owner = 'other';
+    session.owner = 'original';
+    expect(rollback()).toBe(false);
+    expect(runtimeView(session)).toMatchObject({ mode: 'codex', source: { kind: 'subscription', profileId: 'second' } });
+    expect(session.getEnvOverridesForPersist()?.CODEX_HOME).toBe('/accounts/second');
+    expect(JSON.stringify(session.toState())).not.toContain('/accounts/second');
+  });
+
+  it('checks the original assignment again after an account refresh callback', () => {
+    const session = makeSession();
+    session.owner = 'original';
+    expect(() => session.configureRuntime({
+      mode: 'opencode', selection: session.subscriptionProfile, sourceKey: 'subscription:first',
+      preserveRecipe: true, env: { CODEX_HOME: '/uncommitted' },
+    }, () => {
+      session.owner = 'other';
+      session.owner = 'original';
+      return true;
+    })).toThrow('The original runtime selection changed');
+    expect(session.getEnvOverridesForPersist()?.CODEX_HOME).toBe('/accounts/first');
+  });
+
   it('reads just the selected provider settings without materializing terminal state', () => {
     const session = makeSession();
     session.configureRuntime({ mode: 'codex', selection: { id: 'second', label: 'Second', provider: 'openai' },

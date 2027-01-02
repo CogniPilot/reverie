@@ -1,6 +1,7 @@
 //! A single thread retains original, non-Send graphs and their command receipts.
 //! These construction views precede live publication: remaining controllers must
 //! use these same originals before the console switches its active session owner.
+mod change;
 mod creation;
 mod environment;
 mod memory;

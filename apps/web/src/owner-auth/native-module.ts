@@ -697,9 +697,8 @@ export interface NativeSessionConversation {
   runtimeThreads(): NativeRuntimeThread[];
 }
 
-interface NativeRuntimeChange {
+export interface NativeRuntimeChange {
   replaceRecipe(runtime: NativeSessionRuntime, environment: NativeSessionEnvironment, conversation: NativeSessionConversation, recipe: {
-    sessionId: string;
     mode: SessionMode;
     acceptsPrompts: boolean;
     source: string;
@@ -841,7 +840,7 @@ export interface NativeSessionRuntime {
     { removedEnvKeys: string[]; previousConfigDir?: string | null };
   readonly subscriptionProfile: string | null | undefined;
   setSubscriptionProfile(value?: string): void;
-  beginRuntimeChange(environment: NativeSessionEnvironment, conversation: NativeSessionConversation): NativeRuntimeChange;
+  beginAssignedRuntimeChange(source: NativeSessionSource, environment: NativeSessionEnvironment, conversation: NativeSessionConversation): NativeRuntimeChange;
   generation(): NativeRuntimeGeneration;
   generationCurrent(generation: NativeRuntimeGeneration): boolean;
   versionProbe(docker: boolean): NativeVersionProbe | null | undefined;

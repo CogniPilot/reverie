@@ -7,7 +7,6 @@ use reverie_contracts::session_runtime_api::legacy_options::ThreadKey;
 
 #[napi(object, object_to_js = false)]
 pub struct OfficeRuntimeRecipe {
-    pub session_id: Utf16String,
     pub mode: Utf16String,
     pub accepts_prompts: bool,
     pub source: Utf16String,
@@ -45,7 +44,6 @@ impl From<OfficeRecipeThreadKey> for ThreadKey {
 impl From<OfficeRuntimeRecipe> for RecipeRequest {
     fn from(recipe: OfficeRuntimeRecipe) -> Self {
         Self {
-            session_id: recipe.session_id.to_vec(),
             mode: recipe.mode.to_vec(),
             accepts_prompts: recipe.accepts_prompts,
             source: recipe.source.to_vec(),

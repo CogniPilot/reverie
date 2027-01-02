@@ -3,6 +3,7 @@ import type { NativeSessionCreation } from '../owner-auth/native-module.js';
 import { documentCall, documentCallAsync, documentHandle, textFromUnits, units, type AsyncDocumentWire } from './document-transfer.js';
 import { graphCreation } from './session-graph-creation.js';
 import { FrontSessionEnvironment } from './session-graph-environment.js';
+import { FrontRuntimeChange } from './session-graph-change.js';
 import { FrontSessionTab } from './session-graph-tab.js';
 import { numberFromWire } from './wire-number.js';
 
@@ -81,6 +82,14 @@ export class FrontSessionGraph {
   }
   assignOwner(owner?: string): void { this.done('assignOwner', { owner: owner === undefined ? null : units(owner) }); }
   selectRuntime(mode: string, acceptsPrompts: boolean): void { this.done('selectRuntime', { mode: units(mode), acceptsPrompts }); }
+  beginRuntimeChange(): FrontRuntimeChange {
+    const id = documentCall('sessionGraph', { kind: 'beginChange', handle: this.handle }, (value) => {
+      const reply = object(value);
+      if (reply.kind !== 'change') throw new Error('Invalid runtime change');
+      return documentHandle(reply.id);
+    });
+    return new FrontRuntimeChange((request) => call(this.handle, 'change', { id, request }));
+  }
   captureSelection(): GraphSelection {
     const id = documentCall('sessionGraph', { kind: 'captureSelection', handle: this.handle }, (value) => {
       const reply = object(value);
