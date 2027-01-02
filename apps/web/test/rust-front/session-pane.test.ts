@@ -63,10 +63,18 @@ it('keeps an original probe available after an unconfirmed asynchronous read fai
   expect(pane.probeInFlight).toBe(true);
   const recovered = pane.joinProbe();
   expect(recovered).not.toBeNull();
-  expect(pane.completeProbe(probe, false)).toBe(true);
+  expect(pane.completeProbe(probe, false, 'recovered')).toBe(true);
   pane.resolveProbe(probe, true, false);
   expect(await recovered).toBe(false);
   expect(pane.probeInFlight).toBe(false);
+  expect(pane.probeWorking).toBe(false);
+  expect(pane.watching).toBe('recovered');
+  const next = pane.beginProbe(5000)!;
+  const changed = pane.shareProbe(next)!;
+  expect(pane.completeProbe(next, true, 'recovered')).toBe(false);
+  pane.resolveProbe(next, true, true);
+  expect(await changed).toBe(true);
+  expect(pane.probeWorking).toBe(true);
 });
 
 it('retiring a discarded probe reply cannot settle its replacement', async () => {

@@ -614,6 +614,10 @@ impl SessionTerminal {
         self.lifecycle.client_exit_current(claim)
     }
 
+    pub fn retire_interactive_observer(&mut self) {
+        self.lifecycle.retire_interactive_observer();
+    }
+
     pub fn client_output_current(&self, claim: &TerminalClientObservation) -> bool {
         self.lifecycle.client_output_current(claim)
     }

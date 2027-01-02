@@ -4555,6 +4555,12 @@ export class Session extends EventEmitter {
     });
   }
 
+  /** After the final snapshot, no queued parser may read from the departing front. */
+  retireInteractiveObserver(): void {
+    this.terminalState.retireInteractiveObserver();
+    this._sessionOutput.discardInteractive();
+  }
+
   private _dispatchInteractiveParserData(data: string, current: () => boolean): void {
     if (this._isStopped || !current()) return;
     const batch = this._sessionOutput.pushInteractive(data, performance.now());

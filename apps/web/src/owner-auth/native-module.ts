@@ -1184,6 +1184,7 @@ export interface NativeSessionTerminal {
   armStartupClear(): NativeStartupClear | null | undefined;
   finishStartupClear(ticket: NativeStartupClear, ready: boolean): boolean | null | undefined;
   cancelStartupClear(): void;
+  retireInteractiveObserver(): void;
   clientOutputCurrent(claim: NativeTerminalClientObservation): boolean;
   platformOutput(claim: NativeTerminalClientObservation, text: string): string | null | undefined;
   beginClientExit(claim: NativeTerminalClientObservation): { tail: string } | null | undefined;
@@ -3546,7 +3547,8 @@ export function nativeOffice(): OfficeModule {
   requireNativeMethods(candidate.OfficeSessionTerminal, [
     'captureLaunchRetention', 'retainProviderLaunch',
     'takeMuxStartupDelivery', 'directPtyVacancy', 'directPtyVacancyCurrent',
-    'stageClient', 'reconnectClient', 'bindClient', 'clearClient', 'platformOutput', 'clientOutputCurrent', 'beginClientExit', 'clientExitCurrent', 'finishClientExit',
+    'stageClient', 'reconnectClient', 'bindClient', 'clearClient', 'retireInteractiveObserver',
+    'platformOutput', 'clientOutputCurrent', 'beginClientExit', 'clientExitCurrent', 'finishClientExit',
   ]);
   requireNativeMethods(candidate.OfficeSaveWake, ['listen', 'consume']);
   requireNativeMethods(candidate.OfficeMainStatePublication, [

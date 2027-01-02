@@ -1,4 +1,5 @@
 import { startInteractiveServer } from './helpers/interactive-server.js';
+import { sessionTerminal } from './helpers/session-terminal.js';
 import { acknowledgeMuxFixture } from './helpers/acknowledged-mux-fixture.js';
 import { initialLaunchAdmitted } from '../src/initial-launch-admission.js';
 import { TmuxManager } from '../src/tmux-manager.js';
@@ -76,6 +77,33 @@ it('carries a compatible custom legacy codec from the headless CLI through HTTP 
   });
   reloadCliRegistry();
   expect(initialLaunchAdmitted(session)).toBe(true); // Genuine completed initial dispatch ended only this continuation.
+});
+
+it('retires delayed interactive parser callbacks at shutdown and leaves the session available for recovery', async () => {
+  server = await startInteractiveServer();
+  const workingDir = join(homedir(), 'shutdown-viewer');
+  mkdirSync(workingDir, { recursive: true });
+  const response = await fetch(`http://127.0.0.1:${server.boundPort}/api/sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'claude', workingDir }),
+  });
+  expect(response.ok).toBe(true);
+  const id = (await response.json()).data.session.id as string;
+  const { sessions } = server as unknown as { sessions: Map<string, Session> };
+  const session = sessions.get(id)!;
+  const terminal = sessionTerminal(session);
+  const slot = terminal.stageClient();
+  const claim = terminal.bindClient('interactive', slot);
+  const current = () => terminal.clientOutputCurrent(claim);
+  expect(current()).toBe(true);
+  const stop = vi.spyOn(session, 'stop');
+  await server.stop();
+  server = undefined;
+  expect(current()).toBe(false);
+  expect(terminal.clientSlot).toBe(slot);
+  expect(sessions.get(id)).toBe(session);
+  expect(stop).not.toHaveBeenCalled();
 });
 
 it.each(['interactive', 'shell'] as const)(

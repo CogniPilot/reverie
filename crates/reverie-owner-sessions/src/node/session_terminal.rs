@@ -340,6 +340,11 @@ impl OfficeSessionTerminal {
     }
 
     #[napi]
+    pub fn retire_interactive_observer(&mut self) {
+        self.terminal.retire_interactive_observer();
+    }
+
+    #[napi]
     pub fn client_output_current(&self, claim: &OfficeTerminalClientObservation) -> bool {
         self.terminal.client_output_current(&claim.0)
     }
