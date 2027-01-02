@@ -215,6 +215,20 @@ jobs:
           "$HOME/scratch/reverie/build/app/bin/reverie-hands" --help
           "$HOME/scratch/reverie/build/app/bin/reverie-chat" --help
 
+      - name: Retain the exact native clients for downstream acceptance
+        run: |
+          set -euo pipefail
+          nix develop --command cargo xtask ci-native-clients test
+          nix develop --command cargo xtask ci-native-clients export "$RUNNER_TEMP/native-clients"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: checked-native-clients
+          path: ${{ runner.temp }}/native-clients/
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+
       - name: Build and load the checked Docker image
         run: |
           set -o pipefail
@@ -495,6 +509,10 @@ jobs:
         with:
           name: offline-bundle
           path: bundle
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: checked-native-clients
+          path: ${{ runner.temp }}/native-clients
       - name: Prepare disposable runner storage and browser namespaces
         run: |
           set -euo pipefail
@@ -566,10 +584,9 @@ jobs:
         run: |
           set -euo pipefail
           nix build .#browserRuntime --out-link "$RUNNER_TEMP/browser-runtime" --print-build-logs
-          owner_store=$(nix build .#backendNativeCli --no-link --max-jobs 2 --cores 2 --print-out-paths)
-          # Build before the isolated Office starts. A cold Cargo fallback
-          # inside its setup hook can consume the entire test deadline.
-          front=$(nix build .#rustFront --out-link "$RUNNER_TEMP/browser-front" --max-jobs 2 --cores 2 --print-out-paths)
+          nix develop --command cargo xtask ci-native-clients import "$RUNNER_TEMP/native-clients"
+          owner_store=$(jq -er '.backend' "$RUNNER_TEMP/native-clients/manifest.json")
+          front=$(jq -er '.front' "$RUNNER_TEMP/native-clients/manifest.json")
           test -x "$front/bin/reverie-front"
           export PATH="$owner_store/bin:$PATH"
           nix develop --command npm ci --prefix apps/web --ignore-scripts

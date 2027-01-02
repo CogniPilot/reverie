@@ -27,6 +27,31 @@ fn run() -> Result<(), Box<dyn Error>> {
         [] => help(),
         [command] if ["help", "--help", "-h"].contains(&command.as_str()) => help(),
         [command] if ["check", "verify"].contains(&command.as_str()) => verify(false)?,
+        [command, mode] if command == "ci-native-clients" && mode == "test" => {
+            step(
+                OsStr::new("node"),
+                &[
+                    "--experimental-strip-types",
+                    "--test",
+                    "scripts/ci-native-clients.test.mts",
+                ],
+                &workspace_root()?,
+            )?;
+        }
+        [command, mode, directory]
+            if command == "ci-native-clients" && ["export", "import"].contains(&mode.as_str()) =>
+        {
+            step(
+                OsStr::new("node"),
+                &[
+                    "--experimental-strip-types",
+                    "scripts/ci-native-clients.mts",
+                    mode,
+                    directory,
+                ],
+                &workspace_root()?,
+            )?;
+        }
         [command, option, tip] if command == "gate" && option == "--tip" => gate::run(tip)?,
         [command] if ["check-portable", "verify-portable"].contains(&command.as_str()) => {
             verify(true)?
@@ -79,6 +104,9 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn help() {
+    println!(
+        "cargo xtask ci-native-clients test|export DIRECTORY|import DIRECTORY\n  Linux Nix CI: transfer the image producer's checked native clients with source, evaluated path and closure-digest verification; never rebuild clients or override import trust."
+    );
     println!(
         "cargo xtask gate --tip REF\n  Rebase committed HEAD in a private clone, scan its diff and run default Clippy and the full verification suite. Writes an exact tree receipt in the original Git directory."
     );
