@@ -28,17 +28,25 @@ use serde_json::value::RawValue;
 use std::borrow::Cow;
 
 mod attachment;
+pub mod document;
 mod effects;
 mod framing;
 mod mux;
 mod mux_input;
+mod number;
 mod recording;
 mod registration;
+pub mod run_summaries;
+pub mod session_activity;
+pub mod session_dialogs;
+pub mod session_graph;
+pub mod session_pane;
 mod state;
 mod stats;
 #[cfg(test)]
 mod tests;
 mod waits;
+pub use number::Number;
 
 pub use attachment::{
     AttachmentBytes, AttachmentDisplayOptions, AttachmentInputOutcome, AttachmentInputTag,
@@ -110,6 +118,9 @@ impl From<RequestId> for u64 {
     deny_unknown_fields
 )]
 pub enum Operation {
+    SessionGraph {
+        request: document::Transfer,
+    },
     /// Attach the owner of the terminal to an already registered tmux session.
     Attach {
         registration: Registration,
@@ -182,6 +193,21 @@ pub enum Operation {
         recording: RequestId,
         attempt: RequestId,
     },
+    AwaitSessionDialog {
+        handle: RequestId,
+        deadline: u32,
+    },
+    AwaitSessionPaneDeadline {
+        handle: RequestId,
+        deadline: u32,
+    },
+    AwaitSessionProbe {
+        handle: RequestId,
+        probe: u32,
+    },
+    SessionPane {
+        request: document::Transfer,
+    },
 }
 
 /// What the console asks on the synchronous lane. The console is blocked until the answer
@@ -193,6 +219,21 @@ pub enum Operation {
     deny_unknown_fields
 )]
 pub enum Read {
+    SessionGraph {
+        request: document::Transfer,
+    },
+    SessionPane {
+        request: document::Transfer,
+    },
+    SessionDialogs {
+        request: document::Transfer,
+    },
+    SessionActivity {
+        request: session_activity::Request,
+    },
+    RunSummaries {
+        request: run_summaries::Transfer,
+    },
     /// What the owner holds for this console now: its generation and the running sampler.
     Status,
     Recording {
@@ -327,6 +368,30 @@ impl<O: DeserializeOwned + Serialize> Request<O> {
     deny_unknown_fields
 )]
 pub enum Reply {
+    SessionGraph {
+        outcome: document::TransferReply,
+    },
+    SessionPane {
+        outcome: document::TransferReply,
+    },
+    SessionPaneElapsed {
+        elapsed: bool,
+    },
+    SessionProbe {
+        outcome: session_pane::ProbePoll,
+    },
+    SessionDialogs {
+        outcome: document::TransferReply,
+    },
+    SessionDialogElapsed {
+        elapsed: bool,
+    },
+    SessionActivity {
+        outcome: session_activity::Reply,
+    },
+    RunSummaries {
+        outcome: run_summaries::TransferReply,
+    },
     StatsStarted {
         interval_ms: Interval,
     },

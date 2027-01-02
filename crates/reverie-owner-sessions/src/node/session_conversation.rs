@@ -15,6 +15,12 @@ pub struct OfficeSessionConversation {
     pub(super) owner: ConversationOwner,
 }
 
+impl OfficeSessionConversation {
+    pub(super) fn from_owner(owner: ConversationOwner) -> Self {
+        Self { owner }
+    }
+}
+
 #[napi(object, object_from_js = false)]
 pub struct OfficeConversationChange {
     pub id_changed: bool,
@@ -55,19 +61,12 @@ impl OfficeSessionConversation {
         pending: bool,
         threads: Option<Vec<OfficeRuntimeThread>>,
     ) -> Self {
-        let threads = threads
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(saved_thread)
-            .collect();
-        Self {
-            owner: ConversationOwner::new(
-                aliases.into(),
-                chain.into_iter().map(|id| id.to_vec()).collect(),
-                pending,
-                threads,
-            ),
-        }
+        Self::from_owner(ConversationOwner::new(
+            aliases.into(),
+            chain.into_iter().map(|id| id.to_vec()).collect(),
+            pending,
+            saved_threads(threads),
+        ))
     }
 
     #[napi(getter)]
@@ -167,6 +166,16 @@ impl OfficeSessionConversation {
     pub(super) fn selected(&self) -> &Conversation {
         self.owner.selected()
     }
+}
+
+pub(super) fn saved_threads(
+    threads: Option<Vec<OfficeRuntimeThread>>,
+) -> Vec<(Vec<u16>, SavedThread)> {
+    threads
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(saved_thread)
+        .collect()
 }
 
 fn saved_thread(value: OfficeRuntimeThread) -> Option<(Vec<u16>, SavedThread)> {

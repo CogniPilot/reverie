@@ -22,6 +22,21 @@ fn submitted_drafts_survive_packet_boundaries_without_replaying_enter() {
 }
 
 #[test]
+fn a_missing_input_write_disowns_the_unknown_draft_until_submission_or_clear() {
+    let mut tracker = SubmittedPromptTracker::default();
+    tracker.feed(&units("original \x1b[200~paste"));
+    tracker.missed_input();
+    assert!(tracker.feed(&units("unknown fragment\r")).is_empty());
+    assert_eq!(
+        tracker.feed(&units("next prompt\r")),
+        [units("next prompt")]
+    );
+    tracker.feed(&units("another draft"));
+    tracker.missed_input();
+    assert_eq!(tracker.feed(&units("\x03fresh\r")), [units("fresh")]);
+}
+
+#[test]
 fn backspace_keeps_utf16_code_points_and_unpaired_neighbors_intact() {
     let mut tracker = SubmittedPromptTracker::default();
     assert!(tracker.feed(&[0x61, 0xd83d]).is_empty());

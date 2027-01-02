@@ -15,8 +15,10 @@ use std::sync::LazyLock;
 
 mod idle_watch;
 mod live;
+mod streak;
 pub use idle_watch::{IdleCheck, IdleCheckStep, IdleWait};
 pub use live::PaneActivity;
+pub use streak::ActivityTracker;
 
 /// A gap longer than this ends a run of continuous output.
 pub const ACTIVITY_GAP_MS: u64 = 2_000;

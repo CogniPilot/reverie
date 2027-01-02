@@ -14,7 +14,7 @@
  */
 import { Socket } from 'node:net';
 import type { ProcessStats } from '../types.js';
-import { TerminalLaneFault } from './terminal-lane-fault.js';
+import { OUTCOME_UNKNOWN, TerminalLaneFault } from './terminal-lane-fault.js';
 import { ASK, Deframer, FRAME_DEADLINE, MARK, framed, parsed } from './terminal-lane-framing.js';
 import { terminalState } from './terminal-state.js';
 import type { OwnerRegistration } from './terminal-state.js';
@@ -146,6 +146,8 @@ function statsRows(value: unknown): PaneStatsRow[] | undefined {
 }
 
 /** One console's end of the lane. The socket opens at the first request. */
+export type ProbeResult = { kind: 'unknown' } | { kind: 'observed'; working: boolean | null } | { kind: 'rejected' };
+
 export class TerminalLane {
   private socket?: Socket;
   /** The descriptor is finished. Nothing recovers a lane after this. */
@@ -365,7 +367,7 @@ export class TerminalLane {
     for (const requests of [this.pending, this.waitReplies]) {
       for (const pending of requests.values()) {
         clearTimeout(pending.timeout);
-        pending.reject(this.unavailable());
+        pending.reject(this.unavailable(true));
       }
       requests.clear();
     }
@@ -373,6 +375,59 @@ export class TerminalLane {
 
   waitCompletion(token: number, timeoutMs: number): Promise<unknown> {
     return this.request({ waitCompletion: { token } }, timeoutMs);
+  }
+
+  awaitSessionDialog(handle: number, deadline: number, delayMs: number): Promise<boolean> {
+    return this.awaitOriginalDeadline({ awaitSessionDialog: { handle, deadline } }, delayMs, 'sessionDialogElapsed');
+  }
+
+  awaitSessionPaneDeadline(handle: number, deadline: number, delayMs: number): Promise<boolean> {
+    return this.awaitOriginalDeadline({ awaitSessionPaneDeadline: { handle, deadline } }, delayMs, 'sessionPaneElapsed');
+  }
+
+  sessionPaneDocument(request: Record<string, unknown>): Promise<unknown> {
+    return this.request({ sessionPane: { request } });
+  }
+
+  sessionGraphDocument(request: Record<string, unknown>): Promise<unknown> {
+    return this.request({ sessionGraph: { request } });
+  }
+
+  private async retryOriginalRead(error: unknown): Promise<void> {
+    if (this.lost || !(error instanceof TerminalLaneFault) || ![429, 503].includes(error.statusCode)) throw error;
+    await new Promise<void>((resolve) => setTimeout(resolve, FRAME_DEADLINE));
+  }
+
+  private async awaitOriginalDeadline(op: unknown, delayMs: number, kind: 'sessionDialogElapsed' | 'sessionPaneElapsed'): Promise<boolean> {
+    for (;;) {
+      try {
+        const reply = record(await this.request(op, delayMs), [kind]);
+        const elapsed = record(reply?.[kind], ['elapsed'])?.elapsed;
+        if (typeof elapsed !== 'boolean') throw this.unavailable();
+        return elapsed;
+      } catch (error) {
+        // Read the same native deadline after congestion or framing recovery; never rearm it.
+        await this.retryOriginalRead(error);
+      }
+    }
+  }
+
+  async awaitSessionProbe(handle: number, probe: number): Promise<ProbeResult> {
+    for (;;) {
+      try {
+        const reply = record(await this.request({ awaitSessionProbe: { handle, probe } }, 0), ['sessionProbe']);
+        const outcome = record(reply?.sessionProbe, ['outcome'])?.outcome;
+        if (record(outcome, ['kind'])?.kind === 'pending') continue;
+        const complete = record(outcome, ['kind', 'result']);
+        if (complete?.kind !== 'complete') throw this.unavailable();
+        const result = complete.result;
+        const marker = record(result, ['kind'])?.kind;
+        if (marker === 'unknown' || marker === 'rejected') return { kind: marker };
+        const observed = record(result, ['kind', 'working']);
+        if (observed?.kind !== 'observed' || !(observed.working === null || typeof observed.working === 'boolean')) throw this.unavailable();
+        return { kind: 'observed', working: observed.working };
+      } catch (error) { await this.retryOriginalRead(error); }
+    }
   }
 
   async awaitClaudeStartup(recording: number, attempt: number): Promise<boolean> {
@@ -396,7 +451,7 @@ export class TerminalLane {
       // A request the owner did not answer in time fails alone. Its late answer is ignored.
       const timeout = setTimeout(() => {
         requests.delete(id);
-        reject(this.unavailable());
+        reject(this.unavailable(true));
       }, (waitMs ?? 0) + REPLY_TIMEOUT);
       requests.set(id, { resolve, reject, timeout });
       this.write(frame);
@@ -518,8 +573,8 @@ export class TerminalLane {
     const refused = record(answer.refused, ['status', 'error']);
     pending.reject(
       refused && counter(refused.status, 400, 599) && typeof refused.error === 'string'
-        ? new TerminalLaneFault(refused.status, refused.error)
-        : this.unavailable()
+        ? new TerminalLaneFault(refused.status, refused.error, refused.error === OUTCOME_UNKNOWN)
+        : this.unavailable(true)
     );
   }
 
@@ -529,7 +584,7 @@ export class TerminalLane {
     const pending = typeof id === 'number' ? this.takePending(id) : undefined;
     if (!pending) return;
     clearTimeout(pending.timeout);
-    pending.reject(this.unavailable());
+    pending.reject(this.unavailable(true));
   }
 
   private takePending(id: number): Pending | undefined {
@@ -539,8 +594,8 @@ export class TerminalLane {
     return pending;
   }
 
-  private unavailable(): TerminalLaneFault {
-    return new TerminalLaneFault(503, 'Office terminals are unavailable');
+  private unavailable(outcomeUnknown = false): TerminalLaneFault {
+    return new TerminalLaneFault(503, 'Office terminals are unavailable', outcomeUnknown);
   }
 }
 

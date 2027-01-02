@@ -4177,6 +4177,7 @@ export class WebServer extends EventEmitter {
     const config = isMultiUserMode() ? await this.getClaudeModeConfig() : undefined;
     const session = new Session({
       workingDir: run.workingDir,
+      sessionPaneDocument: (request) => this.terminals.sessionPaneDocument(request),
       ...(config && {
         owner: run.owner,
         claudeMode: await resolveClaudeModeForUsername(config.claudeMode, run.owner),

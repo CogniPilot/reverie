@@ -29,6 +29,9 @@ impl OfficeEnvironmentRemovals {
 pub struct OfficeSessionEnvironment(SessionEnvironment);
 
 impl OfficeSessionEnvironment {
+    pub(super) fn from_state(state: SessionEnvironment) -> Self {
+        Self(state)
+    }
     pub(super) fn state(&self) -> &SessionEnvironment {
         &self.0
     }

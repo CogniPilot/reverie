@@ -101,7 +101,7 @@ impl RuntimeOwner {
     }
 }
 
-fn valid_json(json: String) -> Result<Arc<str>, RuntimeChangeError> {
+pub(super) fn valid_json(json: String) -> Result<Arc<str>, RuntimeChangeError> {
     js_json::parse_unique(&json, 128).map_err(|_| RuntimeChangeError::InvalidOptions)?;
     Ok(json.into())
 }

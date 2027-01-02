@@ -17,6 +17,14 @@ use regex_lite::Regex;
 use std::{borrow::Cow, sync::LazyLock};
 
 pub const MAX_SCREEN_UNITS: usize = 1_048_576;
+
+/// Decode only a bounded, complete UTF-16 observation; invalid input remains unknown.
+pub fn decode(units: &[u16], limit: usize) -> Option<String> {
+    if units.len() > limit {
+        return None;
+    }
+    String::from_utf16(units).ok()
+}
 const CLAUDE: &str = "❯";
 const CODEX: &str = "›";
 

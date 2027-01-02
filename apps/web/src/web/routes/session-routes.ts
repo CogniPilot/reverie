@@ -2991,6 +2991,7 @@ export function registerSessionRoutes(
     const runClaudeMode = await resolveClaudeModeForUsername(runClaudeModeConfig.claudeMode, runOwner);
     const session = new Session({
       workingDir: dir,
+      sessionPaneDocument: ctx.mux.sessionPaneDocument,
       envOverrides: runEnvOverrides,
       claudeMode: runClaudeMode,
       allowedTools: runClaudeModeConfig.allowedTools,

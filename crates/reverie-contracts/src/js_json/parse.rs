@@ -53,11 +53,39 @@ pub fn parse(text: &str, max_depth: usize) -> Result<Value, ParseError> {
     parse_with_policy(text, max_depth, None).0
 }
 
+/// Parse a JavaScript string without replacing its unpaired UTF-16 code units.
+/// A literal surrogate is valid only inside a JSON string and outside an escape.
+pub fn parse_utf16(text: &[u16], max_depth: usize) -> Result<Value, ParseError> {
+    let mut wire = String::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for decoded in char::decode_utf16(text.iter().copied()) {
+        match decoded {
+            Ok(character) => {
+                wire.push(character);
+                if escaped {
+                    escaped = false;
+                } else if character == '"' {
+                    quoted = !quoted;
+                } else if quoted && character == '\\' {
+                    escaped = true;
+                }
+            }
+            Err(error) if quoted && !escaped => {
+                super::stringify::push_escape(&mut wire, error.unpaired_surrogate());
+            }
+            Err(_) => return Err(ParseError::Syntax),
+        }
+    }
+    parse(&wire, max_depth)
+}
+
 /// Parses an authority document while refusing duplicate decoded keys.
 pub fn parse_unique(text: &str, max_depth: usize) -> Result<Value, UniqueParseError> {
     let (result, duplicate) = parse_with_policy(text, max_depth, Some(false));
     let value = result.map_err(UniqueParseError::Json)?;
     if duplicate {
+        super::discard(value);
         Err(UniqueParseError::DuplicateKey)
     } else {
         Ok(value)
@@ -144,6 +172,18 @@ fn raw_value<'a>(scanner: &mut Scanner<'a>) -> Result<&'a str, ParseError> {
     Ok(scanner.text[start..scanner.position].trim_end_matches([' ', '\t', '\r', '\n']))
 }
 
+impl Drop for Parser<'_> {
+    fn drop(&mut self) {
+        for level in std::mem::take(&mut self.levels) {
+            match level {
+                Level::Array(values) => super::discard(Value::Array(values)),
+                Level::Object(value, _) => super::discard(Value::Object(value)),
+                Level::Deep { .. } => {}
+            }
+        }
+    }
+}
+
 impl Parser<'_> {
     fn read(&mut self) -> Result<Value, ParseError> {
         loop {
@@ -216,11 +256,17 @@ impl Parser<'_> {
     }
 
     fn finish(&self, top: Value) -> Result<Value, ParseError> {
-        self.scanner.expect_end()?;
-        if self.too_deep {
-            Err(ParseError::Depth)
-        } else {
-            Ok(top)
+        let error = self
+            .scanner
+            .expect_end()
+            .err()
+            .or_else(|| self.too_deep.then_some(ParseError::Depth));
+        match error {
+            Some(error) => {
+                super::discard(top);
+                Err(error)
+            }
+            None => Ok(top),
         }
     }
 }
@@ -243,7 +289,10 @@ fn attach(
             object.insert(std::mem::take(key), value);
             (true, b'}')
         }
-        Level::Deep { object } => (*object, if *object { b'}' } else { b']' }),
+        Level::Deep { object } => {
+            super::discard(value);
+            (*object, if *object { b'}' } else { b']' })
+        }
     };
     if !scanner.eat(b',') {
         scanner.expect(close)?;

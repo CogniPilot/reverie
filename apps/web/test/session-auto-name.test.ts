@@ -255,6 +255,22 @@ describe('Session promptSubmitted', () => {
     expect(prompts).toEqual([]);
   });
 
+  it('delivers input and its receipt while optional prompt observation is still pending', async () => {
+    const session = new Session({ workingDir: '/tmp', name: 'w1-demo' });
+    const write = withFakePty(session);
+    let complete!: (prompts: string[]) => void;
+    const pending = new Promise<string[]>((resolve) => { complete = resolve; });
+    (session as unknown as { _submittedPromptTracker: { feed: () => Promise<string[]> } })._submittedPromptTracker = { feed: () => pending };
+    const prompts: string[] = [];
+    session.on('promptSubmitted', (prompt: string) => prompts.push(prompt));
+    expect(session.write('typed\r', { fromUser: true })).toBe(true);
+    expect(write).toHaveBeenCalledExactlyOnceWith('typed\r');
+    expect(prompts).toEqual([]);
+    complete(['typed']);
+    await Promise.resolve();
+    expect(prompts).toEqual(['typed']);
+  });
+
   it('feeds the send-key line feed so a two-line prompt keeps its separator', () => {
     const session = new Session({ workingDir: '/tmp', name: 'w1-demo' });
     const prompts: string[] = [];

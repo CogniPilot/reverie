@@ -100,6 +100,21 @@ impl PaneDialogWatch {
         self.after_input = None;
     }
 
+    pub fn cancel_capture(&mut self, id: u32) {
+        if self.capture == Some(id) {
+            self.capture = None;
+        }
+    }
+
+    pub fn cancel_timer(&mut self, id: u32) {
+        if self.periodic == Some(id) {
+            self.periodic = None;
+        }
+        if self.after_input == Some(id) {
+            self.after_input = None;
+        }
+    }
+
     pub fn stop(&mut self) {
         self.periodic = None;
         self.discard_capture();

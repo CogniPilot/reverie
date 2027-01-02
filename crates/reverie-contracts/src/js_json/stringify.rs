@@ -4,7 +4,7 @@ use super::{Object, Value};
 use std::fmt::Write;
 
 pub fn stringify(value: &Value, output: &mut String) {
-    write_value(value, output, false);
+    super::compact::stringify(value, output);
 }
 
 /// Apply a recursive UTF-16 key sort before ECMAScript property enumeration.
@@ -78,7 +78,7 @@ fn close_line(output: &mut String, depth: usize) {
 }
 
 /// Own keys in ECMAScript order: array indices ascending, then every other key in creation order.
-fn ordered(object: &Object, sorted: bool) -> Vec<(&Vec<u16>, &Value)> {
+pub(super) fn ordered(object: &Object, sorted: bool) -> Vec<(&Vec<u16>, &Value)> {
     let mut indexed: Vec<(u32, &Vec<u16>, &Value)> = Vec::new();
     let mut named: Vec<(&Vec<u16>, &Value)> = Vec::new();
     for (key, value) in object.entries() {
@@ -257,7 +257,7 @@ pub fn quote(output: &mut String, units: &[u16]) {
     output.push('"');
 }
 
-fn push_escape(output: &mut String, unit: u16) {
+pub(super) fn push_escape(output: &mut String, unit: u16) {
     // Writing to a String cannot fail.
     let _ = write!(output, "\\u{unit:04x}");
 }

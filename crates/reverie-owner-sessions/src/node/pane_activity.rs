@@ -3,11 +3,7 @@ use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
 use reverie_core::terminal_composer::MAX_SCREEN_UNITS;
 use reverie_pane_activity::{
-    activity::{
-        ACTIVITY_GAP_MS, ActivityStreak, IDLE_SILENCE_MS, WORKING_STREAK_MS, is_pane_quiet,
-        is_sustained_activity, pane_working, signed_out_pane, track_activity_streak,
-        watching_label, working_line,
-    },
+    activity::{ActivityTracker, pane_working, signed_out_pane, watching_label, working_line},
     cli_patterns::{CliScreenPatterns, compile_effective},
     display_model::read_screen_model,
 };
@@ -76,7 +72,7 @@ impl OfficePaneRules {
 
 #[napi]
 #[derive(Default)]
-pub struct OfficeActivityStreak(Option<ActivityStreak>);
+pub struct OfficeActivityStreak(ActivityTracker);
 
 #[napi]
 impl OfficeActivityStreak {
@@ -87,20 +83,18 @@ impl OfficeActivityStreak {
 
     #[napi]
     pub fn record(&mut self, now: f64) -> bool {
-        self.0 = Some(track_activity_streak(self.0, now as u64, ACTIVITY_GAP_MS));
-        is_sustained_activity(self.0, WORKING_STREAK_MS)
+        self.0.record(now as u64)
     }
 
     #[napi]
     pub fn can_mark_working(&self, last_activity_at: f64, now: f64, working: Option<bool>) -> bool {
-        working != Some(false)
-            && is_sustained_activity(self.0, WORKING_STREAK_MS)
-            && !is_pane_quiet(last_activity_at as u64, now as u64, IDLE_SILENCE_MS)
+        self.0
+            .can_mark_working(last_activity_at as u64, now as u64, working)
     }
 
     #[napi]
     pub fn clear(&mut self) {
-        self.0 = None;
+        self.0.clear();
     }
 }
 

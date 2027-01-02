@@ -2021,6 +2021,7 @@ dependencies = [
  "subtle",
  "toml",
  "url",
+ "uuid",
  "zeroize",
 ]
 

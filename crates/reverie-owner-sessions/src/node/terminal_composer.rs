@@ -6,12 +6,7 @@ use reverie_core::terminal_composer::{
     admission::{self, LimitSurface, Refusal},
 };
 
-pub(super) fn decode(units: &[u16], limit: usize) -> Option<String> {
-    if units.len() > limit {
-        return None;
-    }
-    String::from_utf16(units).ok()
-}
+pub(super) use reverie_core::terminal_composer::decode;
 
 #[napi]
 pub fn office_composer_glyph_verified(glyph: String) -> bool {

@@ -184,7 +184,11 @@ impl Lane {
             Err(Malformed::Frame) => return,
         };
         let permits = match request.operation {
-            Operation::WaitCompletion { .. } | Operation::AwaitClaudeStartup { .. } => &self.waits,
+            Operation::WaitCompletion { .. }
+            | Operation::AwaitClaudeStartup { .. }
+            | Operation::AwaitSessionDialog { .. }
+            | Operation::AwaitSessionPaneDeadline { .. }
+            | Operation::AwaitSessionProbe { .. } => &self.waits,
             _ => &self.permits,
         };
         let Ok(permit) = permits.clone().try_acquire_owned() else {
@@ -241,7 +245,13 @@ impl Drop for Stop {
 
 async fn answer(terminals: &OfficeTerminals, request: Request) -> Frame {
     let id = request.id;
-    if matches!(request.operation, Operation::WaitCompletion { .. }) {
+    if matches!(
+        request.operation,
+        Operation::WaitCompletion { .. }
+            | Operation::AwaitSessionDialog { .. }
+            | Operation::AwaitSessionPaneDeadline { .. }
+            | Operation::AwaitSessionProbe { .. }
+    ) {
         let answer = terminals.answer(request.operation).await;
         return Frame::answered(id, answer.generation, answer.reply);
     }

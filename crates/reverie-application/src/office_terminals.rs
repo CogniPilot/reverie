@@ -33,11 +33,13 @@ use tokio::sync::watch;
 
 #[cfg(target_os = "linux")]
 mod attachment;
+pub(crate) mod documents;
 mod effects;
 pub mod metadata;
 pub mod mux;
 mod page;
 mod recordings;
+mod session_activity;
 pub mod sessions;
 mod statistics;
 #[cfg(test)]
@@ -93,6 +95,12 @@ struct Owner {
     statistics: ProcessStatistics,
     recordings: Arc<recordings::Recordings>,
     connections: std::sync::Mutex<reverie_core::terminal_connections::Registry>,
+    summaries: Mutex<crate::office_sessions::run_summaries::lane::SummaryLane>,
+    activity: Mutex<session_activity::SessionActivities>,
+    dialog_documents: Mutex<session_activity::DialogDocuments>,
+    pane_documents: Mutex<session_activity::PaneDocuments>,
+    graph: OnceLock<crate::office_sessions::graph::GraphLane>,
+    graph_start: Mutex<()>,
     waits: Arc<waits::WaitLane>,
     #[cfg(target_os = "linux")]
     input_waits: Arc<wait_reservations::WaitReservations<AttachedSignalWait>>,
@@ -177,6 +185,12 @@ impl OfficeTerminals {
                 statistics: ProcessStatistics::new(host, generations.clone(), Arc::new(changed)),
                 recordings: recordings.clone(),
                 connections: std::sync::Mutex::default(),
+                summaries: Mutex::default(),
+                activity: Mutex::default(),
+                dialog_documents: Mutex::default(),
+                pane_documents: Mutex::default(),
+                graph: OnceLock::new(),
+                graph_start: Mutex::new(()),
                 #[cfg(target_os = "linux")]
                 attachments: attachment::Attachments::new(recordings, waits.clone()),
                 #[cfg(target_os = "linux")]
@@ -417,6 +431,23 @@ impl OfficeTerminals {
                 rows: statistics.read(&panes).await,
             }),
             Operation::WaitCompletion { token } => self.0.waits.complete(token).await,
+            Operation::SessionPane { request } => self.pane_document(request),
+            Operation::SessionGraph { request } => self.graph_document_async(request).await,
+            Operation::AwaitSessionPaneDeadline { handle, deadline } => {
+                session_activity::pane_deadline(&self.0.activity, handle, deadline)
+                    .await
+                    .map(|elapsed| Reply::SessionPaneElapsed { elapsed })
+            }
+            Operation::AwaitSessionProbe { handle, probe } => {
+                session_activity::pane_probe(&self.0.activity, handle, probe)
+                    .await
+                    .map(|outcome| Reply::SessionProbe { outcome })
+            }
+            Operation::AwaitSessionDialog { handle, deadline } => {
+                session_activity::wait_dialog(&self.0.activity, handle, deadline)
+                    .await
+                    .map(|elapsed| Reply::SessionDialogElapsed { elapsed })
+            }
             Operation::AwaitClaudeStartup { recording, attempt } => self
                 .0
                 .recordings
@@ -428,10 +459,7 @@ impl OfficeTerminals {
                 None => Err(Refusal::UNAVAILABLE),
             },
         };
-        Answer {
-            generation: self.generation(),
-            reply,
-        }
+        self.observed_answer(reply)
     }
 
     /// Serve one read of the synchronous lane, on the caller's thread. It takes the owner's
@@ -439,6 +467,23 @@ impl OfficeTerminals {
     /// stalled, and while the console is blocked waiting for exactly this answer.
     pub fn read(&self, read: Read) -> Answer {
         let reply = match read {
+            Read::SessionPane { request } => self.pane_document(request),
+            Read::SessionGraph { request } => self.graph_document(request),
+            Read::SessionDialogs { request } => session_activity::dialogs_answer(
+                &self.0.dialog_documents,
+                &self.0.activity,
+                request,
+            ),
+            Read::SessionActivity { request } => {
+                session_activity::answer(&self.0.activity, request)
+            }
+            Read::RunSummaries { request } => self
+                .0
+                .summaries
+                .lock()
+                .map_err(|_| Refusal::UNAVAILABLE)
+                .and_then(|mut owner| owner.read(request))
+                .map(|outcome| Reply::RunSummaries { outcome }),
             Read::Status => Ok(Reply::Status {
                 sampling: self.0.statistics.interval(),
             }),
@@ -486,31 +531,8 @@ impl OfficeTerminals {
             Read::ReleaseConnection {
                 session_id,
                 connection,
-            } => {
-                #[cfg(target_os = "linux")]
-                self.0.attachments.release_desktop(&session_id, connection);
-                let session = session_id.as_str().encode_utf16().collect::<Vec<_>>();
-                let mut connections = self
-                    .0
-                    .connections
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                connections.unregister(&session, connection.get());
-                Ok(Reply::Connections {
-                    count: connections.count(&session),
-                })
-            }
-            Read::CountConnections { session_id } => {
-                let session = session_id.as_str().encode_utf16().collect::<Vec<_>>();
-                let connections = self
-                    .0
-                    .connections
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                Ok(Reply::Connections {
-                    count: connections.count(&session),
-                })
-            }
+            } => Ok(self.release_connection(session_id, connection)),
+            Read::CountConnections { session_id } => Ok(self.count_connections(session_id)),
             Read::Tmux { effect } => match &self.0.mux {
                 Some(mux) => mux
                     .tmux_blocking(effect)
@@ -524,9 +546,91 @@ impl OfficeTerminals {
                 .and_then(|mux| mux.read(registry))
                 .unwrap_or(Err(Refusal::UNAVAILABLE)),
         };
+        self.observed_answer(reply)
+    }
+
+    fn observed_answer(&self, reply: Result<Reply, Refusal>) -> Answer {
         Answer {
             generation: self.generation(),
             reply,
+        }
+    }
+
+    fn pane_document(
+        &self,
+        request: reverie_contracts::terminal_lane_v1::document::Transfer,
+    ) -> Result<Reply, Refusal> {
+        session_activity::panes_answer(&self.0.pane_documents, &self.0.activity, request)
+    }
+
+    fn graph(&self) -> Result<&crate::office_sessions::graph::GraphLane, Refusal> {
+        if self.0.graph.get().is_none() {
+            let _start = self
+                .0
+                .graph_start
+                .lock()
+                .map_err(|_| Refusal::UNAVAILABLE)?;
+            if self.0.graph.get().is_none() {
+                // Retry a failed spawn only before an owner exists. Never replace one
+                // whose original graphs or receipts might already have changed.
+                let lane = crate::office_sessions::graph::GraphLane::start()
+                    .map_err(|_| Refusal::UNAVAILABLE)?;
+                self.0.graph.set(lane).map_err(|_| Refusal::UNAVAILABLE)?;
+            }
+        }
+        self.0.graph.get().ok_or(Refusal::UNAVAILABLE)
+    }
+
+    fn graph_document(
+        &self,
+        request: reverie_contracts::terminal_lane_v1::document::Transfer,
+    ) -> Result<Reply, Refusal> {
+        self.graph()?
+            .read(request)
+            .map(|outcome| Reply::SessionGraph { outcome })
+    }
+
+    async fn graph_document_async(
+        &self,
+        request: reverie_contracts::terminal_lane_v1::document::Transfer,
+    ) -> Result<Reply, Refusal> {
+        self.graph()?
+            .read_async(request)
+            .await
+            .map(|outcome| Reply::SessionGraph { outcome })
+    }
+
+    fn release_connection(
+        &self,
+        session_id: reverie_contracts::terminal_lane_v1::SessionId,
+        connection: RequestId,
+    ) -> Reply {
+        #[cfg(target_os = "linux")]
+        self.0.attachments.release_desktop(&session_id, connection);
+        let session = session_id.as_str().encode_utf16().collect::<Vec<_>>();
+        let mut connections = self
+            .0
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        connections.unregister(&session, connection.get());
+        Reply::Connections {
+            count: connections.count(&session),
+        }
+    }
+
+    fn count_connections(
+        &self,
+        session_id: reverie_contracts::terminal_lane_v1::SessionId,
+    ) -> Reply {
+        let session = session_id.as_str().encode_utf16().collect::<Vec<_>>();
+        let connections = self
+            .0
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Reply::Connections {
+            count: connections.count(&session),
         }
     }
 
@@ -606,6 +710,11 @@ async fn registry_answer(mux: &mux::Mux, operation: Operation) -> Result<Reply, 
         | Operation::StatsRead { .. }
         | Operation::WaitCompletion { .. }
         | Operation::AwaitClaudeStartup { .. }
+        | Operation::AwaitSessionDialog { .. }
+        | Operation::AwaitSessionPaneDeadline { .. }
+        | Operation::AwaitSessionProbe { .. }
+        | Operation::SessionPane { .. }
+        | Operation::SessionGraph { .. }
         | Operation::Attach { .. }
         | Operation::EndAttachment { .. }
         | Operation::AttachmentInput { .. }

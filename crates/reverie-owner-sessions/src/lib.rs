@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, hash_map::Entry};
 use std::fmt;
-use uuid::Uuid;
 
 mod office;
 pub mod worker_requests;
@@ -186,10 +185,7 @@ fn random<const N: usize>() -> Result<[u8; N], Error> {
 }
 
 fn random_identifier() -> Result<String, Error> {
-    let mut bytes = random::<16>()?;
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Ok(Uuid::from_bytes(bytes).to_string())
+    Ok(reverie_contracts::identifiers::uuid_v4(random::<16>()?))
 }
 
 impl Sessions {

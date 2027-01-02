@@ -1,0 +1,75 @@
+/** Actual front ownership of the original non-Send graph and its retained selections. */
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { FrontSessionGraph } from '../../src/rust-front/session-graph.js';
+import type { NativeSessionCreation } from '../../src/owner-auth/native-module.js';
+import type { TerminalLane } from '../../src/rust-front/terminals.js';
+import { WebServer } from '../../src/web/server.js';
+import { createBehindFront } from '../helpers/front.js';
+
+let server: WebServer | undefined;
+beforeAll(async () => { server = await createBehindFront(() => new WebServer(0, false, true)); }, 60_000);
+afterAll(async () => { await server?.stop(); });
+function setup(id: string): NativeSessionCreation {
+  return {
+    identity: { id, remote: false, workerAttachOnly: false, historyLimit: Infinity, createdAt: -0, owner: 'original-owner' },
+    runtime: { mode: 'claude', acceptsPrompts: true, resumeId: 'original-thread' },
+    placement: { useMux: false, docker: false, remote: false, remoteViewer: false, resourceLaunch: false, discovered: false, dockerContinuation: false, restoredHold: false },
+    tab: { name: '😀'.repeat(3000) + '\ud800', source: 'manual' }, conversation: { chain: [], pending: false },
+  };
+}
+
+it('keeps the same original graph across synchronous and asynchronous lane reads', async () => {
+  const config = setup('first'), original = new FrontSessionGraph(config), other = new FrontSessionGraph(setup('second'));
+  const fence = original.captureSelection();
+  expect(fence.current()).toBe(true);
+  original.selectRuntime('shell', false);
+  original.assignOwner('next-owner');
+  expect(fence.current()).toBe(false);
+  const lane = (server as unknown as { terminals: TerminalLane }).terminals;
+  const current = await original.snapshotAsync((request) => lane.sessionGraphDocument(request));
+  expect(current).toMatchObject({ id: 'first', mode: 'shell', owner: 'next-owner', name: config.tab.name, conversation: 'original-thread' });
+  expect(Object.is(current.createdAt, -0)).toBe(true);
+  expect(current.historyLimit).toBe(Infinity);
+  expect(other.snapshot()).toMatchObject({ id: 'second', mode: 'claude', owner: 'original-owner' });
+  fence.release(); original.release(); other.release();
+});
+
+it('retiring one view cannot make its selection name a replacement graph', () => {
+  const original = new FrontSessionGraph(setup('same-public-id'));
+  const old = original.captureSelection();
+  original.release();
+  const replacement = new FrontSessionGraph(setup('same-public-id'));
+  const current = replacement.captureSelection();
+  old.release();
+  expect(current.current()).toBe(true);
+  expect(replacement.snapshot().id).toBe('same-public-id');
+  current.release(); replacement.release();
+});
+
+it('keeps retained tab views on their original graph across replacement and preserves naming eligibility', () => {
+  const config = setup('tab-original');
+  config.tab = { name: 'w12-case' };
+  const original = new FrontSessionGraph(config), tab = original.tab;
+  const selection = original.captureSelection();
+  expect(tab.renameIfChanged('w12-case')).toBe(false);
+  expect(tab.nameSource).toBe('placeholder');
+  expect(tab.autoNameTitle('work', 80)).toBe(true);
+  expect(tab.nameSource).toBe('auto');
+  tab.rename('manual\ud800');
+  expect(original.snapshot().name).toBe('manual\ud800');
+  expect(tab.autoNameTitle('must not rename', 80)).toBe(false);
+  expect(tab.setColor('blue')).toBe(true);
+  expect(tab.setColor('BLUE')).toBe(false);
+  expect(tab.color).toBe('blue');
+  tab.setPin(true, -0);
+  expect(Object.is(tab.pinnedAt, -0)).toBe(true);
+  tab.imageWatcher = true; tab.flickerFilter = true;
+  expect(tab.imageWatcher && tab.flickerFilter).toBe(true);
+  expect(selection.current()).toBe(true);
+  original.release();
+  const replacement = new FrontSessionGraph(config);
+  expect(() => tab.rename('stale')).toThrow();
+  expect(replacement.tab.name).toBe('w12-case');
+  expect(replacement.tab.color).toBe('default');
+  replacement.release();
+});

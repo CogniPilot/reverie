@@ -1,11 +1,28 @@
 use napi::{Error, Result, bindgen_prelude::Utf16String};
 use napi_derive::napi;
 use reverie_contracts::cli_launch::{
-    LaunchProtocolAdmission, claude_preferences, config_environment, launch_model_override,
-    legacy_parameters, merge_stock, render, render_direct_claude, render_direct_environment,
-    render_fresh_claude, render_mux_pane_program, render_mux_startup, render_transcript_plan,
-    sanitize_session_name, token_matches,
+    ConfigContent, LaunchProtocolAdmission, claude_preferences, config_environment,
+    launch_model_override, legacy_parameters, merge_stock, render, render_direct_claude,
+    render_direct_environment, render_fresh_claude, render_mux_pane_program, render_mux_startup,
+    render_transcript_plan, sanitize_session_name, token_matches,
 };
+
+#[napi]
+pub fn office_cli_config_content(
+    configured: Option<Utf16String>,
+    selected: Option<Utf16String>,
+    allow_tools: bool,
+    model: Option<Utf16String>,
+) -> Result<Option<String>> {
+    ConfigContent {
+        configured: configured.as_deref(),
+        selected: selected.as_deref(),
+        allow_tools,
+        model: model.as_deref(),
+    }
+    .render()
+    .map_err(|_| Error::from_reason("CLI config must be a JSON object"))
+}
 
 #[napi]
 pub fn office_cli_legacy_parameters(definition: String, raw: String) -> Result<String> {

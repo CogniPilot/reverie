@@ -1030,6 +1030,30 @@ interface NativeSessionOrigin {
   owner?: string;
 }
 
+export interface NativeSessionCreation {
+  identity: NativeSessionOrigin;
+  runtime: { mode: SessionMode; acceptsPrompts: boolean; resumeId?: string; priority?: NiceConfig };
+  placement: SessionPlacement;
+  tab: { name: string; source?: SessionNameSource };
+  conversation: {
+    ompResume?: string;
+    codexResume?: string;
+    configuredResume?: string;
+    chain: readonly string[];
+    pending: boolean;
+    threads?: NativeRuntimeThread[];
+  };
+}
+
+export interface NativeSessionState {
+  identity: NativeSessionIdentity;
+  runtime: NativeSessionRuntime;
+  controls: { terminal: NativeSessionTerminal; hooks: NativeHookAuthority };
+  tab: NativeSessionTab;
+  environment: NativeSessionEnvironment;
+  conversation: NativeSessionConversation;
+}
+
 export interface NativeSessionIdentity {
   readonly id: string;
   readonly workingDir: string;
@@ -2649,6 +2673,13 @@ interface OfficeModule {
   officeSubagentFile(name: string): { id: string; metadata: boolean } | null | undefined;
   OfficeSessionTerminal: { readonly prototype: NativeSessionTerminal };
   officeCreateSessionControls(config: SessionPlacement, source: NativeSessionSource, runtime: NativeSessionRuntime): { terminal: NativeSessionTerminal; hooks: NativeHookAuthority };
+  officeCreateSessionState(config: NativeSessionCreation, usage: NativeSessionUsage): NativeSessionState;
+  officeSeedSessionLaunch(runtime: NativeSessionRuntime, environment: NativeSessionEnvironment, settings: {
+    model?: string; claudeMode?: string; allowedTools?: string;
+    providers: Array<{ field: string; json?: string }>;
+    overrides: Array<{ key: string; value?: string }>;
+    effort?: string; advisorModel?: string;
+  }): { finish(runtime: NativeSessionRuntime): boolean };
   OfficeEmployeeRecoveryDispatch: new () => NativeEmployeeRecoveryDispatch;
   officeExternalAttachmentId(path: string, name: string): string;
   officePublicAttachmentRow(row: string): string;
@@ -2737,6 +2768,8 @@ interface OfficeModule {
   officeCliLegacyParameters(definition: string, raw: string): string;
   officeCliLaunchModelOptions(model: string, field?: string, saved?: string): string;
   officeCliConfigEnvironment(definition: string, raw: string, mappings: string): string;
+  officeCliConfigContent(configured: string | undefined, selected: string | undefined, allowTools: boolean,
+    model?: string): string | null | undefined;
   officeClaudeLaunchPlan(plan: string): string;
   officeMuxStartupProgram(command: string, priority?: number, local?: string): string;
   officeMuxPaneProgram(command: string, directory?: string): string;
@@ -3384,7 +3417,7 @@ export function nativeOffice(): OfficeModule {
     'officeTmuxSource', 'officeDockerPaneBinding', 'officeResolveLocalShell', 'officeShellLoginArgs',
     'officeComposerGlyphVerified', 'officeComposerBody', 'officeClaudeBackgroundComposer', 'officePaneSignedOut',
     'officeCliScreenPatternError', 'officeCliLaunchArguments', 'officeClaudeLaunchPlan', 'officeCliTokenMatches', 'officeMergeCliDefinition',
-    'officeCliLegacyParameters', 'officeCliLaunchModelOptions', 'officeCliConfigEnvironment',
+    'officeCliLegacyParameters', 'officeCliLaunchModelOptions', 'officeCliConfigEnvironment', 'officeCliConfigContent',
     'officeSameLaunchProtocol', 'OfficeLaunchProtocolAdmission',
     'officeMuxStartupProgram', 'officeMuxPaneProgram', 'officeDirectEnvironment', 'officeDirectClaudeArguments',
     'officeClaudePreferences', 'officeSanitizeCliSessionName',
@@ -3431,7 +3464,7 @@ export function nativeOffice(): OfficeModule {
     'OfficeSubmittedPromptTracker', 'officeDeriveSessionTitle',
     'officeMergeUnifiedSessions', 'officeFilterUnifiedSessions', 'officeProjectHistoryIndex', 'OfficeHistoryIndex',
     'OfficeSessionIdentity', 'OfficeSessionClock', 'OfficeSessionUsage', 'OfficeUsageHistory',
-    'OfficeSessionTerminal', 'officeCreateSessionControls', 'OfficeEmployeeRecoveryDispatch', 'OfficeSessionEnvironment', 'OfficeTerminalConnections', 'OfficeSessionWaits', 'officeTerminalControlPolicy', 'OfficeTerminalBuffer', 'OfficeMuxRegistry',
+    'OfficeSessionTerminal', 'officeCreateSessionControls', 'officeCreateSessionState', 'officeSeedSessionLaunch', 'OfficeEmployeeRecoveryDispatch', 'OfficeSessionEnvironment', 'OfficeTerminalConnections', 'OfficeSessionWaits', 'officeTerminalControlPolicy', 'OfficeTerminalBuffer', 'OfficeMuxRegistry',
     'officeExternalAttachmentId', 'officePublicAttachmentRow',
     'OfficeSessionOutput',
     'OfficeMuxPublication', 'officePublishMuxMetadata',

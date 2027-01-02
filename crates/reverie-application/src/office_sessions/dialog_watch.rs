@@ -1,0 +1,110 @@
+//! Dialog evidence and cancellable deadlines owned by the native session service.
+pub use crate::deadline::ScheduledPane as ScheduledDialog;
+use crate::deadline::{Deadline, ObservationTimer};
+use reverie_core::{
+    session_terminal::dialog::{DialogWake, PaneDialogWatch},
+    terminal_composer::{MAX_SCREEN_UNITS, decode},
+};
+
+pub struct DialogPoll {
+    pub next: Option<ScheduledDialog>,
+    pub capture: Option<u32>,
+}
+
+#[derive(Default)]
+pub struct DialogWatch {
+    dialog: PaneDialogWatch,
+    scan: Option<ObservationTimer>,
+    input: Option<ObservationTimer>,
+}
+
+impl DialogWatch {
+    pub fn footer(&self) -> Option<&[u16]> {
+        self.dialog.footer()
+    }
+    pub fn schedule_scan(&mut self) -> Option<ScheduledDialog> {
+        self.schedule(DialogWake::Scan)
+    }
+    pub fn schedule_after_input(&mut self) -> Option<ScheduledDialog> {
+        self.schedule(DialogWake::AfterInput)
+    }
+
+    pub fn poll(&mut self, id: u32, working: bool) -> Option<DialogPoll> {
+        let wake = self.dialog.take_timer(id)?;
+        let next = match wake {
+            DialogWake::Scan => {
+                self.scan = None;
+                self.schedule_scan()
+            }
+            DialogWake::AfterInput => {
+                self.input = None;
+                None
+            }
+        };
+        let capture = if wake.should_read(working) {
+            self.dialog.begin_capture()
+        } else {
+            None
+        };
+        Some(DialogPoll { next, capture })
+    }
+
+    pub fn deadline(&self, id: u32) -> Option<Deadline> {
+        [&self.scan, &self.input]
+            .into_iter()
+            .flatten()
+            .find(|timer| timer.id() == id)
+            .map(ObservationTimer::deadline)
+    }
+
+    pub fn begin_capture(&mut self) -> Option<u32> {
+        self.dialog.begin_capture()
+    }
+    pub fn complete_capture(&mut self, id: u32, screen: Option<&[u16]>, working: bool) -> bool {
+        let text = screen.map(|units| decode(units, MAX_SCREEN_UNITS).unwrap_or_default());
+        self.dialog.complete_capture(id, text.as_deref(), working)
+    }
+    pub fn note_working(&mut self) -> bool {
+        self.dialog.note_working()
+    }
+    pub fn discard_capture(&mut self) {
+        self.dialog.discard_capture();
+        self.input = None;
+    }
+    pub fn stop(&mut self) {
+        self.dialog.stop();
+        self.scan = None;
+        self.input = None;
+    }
+
+    pub fn release_unreceived(&mut self, timer: Option<u32>, capture: Option<u32>) {
+        if let Some(id) = timer {
+            self.dialog.cancel_timer(id);
+            if self.scan.as_ref().is_some_and(|timer| timer.id() == id) {
+                self.scan = None;
+            }
+            if self.input.as_ref().is_some_and(|timer| timer.id() == id) {
+                self.input = None;
+            }
+        }
+        if let Some(id) = capture {
+            self.dialog.cancel_capture(id);
+        }
+    }
+
+    fn schedule(&mut self, wake: DialogWake) -> Option<ScheduledDialog> {
+        let id = self.dialog.arm(wake)?;
+        let delay_ms = wake.delay_ms();
+        let timer = ObservationTimer::start(id, delay_ms);
+        let scheduled = timer.scheduled();
+        let timer = Some(timer);
+        match wake {
+            DialogWake::Scan => self.scan = timer,
+            DialogWake::AfterInput => self.input = timer,
+        }
+        Some(scheduled)
+    }
+}
+
+#[cfg(test)]
+mod tests;

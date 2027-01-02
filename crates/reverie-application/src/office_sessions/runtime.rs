@@ -1,6 +1,7 @@
 //! Own runtime selection and the observations tied to its original generation.
 pub mod change;
 mod display;
+pub mod initialization;
 mod inspection;
 mod launch;
 mod mode_switch;

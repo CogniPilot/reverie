@@ -18,6 +18,8 @@ import {
   withPaneStats,
 } from '../../src/rust-front/terminals.js';
 import { ASK, MARK } from '../../src/rust-front/terminal-lane-framing.js';
+import { OUTCOME_UNKNOWN } from '../../src/rust-front/terminal-lane-fault.js';
+import { documentCallAsync, units } from '../../src/rust-front/document-transfer.js';
 
 const FLAGS = ['REVERIE_FRONT_CHILD', 'REVERIE_FRONT_TERMINALS'] as const;
 const before = Object.fromEntries(FLAGS.map((key) => [key, process.env[key]]));
@@ -388,6 +390,36 @@ describe('the terminal lane client', () => {
     for (const call of await waiting) expect(call).toMatchObject({ status: 'rejected', reason: { statusCode: 503 } });
     expect(lost).not.toHaveBeenCalled();
   });
+});
+
+it('inspects the original asynchronous document after the owner reports an uncertain commit', async () => {
+  const owner = await paired();
+  const reply = units(JSON.stringify({ kind: 'created' }));
+  const pending = documentCallAsync('sessionGraph', { kind: 'sample' }, (request) => owner.lane.sessionGraphDocument(request));
+  for (const expected of ['begin', 'append', 'commit', 'inspect', 'part', 'release']) {
+    const ask = await Promise.race([
+      owner.next(),
+      pending.then(() => { throw new Error('Document ended before its original receipt was read'); }),
+    ]);
+    const request = (ask.op as { sessionGraph: { request: { kind: string; offset?: number; units?: number[] } } }).sessionGraph.request;
+    expect(request.kind).toBe(expected);
+    if (expected === 'commit') {
+      owner.send({ version: 1, id: ask.id, generation: 1, refused: { status: 503, error: OUTCOME_UNKNOWN } });
+      continue;
+    }
+    const outcomes: Record<string, unknown> = {
+      begin: { kind: 'upload', handle: 7 },
+      append: { kind: 'appended', units: (request.offset ?? 0) + (request.units?.length ?? 0) },
+      inspect: { kind: 'download', handle: 7, units: reply.length },
+      part: { kind: 'part', units: reply },
+      release: { kind: 'released' },
+    };
+    owner.send({ version: 1, id: ask.id, generation: 1, reply: { sessionGraph: { outcome: outcomes[expected] } } });
+  }
+  expect(await pending).toEqual({ kind: 'created' });
+  expect(owner.requests.filter((request) => (request.op as { sessionGraph: { request: { kind: string } } }).sessionGraph.request.kind === 'commit')).toHaveLength(1);
+  owner.lane.close();
+  await expect(owner.lane.sessionGraphDocument({ kind: 'begin', units: 1 })).rejects.toMatchObject({ outcomeUnknown: false });
 });
 
 describe('joining samples with registrations', () => {

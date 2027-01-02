@@ -337,7 +337,7 @@ let
         test/routes/reboot-restore-routes.test.ts test/codex-transcript.test.ts test/routes/company-avatar.test.ts test/routes/board-known-state.test.ts \
         test/company-avatar-picker-ui.test.ts test/agent-avatar-background.test.ts test/company-hire-plan-refresh.test.ts \
         test/company-hire-wizard.test.ts test/company-role-context.test.ts test/company-rest-context.test.ts test/handbook.test.ts test/company-preferences-autosave.test.ts \
-        test/employee-gpu-access.test.ts test/employee-gpu-ui.test.ts test/company-settings-ui.test.ts test/company-settings-patches-ui.test.ts test/chat-app-dom.test.ts test/chat-reference-navigation.test.ts test/profile-avatar-preview.test.ts test/cli-config-content.test.ts \
+        test/employee-gpu-access.test.ts test/employee-gpu-ui.test.ts test/company-settings-ui.test.ts test/company-settings-patches-ui.test.ts test/chat-app-dom.test.ts test/chat-reference-navigation.test.ts test/profile-avatar-preview.test.ts \
         test/session-health-provider.test.ts test/session-health-provider-routes.test.ts test/health-canonical-reader.test.ts \
         test/session-runtime.test.ts test/owner-dead-pane-recovery.test.ts test/company-runtime-health-ui.test.ts test/company-runtime-ui.test.ts test/opencode-subscription-auth.test.ts \
         test/selected-claude-profile.test.ts \
@@ -393,7 +393,12 @@ let
         test/rust-front/http-body.test.ts test/rust-front/owner-sessions.test.ts test/front-in-process.test.ts \
         test/owner-session-sweep.test.ts test/rust-front/terminals.test.ts test/rust-front/terminals-front.test.ts \
         test/rust-front/terminal-reads.test.ts test/rust-front/terminal-state.test.ts test/rust-front/mux-registry-front.test.ts \
-        test/rust-front/tmux-effects.test.ts
+        test/rust-front/tmux-effects.test.ts test/rust-front/run-summaries.test.ts test/rust-front/run-summary-transfer.test.ts \
+        test/rust-front/session-activity.test.ts test/rust-front/session-activity-client.test.ts \
+        test/rust-front/session-dialogs.test.ts test/rust-front/session-dialog-client.test.ts test/rust-front/session-dialog-await.test.ts \
+        test/rust-front/session-pane.test.ts test/rust-front/session-pane-client.test.ts test/rust-front/session-pane-await.test.ts \
+        test/rust-front/session-submitted-client.test.ts test/rust-front/document-transfer-client.test.ts \
+        test/rust-front/session-graph.test.ts test/rust-front/session-graph-client.test.ts
       npm test -- test/board-permissions.test.ts \
         test/publication-credentials.test.ts test/publication-routes.test.ts test/credential-status.test.ts \
         test/employee-context.test.ts test/employee-context-routes.test.ts \
@@ -581,7 +586,7 @@ let
       npm test -- test/security-regression.test.ts test/sensitive-path.test.ts test/service-auth-config.test.ts \
         test/service-auth-shipped-config.test.ts test/service-decision.test.ts test/service-grant-auth.test.ts \
         test/service-grant-canonical.test.ts test/service-grant-server.test.ts test/service-lifecycle.test.ts \
-        test/services/unified-session-service.test.ts test/session-attachment-history.test.ts test/session-auto-name.test.ts \
+        test/services/unified-session-service.test.ts test/session-attachment-history.test.ts test/session-auto-name.test.ts test/session-creation.test.ts \
         test/session-auto-resume.test.ts test/session-awaiting-workers.test.ts test/session-claude-conversation-chain.test.ts \
         test/session-close-fallback.test.ts test/session-config-model.test.ts test/session-display-model.test.ts \
         test/session-first-run-screens.test.ts \
