@@ -1,9 +1,10 @@
 import { startInteractiveServer } from './helpers/interactive-server.js';
+import { trackInteractiveSession } from './helpers/interactive-session.js';
 import { sessionTerminal } from './helpers/session-terminal.js';
 import { acknowledgeMuxFixture } from './helpers/acknowledged-mux-fixture.js';
 import { initialLaunchAdmitted } from '../src/initial-launch-admission.js';
 import { TmuxManager } from '../src/tmux-manager.js';
-import { afterEach, expect, it, vi } from 'vitest';
+import { beforeEach, expect, it, vi } from 'vitest';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
@@ -13,11 +14,15 @@ import { getCli, registryFilePath, reloadCliRegistry } from '../src/config/cli-r
 import type { Session } from '../src/session.js';
 
 let server: WebServer | undefined;
-afterEach(async () => {
-  await server?.stop();
-  server = undefined;
-  rmSync(registryFilePath(), { force: true });
-  reloadCliRegistry();
+beforeEach(({ onTestFinished }) => {
+  // Finish hooks unwind in reverse order. Release spawned panes through
+  // their own Office before shutdown preserves them for reconnection.
+  onTestFinished(async () => {
+    await server?.stop();
+    server = undefined;
+    rmSync(registryFilePath(), { force: true });
+    reloadCliRegistry();
+  });
 });
 
 it('carries a compatible custom legacy codec from the headless CLI through HTTP into the actual Session', async () => {
@@ -63,6 +68,7 @@ it('carries a compatible custom legacy codec from the headless CLI through HTTP 
   );
   expect(code, JSON.stringify(responses)).toBe(EXIT.ok);
   const sid = (responses[0].json?.data as { sessionId: string }).sessionId;
+  trackInteractiveSession(base, sid);
   const session = (server as unknown as { sessions: Map<string, Session> }).sessions.get(sid)!;
   expect(session.mode).toBe('custom-codex');
   expect(session.toState().codexConfig).toMatchObject({
