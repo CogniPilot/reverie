@@ -776,7 +776,12 @@ function imageWorkflow() {
     ? repositoryWorkflow
     : path.resolve('test/fixtures/control-coverage/image.yml');
   const yaml = createRequire(import.meta.url)('js-yaml') as { load(text: string): unknown };
-  type TimedJob = { if?: string; steps: Array<{ id?: string; run?: string; if?: string }> };
+  type TimedJob = {
+    if?: string;
+    needs?: string;
+    outputs?: Record<string, string>;
+    steps: Array<{ id?: string; run?: string; if?: string; uses?: string; with?: Record<string, string>; env?: Record<string, string> }>;
+  };
   return yaml.load(fs.readFileSync(workflowFile, 'utf8')) as {
     on: {
       workflow_dispatch: { inputs: { plan_office_scenario: { type: string; default: string; options: string[] } } };
@@ -785,6 +790,7 @@ function imageWorkflow() {
     jobs: {
       'plan-office': { steps: Array<{ run?: string; env?: Record<string, string> }> };
       check: TimedJob;
+      image: TimedJob;
       'browser-feedback': TimedJob;
       'worker-browser': TimedJob;
       'publish-image': { needs: string[] };
@@ -817,13 +823,36 @@ it('requires both core timing checks before publishing either release output', (
   expect(browser?.run).toContain('test -s "$TEST_ACTION_TIMING_DIR/$scenario.json"');
 });
 it('provides the packaged front before isolated browser setup can enter a timed test hook', () => {
-  const { steps } = imageWorkflow().jobs['worker-browser'];
+  const { jobs } = imageWorkflow();
+  const { steps } = jobs['worker-browser'];
   const setup = steps.findIndex((step) => step.id === 'browser-setup');
   const office = steps.findIndex((step) => step.run?.includes('office-owner-controls.browser.test.ts'));
   expect(setup).toBeGreaterThanOrEqual(0);
   expect(office).toBeGreaterThan(setup);
+  expect(jobs['worker-browser'].needs).toBe('image');
+  expect(jobs.image.outputs?.['native-client-manifest-sha256']).toBe('${{ steps.native-clients.outputs.manifest-sha256 }}');
+  const producer = jobs.image.steps.findIndex((step) => step.id === 'native-clients');
+  const upload = jobs.image.steps.findIndex((step) => step.with?.name === 'checked-native-clients');
+  expect(producer).toBeGreaterThanOrEqual(0);
+  expect(upload).toBeGreaterThan(producer);
+  expect(jobs.image.steps[producer]?.run).toContain('cargo xtask ci-native-clients export "$RUNNER_TEMP/native-clients"');
+  expect(jobs.image.steps[upload]?.uses).toContain('actions/upload-artifact@');
+  const download = steps.findIndex((step) => step.with?.name === 'checked-native-clients');
+  expect(download).toBeGreaterThanOrEqual(0);
+  expect(download).toBeLessThan(setup);
+  expect(steps[download]?.uses).toContain('actions/download-artifact@');
+  expect(steps[download]?.with?.path).toBe('${{ runner.temp }}/native-clients');
+  expect(steps[setup]?.env?.REVERIE_NATIVE_CLIENT_MANIFEST_SHA256).toBe('${{ needs.image.outputs.native-client-manifest-sha256 }}');
   const prepare = steps[setup]!.run!;
-  expect(prepare).toContain('nix build .#rustFront');
+  const imported = prepare.indexOf('cargo xtask ci-native-clients import "$RUNNER_TEMP/native-clients"');
+  const selected = prepare.indexOf('front=$(jq -er \'.front\' "$RUNNER_TEMP/native-clients/manifest.json")');
+  const checked = prepare.indexOf('test -x "$front/bin/reverie-front"');
+  const provided = prepare.indexOf('NIX_REVERIE_TEST_FRONT=$front/bin/reverie-front');
+  expect(imported).toBeGreaterThanOrEqual(0);
+  expect(selected).toBeGreaterThan(imported);
+  expect(checked).toBeGreaterThan(selected);
+  expect(provided).toBeGreaterThan(checked);
+  expect(prepare).not.toContain('nix build .#rustFront');
   expect(prepare).toContain('NIX_REVERIE_TEST_FRONT=$front/bin/reverie-front" >> "$GITHUB_ENV"');
   expect(prepare).toContain('NIX_REVERIE_TEST_OWNER_STORE=$owner_store/bin/reverie-backend" >> "$GITHUB_ENV"');
 });
