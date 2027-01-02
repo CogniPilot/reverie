@@ -3,15 +3,20 @@ use crate::office_sessions::creation::{SessionCreation, SessionParts};
 use reverie_contracts::terminal_lane_v1::{
     Refusal,
     document::{Transfer, TransferReply},
-    session_graph::{Creation, Priority, Reply, Request, SelectionId, SessionHandle, Snapshot},
+    session_graph::{
+        ChangeId, Creation, EnvironmentId, EnvironmentRequest, Priority, Reply, Request,
+        SelectionId, SessionHandle, Snapshot,
+    },
 };
-use reverie_core::{live_sessions::RegisteredUsage, session_terminal::runtime::RuntimeSelection};
+use reverie_core::session_terminal::runtime::RuntimeSelection;
 use std::collections::HashMap;
 
 pub(super) enum Returned {
     None,
     Session(SessionHandle),
     Selection(SessionHandle, SelectionId),
+    Change(SessionHandle, ChangeId),
+    Environment(SessionHandle, EnvironmentId),
 }
 
 #[derive(Default)]
@@ -20,6 +25,8 @@ pub(super) struct Memory {
     next_selection: u64,
     sessions: HashMap<SessionHandle, SessionParts>,
     selections: HashMap<SelectionId, (SessionHandle, RuntimeSelection)>,
+    environments: super::environment::Views,
+    changes: super::change::Changes,
 }
 
 impl Memory {
@@ -34,6 +41,8 @@ impl Memory {
                 Returned::None => {}
                 Returned::Session(handle) => self.release(handle),
                 Returned::Selection(handle, id) => self.release_selection(handle, id),
+                Returned::Change(handle, id) => self.changes.release(handle, id),
+                Returned::Environment(handle, id) => self.environments.release(handle, id),
             }
         }
         result.reply
@@ -62,6 +71,19 @@ impl Memory {
                 Reply::Done
             }
             Request::CaptureSelection { handle } => return self.capture(handle),
+            Request::BeginChange { handle } => {
+                let subject = self.sessions.get(&handle).ok_or(Refusal::REPLACED)?;
+                let id = self.changes.begin(handle, subject)?;
+                return Ok((Reply::Change { id }, Returned::Change(handle, id)));
+            }
+            Request::Change {
+                handle,
+                id,
+                request,
+            } => {
+                let subject = self.sessions.get_mut(&handle).ok_or(Refusal::REPLACED)?;
+                self.changes.dispatch(handle, subject, id, request)?
+            }
             Request::SelectionCurrent { handle, selection } => {
                 let subject = self.sessions.get(&handle).ok_or(Refusal::REPLACED)?;
                 Reply::Current {
@@ -80,12 +102,37 @@ impl Memory {
             Request::Tab { handle, request } => {
                 super::tab::dispatch(&mut self.subject(handle)?.tab.borrow_mut(), request)
             }
+            Request::Environment { handle, request } => return self.environment(handle, request),
+            Request::Conversation { handle, request } => {
+                super::conversation::dispatch(self.subject(handle)?, request)
+            }
+            Request::Usage { handle, request } => Reply::Usage {
+                value: super::usage::dispatch(
+                    &mut self.subject(handle)?.usage.borrow_mut(),
+                    request,
+                ),
+            },
         };
         Ok((reply, Returned::None))
     }
 
     fn subject(&mut self, handle: SessionHandle) -> Result<&mut SessionParts, Refusal> {
         self.sessions.get_mut(&handle).ok_or(Refusal::REPLACED)
+    }
+
+    fn environment(
+        &mut self,
+        handle: SessionHandle,
+        request: EnvironmentRequest,
+    ) -> Result<(Reply, Returned), Refusal> {
+        let subject = self.sessions.get_mut(&handle).ok_or(Refusal::REPLACED)?;
+        let (value, captured) =
+            self.environments
+                .dispatch(handle, &mut subject.environment, request)?;
+        Ok((
+            Reply::Environment { value },
+            captured.map_or(Returned::None, |id| Returned::Environment(handle, id)),
+        ))
     }
 
     fn create(
@@ -98,7 +145,7 @@ impl Memory {
         }
         self.highest = handle.get();
         let parts = SessionCreation::from(config)
-            .create(RegisteredUsage::default())
+            .create()
             .map_err(|_| Refusal::INVALID)?;
         self.sessions.insert(handle, parts);
         Ok((Reply::Created, Returned::Session(handle)))
@@ -119,6 +166,8 @@ impl Memory {
     fn release(&mut self, handle: SessionHandle) {
         self.sessions.remove(&handle);
         self.selections.retain(|_, (owner, _)| *owner != handle);
+        self.environments.release_owner(handle);
+        self.changes.release_owner(handle);
     }
 
     fn release_selection(&mut self, handle: SessionHandle, selection: SelectionId) {

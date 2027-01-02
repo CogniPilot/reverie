@@ -9,6 +9,10 @@ pub struct Subscription {
 }
 
 impl Subscription {
+    pub fn provider(&self) -> Option<&[u16]> {
+        self.provider.as_deref()
+    }
+
     pub fn new(document: Arc<str>, id: Option<Vec<u16>>, provider: Option<Vec<u16>>) -> Self {
         Self {
             document,

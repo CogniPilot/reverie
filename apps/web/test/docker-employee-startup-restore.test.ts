@@ -779,12 +779,32 @@ async function startup(scenario: string) {
   }
   let server!: InstanceType<typeof WebServer>;
   try {
-    const restoreOwner = useTerminalOwner(() => fakeTerminalOwner());
+    const restoreOwner = useTerminalOwner((lane) => {
+      assert(lane, 'The boxed Office must provide its own terminal lane');
+      // The fixture controls the physical mux. The front that owns session
+      // activity must also serve its dialog deadlines and pane observations.
+      return {
+        ...fakeTerminalOwner(),
+        awaitSessionDialog: lane.awaitSessionDialog.bind(lane),
+        awaitSessionPaneDeadline: lane.awaitSessionPaneDeadline.bind(lane),
+        awaitSessionProbe: lane.awaitSessionProbe.bind(lane),
+        sessionPaneDocument: lane.sessionPaneDocument.bind(lane),
+      };
+    });
     try {
       server = new WebServer(0, false, false, '0.0.0.0');
     } finally {
       restoreOwner();
     }
+    // Persist the real shutdown snapshot before retiring the fixture viewers.
+    // Their dialog and pane cleanup still needs the original front until finish().
+    const fixture = server as unknown as {
+      app: import('fastify').FastifyInstance;
+      sessions: Map<string, import('../src/session.js').Session>;
+    };
+    fixture.app.addHook('onClose', async () => {
+      for (const session of fixture.sessions.values()) await session.stop(false);
+    });
     // The fake mux owner's registered panes are local to this fixture. Supply
     // the native attachment at that mux's effect boundary.
     const mux = (server as unknown as { mux: import('../src/mux-interface.js').TerminalMultiplexer }).mux;
@@ -1362,10 +1382,6 @@ async function startup(scenario: string) {
     console.log(JSON.stringify({ scenario, passed: true, ptys, physicalMutations: physical.mutations }));
   } finally {
     await server?.stop();
-    for (const session of (
-      server as unknown as { sessions: Map<string, import('../src/session.js').Session> }
-    )?.sessions.values() ?? [])
-      await session.stop(false);
     migrationPrototype.migrateProviderSource = originalMigration;
     if (oldBatchDescriptor) Object.defineProperty(migrationPrototype, 'migrateProviderSources', oldBatchDescriptor);
     else Reflect.deleteProperty(migrationPrototype, 'migrateProviderSources');

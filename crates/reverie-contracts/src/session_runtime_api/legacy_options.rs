@@ -1,6 +1,8 @@
 //! Rebind the legacy provider options to the selected account and conversation.
 use crate::js_json::{Object, ParseError, Value, parse, stringify, truthy};
 
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ThreadKey {
     ContinueSession,
     ResumeSessionId,

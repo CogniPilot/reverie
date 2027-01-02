@@ -2,7 +2,11 @@
 import type { NativeSessionCreation } from '../owner-auth/native-module.js';
 import { documentCall, documentCallAsync, documentHandle, textFromUnits, units, type AsyncDocumentWire } from './document-transfer.js';
 import { graphCreation } from './session-graph-creation.js';
+import { FrontSessionEnvironment } from './session-graph-environment.js';
+import { FrontRuntimeChange } from './session-graph-change.js';
+import { FrontSessionConversation } from './session-graph-conversation.js';
 import { FrontSessionTab } from './session-graph-tab.js';
+import { FrontSessionUsage } from './session-graph-usage.js';
 import { numberFromWire } from './wire-number.js';
 
 let nextHandle = 0;
@@ -50,6 +54,9 @@ function observed(value: unknown): GraphSnapshot {
 export class FrontSessionGraph {
   private readonly handle: number;
   readonly tab: FrontSessionTab;
+  readonly usage: FrontSessionUsage;
+  readonly environment: FrontSessionEnvironment;
+  readonly conversation: FrontSessionConversation;
   constructor(config: NativeSessionCreation) {
     if (nextHandle === Number.MAX_SAFE_INTEGER) throw new Error('Session graph handles exhausted');
     this.handle = ++nextHandle;
@@ -59,8 +66,24 @@ export class FrontSessionGraph {
       });
     } catch (error) { release(this.handle); throw error; }
     retained.register(this, { handle: this.handle });
-    // This closure keeps the original graph alive for every retained tab view.
+    // Retained views keep the original graph alive.
     this.tab = new FrontSessionTab((request) => call(this.handle, 'tab', { request }));
+    this.usage = new FrontSessionUsage((request) => {
+      const reply = call(this.handle, 'usage', { request });
+      if (reply.kind !== 'usage') throw new Error('Invalid session usage reply');
+      return object(reply.value);
+    });
+    this.conversation = new FrontSessionConversation(() => this.snapshot(), (request) => {
+      const reply = call(this.handle, 'conversation', { request });
+      if (reply.kind !== 'conversation') throw new Error('Invalid session conversation reply');
+      return object(reply.value);
+    });
+    this.environment = new FrontSessionEnvironment((request, validate) =>
+      documentCall('sessionGraph', { kind: 'environment', handle: this.handle, request }, (value) => {
+        const reply = object(value);
+        if (reply.kind !== 'environment') throw new Error('Invalid session environment reply');
+        return validate(object(reply.value));
+      }));
   }
   private done(kind: string, fields: Record<string, unknown> = {}): void {
     if (call(this.handle, kind, fields).kind !== 'done') throw new Error('Invalid session graph acknowledgement');
@@ -73,6 +96,14 @@ export class FrontSessionGraph {
   }
   assignOwner(owner?: string): void { this.done('assignOwner', { owner: owner === undefined ? null : units(owner) }); }
   selectRuntime(mode: string, acceptsPrompts: boolean): void { this.done('selectRuntime', { mode: units(mode), acceptsPrompts }); }
+  beginRuntimeChange(): FrontRuntimeChange {
+    const id = documentCall('sessionGraph', { kind: 'beginChange', handle: this.handle }, (value) => {
+      const reply = object(value);
+      if (reply.kind !== 'change') throw new Error('Invalid runtime change');
+      return documentHandle(reply.id);
+    });
+    return new FrontRuntimeChange((request) => call(this.handle, 'change', { id, request }));
+  }
   captureSelection(): GraphSelection {
     const id = documentCall('sessionGraph', { kind: 'captureSelection', handle: this.handle }, (value) => {
       const reply = object(value);

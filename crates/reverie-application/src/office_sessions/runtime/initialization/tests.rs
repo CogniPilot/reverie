@@ -40,6 +40,7 @@ fn explicit_preferences_complete_after_preserving_provider_and_environment_value
                 ],
                 effort: Some(text("max")),
                 advisor_model: Some(text("sonnet")),
+                ..InitialLaunchSettings::default()
             },
         )
         .unwrap();

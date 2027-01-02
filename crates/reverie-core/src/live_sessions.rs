@@ -20,8 +20,7 @@ pub mod stop;
 mod terminal_scope;
 
 pub use files::{FileRetirement, SessionFileSelection};
-use identity::Assignment;
-pub use identity::{RestoreClaim, SessionAccess, SessionIdentity, SessionOrigin};
+pub use identity::{Assignment, RestoreClaim, SessionAccess, SessionIdentity, SessionOrigin};
 pub use listeners::{ListenerSetup, SessionListeners};
 pub use pane_adoption::{AdoptionEffect, PaneAdoption};
 pub use reads::{SessionListRead, SessionRead};

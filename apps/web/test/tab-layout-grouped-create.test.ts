@@ -16,7 +16,7 @@ import { join } from 'node:path';
 import { WebServer } from '../src/web/server.js';
 import { Session } from '../src/session.js';
 
-import { startBehindFront } from './helpers/front.js';
+import { createBehindFront, startBehindFront } from './helpers/front.js';
 type Ref = { kind: string; id: string; placement?: string };
 type Layout = {
   version: number;
@@ -149,7 +149,7 @@ describe('grouped session creation through the server', () => {
 describe('server.ts addSession wiring', () => {
   it("keys the placement on the SESSION's owner and registers it only inside the layout call", async () => {
     const workingDir = mkdtempSync(join(tmpdir(), 'layout-owner-wiring-'));
-    const server = new WebServer(0, false, true);
+    const server = await createBehindFront(() => new WebServer(0, false, true));
     const sessions = server['sessions'],
       layouts = server['tabLayouts'],
       store = server['store'];

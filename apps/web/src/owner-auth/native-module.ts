@@ -697,9 +697,8 @@ export interface NativeSessionConversation {
   runtimeThreads(): NativeRuntimeThread[];
 }
 
-interface NativeRuntimeChange {
+export interface NativeRuntimeChange {
   replaceRecipe(runtime: NativeSessionRuntime, environment: NativeSessionEnvironment, conversation: NativeSessionConversation, recipe: {
-    sessionId: string;
     mode: SessionMode;
     acceptsPrompts: boolean;
     source: string;
@@ -841,7 +840,7 @@ export interface NativeSessionRuntime {
     { removedEnvKeys: string[]; previousConfigDir?: string | null };
   readonly subscriptionProfile: string | null | undefined;
   setSubscriptionProfile(value?: string): void;
-  beginRuntimeChange(environment: NativeSessionEnvironment, conversation: NativeSessionConversation): NativeRuntimeChange;
+  beginAssignedRuntimeChange(source: NativeSessionSource, environment: NativeSessionEnvironment, conversation: NativeSessionConversation): NativeRuntimeChange;
   generation(): NativeRuntimeGeneration;
   generationCurrent(generation: NativeRuntimeGeneration): boolean;
   versionProbe(docker: boolean): NativeVersionProbe | null | undefined;
@@ -1031,6 +1030,15 @@ interface NativeSessionOrigin {
 }
 
 export interface NativeSessionCreation {
+  launch?: {
+    subscription?: string;
+    configContentEnv: boolean;
+    contentKey?: string;
+    model?: string; claudeMode?: string; allowedTools?: string;
+    providers: Array<{ field: string; json?: string }>;
+    overrides: Array<{ key: string; value?: string }>;
+    effort?: string; advisorModel?: string;
+  };
   identity: NativeSessionOrigin;
   runtime: { mode: SessionMode; acceptsPrompts: boolean; resumeId?: string; priority?: NiceConfig };
   placement: SessionPlacement;
@@ -1047,6 +1055,7 @@ export interface NativeSessionCreation {
 
 export interface NativeSessionState {
   identity: NativeSessionIdentity;
+  usage: NativeSessionUsage;
   runtime: NativeSessionRuntime;
   controls: { terminal: NativeSessionTerminal; hooks: NativeHookAuthority };
   tab: NativeSessionTab;
@@ -1176,6 +1185,7 @@ export interface NativeSessionTerminal {
   armStartupClear(): NativeStartupClear | null | undefined;
   finishStartupClear(ticket: NativeStartupClear, ready: boolean): boolean | null | undefined;
   cancelStartupClear(): void;
+  retireInteractiveObserver(): void;
   clientOutputCurrent(claim: NativeTerminalClientObservation): boolean;
   platformOutput(claim: NativeTerminalClientObservation, text: string): string | null | undefined;
   beginClientExit(claim: NativeTerminalClientObservation): { tail: string } | null | undefined;
@@ -2673,19 +2683,13 @@ interface OfficeModule {
   officeSubagentFile(name: string): { id: string; metadata: boolean } | null | undefined;
   OfficeSessionTerminal: { readonly prototype: NativeSessionTerminal };
   officeCreateSessionControls(config: SessionPlacement, source: NativeSessionSource, runtime: NativeSessionRuntime): { terminal: NativeSessionTerminal; hooks: NativeHookAuthority };
-  officeCreateSessionState(config: NativeSessionCreation, usage: NativeSessionUsage): NativeSessionState;
-  officeSeedSessionLaunch(runtime: NativeSessionRuntime, environment: NativeSessionEnvironment, settings: {
-    model?: string; claudeMode?: string; allowedTools?: string;
-    providers: Array<{ field: string; json?: string }>;
-    overrides: Array<{ key: string; value?: string }>;
-    effort?: string; advisorModel?: string;
-  }): { finish(runtime: NativeSessionRuntime): boolean };
+  officeCreateSessionGraph(config: NativeSessionCreation): NativeSessionState;
   OfficeEmployeeRecoveryDispatch: new () => NativeEmployeeRecoveryDispatch;
   officeExternalAttachmentId(path: string, name: string): string;
   officePublicAttachmentRow(row: string): string;
-  OfficeSessionIdentity: new (config: NativeSessionOrigin, usage?: NativeSessionUsage) => NativeSessionIdentity;
+  OfficeSessionIdentity: new (config: NativeSessionOrigin) => NativeSessionIdentity;
   OfficeSessionClock: new (now: number, restoredActivity?: number) => NativeSessionClock;
-  OfficeSessionUsage: new () => NativeSessionUsage;
+  OfficeSessionUsage: { prototype: NativeSessionUsage };
   OfficeUsageHistory: new (global: string, history?: string) => NativeUsageHistory;
   OfficeSessionEnvironment: new () => NativeSessionEnvironment;
   officeParseBrowserTerminalFrame(message: string):
@@ -3464,7 +3468,7 @@ export function nativeOffice(): OfficeModule {
     'OfficeSubmittedPromptTracker', 'officeDeriveSessionTitle',
     'officeMergeUnifiedSessions', 'officeFilterUnifiedSessions', 'officeProjectHistoryIndex', 'OfficeHistoryIndex',
     'OfficeSessionIdentity', 'OfficeSessionClock', 'OfficeSessionUsage', 'OfficeUsageHistory',
-    'OfficeSessionTerminal', 'officeCreateSessionControls', 'officeCreateSessionState', 'officeSeedSessionLaunch', 'OfficeEmployeeRecoveryDispatch', 'OfficeSessionEnvironment', 'OfficeTerminalConnections', 'OfficeSessionWaits', 'officeTerminalControlPolicy', 'OfficeTerminalBuffer', 'OfficeMuxRegistry',
+    'OfficeSessionTerminal', 'officeCreateSessionControls', 'officeCreateSessionGraph', 'OfficeEmployeeRecoveryDispatch', 'OfficeSessionEnvironment', 'OfficeTerminalConnections', 'OfficeSessionWaits', 'officeTerminalControlPolicy', 'OfficeTerminalBuffer', 'OfficeMuxRegistry',
     'officeExternalAttachmentId', 'officePublicAttachmentRow',
     'OfficeSessionOutput',
     'OfficeMuxPublication', 'officePublishMuxMetadata',
@@ -3544,7 +3548,8 @@ export function nativeOffice(): OfficeModule {
   requireNativeMethods(candidate.OfficeSessionTerminal, [
     'captureLaunchRetention', 'retainProviderLaunch',
     'takeMuxStartupDelivery', 'directPtyVacancy', 'directPtyVacancyCurrent',
-    'stageClient', 'reconnectClient', 'bindClient', 'clearClient', 'platformOutput', 'clientOutputCurrent', 'beginClientExit', 'clientExitCurrent', 'finishClientExit',
+    'stageClient', 'reconnectClient', 'bindClient', 'clearClient', 'retireInteractiveObserver',
+    'platformOutput', 'clientOutputCurrent', 'beginClientExit', 'clientExitCurrent', 'finishClientExit',
   ]);
   requireNativeMethods(candidate.OfficeSaveWake, ['listen', 'consume']);
   requireNativeMethods(candidate.OfficeMainStatePublication, [

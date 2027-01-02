@@ -1,10 +1,22 @@
 //! Original session graphs and revocable runtime selections on the private owner lanes.
+mod conversation;
 mod creation;
+mod environment;
 mod tab;
+mod usage;
 use super::{Number, RequestId};
-pub use creation::{Conversation, Creation, Identity, Placement, Priority, Runtime, Tab, Thread};
+use crate::session_runtime_api::change::{AccountRefresh, RecipeRequest};
+pub use conversation::{
+    ConversationReply, ConversationRequest, Interactive, MuxResume, ResumeSource,
+};
+pub use creation::{
+    Conversation, Creation, Identity, InitialLaunchSettings, InitialOverride, InitialProvider,
+    Placement, Priority, Runtime, Tab, Thread,
+};
+pub use environment::{EnvironmentEntry, EnvironmentRead, EnvironmentReply, EnvironmentRequest};
 use serde::{Deserialize, Serialize};
 pub use tab::{TabRequest, TabSnapshot};
+pub use usage::{UsageDelta, UsageReply, UsageRequest};
 
 macro_rules! identity {
     ($name:ident) => {
@@ -23,6 +35,17 @@ macro_rules! identity {
 }
 identity!(SessionHandle);
 identity!(SelectionId);
+identity!(EnvironmentId);
+identity!(ChangeId);
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ChangeRequest {
+    ReplaceRecipe { recipe: Box<RecipeRequest> },
+    RefreshAccount { account: AccountRefresh },
+    Rollback,
+    Release,
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(
@@ -54,6 +77,14 @@ pub enum Request {
     CaptureSelection {
         handle: SessionHandle,
     },
+    BeginChange {
+        handle: SessionHandle,
+    },
+    Change {
+        handle: SessionHandle,
+        id: ChangeId,
+        request: ChangeRequest,
+    },
     SelectionCurrent {
         handle: SessionHandle,
         selection: SelectionId,
@@ -65,6 +96,18 @@ pub enum Request {
     Tab {
         handle: SessionHandle,
         request: TabRequest,
+    },
+    Environment {
+        handle: SessionHandle,
+        request: EnvironmentRequest,
+    },
+    Conversation {
+        handle: SessionHandle,
+        request: ConversationRequest,
+    },
+    Usage {
+        handle: SessionHandle,
+        request: UsageRequest,
     },
 }
 
@@ -95,8 +138,13 @@ pub enum Reply {
     Created,
     Snapshot { value: Box<Snapshot> },
     Selection { id: SelectionId },
+    Change { id: ChangeId },
+    Failure { failure: String },
     Current { value: bool },
     Changed { value: bool },
     Tab { value: TabSnapshot },
+    Environment { value: EnvironmentReply },
+    Conversation { value: ConversationReply },
+    Usage { value: UsageReply },
     Done,
 }

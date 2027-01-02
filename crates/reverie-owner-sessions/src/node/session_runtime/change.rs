@@ -3,6 +3,7 @@ use super::OfficeSessionRuntime;
 use crate::node::{
     session_conversation::OfficeSessionConversation,
     session_environment::{OfficeEnvEntry, OfficeSessionEnvironment, entries},
+    session_identity::OfficeSessionSource,
 };
 use napi::{Error, Result, bindgen_prelude::Utf16String};
 use napi_derive::napi;
@@ -25,15 +26,17 @@ pub struct OfficeRuntimeAccountRefresh {
 #[napi]
 impl OfficeSessionRuntime {
     #[napi]
-    pub fn begin_runtime_change(
+    pub fn begin_assigned_runtime_change(
         &self,
+        source: &OfficeSessionSource,
         environment: &OfficeSessionEnvironment,
         conversation: &OfficeSessionConversation,
     ) -> OfficeRuntimeChange {
-        OfficeRuntimeChange(
-            self.owner
-                .begin_runtime_change(environment.state(), &conversation.owner),
-        )
+        OfficeRuntimeChange(self.owner.begin_runtime_change(
+            source.shared().assignment(),
+            environment.state(),
+            &conversation.owner,
+        ))
     }
 }
 

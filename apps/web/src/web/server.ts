@@ -5839,6 +5839,7 @@ export class WebServer extends EventEmitter {
     for (const [sessionId, session] of this.sessions) {
       // Persist final state so recovery has up-to-date tokens etc.
       this._persistSessionStateNow(session);
+      session.retireInteractiveObserver();
       // Remove listeners to avoid spurious events during teardown
       this.detachSessionListenerRefs(session);
       session.removeAllListeners();

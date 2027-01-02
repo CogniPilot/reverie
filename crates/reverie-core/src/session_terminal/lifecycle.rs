@@ -75,7 +75,7 @@ pub enum TerminalClientKind {
 }
 
 struct TerminalClient {
-    identity: Arc<()>,
+    subscription: Arc<()>,
     installed_from: Arc<()>,
     kind: TerminalClientKind,
     focus: TerminalFocusFilter<u16>,
@@ -168,7 +168,7 @@ impl Lifecycle {
         let previous = std::mem::replace(&mut self.transport_generation, Arc::clone(&identity));
         let installed_from = self.staged_from.take().unwrap_or(previous);
         self.client = Some(TerminalClient {
-            identity: Arc::clone(&identity),
+            subscription: Arc::clone(&identity),
             installed_from,
             kind,
             focus: TerminalFocusFilter::default(),
@@ -213,6 +213,16 @@ impl Lifecycle {
         self.startup_clear = None;
     }
 
+    /// Shutdown withdraws the viewer's callbacks without replacing the transport
+    /// generation or the stop authority. Prompt runs still need their own exit.
+    pub(super) fn retire_interactive_observer(&mut self) {
+        if let Some(client) = &mut self.client
+            && client.kind == TerminalClientKind::Interactive
+        {
+            client.subscription = Arc::new(());
+        }
+    }
+
     pub(super) fn client_output_current(&self, claim: &TerminalClientObservation) -> bool {
         self.client_current(claim, false)
     }
@@ -248,7 +258,7 @@ impl Lifecycle {
         let Some(client) = self.client.as_mut() else {
             return false;
         };
-        if client.exiting || !Arc::ptr_eq(&client.identity, &claim.0) {
+        if client.exiting || !Arc::ptr_eq(&client.subscription, &claim.0) {
             return false;
         }
         client.exiting = true;
@@ -270,7 +280,7 @@ impl Lifecycle {
 
     fn client_current(&self, claim: &TerminalClientObservation, exiting: bool) -> bool {
         self.client.as_ref().is_some_and(|client| {
-            client.exiting == exiting && Arc::ptr_eq(&client.identity, &claim.0)
+            client.exiting == exiting && Arc::ptr_eq(&client.subscription, &claim.0)
         })
     }
 
@@ -727,6 +737,33 @@ mod tests {
         let latest = state.bind_client(TerminalClientKind::Prompt);
         assert!(!state.client_exit_current(&next));
         assert!(state.client_output_current(&latest));
+    }
+
+    #[test]
+    fn shutdown_retires_interactive_observations_without_replacing_the_transport() {
+        let mut state = Lifecycle::default();
+        let claim = state.bind_client(TerminalClientKind::Interactive);
+        let capture = state.capture_transport();
+        let binding = state.binding();
+        state.retire_interactive_observer();
+        assert!(!state.client_output_current(&claim));
+        assert!(state.platform_output(&claim, vec![65]).is_none());
+        assert!(!state.begin_client_exit(&claim));
+        assert!(state.interactive_binding());
+        assert!(state.bound(&binding));
+        assert!(state.capture_current(&capture));
+        assert!(state.stop_available());
+
+        let next = state.bind_client(TerminalClientKind::Interactive);
+        assert!(state.client_output_current(&next));
+        assert!(!state.client_output_current(&claim));
+        let prompt = state.bind_client(TerminalClientKind::Prompt);
+        state.retire_interactive_observer();
+        assert!(state.begin_client_exit(&prompt));
+        assert_eq!(
+            state.finish_client_exit(&prompt),
+            Some(TerminalClientKind::Prompt)
+        );
     }
 
     #[test]

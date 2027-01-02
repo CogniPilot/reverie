@@ -1,7 +1,7 @@
 import type { CapturedDeletion, DeletionIntent, DeletionTransport, NativeLiveSessions } from './rust-front/live-session-map.js';
 import { sameCopyStep, type CrossAccountCopyDecision } from './cross-account-decision.js';
 import { nativeOffice, type ConversationChange, type HookAdmission, type NativeHookAuthority, type NativeHookDispatch, type NativeManagedPollLease, type NativeCompactionReport, type NativeConsolePty, type NativeInputIdentity, type NativeMuxRestartKind, type NativeMuxStartup, type NativeMuxStartupPane, type NativeMuxStartupRefusal, type NativeMuxWrite, type NativePaneDeadline, type NativePaneOperation, type NativeProviderCheck, type NativeReplayInput, type NativeRuntimeThread, type NativeSessionClock, type NativeSessionIdentity, type NativeSessionContextReset, type NativeSessionConversation, type NativeSessionTab, type NativeSessionTerminal, type NativeTerminalReplay, type NativeTerminalClientKind, type NativeViewerProbe, type NativeWorkspaceStart } from './owner-auth/native-module.js';
-import type { NativePaneActivity, NativeProviderLaunch, NativeSessionEnvironment, NativeSessionStop, NativePromptLine, NativeSessionRuntime, NativeStopMuxEffect, NativeMuxEndReply, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
+import type { NativePaneActivity, NativeProviderLaunch, NativeSessionEnvironment, NativeSessionStop, NativePromptLine, NativeSessionRuntime, NativeSessionUsage, NativeStopMuxEffect, NativeMuxEndReply, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
 import type { NativeProviderPreparation, NativeProviderPreparationTurn } from './owner-auth/native-module.js';
 import type { NativeSessionStartKind, NativeSessionStartRefusal, NativeLaunchRetention, NativeStoppedHookPublication, PaneEndResult, PaneInspectionResult, NativeWorkspaceCompletion, NativeWorkspaceCompletionTurn } from './owner-auth/native-module.js';
 import type { CapacityObservation, NativeCapacityRetry, NativeComposerHold } from './owner-auth/native-module.js';
@@ -546,7 +546,7 @@ export class Session extends EventEmitter {
   readonly #clock: NativeSessionClock;
   get lastOutputAt(): number | undefined { return this.#clock.outputAt ?? undefined; }
   readonly #conversation: NativeSessionConversation;
-  readonly #usage = new (nativeOffice().OfficeSessionUsage)();
+  readonly #usage: NativeSessionUsage;
   private readonly _sessionOutput = new (nativeOffice().OfficeSessionOutput)(MAX_MESSAGES);
   private readonly _paneActivity: NativePaneActivity;
   private readonly _activityStreak: ActivityStreak;
@@ -1419,7 +1419,25 @@ export class Session extends EventEmitter {
     // Provider aliases keep resumed transcripts attached to this Office identity,
     // avoiding duplicate resumable history rows. A restored chain tail outranks
     // launch aliases; its first-hand claim must be earned again from a hook.
-    const state = nativeOffice().officeCreateSessionState({
+    const cli = getCli(mode);
+    const state = nativeOffice().officeCreateSessionGraph({
+      launch: {
+        subscription: JSON.stringify(config.subscriptionProfile),
+        configContentEnv: cli?.capabilities.customModelInjection.kind === 'configContentEnv',
+        contentKey: cli?.env.configContentVar,
+        model: config.model,
+        claudeMode: config.claudeMode,
+        allowedTools: config.allowedTools,
+        providers: legacyProviderFields.flatMap(field => {
+          const options = config[field];
+          return options ? [{ field, json: JSON.stringify(options) }] : [];
+        }),
+        overrides: Object.entries(config.envOverrides ?? {}).map(([key, value]) => ({
+          key, value: typeof value === 'string' ? value : undefined,
+        })),
+        effort: typeof config.effort === 'string' ? config.effort : undefined,
+        advisorModel: typeof config.advisorModel === 'string' ? config.advisorModel : undefined,
+      },
       identity: {
         id: config.id || uuidv4(),
         workingDir: config.workingDir,
@@ -1432,7 +1450,7 @@ export class Session extends EventEmitter {
         owner: config.owner,
       },
       runtime: {
-        mode, acceptsPrompts: getCli(mode)?.capabilities.startMode !== 'shell',
+        mode, acceptsPrompts: cli?.capabilities.startMode !== 'shell',
         resumeId: config.resumeSessionId, priority: config.niceConfig,
       },
       placement: {
@@ -1453,10 +1471,11 @@ export class Session extends EventEmitter {
         codexResume: config.codexConfig?.resumeSessionId,
         configuredResume: resumeAlias(config as Parameters<typeof resumeAlias>[0]),
         chain: Array.isArray(config.claudeSessionChain) ? config.claudeSessionChain : [],
-        pending: !config.remote && config.claudeSessionIdPending === true && getCli(mode)?.launch.resumeSelection === 'claude-transcript',
+        pending: !config.remote && config.claudeSessionIdPending === true && cli?.launch.resumeSelection === 'claude-transcript',
         threads: runtimeThreadEntries(config.runtimeThreads),
       },
-    }, this.#usage);
+    });
+    this.#usage = state.usage;
     this.#identity = state.identity;
     this.#runtime = state.runtime;
     this.#environment = state.environment;
@@ -1469,7 +1488,6 @@ export class Session extends EventEmitter {
     this._workerResourceLaunch = config.workerResourceLaunch;
     if (config.providerDispatchHeld === true) this._holdUnconfirmedProvider();
     this.#hooks.retainWorkspacePreparation(config.workspaceHookPreparation);
-    this.subscriptionProfile = config.subscriptionProfile;
     const restoredActivity = typeof config.lastActivityAt === 'number' ? config.lastActivityAt : undefined;
     const activity = sessionActivity(Date.now(), restoredActivity, (handle, deadline, delayMs) => {
       const wait = mux?.awaitSessionDialog;
@@ -1504,35 +1522,6 @@ export class Session extends EventEmitter {
       || (config.remote?.owned === false && config.remote.remoteSessionName))
       this.#hooks.restoreAttachment();
 
-    const launchSeed = nativeOffice().officeSeedSessionLaunch(this.#runtime, this.#environment, {
-      model: config.model,
-      claudeMode: config.claudeMode,
-      allowedTools: config.allowedTools,
-      providers: legacyProviderFields.flatMap(field => {
-        const options = config[field];
-        return options ? [{ field, json: JSON.stringify(options) }] : [];
-      }),
-      overrides: Object.entries(config.envOverrides ?? {}).map(([key, value]) => ({
-        key, value: typeof value === 'string' ? value : undefined,
-      })),
-      effort: typeof config.effort === 'string' ? config.effort : undefined,
-      advisorModel: typeof config.advisorModel === 'string' ? config.advisorModel : undefined,
-    });
-    if (
-      this.subscriptionProfile?.provider === 'openai' &&
-      getCli(this.mode)?.capabilities.customModelInjection.kind === 'configContentEnv' &&
-      this.#environment.get('OPENCODE_CONFIG_CONTENT') == null
-    ) {
-      this.#environment.update([], [{ key: 'OPENCODE_CONFIG_CONTENT', value: JSON.stringify({ model: 'openai/gpt-5.4' }) }]);
-    }
-    const contentKey = getCli(this.mode)?.env.configContentVar;
-    if (contentKey) {
-      const config = this._openCodeConfig;
-      const content = nativeOffice().officeCliConfigContent(config?.configContent,
-        this.#environment.get(contentKey) ?? undefined, !!config?.autoAllowTools, config?.model);
-      if (content) this.#environment.update([], [{ key: contentKey, value: content }]);
-    }
-    if (!launchSeed.finish(this.#runtime)) throw new Error('Original launch initialization changed');
     this._remote = config.remote;
     this._docker = config.docker;
     // Restored so a record that says the agent exited survives a server restart
@@ -2608,7 +2597,7 @@ export class Session extends EventEmitter {
   }, originalCurrent: () => boolean = () => true): () => boolean {
     this._assertProviderEffectAdmission();
     const selection = JSON.stringify(options.selection);
-    const change = this.#runtime.beginRuntimeChange(this.#environment, this.#conversation);
+    const change = this.#runtime.beginAssignedRuntimeChange(this.registrationSource, this.#environment, this.#conversation);
     const rollback = () => {
       const replacedMode = this.mode;
       if (!change.rollback(this.#runtime, this.#environment, this.#conversation)) return false;
@@ -2632,7 +2621,6 @@ export class Session extends EventEmitter {
       const applied = this._applyModeSelection(options.mode, (acceptsPrompts) => {
         if (!originalCurrent() || !this._providerEffectsAdmitted()) return false;
         change.replaceRecipe(this.#runtime, this.#environment, this.#conversation, {
-          sessionId: this.id,
           mode: options.mode,
           acceptsPrompts,
           source: options.sourceKey,
@@ -4566,6 +4554,12 @@ export class Session extends EventEmitter {
       }
       this.emit('exit', exitCode);
     });
+  }
+
+  /** After the final snapshot, no queued parser may read from the departing front. */
+  retireInteractiveObserver(): void {
+    this.terminalState.retireInteractiveObserver();
+    this._sessionOutput.discardInteractive();
   }
 
   private _dispatchInteractiveParserData(data: string, current: () => boolean): void {

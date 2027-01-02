@@ -55,6 +55,20 @@ pub enum StatusWarning {
     Jump { previous: f64, tokens: f64 },
 }
 
+impl StatusWarning {
+    pub fn message(self) -> String {
+        match self {
+            Self::SuspiciousMillions { tokens } => {
+                format!("suspicious million-token count: {tokens}")
+            }
+            Self::TokenLimit { tokens } => format!("token count exceeding limit: {tokens}"),
+            Self::Jump { previous, tokens } => {
+                format!("suspicious token jump: {previous} -> {tokens}")
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TokenCounts {
     pub input_tokens: f64,

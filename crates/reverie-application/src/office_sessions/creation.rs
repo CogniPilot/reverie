@@ -6,6 +6,7 @@ use super::{
     conversation::ConversationOwner,
     runtime::RuntimeOwner,
 };
+use reverie_contracts::terminal_lane_v1::session_graph::InitialLaunchSettings;
 use reverie_core::{
     live_sessions::{RegisteredUsage, SessionIdentity, SessionOrigin},
     session_environment::SessionEnvironment,
@@ -24,8 +25,10 @@ pub struct IdentityCreation {
 }
 
 impl IdentityCreation {
-    pub fn create(self, usage: RegisteredUsage) -> Rc<SessionIdentity> {
-        SessionIdentity::new(self.id, self.origin, self.owner, usage)
+    pub fn create(self) -> (Rc<SessionIdentity>, RegisteredUsage) {
+        let usage = RegisteredUsage::default();
+        let identity = SessionIdentity::new(self.id, self.origin, self.owner, Rc::clone(&usage));
+        (identity, usage)
     }
 }
 
@@ -85,6 +88,7 @@ impl ConversationCreation {
 }
 
 pub struct SessionCreation {
+    pub launch: InitialLaunchSettings,
     pub identity: IdentityCreation,
     pub runtime: RuntimeCreation,
     pub placement: SessionConfiguration,
@@ -95,6 +99,7 @@ pub struct SessionCreation {
 /// Transport views retain these original objects; none is rebuilt from a snapshot.
 pub struct SessionParts {
     pub identity: Rc<SessionIdentity>,
+    pub usage: RegisteredUsage,
     pub runtime: RuntimeOwner,
     pub controls: SessionControls,
     pub tab: Rc<RefCell<SessionTab>>,
@@ -105,24 +110,30 @@ pub struct SessionParts {
 #[derive(Debug, PartialEq, Eq)]
 pub enum CreationError {
     InconsistentPlacement,
+    InvalidLaunch,
+    InvalidContent,
+    LaunchChanged,
 }
 
 impl CreationError {
     pub fn message(&self) -> &'static str {
         match self {
             Self::InconsistentPlacement => "Session placement does not match its original source",
+            Self::InvalidLaunch => "Invalid provider launch options",
+            Self::InvalidContent => "CLI config must be a JSON object",
+            Self::LaunchChanged => "Original launch initialization changed",
         }
     }
 }
 
 impl SessionCreation {
-    pub fn create(self, usage: RegisteredUsage) -> Result<SessionParts, CreationError> {
+    pub fn create(self) -> Result<SessionParts, CreationError> {
         if self.identity.origin.remote != self.placement.remote {
             return Err(CreationError::InconsistentPlacement);
         }
         let explicit_resume = self.runtime.resume_id.clone();
-        let identity = self.identity.create(usage);
-        let runtime = self.runtime.create();
+        let (identity, usage) = self.identity.create();
+        let (runtime, environment) = self.runtime.create().initialize_launch(self.launch)?;
         let controls =
             SessionControls::bind(self.placement, Rc::clone(&identity), runtime.shared());
         let conversation = self
@@ -130,10 +141,11 @@ impl SessionCreation {
             .create(identity.id().to_vec(), explicit_resume);
         Ok(SessionParts {
             identity,
+            usage,
             runtime,
             controls,
             tab: self.tab.create(),
-            environment: SessionEnvironment::default(),
+            environment,
             conversation,
         })
     }

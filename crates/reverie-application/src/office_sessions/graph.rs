@@ -1,11 +1,15 @@
 //! A single thread retains original, non-Send graphs and their command receipts.
 //! These construction views precede live publication: remaining controllers must
 //! use these same originals before the console switches its active session owner.
+mod change;
+mod conversation;
 mod creation;
+mod environment;
 mod memory;
 mod tab;
 #[cfg(test)]
 mod tests;
+mod usage;
 use crate::office_terminals::documents::Documents;
 use memory::Memory;
 use reverie_contracts::terminal_lane_v1::{

@@ -14,6 +14,7 @@ use reverie_core::{
 impl From<wire::Creation> for SessionCreation {
     fn from(config: wire::Creation) -> Self {
         Self {
+            launch: config.launch,
             identity: config.identity.into(),
             runtime: config.runtime.into(),
             placement: config.placement.into(),

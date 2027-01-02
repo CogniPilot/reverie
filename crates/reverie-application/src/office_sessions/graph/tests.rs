@@ -1,3 +1,7 @@
+mod change;
+mod conversation;
+mod environment;
+
 use super::*;
 use reverie_contracts::terminal_lane_v1::{
     RequestId,
@@ -18,6 +22,7 @@ fn handle(value: u64) -> SessionHandle {
 
 fn config(id: &str) -> wire::Creation {
     wire::Creation {
+        launch: wire::InitialLaunchSettings::default(),
         identity: wire::Identity {
             id: text(id),
             working_dir: None,
@@ -124,6 +129,34 @@ fn create(lane: &GraphLane, value: u64) {
         wire::Reply::Created
     );
 }
+#[test]
+fn refused_initialization_never_exposes_a_partially_seeded_graph() {
+    let lane = GraphLane::start().unwrap();
+    let mut invalid = config("original");
+    invalid.launch.content_key = Some(text("CUSTOM_CONTENT"));
+    invalid.launch.overrides.push(wire::InitialOverride {
+        key: text("CUSTOM_CONTENT"),
+        value: Some(text("null")),
+    });
+    let document = upload(
+        &lane,
+        &Request::Create {
+            handle: handle(1),
+            config: Box::new(invalid),
+        },
+    );
+    assert_eq!(
+        lane.read(Transfer::Commit { handle: document }),
+        Err(Refusal::INVALID)
+    );
+    let read = upload(&lane, &Request::Read { handle: handle(1) });
+    assert_eq!(
+        lane.read(Transfer::Commit { handle: read }),
+        Err(Refusal::REPLACED)
+    );
+    create(&lane, 2);
+}
+
 fn capture(lane: &GraphLane, owner: SessionHandle) -> SelectionId {
     let wire::Reply::Selection { id } = exchange(lane, Request::CaptureSelection { handle: owner })
     else {
@@ -383,6 +416,54 @@ fn a_lost_commit_reader_can_inspect_the_original_without_repeating_creation() {
         exchange(&lane, Request::Read { handle: handle(1) }),
         wire::Reply::Snapshot { .. }
     ));
+}
+
+#[test]
+fn lost_usage_acknowledgement_cannot_apply_the_same_prompt_charge_twice() {
+    let lane = GraphLane::start().unwrap();
+    create(&lane, 1);
+    create(&lane, 2);
+    let document = upload(
+        &lane,
+        &Request::Usage {
+            handle: handle(1),
+            request: wire::UsageRequest::FinishPrompt {
+                cost: Some(0.75.into()),
+            },
+        },
+    );
+    lane.read(Transfer::Commit { handle: document }).unwrap();
+    assert_eq!(
+        lane.read(Transfer::Commit { handle: document }),
+        Err(Refusal::INVALID)
+    );
+    assert_eq!(
+        download(&lane, document, false),
+        wire::Reply::Usage {
+            value: wire::UsageReply::Finished { cost: 0.75.into() },
+        }
+    );
+    for (owner, cost) in [(1, 0.75), (2, 0.0)] {
+        let reply = exchange(
+            &lane,
+            Request::Usage {
+                handle: handle(owner),
+                request: wire::UsageRequest::Read,
+            },
+        );
+        assert_eq!(
+            reply,
+            wire::Reply::Usage {
+                value: wire::UsageReply::Read {
+                    input_tokens: 0.0.into(),
+                    output_tokens: 0.0.into(),
+                    total_cost: cost.into(),
+                    total_tokens: 0.0.into(),
+                    pending: None,
+                },
+            }
+        );
+    }
 }
 
 #[test]
