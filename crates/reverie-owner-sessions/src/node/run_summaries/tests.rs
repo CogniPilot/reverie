@@ -6,7 +6,7 @@ fn text(value: &str) -> Utf16String {
 }
 
 fn summary(run: &OfficeRunSummary, now: f64) -> Value {
-    serde_json::from_str(&run.summary_json(now)).unwrap()
+    serde_json::from_str(&run.summary_json(now).unwrap()).unwrap()
 }
 
 #[test]
@@ -30,7 +30,7 @@ fn summaries_keep_the_event_wire_format_and_account_for_current_activity() {
         .unwrap();
 
     let current = registry.open(text("session"), text("ignored"), 500.0, false);
-    current.set_name(text("Renamed"));
+    current.set_name(text("Renamed")).unwrap();
     let view = summary(&current, 500.0);
     assert_eq!(view["sessionName"], "Renamed");
     assert_eq!(view["startedAt"], 0);
@@ -85,7 +85,7 @@ fn summary_text_and_hook_metadata_keep_lone_utf16_units() {
     tracker
         .record_hook(text("stop"), None, r#"{"opaque":"\udfff"}"#.into(), 1.0)
         .unwrap();
-    let view = tracker.summary_json(2.0);
+    let view = tracker.summary_json(2.0).unwrap();
     assert!(view.contains(r#""sessionName":"\ud800""#));
     assert!(view.contains(r#""opaque":"\udfff""#));
 }

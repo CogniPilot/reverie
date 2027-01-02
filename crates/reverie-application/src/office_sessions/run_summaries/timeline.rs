@@ -1,5 +1,4 @@
 //! Run-summary state and its existing browser projection.
-use napi::bindgen_prelude::Utf16String;
 use reverie_contracts::js_json::{self, Object, Value};
 use std::collections::VecDeque;
 
@@ -288,7 +287,8 @@ impl Timeline {
         details: Option<Vec<u16>>,
         metadata: Option<Object>,
     ) -> Result<(), String> {
-        let id = crate::random_identifier().map_err(|error| error.to_string())?;
+        let id =
+            reverie_host::identifiers::random_identifier().map_err(|error| error.to_string())?;
         let mut event = object([
             ("id", Value::String(units(&id))),
             ("timestamp", Value::Number(now)),
@@ -321,10 +321,6 @@ fn object<const N: usize>(entries: [(&str, Value); N]) -> Object {
 
 fn units(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
-}
-
-pub(super) fn utf16(text: Option<Utf16String>) -> Option<Vec<u16>> {
-    text.map(|value| value.to_vec())
 }
 
 fn format_tokens(tokens: f64) -> String {

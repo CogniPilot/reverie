@@ -18,6 +18,7 @@ pub mod pane_waits;
 pub mod reboot_offer;
 pub mod reboot_panes;
 pub mod reboot_request;
+pub mod run_summaries;
 pub mod runtime;
 pub mod settings_restore;
 pub mod state_writes;
