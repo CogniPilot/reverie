@@ -112,6 +112,9 @@ cannot transfer a late usage report to the replacement. A plan change
 retains the original owner assignment through apply and rollback, even
 when the account changes and the session keeps its ID. Reassigning the
 session revokes the change permanently.
+Rolling back a replacement restores the recipe and conversation. Rolling
+back a refresh of the same account restores its environment and revokes
+pending reads while preserving newer thread and prompt cache observations.
 
 The front keeps each unpublished session on one Rust thread. Synchronous
 and asynchronous requests reach the same identity, tab, runtime,

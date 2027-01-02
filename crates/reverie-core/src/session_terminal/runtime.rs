@@ -149,6 +149,12 @@ impl Runtime {
         self.selection.mode = mode;
         self.selection.accepts_prompts = accepts_prompts;
         self.selection.version = None;
+        self.retire_selection();
+    }
+
+    /// Revoke pending readers after an account rollback without rewinding
+    /// thread or launch settings accepted while the refresh was in flight.
+    pub fn retire_selection(&mut self) {
         self.generation.replace();
     }
 
@@ -164,7 +170,7 @@ impl Runtime {
             return false;
         }
         self.selection = snapshot.selection.clone();
-        self.generation.replace();
+        self.retire_selection();
         true
     }
 

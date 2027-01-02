@@ -233,6 +233,20 @@ describe('owner runtime transaction', () => {
     expect(expertRuntimeRecipe(session)).toEqual(before);
   });
 
+  it('keeps a new thread selected during a failed refresh of the same account', () => {
+    const session = makeSession();
+    const rollback = session.configureRuntime({
+      mode: session.mode, sourceKey: 'subscription:first', selection: session.subscriptionProfile,
+      env: { CODEX_HOME: '/accounts/refreshed' }, preserveRecipe: true,
+    });
+    const pending = session.captureRuntimeSelection();
+    session.setOpenCodeThread('ses_later');
+    expect(rollback()).toBe(true);
+    expect(pending()).toBe(false);
+    expect(session.getEnvOverridesForPersist()?.CODEX_HOME).toBe('/accounts/first');
+    expect(session.toState().openCodeConfig?.continueSession).toBe('ses_later');
+  });
+
   it('only rolls back the most recent credential refresh and consumes that receipt', () => {
     const session = makeSession();
     const refresh = (home: string) => session.configureRuntime({

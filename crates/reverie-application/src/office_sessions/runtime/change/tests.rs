@@ -139,6 +139,46 @@ fn a_later_environment_transaction_prevents_rollback_from_overwriting_it() {
 }
 
 #[test]
+fn account_rollback_preserves_later_thread_and_cache_but_retires_pending_reads() {
+    let (mut owner, mut env, mut conversation) = world();
+    let mut change = owner.begin_runtime_change(identity().assignment(), &env, &conversation);
+    change
+        .refresh_account(
+            &owner,
+            &mut env,
+            AccountRefresh {
+                mode: text("claude"),
+                source: text("subscription:"),
+                subscription: None,
+                environment: vec![(text("CODEX_HOME"), text("fresh"))],
+            },
+        )
+        .unwrap();
+    let pending = owner.generation();
+    owner
+        .shared()
+        .borrow_mut()
+        .set_resume_id(Some(text("later")));
+    conversation.observe(text("later"), true);
+    conversation
+        .restore_prompt_cache(r#"{"warm":true,"compactedAt":123}"#)
+        .unwrap();
+    assert!(change.rollback(&mut owner, &mut env, &mut conversation));
+    assert_eq!(account(&env), Some(text("old")));
+    assert!(!owner.generation_current(&pending));
+    assert_eq!(
+        owner.shared().borrow().resume_id(),
+        Some(text("later").as_slice())
+    );
+    assert_eq!(conversation.selected().id(), Some(text("later").as_slice()));
+    assert_eq!(
+        conversation.prompt_cache_json().as_deref(),
+        Some(r#"{"warm":true,"compactedAt":123}"#)
+    );
+    assert!(!change.rollback(&mut owner, &mut env, &mut conversation));
+}
+
+#[test]
 fn account_refresh_keeps_the_original_mode_and_source_and_rejects_a_changed_environment() {
     let (owner, mut env, conversation) = world();
     let mut change = owner.begin_runtime_change(identity().assignment(), &env, &conversation);

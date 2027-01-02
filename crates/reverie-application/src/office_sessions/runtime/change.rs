@@ -23,12 +23,18 @@ pub struct RuntimeChange {
     stage: Stage,
 }
 
+enum RollbackScope {
+    Recipe,
+    Account,
+}
+
 enum Stage {
     Captured {
         runtime: RuntimeSelection,
         environment: EnvironmentLaunchCheck,
     },
     Selected {
+        scope: RollbackScope,
         runtime: RuntimeSelection,
         environment: EnvironmentRollback,
     },
@@ -95,6 +101,7 @@ impl RuntimeChange {
         let rollback = environment.capture_rollback();
         prepared.commit(&mut runtime, environment, conversation);
         self.stage = Stage::Selected {
+            scope: RollbackScope::Recipe,
             runtime: runtime.capture_selection(),
             environment: rollback,
         };
@@ -116,6 +123,7 @@ impl RuntimeChange {
         let rollback = environment.capture_rollback();
         environment.select_account(request.environment);
         self.stage = Stage::Selected {
+            scope: RollbackScope::Account,
             runtime: runtime.capture_selection(),
             environment: rollback,
         };
@@ -129,6 +137,7 @@ impl RuntimeChange {
         conversation: &mut ConversationOwner,
     ) -> bool {
         let Stage::Selected {
+            scope,
             runtime: selected,
             environment: rollback,
         } = &self.stage
@@ -142,9 +151,19 @@ impl RuntimeChange {
         {
             return false;
         }
+        match scope {
+            RollbackScope::Recipe => {
+                owner.restore(&self.before);
+                *conversation = self.conversation.clone();
+            }
+            RollbackScope::Account => {
+                // Only the environment was staged. Keep later observations of
+                // the same provider, including its current thread and cache.
+                owner.runtime.borrow_mut().retire_selection();
+                owner.cancel_observations();
+            }
+        }
         self.stage = Stage::RolledBack;
-        owner.restore(&self.before);
-        *conversation = self.conversation.clone();
         true
     }
 

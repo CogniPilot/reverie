@@ -115,6 +115,23 @@ it('retains a single original conversation and account across runtime replacemen
   original.release();
 });
 
+it('rolls back only the account environment when recovery reports a later conversation', () => {
+  const original = new FrontSessionGraph(setup('refresh-recovery'));
+  const change = original.beginRuntimeChange();
+  change.refreshAccount({ mode: 'claude', source: 'subscription:', environment: [{ key: 'CODEX_HOME', value: 'fresh' }] });
+  const pending = original.captureSelection();
+  original.conversation.observeRecovery('later', 'original-thread');
+  original.conversation.restorePromptCache('{"warm":true,"compactedAt":123}');
+  expect(change.rollback()).toBe(true);
+  expect(original.environment.get('CODEX_HOME')).toBeNull();
+  expect(original.conversation.id).toBe('later');
+  expect(original.conversation.promptCacheJson()).toBe('{"warm":true,"compactedAt":123}');
+  expect(pending.current()).toBe(false);
+  pending.release();
+  change.release();
+  original.release();
+});
+
 it('refuses a stale change after reassignment and keeps later refreshes intact', () => {
   const original = new FrontSessionGraph(setup('account-change'));
   const account = { mode: 'claude' as const, source: 'subscription:', environment: [{ key: 'CODEX_HOME', value: 'new' }] };
