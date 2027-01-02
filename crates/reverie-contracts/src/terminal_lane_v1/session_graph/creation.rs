@@ -105,7 +105,7 @@ pub struct Conversation {
     pub threads: Vec<Thread>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",

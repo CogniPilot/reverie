@@ -18,6 +18,49 @@ function setup(id: string): NativeSessionCreation {
   };
 }
 
+it('accepts a provider conversation only on the original session and clears its stale cache', () => {
+  const graph = new FrontSessionGraph(setup('conversation')), view = graph.conversation;
+  view.beginSelection();
+  view.useLaunchAlias('ignored');
+  expect(view.pending).toBe(true);
+  view.restorePromptCache('{"warm":true}');
+  expect(() => view.observeProviderHook('chat_wake', 5, 1, 'other')).toThrow('Invalid conversation hook event');
+  expect(view.promptCacheJson()).toBe('{"warm":true}');
+  expect(view.observeProviderHook('prompt_submitted', 10, 2, 'observed\ud800')).toEqual({
+    idChanged: true, recordChanged: true, recordSummary: true,
+  });
+  expect(view.id).toBe('observed\ud800');
+  expect(view.firstHand).toBe(true);
+  expect(view.promptCacheJson()).toBeNull();
+  expect(view.launchCandidates('observed\ud800')).toEqual(['observed\ud800', 'conversation']);
+  graph.release();
+  const replacement = new FrontSessionGraph(setup('conversation'));
+  expect(() => view.observeRecovery('late')).toThrow();
+  expect(replacement.conversation.id).toBe('original-thread');
+  replacement.release();
+});
+
+it('restores the original cached report and legacy thread values on runtime rollback', () => {
+  const config = setup('restore');
+  config.conversation.threads = [{ key: 'old\udfff', legacyJson: '123' }];
+  const graph = new FrontSessionGraph(config), view = graph.conversation;
+  view.completeInteractiveLaunch({
+    aliases: {}, mux: { restored: true, respawned: true, actualResume: 'actual' }, resumeSource: 'legacy-chain',
+  });
+  expect(view.id).toBe('actual');
+  view.restorePromptCache('{"warm":true,"compactedAt":123}');
+  const change = graph.beginRuntimeChange();
+  change.replaceRecipe({ mode: 'codex', acceptsPrompts: true, source: 'subscription:', environment: [] });
+  view.beginSelection();
+  expect(view.promptCacheJson()).toBeNull();
+  expect(change.rollback()).toBe(true);
+  expect(view.id).toBe('actual');
+  expect(view.promptCacheJson()).toBe('{"warm":true,"compactedAt":123}');
+  expect(view.runtimeThreads()).toEqual(config.conversation.threads);
+  change.release();
+  graph.release();
+});
+
 it('retains a single original conversation and account across runtime replacement and rollback', () => {
   const original = new FrontSessionGraph(setup('runtime'));
   const before = original.snapshot();

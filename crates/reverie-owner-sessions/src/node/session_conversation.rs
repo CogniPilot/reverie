@@ -3,7 +3,6 @@ use super::session_terminal::OfficeSessionTerminal;
 use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
 use reverie_application::office_sessions::conversation::ConversationOwner;
-use reverie_contracts::office_hook::CallbackEvent;
 use reverie_core::session_terminal::conversation::{Change, Conversation, SavedThread};
 
 pub mod launch;
@@ -124,16 +123,16 @@ impl OfficeSessionConversation {
         monotonic: f64,
         id: Option<Utf16String>,
     ) -> napi::Result<OfficeHookConversationChange> {
-        let event = CallbackEvent::parse(&event)
-            .filter(|event| *event != CallbackEvent::ChatWake)
-            .ok_or_else(|| napi::Error::from_reason("Invalid conversation hook event"))?;
-        let change = self.owner.observe_provider_hook(
-            &mut terminal.terminal,
-            id.map_or_else(Vec::new, |id| id.to_vec()),
-            event == CallbackEvent::PromptSubmitted,
-            now,
-            monotonic,
-        );
+        let change = self
+            .owner
+            .observe_provider_hook(
+                &mut terminal.terminal,
+                id.map_or_else(Vec::new, |id| id.to_vec()),
+                &event,
+                now,
+                monotonic,
+            )
+            .map_err(napi::Error::from_reason)?;
         Ok(OfficeHookConversationChange {
             id_changed: change.id_changed,
             record_changed: change.record_changed,

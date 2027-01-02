@@ -103,6 +103,9 @@ impl Memory {
                 super::tab::dispatch(&mut self.subject(handle)?.tab.borrow_mut(), request)
             }
             Request::Environment { handle, request } => return self.environment(handle, request),
+            Request::Conversation { handle, request } => {
+                super::conversation::dispatch(self.subject(handle)?, request)
+            }
         };
         Ok((reply, Returned::None))
     }

@@ -4,6 +4,7 @@ import { documentCall, documentCallAsync, documentHandle, textFromUnits, units, 
 import { graphCreation } from './session-graph-creation.js';
 import { FrontSessionEnvironment } from './session-graph-environment.js';
 import { FrontRuntimeChange } from './session-graph-change.js';
+import { FrontSessionConversation } from './session-graph-conversation.js';
 import { FrontSessionTab } from './session-graph-tab.js';
 import { numberFromWire } from './wire-number.js';
 
@@ -53,6 +54,7 @@ export class FrontSessionGraph {
   private readonly handle: number;
   readonly tab: FrontSessionTab;
   readonly environment: FrontSessionEnvironment;
+  readonly conversation: FrontSessionConversation;
   constructor(config: NativeSessionCreation) {
     if (nextHandle === Number.MAX_SAFE_INTEGER) throw new Error('Session graph handles exhausted');
     this.handle = ++nextHandle;
@@ -64,6 +66,11 @@ export class FrontSessionGraph {
     retained.register(this, { handle: this.handle });
     // Retained views keep the original graph alive.
     this.tab = new FrontSessionTab((request) => call(this.handle, 'tab', { request }));
+    this.conversation = new FrontSessionConversation(() => this.snapshot(), (request) => {
+      const reply = call(this.handle, 'conversation', { request });
+      if (reply.kind !== 'conversation') throw new Error('Invalid session conversation reply');
+      return object(reply.value);
+    });
     this.environment = new FrontSessionEnvironment((request, validate) =>
       documentCall('sessionGraph', { kind: 'environment', handle: this.handle, request }, (value) => {
         const reply = object(value);

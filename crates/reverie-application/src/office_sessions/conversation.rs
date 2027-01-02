@@ -5,6 +5,7 @@ mod tests;
 
 use prompt_cache::PromptCache;
 pub use prompt_cache::PromptCacheError;
+use reverie_contracts::office_hook::CallbackEvent;
 use reverie_core::session_terminal::{
     SessionTerminal,
     conversation::{
@@ -72,19 +73,23 @@ impl ConversationOwner {
         &mut self,
         terminal: &mut SessionTerminal,
         id: Vec<u16>,
-        prompt_submitted: bool,
+        event: &str,
         now: f64,
         monotonic: f64,
-    ) -> HookConversationChange {
+    ) -> Result<HookConversationChange, &'static str> {
+        let event = CallbackEvent::parse(event)
+            .filter(|event| *event != CallbackEvent::ChatWake)
+            .ok_or("Invalid conversation hook event")?;
+        let prompt_submitted = event == CallbackEvent::PromptSubmitted;
         let change =
             self.conversation
                 .observe_provider_hook(terminal, id, prompt_submitted, now, monotonic);
         self.prompt_cache.observe_conversation(change.id_changed);
-        HookConversationChange {
+        Ok(HookConversationChange {
             id_changed: change.id_changed,
             record_changed: change.record_changed,
             record_summary: !prompt_submitted || change.record_changed,
-        }
+        })
     }
 
     pub fn same_session(&self, before: &Self) -> bool {

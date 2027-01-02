@@ -1,9 +1,13 @@
 //! Original session graphs and revocable runtime selections on the private owner lanes.
+mod conversation;
 mod creation;
 mod environment;
 mod tab;
 use super::{Number, RequestId};
 use crate::session_runtime_api::change::{AccountRefresh, RecipeRequest};
+pub use conversation::{
+    ConversationReply, ConversationRequest, Interactive, MuxResume, ResumeSource,
+};
 pub use creation::{
     Conversation, Creation, Identity, InitialLaunchSettings, InitialOverride, InitialProvider,
     Placement, Priority, Runtime, Tab, Thread,
@@ -95,6 +99,10 @@ pub enum Request {
         handle: SessionHandle,
         request: EnvironmentRequest,
     },
+    Conversation {
+        handle: SessionHandle,
+        request: ConversationRequest,
+    },
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -130,5 +138,6 @@ pub enum Reply {
     Changed { value: bool },
     Tab { value: TabSnapshot },
     Environment { value: EnvironmentReply },
+    Conversation { value: ConversationReply },
     Done,
 }
