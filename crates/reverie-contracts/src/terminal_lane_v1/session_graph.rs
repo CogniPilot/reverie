@@ -3,7 +3,10 @@ mod creation;
 mod environment;
 mod tab;
 use super::{Number, RequestId};
-pub use creation::{Conversation, Creation, Identity, Placement, Priority, Runtime, Tab, Thread};
+pub use creation::{
+    Conversation, Creation, Identity, InitialLaunchSettings, InitialOverride, InitialProvider,
+    Placement, Priority, Runtime, Tab, Thread,
+};
 pub use environment::{EnvironmentEntry, EnvironmentRead, EnvironmentReply, EnvironmentRequest};
 use serde::{Deserialize, Serialize};
 pub use tab::{TabRequest, TabSnapshot};

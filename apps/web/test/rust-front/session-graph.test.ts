@@ -46,6 +46,23 @@ it('retiring one view cannot make its selection name a replacement graph', () =>
   current.release(); replacement.release();
 });
 
+it('constructs the graph with the merged launch environment and rejects malformed saved content', () => {
+  const config = setup('launch'), key = 'CUSTOM_CONTENT';
+  const options = { configContent: '{"keep":true,"overlap":"old"}', model: 'preferred' };
+  config.launch = {
+    contentKey: key, configContentEnv: false,
+    providers: [{ field: 'openCodeConfig', json: JSON.stringify(options) }],
+    overrides: [{ key, value: '{"overlap":"selected"}' }, { key: 'text', value: '\ud800' }],
+  };
+  const original = new FrontSessionGraph(config);
+  expect(JSON.parse(original.environment.get(key)!)).toEqual({ keep: true, overlap: 'selected', model: 'preferred' });
+  expect(original.environment.get('text')).toBe('\ud800');
+  config.launch.overrides = [{ key, value: 'null' }];
+  expect(() => new FrontSessionGraph(config)).toThrow();
+  expect(original.environment.get('text')).toBe('\ud800');
+  original.release();
+});
+
 it('tracks environment changes across account selections and refuses outdated launch recipes', () => {
   const original = new FrontSessionGraph(setup('account'));
   const env = original.environment;

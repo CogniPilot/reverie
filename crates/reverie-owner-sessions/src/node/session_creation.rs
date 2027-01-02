@@ -3,7 +3,9 @@ use super::{
     session_conversation::{OfficeRuntimeThread, OfficeSessionConversation, saved_threads},
     session_environment::OfficeSessionEnvironment,
     session_identity::{OfficeSessionIdentity, OfficeSessionOrigin},
-    session_runtime::{OfficeSessionPriority, OfficeSessionRuntime},
+    session_runtime::{
+        OfficeSessionPriority, OfficeSessionRuntime, initialization::OfficeInitialLaunch,
+    },
     session_tab::OfficeSessionTab,
     session_terminal::{OfficeSessionControls, OfficeSessionPlacement, controls_view},
     session_usage::OfficeSessionUsage,
@@ -73,6 +75,7 @@ impl From<OfficeInitialConversation> for ConversationCreation {
 
 #[napi(object, object_to_js = false)]
 pub struct OfficeSessionCreation {
+    pub launch: Option<OfficeInitialLaunch>,
     pub identity: OfficeSessionOrigin,
     pub runtime: OfficeInitialRuntime,
     pub placement: OfficeSessionPlacement,
@@ -91,7 +94,7 @@ pub struct OfficeSessionState {
 }
 
 #[napi]
-pub fn office_create_session_state(
+pub fn office_create_initialized_session(
     config: OfficeSessionCreation,
     usage: &OfficeSessionUsage,
 ) -> Result<OfficeSessionState> {
@@ -103,6 +106,7 @@ pub fn office_create_session_state(
         environment,
         conversation,
     } = SessionCreation {
+        launch: config.launch.map(Into::into).unwrap_or_default(),
         identity: config.identity.into(),
         runtime: config.runtime.into(),
         placement: config.placement.into(),

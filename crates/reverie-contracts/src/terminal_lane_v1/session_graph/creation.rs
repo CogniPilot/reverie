@@ -4,11 +4,42 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Creation {
+    #[serde(default)]
+    pub launch: InitialLaunchSettings,
     pub identity: Identity,
     pub runtime: Runtime,
     pub placement: Placement,
     pub tab: Tab,
     pub conversation: Conversation,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InitialLaunchSettings {
+    pub subscription: Option<String>,
+    pub config_content_env: bool,
+    pub content_key: Option<Vec<u16>>,
+    pub model: Option<Vec<u16>>,
+    pub claude_mode: Option<Vec<u16>>,
+    pub allowed_tools: Option<Vec<u16>>,
+    pub providers: Vec<InitialProvider>,
+    pub overrides: Vec<InitialOverride>,
+    pub effort: Option<Vec<u16>>,
+    pub advisor_model: Option<Vec<u16>>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitialProvider {
+    pub field: Vec<u16>,
+    pub json: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitialOverride {
+    pub key: Vec<u16>,
+    pub value: Option<Vec<u16>>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

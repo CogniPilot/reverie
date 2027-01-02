@@ -6,6 +6,7 @@ use super::{
     conversation::ConversationOwner,
     runtime::RuntimeOwner,
 };
+use reverie_contracts::terminal_lane_v1::session_graph::InitialLaunchSettings;
 use reverie_core::{
     live_sessions::{RegisteredUsage, SessionIdentity, SessionOrigin},
     session_environment::SessionEnvironment,
@@ -85,6 +86,7 @@ impl ConversationCreation {
 }
 
 pub struct SessionCreation {
+    pub launch: InitialLaunchSettings,
     pub identity: IdentityCreation,
     pub runtime: RuntimeCreation,
     pub placement: SessionConfiguration,
@@ -105,12 +107,18 @@ pub struct SessionParts {
 #[derive(Debug, PartialEq, Eq)]
 pub enum CreationError {
     InconsistentPlacement,
+    InvalidLaunch,
+    InvalidContent,
+    LaunchChanged,
 }
 
 impl CreationError {
     pub fn message(&self) -> &'static str {
         match self {
             Self::InconsistentPlacement => "Session placement does not match its original source",
+            Self::InvalidLaunch => "Invalid provider launch options",
+            Self::InvalidContent => "CLI config must be a JSON object",
+            Self::LaunchChanged => "Original launch initialization changed",
         }
     }
 }
@@ -122,7 +130,7 @@ impl SessionCreation {
         }
         let explicit_resume = self.runtime.resume_id.clone();
         let identity = self.identity.create(usage);
-        let runtime = self.runtime.create();
+        let (runtime, environment) = self.runtime.create().initialize_launch(self.launch)?;
         let controls =
             SessionControls::bind(self.placement, Rc::clone(&identity), runtime.shared());
         let conversation = self
@@ -133,7 +141,7 @@ impl SessionCreation {
             runtime,
             controls,
             tab: self.tab.create(),
-            environment: SessionEnvironment::default(),
+            environment,
             conversation,
         })
     }

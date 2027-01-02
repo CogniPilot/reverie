@@ -20,6 +20,7 @@ fn handle(value: u64) -> SessionHandle {
 
 fn config(id: &str) -> wire::Creation {
     wire::Creation {
+        launch: wire::InitialLaunchSettings::default(),
         identity: wire::Identity {
             id: text(id),
             working_dir: None,
@@ -126,6 +127,34 @@ fn create(lane: &GraphLane, value: u64) {
         wire::Reply::Created
     );
 }
+#[test]
+fn refused_initialization_never_exposes_a_partially_seeded_graph() {
+    let lane = GraphLane::start().unwrap();
+    let mut invalid = config("original");
+    invalid.launch.content_key = Some(text("CUSTOM_CONTENT"));
+    invalid.launch.overrides.push(wire::InitialOverride {
+        key: text("CUSTOM_CONTENT"),
+        value: Some(text("null")),
+    });
+    let document = upload(
+        &lane,
+        &Request::Create {
+            handle: handle(1),
+            config: Box::new(invalid),
+        },
+    );
+    assert_eq!(
+        lane.read(Transfer::Commit { handle: document }),
+        Err(Refusal::INVALID)
+    );
+    let read = upload(&lane, &Request::Read { handle: handle(1) });
+    assert_eq!(
+        lane.read(Transfer::Commit { handle: read }),
+        Err(Refusal::REPLACED)
+    );
+    create(&lane, 2);
+}
+
 fn capture(lane: &GraphLane, owner: SessionHandle) -> SelectionId {
     let wire::Reply::Selection { id } = exchange(lane, Request::CaptureSelection { handle: owner })
     else {

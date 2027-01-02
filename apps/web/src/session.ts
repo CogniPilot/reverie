@@ -1419,7 +1419,25 @@ export class Session extends EventEmitter {
     // Provider aliases keep resumed transcripts attached to this Office identity,
     // avoiding duplicate resumable history rows. A restored chain tail outranks
     // launch aliases; its first-hand claim must be earned again from a hook.
-    const state = nativeOffice().officeCreateSessionState({
+    const cli = getCli(mode);
+    const state = nativeOffice().officeCreateInitializedSession({
+      launch: {
+        subscription: JSON.stringify(config.subscriptionProfile),
+        configContentEnv: cli?.capabilities.customModelInjection.kind === 'configContentEnv',
+        contentKey: cli?.env.configContentVar,
+        model: config.model,
+        claudeMode: config.claudeMode,
+        allowedTools: config.allowedTools,
+        providers: legacyProviderFields.flatMap(field => {
+          const options = config[field];
+          return options ? [{ field, json: JSON.stringify(options) }] : [];
+        }),
+        overrides: Object.entries(config.envOverrides ?? {}).map(([key, value]) => ({
+          key, value: typeof value === 'string' ? value : undefined,
+        })),
+        effort: typeof config.effort === 'string' ? config.effort : undefined,
+        advisorModel: typeof config.advisorModel === 'string' ? config.advisorModel : undefined,
+      },
       identity: {
         id: config.id || uuidv4(),
         workingDir: config.workingDir,
@@ -1432,7 +1450,7 @@ export class Session extends EventEmitter {
         owner: config.owner,
       },
       runtime: {
-        mode, acceptsPrompts: getCli(mode)?.capabilities.startMode !== 'shell',
+        mode, acceptsPrompts: cli?.capabilities.startMode !== 'shell',
         resumeId: config.resumeSessionId, priority: config.niceConfig,
       },
       placement: {
@@ -1453,7 +1471,7 @@ export class Session extends EventEmitter {
         codexResume: config.codexConfig?.resumeSessionId,
         configuredResume: resumeAlias(config as Parameters<typeof resumeAlias>[0]),
         chain: Array.isArray(config.claudeSessionChain) ? config.claudeSessionChain : [],
-        pending: !config.remote && config.claudeSessionIdPending === true && getCli(mode)?.launch.resumeSelection === 'claude-transcript',
+        pending: !config.remote && config.claudeSessionIdPending === true && cli?.launch.resumeSelection === 'claude-transcript',
         threads: runtimeThreadEntries(config.runtimeThreads),
       },
     }, this.#usage);
@@ -1469,7 +1487,6 @@ export class Session extends EventEmitter {
     this._workerResourceLaunch = config.workerResourceLaunch;
     if (config.providerDispatchHeld === true) this._holdUnconfirmedProvider();
     this.#hooks.retainWorkspacePreparation(config.workspaceHookPreparation);
-    this.subscriptionProfile = config.subscriptionProfile;
     const restoredActivity = typeof config.lastActivityAt === 'number' ? config.lastActivityAt : undefined;
     const activity = sessionActivity(Date.now(), restoredActivity, (handle, deadline, delayMs) => {
       const wait = mux?.awaitSessionDialog;
@@ -1504,35 +1521,6 @@ export class Session extends EventEmitter {
       || (config.remote?.owned === false && config.remote.remoteSessionName))
       this.#hooks.restoreAttachment();
 
-    const launchSeed = nativeOffice().officeSeedSessionLaunch(this.#runtime, this.#environment, {
-      model: config.model,
-      claudeMode: config.claudeMode,
-      allowedTools: config.allowedTools,
-      providers: legacyProviderFields.flatMap(field => {
-        const options = config[field];
-        return options ? [{ field, json: JSON.stringify(options) }] : [];
-      }),
-      overrides: Object.entries(config.envOverrides ?? {}).map(([key, value]) => ({
-        key, value: typeof value === 'string' ? value : undefined,
-      })),
-      effort: typeof config.effort === 'string' ? config.effort : undefined,
-      advisorModel: typeof config.advisorModel === 'string' ? config.advisorModel : undefined,
-    });
-    if (
-      this.subscriptionProfile?.provider === 'openai' &&
-      getCli(this.mode)?.capabilities.customModelInjection.kind === 'configContentEnv' &&
-      this.#environment.get('OPENCODE_CONFIG_CONTENT') == null
-    ) {
-      this.#environment.update([], [{ key: 'OPENCODE_CONFIG_CONTENT', value: JSON.stringify({ model: 'openai/gpt-5.4' }) }]);
-    }
-    const contentKey = getCli(this.mode)?.env.configContentVar;
-    if (contentKey) {
-      const config = this._openCodeConfig;
-      const content = nativeOffice().officeCliConfigContent(config?.configContent,
-        this.#environment.get(contentKey) ?? undefined, !!config?.autoAllowTools, config?.model);
-      if (content) this.#environment.update([], [{ key: contentKey, value: content }]);
-    }
-    if (!launchSeed.finish(this.#runtime)) throw new Error('Original launch initialization changed');
     this._remote = config.remote;
     this._docker = config.docker;
     // Restored so a record that says the agent exited survives a server restart

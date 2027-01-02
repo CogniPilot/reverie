@@ -5,8 +5,15 @@ import { scalar } from './wire-number.js';
 
 const optional = (value: string | undefined): number[] | null => value === undefined ? null : units(value);
 export function graphCreation(config: NativeSessionCreation): Record<string, unknown> {
-  const { identity, runtime, placement, tab, conversation } = config;
+  const { identity, runtime, placement, tab, conversation, launch } = config;
   return {
+    launch: launch && {
+      subscription: launch.subscription, contentKey: optional(launch.contentKey), configContentEnv: launch.configContentEnv,
+      model: optional(launch.model), claudeMode: optional(launch.claudeMode), allowedTools: optional(launch.allowedTools),
+      providers: launch.providers.map(({ field, json }) => ({ field: units(field), json })),
+      overrides: launch.overrides.map(({ key, value }) => ({ key: units(key), value: optional(value) })),
+      effort: optional(launch.effort), advisorModel: optional(launch.advisorModel),
+    },
     identity: {
       id: units(identity.id), workingDir: optional(identity.workingDir), remote: identity.remote,
       dockerHooks: identity.dockerHooks ?? null, workerAttachOnly: identity.workerAttachOnly,

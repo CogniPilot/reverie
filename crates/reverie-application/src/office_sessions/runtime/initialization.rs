@@ -1,5 +1,5 @@
-//! Initialize launch settings before publication, retaining preference completion
-//! across the adapter's transient configuration projection for this exact runtime.
+//! Apply the initial launch settings to an unpublished session.
+mod constructor;
 use super::{RuntimeOwner, change::RuntimeChangeError, launch::valid_json};
 use reverie_contracts::cli_launch::{valid_claude_advisor, valid_claude_effort};
 use reverie_core::{
@@ -8,26 +8,9 @@ use reverie_core::{
 };
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
-#[derive(Default)]
-pub struct InitialLaunchSettings {
-    pub model: Option<Vec<u16>>,
-    pub claude_mode: Option<Vec<u16>>,
-    pub allowed_tools: Option<Vec<u16>>,
-    pub providers: Vec<InitialProvider>,
-    pub overrides: Vec<InitialOverride>,
-    pub effort: Option<Vec<u16>>,
-    pub advisor_model: Option<Vec<u16>>,
-}
-
-pub struct InitialProvider {
-    pub field: Vec<u16>,
-    pub json: Option<String>,
-}
-
-pub struct InitialOverride {
-    pub key: Vec<u16>,
-    pub value: Option<Vec<u16>>,
-}
+use reverie_contracts::terminal_lane_v1::session_graph::{
+    InitialLaunchSettings, InitialOverride, InitialProvider,
+};
 
 struct PreparedProvider {
     field: Vec<u16>,
@@ -44,14 +27,14 @@ struct Preferences {
     advisor_model: Option<Vec<u16>>,
 }
 
-pub struct LaunchSeed {
+struct LaunchSeed {
     runtime: Rc<RefCell<Runtime>>,
     selection: RuntimeSelection,
     preferences: Option<Preferences>,
 }
 
 impl RuntimeOwner {
-    pub fn seed_launch(
+    fn seed_launch(
         &mut self,
         environment: &mut SessionEnvironment,
         settings: InitialLaunchSettings,
@@ -98,7 +81,7 @@ impl RuntimeOwner {
 impl LaunchSeed {
     /// A different runtime cannot consume this completion. Once the original
     /// selection changes, its deferred preferences cannot be applied later.
-    pub fn finish(&mut self, owner: &mut RuntimeOwner) -> bool {
+    fn finish(&mut self, owner: &mut RuntimeOwner) -> bool {
         if !Rc::ptr_eq(&self.runtime, &owner.runtime) {
             return false;
         }
