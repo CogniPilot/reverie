@@ -77,6 +77,9 @@ impl Memory {
                 self.release_selection(handle, selection);
                 Reply::Done
             }
+            Request::Tab { handle, request } => {
+                super::tab::dispatch(&mut self.subject(handle)?.tab.borrow_mut(), request)
+            }
         };
         Ok((reply, Returned::None))
     }

@@ -3,6 +3,7 @@
 //! use these same originals before the console switches its active session owner.
 mod creation;
 mod memory;
+mod tab;
 #[cfg(test)]
 mod tests;
 use crate::office_terminals::documents::Documents;

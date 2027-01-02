@@ -45,3 +45,31 @@ it('retiring one view cannot make its selection name a replacement graph', () =>
   expect(replacement.snapshot().id).toBe('same-public-id');
   current.release(); replacement.release();
 });
+
+it('keeps retained tab views on their original graph across replacement and preserves naming eligibility', () => {
+  const config = setup('tab-original');
+  config.tab = { name: 'w12-case' };
+  const original = new FrontSessionGraph(config), tab = original.tab;
+  const selection = original.captureSelection();
+  expect(tab.renameIfChanged('w12-case')).toBe(false);
+  expect(tab.nameSource).toBe('placeholder');
+  expect(tab.autoNameTitle('work', 80)).toBe(true);
+  expect(tab.nameSource).toBe('auto');
+  tab.rename('manual\ud800');
+  expect(original.snapshot().name).toBe('manual\ud800');
+  expect(tab.autoNameTitle('must not rename', 80)).toBe(false);
+  expect(tab.setColor('blue')).toBe(true);
+  expect(tab.setColor('BLUE')).toBe(false);
+  expect(tab.color).toBe('blue');
+  tab.setPin(true, -0);
+  expect(Object.is(tab.pinnedAt, -0)).toBe(true);
+  tab.imageWatcher = true; tab.flickerFilter = true;
+  expect(tab.imageWatcher && tab.flickerFilter).toBe(true);
+  expect(selection.current()).toBe(true);
+  original.release();
+  const replacement = new FrontSessionGraph(config);
+  expect(() => tab.rename('stale')).toThrow();
+  expect(replacement.tab.name).toBe('w12-case');
+  expect(replacement.tab.color).toBe('default');
+  replacement.release();
+});

@@ -132,6 +132,154 @@ fn capture(lane: &GraphLane, owner: SessionHandle) -> SelectionId {
     id
 }
 
+fn tab(lane: &GraphLane, owner: u64, request: wire::TabRequest) -> wire::Reply {
+    exchange(
+        lane,
+        Request::Tab {
+            handle: handle(owner),
+            request,
+        },
+    )
+}
+
+#[test]
+fn tab_changes_reach_the_original_graph_without_reselecting_its_runtime() {
+    let lane = GraphLane::start().unwrap();
+    create(&lane, 1);
+    create(&lane, 2);
+    let selection = capture(&lane, handle(1));
+    let name = vec![0xd800, 0, 0xdc00];
+    assert_eq!(
+        tab(&lane, 1, wire::TabRequest::Rename { name: name.clone() }),
+        wire::Reply::Done
+    );
+    let wire::Reply::Snapshot { value } = exchange(&lane, Request::Read { handle: handle(1) })
+    else {
+        panic!()
+    };
+    assert_eq!((value.name, value.name_source), (name, "manual".into()));
+    assert_eq!(
+        exchange(
+            &lane,
+            Request::SelectionCurrent {
+                handle: handle(1),
+                selection
+            }
+        ),
+        wire::Reply::Current { value: true }
+    );
+    assert_eq!(
+        tab(
+            &lane,
+            1,
+            wire::TabRequest::SetColor {
+                color: "blue".into()
+            }
+        ),
+        wire::Reply::Changed { value: true }
+    );
+    assert_eq!(
+        tab(
+            &lane,
+            1,
+            wire::TabRequest::SetColor {
+                color: "BLUE".into()
+            }
+        ),
+        wire::Reply::Changed { value: false }
+    );
+    let wire::Reply::Tab { value } = tab(&lane, 1, wire::TabRequest::Read) else {
+        panic!()
+    };
+    assert_eq!(value.color, "blue");
+    let wire::Reply::Tab { value } = tab(&lane, 2, wire::TabRequest::Read) else {
+        panic!()
+    };
+    assert_eq!(
+        (value.color.as_str(), value.name),
+        ("default", vec![0xd800])
+    );
+}
+
+#[test]
+fn pin_timestamps_keep_ieee_bits_and_unpin_clears_only_the_original_tab() {
+    let lane = GraphLane::start().unwrap();
+    create(&lane, 1);
+    for bits in [
+        (-0.0_f64).to_bits(),
+        f64::INFINITY.to_bits(),
+        0x7ff8_0000_0000_0042,
+    ] {
+        tab(
+            &lane,
+            1,
+            wire::TabRequest::SetPin {
+                pinned: true,
+                at: f64::from_bits(bits).into(),
+            },
+        );
+        let wire::Reply::Tab { value } = tab(&lane, 1, wire::TabRequest::Read) else {
+            panic!()
+        };
+        assert_eq!(value.pinned_at.unwrap().value().to_bits(), bits);
+    }
+    tab(
+        &lane,
+        1,
+        wire::TabRequest::SetImageWatcher { enabled: true },
+    );
+    tab(
+        &lane,
+        1,
+        wire::TabRequest::SetFlickerFilter { enabled: true },
+    );
+    tab(
+        &lane,
+        1,
+        wire::TabRequest::SetPin {
+            pinned: false,
+            at: 123.0.into(),
+        },
+    );
+    let wire::Reply::Tab { value } = tab(&lane, 1, wire::TabRequest::Read) else {
+        panic!()
+    };
+    assert!(value.pinned_at.is_none());
+    assert!(value.image_watcher && value.flicker_filter);
+}
+
+#[test]
+fn lost_tab_mutation_reply_inspects_the_original_change_without_replaying_it() {
+    let lane = GraphLane::start().unwrap();
+    create(&lane, 1);
+    let document = upload(
+        &lane,
+        &Request::Tab {
+            handle: handle(1),
+            request: wire::TabRequest::RenameIfChanged {
+                name: text("changed"),
+            },
+        },
+    );
+    // Discard the commit reply, then inspect the same retained result. Repeating
+    // the mutation would instead produce false and lose the original outcome.
+    lane.read(Transfer::Commit { handle: document }).unwrap();
+    assert_eq!(
+        download(&lane, document, true),
+        wire::Reply::Changed { value: true }
+    );
+    assert_eq!(
+        tab(
+            &lane,
+            1,
+            wire::TabRequest::RenameIfChanged {
+                name: text("changed")
+            }
+        ),
+        wire::Reply::Changed { value: false }
+    );
+}
+
 #[test]
 fn original_graphs_and_selection_fences_stay_on_the_owner_across_calling_threads() {
     let lane = Arc::new(GraphLane::start().unwrap());

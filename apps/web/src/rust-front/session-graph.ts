@@ -2,6 +2,7 @@
 import type { NativeSessionCreation } from '../owner-auth/native-module.js';
 import { documentCall, documentCallAsync, documentHandle, textFromUnits, units, type AsyncDocumentWire } from './document-transfer.js';
 import { graphCreation } from './session-graph-creation.js';
+import { FrontSessionTab } from './session-graph-tab.js';
 import { numberFromWire } from './wire-number.js';
 
 let nextHandle = 0;
@@ -48,6 +49,7 @@ function observed(value: unknown): GraphSnapshot {
 
 export class FrontSessionGraph {
   private readonly handle: number;
+  readonly tab: FrontSessionTab;
   constructor(config: NativeSessionCreation) {
     if (nextHandle === Number.MAX_SAFE_INTEGER) throw new Error('Session graph handles exhausted');
     this.handle = ++nextHandle;
@@ -57,6 +59,8 @@ export class FrontSessionGraph {
       });
     } catch (error) { release(this.handle); throw error; }
     retained.register(this, { handle: this.handle });
+    // This closure keeps the original graph alive for every retained tab view.
+    this.tab = new FrontSessionTab((request) => call(this.handle, 'tab', { request }));
   }
   private done(kind: string, fields: Record<string, unknown> = {}): void {
     if (call(this.handle, kind, fields).kind !== 'done') throw new Error('Invalid session graph acknowledgement');
