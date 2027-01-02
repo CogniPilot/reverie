@@ -1,8 +1,7 @@
 //! Node transport for the live terminal's usage counters.
 use napi_derive::napi;
 use reverie_core::live_sessions::RegisteredUsage;
-use reverie_core::session_usage::{RestoreError, StatusWarning, TokenCounts, Totals};
-use std::rc::Rc;
+use reverie_core::session_usage::{RestoreError, TokenCounts, Totals};
 
 #[napi(object)]
 pub struct OfficeUsageTotals {
@@ -43,22 +42,16 @@ impl From<TokenCounts> for OfficeDailyUsage {
 }
 
 #[napi]
-#[derive(Default)]
 pub struct OfficeSessionUsage(RegisteredUsage);
 
 impl OfficeSessionUsage {
-    pub(super) fn shared(&self) -> RegisteredUsage {
-        Rc::clone(&self.0)
+    pub(super) fn from_shared(usage: RegisteredUsage) -> Self {
+        Self(usage)
     }
 }
 
 #[napi]
 impl OfficeSessionUsage {
-    #[napi(constructor)]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     #[napi(getter)]
     pub fn totals(&self) -> OfficeUsageTotals {
         self.0.borrow().totals().into()
@@ -103,7 +96,7 @@ impl OfficeSessionUsage {
             },
             Err(warning) => OfficeUsageUpdate {
                 updated: false,
-                warning: Some(describe_status_warning(warning)),
+                warning: Some(warning.message()),
             },
         }
     }
@@ -125,17 +118,5 @@ pub(super) fn describe_restore_error(totals: Totals, error: RestoreError) -> Str
         RestoreError::InvalidValue => format!(
             "invalid totals: input={input_tokens}, output={output_tokens}, cost={total_cost}"
         ),
-    }
-}
-
-fn describe_status_warning(warning: StatusWarning) -> String {
-    match warning {
-        StatusWarning::SuspiciousMillions { tokens } => {
-            format!("suspicious million-token count: {tokens}")
-        }
-        StatusWarning::TokenLimit { tokens } => format!("token count exceeding limit: {tokens}"),
-        StatusWarning::Jump { previous, tokens } => {
-            format!("suspicious token jump: {previous} -> {tokens}")
-        }
     }
 }

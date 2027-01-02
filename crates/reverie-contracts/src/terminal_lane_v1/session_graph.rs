@@ -3,6 +3,7 @@ mod conversation;
 mod creation;
 mod environment;
 mod tab;
+mod usage;
 use super::{Number, RequestId};
 use crate::session_runtime_api::change::{AccountRefresh, RecipeRequest};
 pub use conversation::{
@@ -15,6 +16,7 @@ pub use creation::{
 pub use environment::{EnvironmentEntry, EnvironmentRead, EnvironmentReply, EnvironmentRequest};
 use serde::{Deserialize, Serialize};
 pub use tab::{TabRequest, TabSnapshot};
+pub use usage::{UsageDelta, UsageReply, UsageRequest};
 
 macro_rules! identity {
     ($name:ident) => {
@@ -103,6 +105,10 @@ pub enum Request {
         handle: SessionHandle,
         request: ConversationRequest,
     },
+    Usage {
+        handle: SessionHandle,
+        request: UsageRequest,
+    },
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -139,5 +145,6 @@ pub enum Reply {
     Tab { value: TabSnapshot },
     Environment { value: EnvironmentReply },
     Conversation { value: ConversationReply },
+    Usage { value: UsageReply },
     Done,
 }

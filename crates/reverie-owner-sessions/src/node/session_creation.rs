@@ -86,6 +86,7 @@ pub struct OfficeSessionCreation {
 #[napi(object, object_from_js = false)]
 pub struct OfficeSessionState {
     pub identity: OfficeSessionIdentity,
+    pub usage: OfficeSessionUsage,
     pub runtime: OfficeSessionRuntime,
     pub controls: OfficeSessionControls,
     pub tab: OfficeSessionTab,
@@ -94,12 +95,10 @@ pub struct OfficeSessionState {
 }
 
 #[napi]
-pub fn office_create_initialized_session(
-    config: OfficeSessionCreation,
-    usage: &OfficeSessionUsage,
-) -> Result<OfficeSessionState> {
+pub fn office_create_session_graph(config: OfficeSessionCreation) -> Result<OfficeSessionState> {
     let SessionParts {
         identity,
+        usage,
         runtime,
         controls,
         tab,
@@ -113,10 +112,11 @@ pub fn office_create_initialized_session(
         tab: config.tab.into(),
         conversation: config.conversation.into(),
     }
-    .create(usage.shared())
+    .create()
     .map_err(|error| Error::from_reason(error.message()))?;
     Ok(OfficeSessionState {
         identity: OfficeSessionIdentity::from_shared(identity),
+        usage: OfficeSessionUsage::from_shared(usage),
         runtime: OfficeSessionRuntime::from_owner(runtime),
         controls: controls_view(controls),
         tab: OfficeSessionTab::from_shared(tab),

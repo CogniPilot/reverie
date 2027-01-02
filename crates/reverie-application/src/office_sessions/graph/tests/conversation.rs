@@ -23,9 +23,7 @@ fn hook(event: &str, now: f64) -> Action {
 
 #[test]
 fn only_valid_provider_events_touch_the_original_terminal_and_cache() {
-    let mut parts = SessionCreation::from(config("original"))
-        .create(Default::default())
-        .unwrap();
+    let mut parts = SessionCreation::from(config("original")).create().unwrap();
     parts
         .conversation
         .restore_prompt_cache(r#"{"warm":true}"#)

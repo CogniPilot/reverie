@@ -6,6 +6,7 @@ import { FrontSessionEnvironment } from './session-graph-environment.js';
 import { FrontRuntimeChange } from './session-graph-change.js';
 import { FrontSessionConversation } from './session-graph-conversation.js';
 import { FrontSessionTab } from './session-graph-tab.js';
+import { FrontSessionUsage } from './session-graph-usage.js';
 import { numberFromWire } from './wire-number.js';
 
 let nextHandle = 0;
@@ -53,6 +54,7 @@ function observed(value: unknown): GraphSnapshot {
 export class FrontSessionGraph {
   private readonly handle: number;
   readonly tab: FrontSessionTab;
+  readonly usage: FrontSessionUsage;
   readonly environment: FrontSessionEnvironment;
   readonly conversation: FrontSessionConversation;
   constructor(config: NativeSessionCreation) {
@@ -66,6 +68,11 @@ export class FrontSessionGraph {
     retained.register(this, { handle: this.handle });
     // Retained views keep the original graph alive.
     this.tab = new FrontSessionTab((request) => call(this.handle, 'tab', { request }));
+    this.usage = new FrontSessionUsage((request) => {
+      const reply = call(this.handle, 'usage', { request });
+      if (reply.kind !== 'usage') throw new Error('Invalid session usage reply');
+      return object(reply.value);
+    });
     this.conversation = new FrontSessionConversation(() => this.snapshot(), (request) => {
       const reply = call(this.handle, 'conversation', { request });
       if (reply.kind !== 'conversation') throw new Error('Invalid session conversation reply');

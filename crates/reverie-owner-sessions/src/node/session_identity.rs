@@ -1,5 +1,4 @@
 //! The console object exposes the same native session that the registry receives.
-use super::session_usage::OfficeSessionUsage;
 use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
 use reverie_application::office_sessions::creation::IdentityCreation;
@@ -60,11 +59,8 @@ impl OfficeSessionSource {
 #[napi]
 impl OfficeSessionIdentity {
     #[napi(constructor)]
-    pub fn new(config: OfficeSessionOrigin, usage: Option<&OfficeSessionUsage>) -> Self {
-        Self::from_shared(
-            IdentityCreation::from(config)
-                .create(usage.map(OfficeSessionUsage::shared).unwrap_or_default()),
-        )
+    pub fn new(config: OfficeSessionOrigin) -> Self {
+        Self::from_shared(IdentityCreation::from(config).create().0)
     }
 
     #[napi]

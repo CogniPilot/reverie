@@ -8,7 +8,7 @@ use reverie_contracts::terminal_lane_v1::{
         SelectionId, SessionHandle, Snapshot,
     },
 };
-use reverie_core::{live_sessions::RegisteredUsage, session_terminal::runtime::RuntimeSelection};
+use reverie_core::session_terminal::runtime::RuntimeSelection;
 use std::collections::HashMap;
 
 pub(super) enum Returned {
@@ -106,6 +106,12 @@ impl Memory {
             Request::Conversation { handle, request } => {
                 super::conversation::dispatch(self.subject(handle)?, request)
             }
+            Request::Usage { handle, request } => Reply::Usage {
+                value: super::usage::dispatch(
+                    &mut self.subject(handle)?.usage.borrow_mut(),
+                    request,
+                ),
+            },
         };
         Ok((reply, Returned::None))
     }
@@ -139,7 +145,7 @@ impl Memory {
         }
         self.highest = handle.get();
         let parts = SessionCreation::from(config)
-            .create(RegisteredUsage::default())
+            .create()
             .map_err(|_| Refusal::INVALID)?;
         self.sessions.insert(handle, parts);
         Ok((Reply::Created, Returned::Session(handle)))

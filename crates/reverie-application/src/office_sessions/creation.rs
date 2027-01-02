@@ -25,8 +25,10 @@ pub struct IdentityCreation {
 }
 
 impl IdentityCreation {
-    pub fn create(self, usage: RegisteredUsage) -> Rc<SessionIdentity> {
-        SessionIdentity::new(self.id, self.origin, self.owner, usage)
+    pub fn create(self) -> (Rc<SessionIdentity>, RegisteredUsage) {
+        let usage = RegisteredUsage::default();
+        let identity = SessionIdentity::new(self.id, self.origin, self.owner, Rc::clone(&usage));
+        (identity, usage)
     }
 }
 
@@ -97,6 +99,7 @@ pub struct SessionCreation {
 /// Transport views retain these original objects; none is rebuilt from a snapshot.
 pub struct SessionParts {
     pub identity: Rc<SessionIdentity>,
+    pub usage: RegisteredUsage,
     pub runtime: RuntimeOwner,
     pub controls: SessionControls,
     pub tab: Rc<RefCell<SessionTab>>,
@@ -124,12 +127,12 @@ impl CreationError {
 }
 
 impl SessionCreation {
-    pub fn create(self, usage: RegisteredUsage) -> Result<SessionParts, CreationError> {
+    pub fn create(self) -> Result<SessionParts, CreationError> {
         if self.identity.origin.remote != self.placement.remote {
             return Err(CreationError::InconsistentPlacement);
         }
         let explicit_resume = self.runtime.resume_id.clone();
-        let identity = self.identity.create(usage);
+        let (identity, usage) = self.identity.create();
         let (runtime, environment) = self.runtime.create().initialize_launch(self.launch)?;
         let controls =
             SessionControls::bind(self.placement, Rc::clone(&identity), runtime.shared());
@@ -138,6 +141,7 @@ impl SessionCreation {
             .create(identity.id().to_vec(), explicit_resume);
         Ok(SessionParts {
             identity,
+            usage,
             runtime,
             controls,
             tab: self.tab.create(),

@@ -419,6 +419,54 @@ fn a_lost_commit_reader_can_inspect_the_original_without_repeating_creation() {
 }
 
 #[test]
+fn lost_usage_acknowledgement_cannot_apply_the_same_prompt_charge_twice() {
+    let lane = GraphLane::start().unwrap();
+    create(&lane, 1);
+    create(&lane, 2);
+    let document = upload(
+        &lane,
+        &Request::Usage {
+            handle: handle(1),
+            request: wire::UsageRequest::FinishPrompt {
+                cost: Some(0.75.into()),
+            },
+        },
+    );
+    lane.read(Transfer::Commit { handle: document }).unwrap();
+    assert_eq!(
+        lane.read(Transfer::Commit { handle: document }),
+        Err(Refusal::INVALID)
+    );
+    assert_eq!(
+        download(&lane, document, false),
+        wire::Reply::Usage {
+            value: wire::UsageReply::Finished { cost: 0.75.into() },
+        }
+    );
+    for (owner, cost) in [(1, 0.75), (2, 0.0)] {
+        let reply = exchange(
+            &lane,
+            Request::Usage {
+                handle: handle(owner),
+                request: wire::UsageRequest::Read,
+            },
+        );
+        assert_eq!(
+            reply,
+            wire::Reply::Usage {
+                value: wire::UsageReply::Read {
+                    input_tokens: 0.0.into(),
+                    output_tokens: 0.0.into(),
+                    total_cost: cost.into(),
+                    total_tokens: 0.0.into(),
+                    pending: None,
+                },
+            }
+        );
+    }
+}
+
+#[test]
 fn rejected_selections_retire_only_their_original_handle() {
     let lane = GraphLane::start().unwrap();
     create(&lane, 1);

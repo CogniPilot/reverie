@@ -18,6 +18,40 @@ function setup(id: string): NativeSessionCreation {
   };
 }
 
+it('preserves original usage during a plan rollback and isolates a same-ID replacement', () => {
+  const graph = new FrontSessionGraph(setup('usage')), usage = graph.usage;
+  const change = graph.beginRuntimeChange();
+  change.replaceRecipe({ mode: 'codex', acceptsPrompts: true, source: 'subscription:', environment: [] });
+  usage.observeTranscript(3, 2);
+  usage.observeResultCost(1.25);
+  expect(usage.finishPrompt(0.5)).toBe(0.5);
+  expect(change.rollback()).toBe(true);
+  change.release();
+  expect(usage.totals).toEqual({ inputTokens: 3, outputTokens: 2, totalCost: 1.75 });
+  expect(usage.pendingDailyDelta()).toEqual({ inputTokens: 3, outputTokens: 2 });
+  expect(usage.pendingDailyDelta()).toEqual({ inputTokens: 3, outputTokens: 2 });
+  graph.release();
+  const replacement = new FrontSessionGraph(setup('usage'));
+  expect(() => usage.observeTranscript(4, 5)).toThrow();
+  expect(replacement.usage.totalTokens).toBe(0);
+  expect(replacement.usage.pendingDailyDelta()).toBeNull();
+  replacement.release();
+});
+
+it('reports rejected readings without losing accepted costs or tokens', () => {
+  const graph = new FrontSessionGraph(setup('readings')), usage = graph.usage;
+  usage.observeTranscript(NaN, Infinity);
+  expect(usage.totalTokens).toBe(0);
+  expect(usage.observeStatus('1k tokens').updated).toBe(true);
+  expect(usage.observeStatus('1M tokens')).toEqual({ updated: false, warning: 'suspicious million-token count: 1000000' });
+  usage.observeResultCost(2);
+  expect(usage.finishPrompt(Infinity)).toBe(0);
+  expect(usage.totals).toEqual({ inputTokens: 600, outputTokens: 400, totalCost: 2 });
+  usage.clearTokens();
+  expect(usage.totals).toEqual({ inputTokens: 0, outputTokens: 0, totalCost: 2 });
+  graph.release();
+});
+
 it('accepts a provider conversation only on the original session and clears its stale cache', () => {
   const graph = new FrontSessionGraph(setup('conversation')), view = graph.conversation;
   view.beginSelection();

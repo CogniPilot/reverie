@@ -1055,6 +1055,7 @@ export interface NativeSessionCreation {
 
 export interface NativeSessionState {
   identity: NativeSessionIdentity;
+  usage: NativeSessionUsage;
   runtime: NativeSessionRuntime;
   controls: { terminal: NativeSessionTerminal; hooks: NativeHookAuthority };
   tab: NativeSessionTab;
@@ -2682,13 +2683,13 @@ interface OfficeModule {
   officeSubagentFile(name: string): { id: string; metadata: boolean } | null | undefined;
   OfficeSessionTerminal: { readonly prototype: NativeSessionTerminal };
   officeCreateSessionControls(config: SessionPlacement, source: NativeSessionSource, runtime: NativeSessionRuntime): { terminal: NativeSessionTerminal; hooks: NativeHookAuthority };
-  officeCreateInitializedSession(config: NativeSessionCreation, usage: NativeSessionUsage): NativeSessionState;
+  officeCreateSessionGraph(config: NativeSessionCreation): NativeSessionState;
   OfficeEmployeeRecoveryDispatch: new () => NativeEmployeeRecoveryDispatch;
   officeExternalAttachmentId(path: string, name: string): string;
   officePublicAttachmentRow(row: string): string;
-  OfficeSessionIdentity: new (config: NativeSessionOrigin, usage?: NativeSessionUsage) => NativeSessionIdentity;
+  OfficeSessionIdentity: new (config: NativeSessionOrigin) => NativeSessionIdentity;
   OfficeSessionClock: new (now: number, restoredActivity?: number) => NativeSessionClock;
-  OfficeSessionUsage: new () => NativeSessionUsage;
+  OfficeSessionUsage: { prototype: NativeSessionUsage };
   OfficeUsageHistory: new (global: string, history?: string) => NativeUsageHistory;
   OfficeSessionEnvironment: new () => NativeSessionEnvironment;
   officeParseBrowserTerminalFrame(message: string):
@@ -3467,7 +3468,7 @@ export function nativeOffice(): OfficeModule {
     'OfficeSubmittedPromptTracker', 'officeDeriveSessionTitle',
     'officeMergeUnifiedSessions', 'officeFilterUnifiedSessions', 'officeProjectHistoryIndex', 'OfficeHistoryIndex',
     'OfficeSessionIdentity', 'OfficeSessionClock', 'OfficeSessionUsage', 'OfficeUsageHistory',
-    'OfficeSessionTerminal', 'officeCreateSessionControls', 'officeCreateInitializedSession', 'OfficeEmployeeRecoveryDispatch', 'OfficeSessionEnvironment', 'OfficeTerminalConnections', 'OfficeSessionWaits', 'officeTerminalControlPolicy', 'OfficeTerminalBuffer', 'OfficeMuxRegistry',
+    'OfficeSessionTerminal', 'officeCreateSessionControls', 'officeCreateSessionGraph', 'OfficeEmployeeRecoveryDispatch', 'OfficeSessionEnvironment', 'OfficeTerminalConnections', 'OfficeSessionWaits', 'officeTerminalControlPolicy', 'OfficeTerminalBuffer', 'OfficeMuxRegistry',
     'officeExternalAttachmentId', 'officePublicAttachmentRow',
     'OfficeSessionOutput',
     'OfficeMuxPublication', 'officePublishMuxMetadata',

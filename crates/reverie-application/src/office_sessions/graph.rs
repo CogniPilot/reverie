@@ -9,6 +9,7 @@ mod memory;
 mod tab;
 #[cfg(test)]
 mod tests;
+mod usage;
 use crate::office_terminals::documents::Documents;
 use memory::Memory;
 use reverie_contracts::terminal_lane_v1::{

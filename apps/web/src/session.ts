@@ -1,7 +1,7 @@
 import type { CapturedDeletion, DeletionIntent, DeletionTransport, NativeLiveSessions } from './rust-front/live-session-map.js';
 import { sameCopyStep, type CrossAccountCopyDecision } from './cross-account-decision.js';
 import { nativeOffice, type ConversationChange, type HookAdmission, type NativeHookAuthority, type NativeHookDispatch, type NativeManagedPollLease, type NativeCompactionReport, type NativeConsolePty, type NativeInputIdentity, type NativeMuxRestartKind, type NativeMuxStartup, type NativeMuxStartupPane, type NativeMuxStartupRefusal, type NativeMuxWrite, type NativePaneDeadline, type NativePaneOperation, type NativeProviderCheck, type NativeReplayInput, type NativeRuntimeThread, type NativeSessionClock, type NativeSessionIdentity, type NativeSessionContextReset, type NativeSessionConversation, type NativeSessionTab, type NativeSessionTerminal, type NativeTerminalReplay, type NativeTerminalClientKind, type NativeViewerProbe, type NativeWorkspaceStart } from './owner-auth/native-module.js';
-import type { NativePaneActivity, NativeProviderLaunch, NativeSessionEnvironment, NativeSessionStop, NativePromptLine, NativeSessionRuntime, NativeStopMuxEffect, NativeMuxEndReply, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
+import type { NativePaneActivity, NativeProviderLaunch, NativeSessionEnvironment, NativeSessionStop, NativePromptLine, NativeSessionRuntime, NativeSessionUsage, NativeStopMuxEffect, NativeMuxEndReply, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
 import type { NativeProviderPreparation, NativeProviderPreparationTurn } from './owner-auth/native-module.js';
 import type { NativeSessionStartKind, NativeSessionStartRefusal, NativeLaunchRetention, NativeStoppedHookPublication, PaneEndResult, PaneInspectionResult, NativeWorkspaceCompletion, NativeWorkspaceCompletionTurn } from './owner-auth/native-module.js';
 import type { CapacityObservation, NativeCapacityRetry, NativeComposerHold } from './owner-auth/native-module.js';
@@ -546,7 +546,7 @@ export class Session extends EventEmitter {
   readonly #clock: NativeSessionClock;
   get lastOutputAt(): number | undefined { return this.#clock.outputAt ?? undefined; }
   readonly #conversation: NativeSessionConversation;
-  readonly #usage = new (nativeOffice().OfficeSessionUsage)();
+  readonly #usage: NativeSessionUsage;
   private readonly _sessionOutput = new (nativeOffice().OfficeSessionOutput)(MAX_MESSAGES);
   private readonly _paneActivity: NativePaneActivity;
   private readonly _activityStreak: ActivityStreak;
@@ -1420,7 +1420,7 @@ export class Session extends EventEmitter {
     // avoiding duplicate resumable history rows. A restored chain tail outranks
     // launch aliases; its first-hand claim must be earned again from a hook.
     const cli = getCli(mode);
-    const state = nativeOffice().officeCreateInitializedSession({
+    const state = nativeOffice().officeCreateSessionGraph({
       launch: {
         subscription: JSON.stringify(config.subscriptionProfile),
         configContentEnv: cli?.capabilities.customModelInjection.kind === 'configContentEnv',
@@ -1474,7 +1474,8 @@ export class Session extends EventEmitter {
         pending: !config.remote && config.claudeSessionIdPending === true && cli?.launch.resumeSelection === 'claude-transcript',
         threads: runtimeThreadEntries(config.runtimeThreads),
       },
-    }, this.#usage);
+    });
+    this.#usage = state.usage;
     this.#identity = state.identity;
     this.#runtime = state.runtime;
     this.#environment = state.environment;
