@@ -1,4 +1,5 @@
 import * as nativeBinding from '../src/owner-auth/native-module.js';
+import { sessionTerminal } from './helpers/session-terminal.js';
 import type { ClaudeMode } from '../src/types.js';
 /** Actual private Engine capture over controlled OS replies, real saved StateStore
  * and Session. No installed/native/provider acceptance; no view/receipt DTO grant. */
@@ -2063,20 +2064,21 @@ describe('in-place Docker existing-view renewal', () => {
     'actual Runtime.wake refuses awaited %s permission drift',
     async (field) => {
       const office = nativeOffice();
-      const runtimes: nativeBinding.NativeSessionRuntime[] = [];
+      // The saved and restored sessions reuse the same public ID. Match the
+      // restored terminal to its own runtime from the real session factory.
+      const runtimes = new WeakMap<nativeBinding.NativeSessionTerminal, nativeBinding.NativeSessionRuntime>();
       vi.spyOn(nativeBinding, 'nativeOffice').mockReturnValue({
         ...office,
-        OfficeSessionRuntime: new Proxy(office.OfficeSessionRuntime, {
-          construct(target, args) {
-            const runtime = Reflect.construct(target, args) as nativeBinding.NativeSessionRuntime;
-            runtimes.push(runtime);
-            return runtime;
-          },
-        }),
+        officeCreateSessionGraph(config) {
+          const state = office.officeCreateSessionGraph(config);
+          runtimes.set(state.controls.terminal, state.runtime);
+          return state;
+        },
       });
       const f = await runtimeFixture(),
         capture = f.captured.getMockImplementation()!;
-      const runtime = runtimes.at(-1)!;
+      const runtime = runtimes.get(sessionTerminal(f.session));
+      if (!runtime) throw Error('The restored terminal was not created by the session factory');
       const value = field === 'claudeMode' ? 'dangerously-skip-permissions' : 'Read,Write';
       f.captured.mockImplementation(async (row, current) => {
         const view = await capture(row, current);
