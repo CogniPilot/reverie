@@ -126,6 +126,8 @@ jobs:
   image:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
+    outputs:
+      native-client-manifest-sha256: ${{ steps.native-clients.outputs.manifest-sha256 }}
     # A cold checked flake, worker perf, and isolated Codex took nearly four
     # hours before archive scanning, bundling, and boot/recreation could finish.
     timeout-minutes: 300
@@ -216,6 +218,7 @@ jobs:
           "$HOME/scratch/reverie/build/app/bin/reverie-chat" --help
 
       - name: Retain the exact native clients for downstream acceptance
+        id: native-clients
         run: |
           set -euo pipefail
           nix develop --command cargo xtask ci-native-clients test
@@ -581,6 +584,8 @@ jobs:
             2>&1 | tee acceptance/controller-birth-check.log
       - name: Prepare the sandboxed browser and native clients
         id: browser-setup
+        env:
+          REVERIE_NATIVE_CLIENT_MANIFEST_SHA256: ${{ needs.image.outputs.native-client-manifest-sha256 }}
         run: |
           set -euo pipefail
           nix build .#browserRuntime --out-link "$RUNNER_TEMP/browser-runtime" --print-build-logs

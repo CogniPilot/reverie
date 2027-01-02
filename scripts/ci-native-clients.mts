@@ -2,7 +2,14 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants, createReadStream, createWriteStream } from "node:fs";
-import { access, lstat, mkdir, readFile, writeFile } from "node:fs/promises";
+import {
+  access,
+  appendFile,
+  lstat,
+  mkdir,
+  readFile,
+  writeFile,
+} from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { pipeline } from "node:stream/promises";
@@ -51,12 +58,21 @@ async function digest(file: string): Promise<string> {
 export async function verify(
   directory: string,
   expected: Expected,
+  producerDigest: string,
 ): Promise<Manifest> {
+  if (!hex(producerDigest, 64))
+    throw new Error("Missing producer native-client manifest digest");
   const description = join(directory, "manifest.json");
   const stat = await lstat(description);
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 16 * 1024)
     throw new Error("Invalid native-client manifest file");
-  const value = manifest(JSON.parse(await readFile(description, "utf8")));
+  const bytes = await readFile(description);
+  if (
+    bytes.length > 16 * 1024 ||
+    createHash("sha256").update(bytes).digest("hex") !== producerDigest
+  )
+    throw new Error("Native-client producer manifest digest mismatch");
+  const value = manifest(JSON.parse(bytes.toString("utf8")));
   if (
     value.revision !== expected.revision ||
     value.backend !== expected.backend ||
@@ -114,7 +130,10 @@ function exited(child: ReturnType<typeof spawn>): Promise<void> {
   });
 }
 
-export async function exportClosure(file: string, paths: string[]): Promise<void> {
+export async function exportClosure(
+  file: string,
+  paths: string[],
+): Promise<void> {
   const child = spawn("nix-store", ["--export", ...paths], {
     stdio: ["ignore", "pipe", "inherit"],
   });
@@ -179,7 +198,11 @@ export async function main(args: string[]): Promise<void> {
       { flag: "wx", mode: 0o600 },
     );
   } else {
-    await verify(directory, paths);
+    await verify(
+      directory,
+      paths,
+      process.env.REVERIE_NATIVE_CLIENT_MANIFEST_SHA256 ?? "",
+    );
     // Keep Nix's normal import/signature policy. There is no build fallback or trust override.
     await importClosure(join(directory, "closure.nar.gz"));
   }
@@ -187,6 +210,12 @@ export async function main(args: string[]): Promise<void> {
   await access(join(paths.backend, "bin/reverie-backend"), constants.X_OK);
   await access(join(paths.backend, "lib/owner-sessions.node"), constants.R_OK);
   await access(join(paths.front, "bin/reverie-front"), constants.X_OK);
+  if (mode === "export" && process.env.GITHUB_OUTPUT) {
+    await appendFile(
+      process.env.GITHUB_OUTPUT,
+      `manifest-sha256=${await digest(join(directory, "manifest.json"))}\n`,
+    );
+  }
   console.log(JSON.stringify({ mode, ...paths }));
 }
 
