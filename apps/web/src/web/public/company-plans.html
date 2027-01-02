@@ -79,6 +79,12 @@
             ><button type="button" class="btn" id="addAcct" hidden>Add account</button>
           </div>
         </div>
+        <section id="planMoveActivity" aria-label="Plan move activity" hidden>
+          <h3>Plan move activity</h3>
+          <p class="hint">Moves continue in the background when you close this page. Open a move for its details.</p>
+          <p data-move-activity-status role="status" aria-live="polite"></p>
+          <div data-move-activity-list></div>
+        </section>
         <div class="grid2" id="plans"></div>
       </section>
 
@@ -131,6 +137,8 @@
         planMembersBusy = false,
         planMembersError = false;
       let pendingPlanRequests = [];
+      let planMoveActivityBusy = false;
+      let planMoveActivityScope = {};
       let localPlans = [],
         localGpu = null,
         localSessions = [],
@@ -316,6 +324,7 @@
           const next = j && j.data ? j.data : j;
           if (!next || !Array.isArray(next.issues)) throw new Error('unexpected reply');
           B = next;
+          void refreshPlanMoveActivity();
           TZ = B.timeZone || TZ;
           failures = 0;
           banner.hidden = true;
@@ -1014,12 +1023,7 @@
           !!record.sourceViewRetirement &&
           record.sourceViewRetirement.state !== 'completed';
         const paint = () => {
-          const phase =
-            record.phase === 'completed'
-              ? 'Plan moved'
-              : record.phase === 'recovery-required'
-                ? 'Recovery required'
-                : record.phase;
+          const phase = planMoveProgressLabel(record);
           status.textContent = `${phase}${record.error ? ': ' + record.error : ''}${feedback ? ' · ' + feedback : ''}`;
           if (record.phase === 'completed' && record.sourceViewRetirement?.state === 'unconfirmed') {
             const notice = 'Previous terminal cleanup unconfirmed',
@@ -1046,17 +1050,19 @@
               ? 'The move completed. Cleanup preserves the current session and retires only the previous terminal view.'
               : cleanupPending()
                 ? 'The move completed. Checking cleanup of the previous terminal; the current session is preserved.'
-                : record.phase !== 'recovery-required'
-                  ? ''
-                  : record.resourceIntent
-                    ? 'This resource change requires protected native recovery before another move can begin. The journal is retained.'
-                    : record.backend === 'docker'
-                      ? 'Recovery uses the original recorded destination and checks what already happened. It never repeats an unconfirmed provider launch or work handoff.'
-                      : !record.newSession
-                        ? 'No destination session was recorded. Both sessions and the move journal need inspection before another move; Force move cannot bypass this hold.'
-                        : record.sourceCleanupVerified !== true
-                          ? 'Source cleanup was not durably verified. Refresh status or inspect both sessions; the journal is retained and Force move cannot bypass this hold.'
-                          : 'Adopt existing destination verifies the stopped source and current destination. It does not start or stop sessions or replay the handoff. This must finish before a new move.';
+                : record.phase === 'completed' && ['owed', 'unconfirmed'].includes(record.handoffState)
+                  ? 'The plan changed. Checking the work handoff; the current session is preserved.'
+                  : record.phase !== 'recovery-required'
+                    ? ''
+                    : record.resourceIntent
+                      ? 'This resource change requires protected native recovery before another move can begin. The journal is retained.'
+                      : record.backend === 'docker'
+                        ? 'Recovery uses the original recorded destination and checks what already happened. It never repeats an unconfirmed provider launch or work handoff.'
+                        : !record.newSession
+                          ? 'No destination session was recorded. Both sessions and the move journal need inspection before another move; Force move cannot bypass this hold.'
+                          : record.sourceCleanupVerified !== true
+                            ? 'Source cleanup was not durably verified. Refresh status or inspect both sessions; the journal is retained and Force move cannot bypass this hold.'
+                            : 'Adopt existing destination verifies the stopped source and current destination. It does not start or stop sessions or replay the handoff. This must finish before a new move.';
           resolve.title = resolve.disabled
             ? 'Recovery requires confirmed current status and durable source-cleanup proof.'
             : record.backend === 'docker'
@@ -1064,7 +1070,9 @@
               : 'Validate and adopt the already-running destination without launching or replaying its handoff.';
           if (
             ['failed', 'recovery-required'].includes(record.phase) ||
-            (record.phase === 'completed' && (!cleanupPending() || eligible()))
+            (record.phase === 'completed' &&
+              !['owed', 'unconfirmed'].includes(record.handoffState) &&
+              (!cleanupPending() || eligible()))
           ) {
             stopped = true;
             if (record.phase === 'completed' && !cleanupPending()) {
@@ -1387,6 +1395,122 @@
       document.getElementById('planMoveHistory')?.addEventListener('click', () => {
         void openPlanMoveHistory();
       });
+      // Read only: activity remains visible without an open dialog. The service owns
+      // execution and recovery; rendering progress must never resubmit a move.
+      function planMoveProgressLabel(record) {
+        if (record.phase === 'completed') {
+          if (record.handoffState === 'owed') return 'Plan changed · handoff pending';
+          if (record.handoffState === 'unconfirmed') return 'Plan changed · handoff confirmation pending';
+          return 'Plan moved';
+        }
+        return (
+          {
+            waiting: 'Waiting to move',
+            checking: 'Verifying the move',
+            stopping: 'Stopping the previous session',
+            creating: 'Preparing the destination',
+            starting: 'Starting the destination',
+            failed: 'Move failed',
+            'recovery-required': 'Recovery required',
+          }[record.phase] || record.phase
+        );
+      }
+
+      function planMoveHasPendingWork(record) {
+        if (!['completed', 'failed'].includes(record.phase)) return true;
+        return (
+          record.phase === 'completed' &&
+          (['owed', 'unconfirmed'].includes(record.handoffState) ||
+            (record.sourceViewRetirement && record.sourceViewRetirement.state !== 'completed'))
+        );
+      }
+
+      function clearPlanMoveActivity(panel) {
+        planMoveActivityScope = {};
+        const list = panel.querySelector('[data-move-activity-list]');
+        list.replaceChildren();
+        delete list.dataset.snapshot;
+        panel.querySelector('[data-move-activity-status]').textContent = '';
+        panel.hidden = true;
+      }
+
+      async function refreshPlanMoveActivity() {
+        const panel = document.getElementById('planMoveActivity');
+        if (!panel) return;
+        if (!B?.planBurn) {
+          clearPlanMoveActivity(panel);
+          return;
+        }
+        if (planMoveActivityBusy || document.hidden) return;
+        if (window.frameElement && !window.frameElement.getClientRects().length) return;
+        planMoveActivityBusy = true;
+        const scope = planMoveActivityScope;
+        const status = panel.querySelector('[data-move-activity-status]'),
+          list = panel.querySelector('[data-move-activity-list]');
+        try {
+          const records = await planMoveRequest('/api/plans/moves/recent');
+          if (scope !== planMoveActivityScope || !B?.planBurn) {
+            clearPlanMoveActivity(panel);
+            return;
+          }
+          if (!Array.isArray(records)) throw new Error('Invalid move status');
+          const active = records.filter(planMoveHasPendingWork),
+            recent = records.filter((record) => !planMoveHasPendingWork(record)).slice(0, 5),
+            shown = [...active, ...recent];
+          panel.hidden = shown.length === 0;
+          status.textContent = active.length
+            ? active.length +
+              (active.length === 1 ? ' move' : ' moves') +
+              ' in progress or held. Status updates every five seconds.'
+            : 'Recent moves. Status updates every five seconds.';
+          const snapshot = JSON.stringify(shown);
+          if (list.dataset.snapshot !== snapshot) {
+            const focused = list.contains(document.activeElement) ? document.activeElement.dataset.moveId : null;
+            list.replaceChildren();
+            for (const record of shown) {
+              const row = document.createElement('div'),
+                button = document.createElement('button'),
+                detail = document.createElement('p');
+              button.type = 'button';
+              button.className = 'btn';
+              button.dataset.moveId = record.id;
+              button.textContent = (record.name || 'Employee') + ': ' + planMoveProgressLabel(record);
+              if (
+                record.phase === 'completed' &&
+                record.sourceViewRetirement &&
+                record.sourceViewRetirement.state !== 'completed'
+              )
+                button.textContent += ' · previous terminal cleanup pending';
+              detail.className = 'hint';
+              detail.textContent = record.error || '';
+              detail.hidden = !record.error;
+              button.onclick = () => {
+                if (scope !== planMoveActivityScope || !B?.planBurn) return;
+                const dialog = document.getElementById('moveDlg');
+                if (!dialog || dialog.open) return;
+                dialog.showModal();
+                showPlanMoveProgress(dialog, record, record.name || 'Employee');
+              };
+              row.append(button, detail);
+              list.append(row);
+            }
+            list.dataset.snapshot = snapshot;
+            if (focused)
+              [...list.querySelectorAll('[data-move-id]')].find((button) => button.dataset.moveId === focused)?.focus();
+          }
+        } catch (error) {
+          if (scope !== planMoveActivityScope || !B?.planBurn || error.status === 401 || error.status === 403) {
+            clearPlanMoveActivity(panel);
+          } else {
+            panel.hidden = false;
+            status.textContent =
+              'Move status unavailable. Last known progress is retained; checking again automatically.';
+          }
+        } finally {
+          planMoveActivityBusy = false;
+        }
+      }
+
       // Codex banked resets: a fresh week on demand. Claude plans have none, so they show nothing.
       function bankedStat(p) {
         const b = p.banked;
@@ -1916,11 +2040,18 @@
         svg.innerHTML = g;
       }
 
-      document.getElementById('refresh').onclick = () => load();
+      document.getElementById('refresh').onclick = () => {
+        void load();
+        void refreshPlanMoveActivity();
+      };
       setInterval(load, 60e3);
       setInterval(refreshPlanMembers, 5e3);
+      setInterval(refreshPlanMoveActivity, 5e3);
       document.addEventListener('visibilitychange', () => {
-        if (!document.hidden) void refreshPlanMembers();
+        if (!document.hidden) {
+          void refreshPlanMembers();
+          void refreshPlanMoveActivity();
+        }
       });
       window.addEventListener('message', (event) => {
         if (
@@ -1930,6 +2061,7 @@
         ) {
           void load();
           void refreshPlanMembers();
+          void refreshPlanMoveActivity();
         }
       });
       setInterval(tick, 30e3);

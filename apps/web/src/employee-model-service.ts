@@ -134,6 +134,7 @@ export interface EmployeeModelDeps {
   post?(owner: string | undefined, text: string): void;
   /** The office is still attaching this session's terminal after it started: nothing is typed into it yet. */
   restoring?(sessionId: string): boolean;
+  handoffPending?(sessionId: string): Promise<boolean>;
   now?(): number;
   sleep?(ms: number): Promise<void>;
   log?(line: string): void;
@@ -383,12 +384,17 @@ export class EmployeeModelService {
     if (this.busy.has(employee.id)) return;
     const session = this.deps.session(employee.sessionId);
     if (!session || !this.deps.takesModel(session.mode)) return;
-    if (this.deps.restoring?.(employee.sessionId)) {
-      this.waits.set(employee.id, RESTORING_WAIT);
-      return;
-    }
     this.busy.add(employee.id);
     try {
+      if (this.deps.restoring?.(employee.sessionId)) {
+        this.waits.set(employee.id, RESTORING_WAIT);
+        return;
+      }
+      if (this.deps.handoffPending && await this.deps.handoffPending(employee.sessionId)) {
+        this.waits.set(employee.id, 'the plan-move handoff check has not cleared');
+        return;
+      }
+      if (this.deps.session(employee.sessionId) !== session || !this.deps.takesModel(session.mode)) return;
       await this.step(employee, session, waitMs);
     } finally {
       this.busy.delete(employee.id);

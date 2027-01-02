@@ -72,7 +72,7 @@ impl OfficeSessionStop {
             return Ok(None);
         }
         match (client, &terminal.direct_exit, original) {
-            (OfficeStopClient::Direct, Some(exit), Some(child)) if exit.matches(child) => {
+            (OfficeStopClient::Direct, Some(exit), Some(child)) if exit.matches(&child.child) => {
                 Ok(Some(exit.clone()))
             }
             (OfficeStopClient::Direct, _, _) | (_, Some(_), _) | (_, _, Some(_)) => {
@@ -138,8 +138,7 @@ impl OfficeSessionStop {
             .begin(&mut terminal.terminal, &mut hooks.authority, client)
             .map_err(|error| self.error(error))?;
         self.direct = direct;
-        terminal.launch_timer = None;
-        terminal.compaction_timer = None;
+        terminal.timing.cancel_all();
         Ok(())
     }
 

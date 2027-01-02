@@ -52,21 +52,20 @@ pub struct OfficeInteractiveConversationLaunch {
 impl OfficeSessionConversation {
     #[napi]
     pub fn complete_interactive_launch(&mut self, launch: OfficeInteractiveConversationLaunch) {
-        self.conversation
-            .complete_interactive_launch(InteractiveLaunch {
-                aliases: launch.aliases.into(),
-                mux: launch.mux.map(|mux| MuxLaunch {
-                    restored: mux.restored,
-                    respawned: mux.respawned,
-                    actual_resume: mux.actual_resume.map(|id| id.to_vec()),
-                }),
-                resume_source: match launch.resume_source {
-                    OfficeResumeSource::Configured => ResumeSource::Configured,
-                    OfficeResumeSource::RuntimeSelected => ResumeSource::RuntimeSelected,
-                    OfficeResumeSource::LegacyChain => ResumeSource::LegacyChain,
-                },
-                remote: launch.remote,
-            });
+        self.owner.complete_interactive_launch(InteractiveLaunch {
+            aliases: launch.aliases.into(),
+            mux: launch.mux.map(|mux| MuxLaunch {
+                restored: mux.restored,
+                respawned: mux.respawned,
+                actual_resume: mux.actual_resume.map(|id| id.to_vec()),
+            }),
+            resume_source: match launch.resume_source {
+                OfficeResumeSource::Configured => ResumeSource::Configured,
+                OfficeResumeSource::RuntimeSelected => ResumeSource::RuntimeSelected,
+                OfficeResumeSource::LegacyChain => ResumeSource::LegacyChain,
+            },
+            remote: launch.remote,
+        });
     }
 
     #[napi]
@@ -75,7 +74,7 @@ impl OfficeSessionConversation {
         session_id: Utf16String,
         explicit_resume: Option<Utf16String>,
     ) -> Vec<Utf16String> {
-        self.conversation
+        self.owner
             .launch_candidates(session_id.to_vec(), explicit_resume.map(|id| id.to_vec()))
             .into_iter()
             .map(Into::into)

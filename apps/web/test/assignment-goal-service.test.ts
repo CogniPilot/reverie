@@ -168,6 +168,17 @@ const GOAL_1 =
   '\r';
 
 describe('setting the goal of an employee with open assignments', () => {
+  it('leaves the composer for the active move handoff and resumes its assignment afterwards', async () => {
+    let held = true;
+    const h = harness({ deps: { handoffPending: async () => held } });
+    await h.service.tick();
+    expect(h.session.writes).toEqual([]);
+    expect(h.audits).toEqual([]);
+    held = false;
+    await h.service.tick();
+    expect(typed(h.session)).toContain(GOAL_1);
+  });
+
   it('skips explicit waits, keeps the order of independent work and reconsiders a released card', async () => {
     const h = harness();
     h.issues[0].tags = ['wait:review'];

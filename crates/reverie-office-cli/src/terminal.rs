@@ -16,6 +16,7 @@ use reverie_contracts::{
         ResizeRequest, ResizeResponse, ResizeViewport, SESSION_PREFIX, SHELL_RECOVER_SUFFIX,
         SHELL_SUFFIX, SNAPSHOT_SUFFIX, STREAM_SUFFIX, ShellRecovery, TerminalInputHold,
         TerminalOutputWait, TerminalSignalWaitResult, WAIT_OUTPUT_SUFFIX, WAIT_SIGNAL_SUFFIX,
+        browser::{INPUT_PROTOCOL_HEADER, INPUT_PROTOCOL_VERSION},
         input_fingerprint, valid_input_operation_id, valid_input_tag,
     },
 };
@@ -424,18 +425,15 @@ pub(super) fn entry(
         Ok(path) => path,
         Err((code, message)) => return chat_failure(json, code, message, 2),
     };
-    let (base, Credentials { mut headers, .. }) = match connection(human, origin) {
+    let (base, Credentials { headers, .. }) = match connection(human, origin) {
         Ok(connection) => connection,
         Err((code, message)) => return chat_failure(json, code, message, 3),
     };
     let body = action.body();
-    if body.is_some() {
-        let caller = match request_origin(&base) {
-            Ok(caller) => caller,
-            Err((code, message)) => return chat_failure(json, code, message, 2),
-        };
-        headers.push(("Origin", caller));
-    }
+    let headers = match request_headers(&action, &base, body.as_deref(), headers) {
+        Ok(headers) => headers,
+        Err((code, message)) => return chat_failure(json, code, message, 2),
+    };
     let input = OfficeRequest {
         method: if body.is_some() {
             RequestMethod::Post
@@ -457,6 +455,21 @@ pub(super) fn entry(
         let _ = writeln!(io::stderr().lock(), "Terminal input request {id}");
     }
     report(action, json, input, request)
+}
+
+fn request_headers(
+    action: &Action,
+    base: &str,
+    body: Option<&str>,
+    mut headers: Vec<(&'static str, String)>,
+) -> Result<Vec<(&'static str, String)>> {
+    if body.is_some() {
+        headers.push(("Origin", request_origin(base)?));
+    }
+    if matches!(action, Action::Send { .. }) {
+        headers.push((INPUT_PROTOCOL_HEADER, INPUT_PROTOCOL_VERSION.to_owned()));
+    }
+    Ok(headers)
 }
 
 fn report(
@@ -749,7 +762,7 @@ struct Terminal {
 }
 
 fn list(raw: &str, as_json: bool) -> Result<String> {
-    let inventory: Inventory = serde_json::from_str(raw).map_err(|_| INVALID)?;
+    let inventory = inventory_response(raw)?;
     let terminals = inventory.sessions.into_iter().map(|row| Terminal {
         session_id: row.session_id,
         name: row.name,
@@ -772,6 +785,26 @@ fn list(raw: &str, as_json: bool) -> Result<String> {
         return Ok("No terminal sessions.".into());
     }
     Ok(lines.join("\n"))
+}
+
+// The standalone front serves a bare inventory; the paired Office front uses
+// the shared success envelope. Classify the wire shape before decoding so a
+// failed or ambiguous envelope cannot fall back to a bare successful inventory.
+fn inventory_response(raw: &str) -> Result<Inventory> {
+    let js_json::Value::Object(fields) = js_json::parse_unique(raw, 128).map_err(|_| INVALID)?
+    else {
+        return Err(INVALID);
+    };
+    let enveloped = fields.get("success").is_some() || fields.get("data").is_some();
+    let data = if enveloped {
+        if fields.get("sessions").is_some() || fields.get("muxAvailable").is_some() {
+            return Err(INVALID);
+        }
+        response_data(raw)?.get()
+    } else {
+        raw
+    };
+    serde_json::from_str(data).map_err(|_| INVALID)
 }
 
 fn response_data(raw: &str) -> Result<&RawValue> {
@@ -932,6 +965,46 @@ mod tests {
     use serde_json::Value;
 
     #[test]
+    fn owner_send_preserves_authentication_and_declares_receipt_aware_input() {
+        let action = Action::Send {
+            session_id: "terminal".into(),
+            text: "fixture text".into(),
+            submit: false,
+            if_idle: false,
+            wait: Vec::new(),
+            timeout_ms: None,
+            request_id: Some("fixture-request".into()),
+        };
+        let body = action.body().unwrap();
+        let headers = request_headers(
+            &action,
+            "http://127.0.0.1:3000/office",
+            Some(&body),
+            vec![("Cookie", "fixture-cookie".into())],
+        )
+        .unwrap();
+        assert!(
+            headers
+                .iter()
+                .any(|(key, value)| *key == "Cookie" && value == "fixture-cookie")
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|(key, value)| *key == "Origin" && value == "http://127.0.0.1:3000")
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|(key, value)| *key == "x-reverie-input-protocol" && value == "2")
+        );
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["clientId"], "fixture-request");
+        assert_eq!(body["seq"], 1);
+        assert_eq!(body["input"], "fixture text");
+    }
+
+    #[test]
     fn a_bare_send_acknowledgment_does_not_claim_delivery() {
         let report = input_report("{}", true, true).unwrap();
         let value: Value = serde_json::from_str(&report).unwrap();
@@ -980,5 +1053,38 @@ mod tests {
             json!([{"sessionId":"abc","name":"\u{1b}[x","remote":false}])
         );
         assert!(!list(raw, false).unwrap().contains('\x1b'));
+    }
+
+    #[test]
+    fn list_accepts_standalone_and_paired_inventory_responses() {
+        let bare = r#"{"sessions":[{"sessionId":"local","name":"Shell"},{"sessionId":"remote","remote":{}}],"muxAvailable":true}"#;
+        let paired = format!(r#"{{"success":true,"data":{bare}}}"#);
+        for as_json in [false, true] {
+            assert_eq!(
+                list(bare, as_json).unwrap(),
+                list(&paired, as_json).unwrap()
+            );
+        }
+        let result: Value = serde_json::from_str(&list(&paired, true).unwrap()).unwrap();
+        assert_eq!(result["version"], 1);
+        assert_eq!(result["data"]["sessions"][1]["remote"], true);
+    }
+
+    #[test]
+    fn list_rejects_failed_malformed_and_ambiguous_inventory_responses() {
+        for raw in [
+            r#"{"success":false,"data":{"sessions":[],"muxAvailable":true}}"#,
+            r#"{"success":true,"data":null}"#,
+            r#"{"success":true,"data":{"sessions":[]}}"#,
+            r#"{"data":{"sessions":[],"muxAvailable":true}}"#,
+            r#"{"success":true,"data":{"sessions":[],"muxAvailable":true},"sessions":[]}"#,
+            r#"{"success":false,"sessions":[],"muxAvailable":true}"#,
+            r#"{"sessions":[],"sessions":[],"muxAvailable":true}"#,
+            r#"{"success":false,"success":true,"data":{"sessions":[],"muxAvailable":true}}"#,
+            r#"{"success":true,"data":{"sessions":[],"muxAvailable":true,"muxAvailable":false}}"#,
+            r#"[]"#,
+        ] {
+            assert!(list(raw, true).is_err(), "accepted {raw}");
+        }
     }
 }

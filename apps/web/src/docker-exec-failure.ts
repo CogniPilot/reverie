@@ -39,7 +39,8 @@ export function classifyDockerExecFailure(error: unknown): DockerExecFailure {
   };
   // Node reports a failed child as `Command failed: <command>\n<stderr>`.
   const message = typeof value.message === 'string' ? value.message.slice(0, 65536) : '',
-    stderr = message.startsWith('Command failed: ') && message.includes('\n') ? message.slice(message.indexOf('\n') + 1) : '';
+    stderr =
+      message.startsWith('Command failed: ') && message.includes('\n') ? message.slice(message.indexOf('\n') + 1) : '';
   const base = {
     stderrBytes: Buffer.byteLength(stderr),
     ...(Number.isInteger(value.code) ? { exitCode: value.code as number } : {}),
@@ -62,19 +63,22 @@ export function classifyDockerExecFailure(error: unknown): DockerExecFailure {
   };
   const refusal = /^(BOXED_[A-Z0-9_]{1,64})\b/m.exec(stderr);
   const found = kind();
-  return found === 'failed' && refusal ? { ...base, kind: 'helper-refused', helper: refusal[1]! } : { ...base, kind: found };
+  return found === 'failed' && refusal
+    ? { ...base, kind: 'helper-refused', helper: refusal[1]! }
+    : { ...base, kind: found };
 }
 /** `DOCKER_STORAGE_HOLDER_STATUS` + `killed` → `DOCKER_STORAGE_HOLDER_STATUS_KILLED`. */
 export function dockerExecFailureCode(prefix: string, failure: DockerExecFailure): string {
   return prefix + '_' + failure.kind.replaceAll('-', '_').toUpperCase();
 }
-/** One bounded line for the office log. */
-export function describeDockerExecFailure(failure: DockerExecFailure): string {
+/** Closed diagnostics only. Status text omits the volatile byte count so an
+ * unchanged failure keeps its identity while runtime messages vary. */
+export function describeDockerExecFailure(failure: DockerExecFailure, detail: 'log' | 'status' = 'log'): string {
   return [
     'kind=' + failure.kind,
     ...(failure.exitCode === undefined ? [] : ['exit=' + failure.exitCode]),
     ...(failure.signal ? ['signal=' + failure.signal] : []),
     ...(failure.helper ? ['helper=' + failure.helper] : []),
-    'stderrBytes=' + failure.stderrBytes,
+    ...(detail === 'log' ? ['stderrBytes=' + failure.stderrBytes] : []),
   ].join(' ');
 }

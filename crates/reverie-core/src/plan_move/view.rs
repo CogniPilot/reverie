@@ -27,6 +27,8 @@ pub struct View {
 pub struct DockerView {
     pub handoff_state: Option<&'static str>,
     pub allowed_actions: &'static [&'static str],
+    /// Denial only: routine automation must wait for the active move's handoff.
+    pub automatic_input_held: bool,
 }
 
 impl Observation {
@@ -70,6 +72,10 @@ impl Observation {
         DockerView {
             handoff_state,
             allowed_actions,
+            automatic_input_held: docker.company_published
+                && self.phase != Phase::Failed
+                && (self.phase != Phase::Completed || self.in_flight)
+                && docker.handoff_submitted != Some(true),
         }
     }
 }

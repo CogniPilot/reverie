@@ -2626,9 +2626,10 @@ class ReverieChatApp {
     return el;
   }
 
-  /** Offer a display name once per tab session, only after verified owner sign-in. */
+  /** Offer a display name in chat, once per tab session after verified owner sign-in. */
   maybePromptOwnerName() {
     if (
+      this.view !== 'chat' ||
       this.ownerName ||
       this.company?.canManage !== true ||
       this.phoneStatus?.self !== 'owner' ||
@@ -2719,6 +2720,7 @@ class ReverieChatApp {
     } else if (!initial) {
       this.renderAll();
       this.markReadSoon();
+      this.maybePromptOwnerName();
     }
   }
 

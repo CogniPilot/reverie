@@ -122,6 +122,7 @@ export interface ChatroomServiceDeps {
    * before the restart are recovered once `resumeDelivery` is called for it; everyone else is delivered to meanwhile.
    */
   restoring?(id: string): boolean;
+  handoffPending?(id: string): Promise<boolean>;
   providerHealth?(id: string, owner?: string): ProviderHealth | undefined;
   /** Fixed server worker transport configuration, never caller authority. */
   workerViewers?: boolean;
@@ -382,6 +383,7 @@ export class ChatroomService {
     this.digestCursors = new Cursors(root && join(root, 'chat-digest-cursor.json'), true);
     this.delivery = new ChatroomDelivery({
       getSession: deps.getSession,
+      handoffPending: deps.handoffPending,
       // A session whose deliveries from before the restart still wait for its terminal is not gone either: what is
       // posted to it meanwhile is kept, not forgotten with everything it is owed.
       restoring: (sessionId) => this.deps.restoring?.(sessionId) === true || this.recoveryWaits.has(sessionId),

@@ -17,6 +17,9 @@ const terminal = {
 };
 const minimums = {
   'terminal-split': { connectToSize: 1, commandToEcho: 1 },
+  'terminal-optional-services': {
+    keyToEcho: 4, pasteToEcho: 1, commandToOutput: 1, interruptToPrompt: 1, resizeThroughShell: 1,
+  },
   'chat-desktop': chat,
   'chat-phone': chat,
   'terminal-ws': {

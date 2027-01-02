@@ -26,6 +26,7 @@ pub struct OfficePlanMoveView {
     pub backend: Option<&'static str>,
     pub handoff_state: Option<&'static str>,
     pub allowed_actions: Option<Vec<&'static str>>,
+    pub automatic_input_held: bool,
 }
 
 #[napi]
@@ -43,13 +44,14 @@ pub fn office_plan_move_view(facts: OfficePlanMoveViewFacts) -> napi::Result<Off
         }),
     }
     .project();
-    let (backend, handoff_state, allowed_actions) = match projection.docker {
+    let (backend, handoff_state, allowed_actions, automatic_input_held) = match projection.docker {
         Some(docker) => (
             Some("docker"),
             docker.handoff_state,
             Some(docker.allowed_actions.to_vec()),
+            docker.automatic_input_held,
         ),
-        None => (None, None, None),
+        None => (None, None, None, false),
     };
     Ok(OfficePlanMoveView {
         phase: projection.phase,
@@ -57,5 +59,6 @@ pub fn office_plan_move_view(facts: OfficePlanMoveViewFacts) -> napi::Result<Off
         backend,
         handoff_state,
         allowed_actions,
+        automatic_input_held,
     })
 }

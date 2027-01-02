@@ -451,9 +451,10 @@ jobs:
           CARGO_BUILD_JOBS: "2"
         run: |
           set -euo pipefail
-          nix develop --command cargo build --locked -p reverie-backend-cli -p reverie-owner-sessions \
+          nix develop --command cargo build --locked -p reverie-backend-cli -p reverie-owner-sessions -p reverie-front \
             --features reverie-owner-sessions/node-addon
           install -Dm755 "$CARGO_TARGET_DIR/debug/reverie-backend" "$RUNNER_TEMP/feedback/bin/reverie-backend"
+          install -Dm755 "$CARGO_TARGET_DIR/debug/reverie-front" "$RUNNER_TEMP/feedback/bin/reverie-front"
           install -Dm755 "$CARGO_TARGET_DIR/debug/libreverie_owner_sessions.so" "$RUNNER_TEMP/feedback/lib/owner-sessions.node"
           nix develop --command node apps/web/scripts/fix-node-pty.mjs
       - name: Time authenticated terminal input and reconnect before image acceptance
@@ -462,13 +463,15 @@ jobs:
         run: |
           set -euo pipefail
           export NIX_REVERIE_TEST_OWNER_STORE="$RUNNER_TEMP/feedback/bin/reverie-backend"
+          export NIX_REVERIE_TEST_FRONT="$RUNNER_TEMP/feedback/bin/reverie-front"
           export PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH="$RUNNER_TEMP/browser-runtime/bin/chromium"
           export TEST_ACTION_TIMING_DIR="$RUNNER_TEMP/terminal-feedback"
           mkdir "$TEST_ACTION_TIMING_DIR"
           nix develop --command node apps/web/node_modules/vitest/vitest.mjs run --maxWorkers=1 \
             --config apps/web/config/vitest.browser.config.ts apps/web/test/browser-input-delivery.browser.test.ts \
+            apps/web/test/terminal-optional-services.browser.test.ts \
             -t 'core action timings'
-          for scenario in terminal-ws terminal-http terminal-output; do
+          for scenario in terminal-ws terminal-http terminal-output terminal-optional-services; do
             test -s "$TEST_ACTION_TIMING_DIR/$scenario.json"
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -591,8 +594,9 @@ jobs:
               apps/web/test/debug-terminal-view.browser.test.ts \
               apps/web/test/browser-input-delivery.browser.test.ts \
               apps/web/test/split-pane-terminal.browser.test.ts \
+              apps/web/test/terminal-optional-services.browser.test.ts \
               -t 'core action timings'
-            for scenario in chat-desktop chat-phone terminal-ws terminal-http terminal-startup terminal-output terminal-split; do
+            for scenario in chat-desktop chat-phone terminal-ws terminal-http terminal-startup terminal-output terminal-split terminal-optional-services; do
               test -s "$TEST_ACTION_TIMING_DIR/$scenario.json"
             done
           ) 2>&1 | tee acceptance/action-timings.log

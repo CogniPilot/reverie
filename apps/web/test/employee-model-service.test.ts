@@ -84,7 +84,7 @@ class FakeSession implements ModelSession {
   }
 }
 
-function harness(options: { fallback?: string | null; mode?: string; restoring?: () => boolean } = {}) {
+function harness(options: { fallback?: string | null; mode?: string; restoring?: () => boolean; handoffPending?: (id: string) => Promise<boolean> } = {}) {
   let now = NOW;
   const session = new FakeSession();
   if (options.mode) session.mode = options.mode;
@@ -113,6 +113,7 @@ function harness(options: { fallback?: string | null; mode?: string; restoring?:
     },
     log: (line) => logs.push(line),
     ...(options.restoring ? { restoring: options.restoring } : {}),
+    ...(options.handoffPending ? { handoffPending: options.handoffPending } : {}),
   });
   return { service, session, store, posts, logs, employee, advance: (ms: number) => (now += ms), at: () => now };
 }
@@ -451,6 +452,17 @@ describe('a conversation too long for the model switched to', () => {
 });
 
 describe('after an office start', () => {
+  it('keeps the chosen model pending until the plan handoff clears', async () => {
+    let held = true;
+    const h = harness({ handoffPending: async () => held });
+    const status = await h.service.choose(h.employee, { model: 'claude-opus-5-5' }, 'owner');
+    expect(h.session.writes).toEqual([]);
+    expect(status.state).toBe('pending');
+    held = false;
+    await h.service.tick();
+    expect(typed(h.session)).toEqual(['/model claude-opus-5-5\r']);
+  });
+
   it('types no /model into a terminal the office is still attaching, and types it once that is done', async () => {
     let restoring = true;
     const h = harness({ restoring: () => restoring });

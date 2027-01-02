@@ -1,7 +1,7 @@
 use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
 use reverie_core::session_environment::{
-    EnvEntry, EnvironmentLaunchCheck, EnvironmentRemovals, EnvironmentRollback, SessionEnvironment,
+    EnvEntry, EnvironmentLaunchCheck, EnvironmentRemovals, SessionEnvironment,
 };
 
 #[napi(object)]
@@ -29,14 +29,6 @@ impl OfficeEnvironmentRemovals {
 pub struct OfficeSessionEnvironment(SessionEnvironment);
 
 impl OfficeSessionEnvironment {
-    pub(super) fn capture_rollback(&mut self) -> EnvironmentRollback {
-        self.0.capture_rollback()
-    }
-
-    pub(super) fn restore_rollback(&mut self, snapshot: &EnvironmentRollback) -> bool {
-        self.0.restore(snapshot)
-    }
-
     pub(super) fn state(&self) -> &SessionEnvironment {
         &self.0
     }

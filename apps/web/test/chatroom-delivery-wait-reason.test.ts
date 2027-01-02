@@ -11,7 +11,7 @@ import { ChatroomService } from '../src/chatroom-service.js';
 
 type Options = Parameters<DeliverySession['writeViaMux']>[1];
 
-function fixture() {
+function fixture(handoffPending?: (id: string) => Promise<boolean>) {
   const clock = { now: 1_000_000 };
   const writes: string[] = [];
   const ready = { value: true };
@@ -29,7 +29,7 @@ function fixture() {
       return true;
     },
   };
-  const delivery = new ChatroomDelivery({ getSession: () => session, now: () => clock.now, isReady: () => ready.value });
+  const delivery = new ChatroomDelivery({ getSession: () => session, now: () => clock.now, isReady: () => ready.value, handoffPending });
   delivery.enqueue('s', { id: 'office', name: 'office' }, '@Agent please check the build', { messageId: 'm-1' });
   // Each poll is a later clock, so the spacing guard never decides a case.
   const poll = async () => {
@@ -40,6 +40,19 @@ function fixture() {
 }
 
 describe('why a queued line is not typed', () => {
+  it('retains queued chat while the original move owns the handoff, then delivers it once', async () => {
+    let held = true;
+    const f = fixture(async () => held);
+    expect(await f.poll()).toBe(false);
+    expect(f.writes).toEqual([]);
+    expect(f.delivery.waitingFor('s')?.reason).toBe('paused');
+    held = false;
+    expect(await f.poll()).toBe(true);
+    expect(f.writes).toHaveLength(1);
+    expect(await f.poll()).toBe(false);
+    expect(f.writes).toHaveLength(1);
+  });
+
   it('names each pane state that holds it back, with the time it started', async () => {
     const f = fixture();
     const cases: Array<[() => void, string]> = [

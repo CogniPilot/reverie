@@ -1834,6 +1834,32 @@ describe('create channel', () => {
 });
 
 describe('the owner name', () => {
+  it('defers the first-run name dialog until chat without consuming its once-per-tab offer', async () => {
+    const h = await createHarness({ sessions, hash: '#session=' + A, loadShell: false,
+      company: { canManage: true, employees: [], settings: { owner: 'fixture-owner', ownerName: '' } } });
+    try {
+      const prior = h.app._chatApi.bind(h.app);
+      h.app._chatApi = (path: string, options?: unknown) => path === '/api/chatrooms/phone-status'
+        ? Promise.resolve({ ok: true, data: { self: 'owner', canSetOwn: true } })
+        : prior(path, options);
+      const shell = await h.startShell();
+      await shell.loadOwner();
+      expect(shell.view).toBe('debug');
+      expect(h.document.querySelector('dialog[open]')).toBeNull();
+      const key = 'reverie:owner-name-prompted:fixture-owner';
+      expect(h.window.sessionStorage.getItem(key)).toBeNull();
+      shell.setView('chat');
+      const dialog = h.document.querySelector('dialog.ca-profile-edit') as HTMLDialogElement;
+      expect(dialog.open).toBe(true);
+      expect(dialog.getAttribute('aria-label')).toBe('Your name');
+      expect(h.window.sessionStorage.getItem(key)).toBe('1');
+      dialog.close();
+      shell.setView('debug');
+      shell.setView('chat');
+      expect(h.document.querySelector('dialog[open]')).toBeNull();
+    } finally { h.window.close(); }
+  });
+
   const settings = {
     ownerName: 'Pat',
     ownerTitle: 'Owner',

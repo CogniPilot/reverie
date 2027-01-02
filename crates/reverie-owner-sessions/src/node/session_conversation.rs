@@ -1,21 +1,18 @@
-//! Node transport for an Office session's native provider transcript identity.
+//! Node transport for the application-owned conversation and cached-prefix evidence.
 use super::session_terminal::OfficeSessionTerminal;
 use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
+use reverie_application::office_sessions::conversation::ConversationOwner;
 use reverie_contracts::office_hook::CallbackEvent;
-use reverie_core::session_terminal::conversation::{
-    Change, Conversation, RuntimeSwitch, SavedThread,
-};
+use reverie_core::session_terminal::conversation::{Change, Conversation, SavedThread};
 
 pub mod launch;
 mod prompt_cache;
 use launch::OfficeLaunchAliases;
-use prompt_cache::PromptCache;
 
 #[napi]
 pub struct OfficeSessionConversation {
-    conversation: Conversation,
-    prompt_cache: PromptCache,
+    pub(super) owner: ConversationOwner,
 }
 
 #[napi(object, object_from_js = false)]
@@ -64,34 +61,34 @@ impl OfficeSessionConversation {
             .filter_map(saved_thread)
             .collect();
         Self {
-            conversation: Conversation::restore(
-                reverie_core::session_terminal::conversation::LaunchAliases::from(aliases).seed(),
+            owner: ConversationOwner::new(
+                aliases.into(),
                 chain.into_iter().map(|id| id.to_vec()).collect(),
                 pending,
-            )
-            .with_runtime_threads(threads),
-            prompt_cache: PromptCache::default(),
+                threads,
+            ),
         }
     }
 
     #[napi(getter)]
     pub fn id(&self) -> Option<Utf16String> {
-        self.conversation.id().map(|id| id.to_vec().into())
+        self.owner.selected().id().map(|id| id.to_vec().into())
     }
 
     #[napi(getter)]
     pub fn pending(&self) -> bool {
-        self.conversation.is_pending()
+        self.owner.selected().is_pending()
     }
 
     #[napi(getter)]
     pub fn first_hand(&self) -> bool {
-        self.conversation.is_first_hand()
+        self.owner.selected().is_first_hand()
     }
 
     #[napi(getter)]
     pub fn chain(&self) -> Vec<Utf16String> {
-        self.conversation
+        self.owner
+            .selected()
             .chain()
             .iter()
             .cloned()
@@ -101,25 +98,22 @@ impl OfficeSessionConversation {
 
     #[napi]
     pub fn begin_selection(&mut self) {
-        self.conversation.begin_selection();
-        self.prompt_cache.clear();
+        self.owner.begin_selection();
     }
 
     #[napi]
     pub fn cancel_selection(&mut self) {
-        self.conversation.cancel_selection();
+        self.owner.cancel_selection();
     }
 
     #[napi]
     pub fn use_launch_alias(&mut self, id: Utf16String) {
-        self.conversation.use_launch_alias(id.to_vec());
+        self.owner.use_launch_alias(id.to_vec());
     }
 
     #[napi]
     pub fn observe(&mut self, id: Utf16String, first_hand: bool) -> OfficeConversationChange {
-        let change = self.conversation.observe(id.to_vec(), first_hand);
-        self.prompt_cache.observe_conversation(change.id_changed);
-        change.into()
+        self.owner.observe(id.to_vec(), first_hand).into()
     }
 
     #[napi]
@@ -134,19 +128,17 @@ impl OfficeSessionConversation {
         let event = CallbackEvent::parse(&event)
             .filter(|event| *event != CallbackEvent::ChatWake)
             .ok_or_else(|| napi::Error::from_reason("Invalid conversation hook event"))?;
-        let prompt_submitted = event == CallbackEvent::PromptSubmitted;
-        let change = self.conversation.observe_provider_hook(
+        let change = self.owner.observe_provider_hook(
             &mut terminal.terminal,
             id.map_or_else(Vec::new, |id| id.to_vec()),
-            prompt_submitted,
+            event == CallbackEvent::PromptSubmitted,
             now,
             monotonic,
         );
-        self.prompt_cache.observe_conversation(change.id_changed);
         Ok(OfficeHookConversationChange {
             id_changed: change.id_changed,
             record_changed: change.record_changed,
-            record_summary: !prompt_submitted || change.record_changed,
+            record_summary: change.record_summary,
         })
     }
 
@@ -156,16 +148,15 @@ impl OfficeSessionConversation {
         id: Utf16String,
         previous: Option<Utf16String>,
     ) -> OfficeConversationChange {
-        let change = self
-            .conversation
-            .observe_recovery(id.to_vec(), previous.map(|id| id.to_vec()));
-        self.prompt_cache.observe_conversation(change.id_changed);
-        change.into()
+        self.owner
+            .observe_recovery(id.to_vec(), previous.map(|id| id.to_vec()))
+            .into()
     }
 
     #[napi]
     pub fn runtime_threads(&self) -> Vec<OfficeRuntimeThread> {
-        self.conversation
+        self.owner
+            .selected()
             .runtime_threads()
             .map(wire_thread)
             .collect()
@@ -174,30 +165,7 @@ impl OfficeSessionConversation {
 
 impl OfficeSessionConversation {
     pub(super) fn selected(&self) -> &Conversation {
-        &self.conversation
-    }
-
-    pub(super) fn capture(&self) -> Self {
-        Self {
-            conversation: self.conversation.clone(),
-            prompt_cache: self.prompt_cache.clone(),
-        }
-    }
-
-    pub(super) fn same_session(&self, before: &Self) -> bool {
-        self.conversation.same_session(&before.conversation)
-    }
-
-    pub(super) fn switch_runtime(
-        &mut self,
-        before: &OfficeSessionConversation,
-        change: RuntimeSwitch,
-    ) -> napi::Result<Option<Vec<u16>>> {
-        self.conversation
-            .switch_runtime(&before.conversation, change)
-            .map_err(|_| {
-                napi::Error::from_reason("The previous conversation belongs to another session")
-            })
+        self.owner.selected()
     }
 }
 

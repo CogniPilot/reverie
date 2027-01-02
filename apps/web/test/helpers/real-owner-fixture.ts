@@ -23,7 +23,7 @@ export async function prepareHttpOwner() {
   const existing = store.read();
   if (existing && existing.username !== credentials.username) throw new Error('Unexpected pre-existing fixture owner');
   if (!existing) await service.setup(credentials.username, credentials.password, credentials.password, '127.0.0.1');
-  return async (origin: string) => {
+  return async (origin: string, onCookie?: (cookie: string) => void) => {
     const endpoint = new URL(origin);
     if (!['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname) || endpoint.protocol !== 'http:' || !endpoint.port)
       throw new Error('The HTTP owner fixture requires an explicit loopback server port');
@@ -35,6 +35,7 @@ export async function prepareHttpOwner() {
     if (!response.ok) throw new Error(`Fixture owner login failed: ${response.status}`);
     const cookie = response.headers.getSetCookie().find((item) => item.startsWith(OWNER_COOKIE + '='))?.split(';')[0];
     if (!cookie) throw new Error('Fixture owner login returned no owner cookie');
+    onCookie?.(cookie);
     return (url: Parameters<typeof fetch>[0], options: RequestInit = {}) => {
       const target = url instanceof Request ? url.url : String(url);
       if (new URL(target).origin !== endpoint.origin) throw new Error('Fixture credentials cannot leave the owned server');

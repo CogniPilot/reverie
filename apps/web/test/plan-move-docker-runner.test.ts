@@ -12,6 +12,7 @@ import { dockerPlanJournalFixture } from './helpers/docker-plan-move-fixture.js'
 import { DockerEmployeeContinuationError } from '../src/docker-employee-continuation.js';
 import { dockerPlanMoveFailureMessage } from '../src/plan-move-docker-runner.js';
 import { planMoveErrorCode } from '../src/plan-move-error-code.js';
+import { ChatroomDelivery, type DeliverySession } from '../src/chatroom-delivery.js';
 import { dockerPlanMaximumStates } from './helpers/docker-plan-capacity.js';
 import { dockerPlanMoveHandoffDigest } from '../src/docker-plan-move-data.js';
 const roots: string[] = [];
@@ -36,6 +37,7 @@ async function fixture(forceBusy = false) {
   };
   let authorized = true,
     retained: PlanMoveDockerJournal | undefined;
+  let beforeHandoff: (() => Promise<void>) | undefined;
   const actor: PlanMoveDockerActor = {
     current: vi.fn(() => {
       if (!authorized) throw Error('permission revoked');
@@ -82,6 +84,7 @@ async function fixture(forceBusy = false) {
       await journal.publish(before, { ...before, companyPublication: { phase: 'issued', digest: 'a'.repeat(64) } });
       before = journal.read();
       await journal.publish(before, { ...before, companyPublication: { phase: 'published', digest: 'a'.repeat(64) } });
+      await beforeHandoff?.();
       before = journal.read();
       await journal.publish(before, {
         ...before,
@@ -149,9 +152,69 @@ async function fixture(forceBusy = false) {
       authorized = false;
     },
     owner: f.record.owner,
+    beforeHandoff: (wait: () => Promise<void>) => { beforeHandoff = wait; },
   };
 }
 describe('native plan coordinator with recording actor and actual protected journal', () => {
+  it('holds only the published target automation until its original handoff is confirmed', async () => {
+    const f = await fixture();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let entered = false;
+    f.beforeHandoff(async () => { entered = true; await gate; });
+    try {
+      await f.moves.begin(f.input, f.owner);
+      await vi.waitFor(() => expect(entered).toBe(true), { timeout: DURABLE_SETTLEMENT_MS });
+      const target = (await f.moves.get(f.input.id, f.owner))!.newSession!;
+      expect(await f.moves.automaticInputHeld(target)).toBe(true);
+      expect(await f.moves.automaticInputHeld('another-session')).toBe(false);
+      expect(await f.moves.get(f.input.id, f.owner)).not.toHaveProperty('automaticInputHeld');
+      expect((await f.store.load())[0]).not.toHaveProperty('automaticInputHeld');
+      const writes: string[] = [];
+      const session: DeliverySession = {
+        id: target, name: 'Synthetic target', mode: 'claude', pid: 42, isWorking: false,
+        composerProvablyIdle: () => true,
+        canAcceptChatInput: () => true,
+        writeViaMux: async (text, options) => {
+          writes.push(text);
+          options?.onOutcome?.('submitted');
+          return true;
+        },
+      };
+      const chat = new ChatroomDelivery({
+        getSession: (id) => id === target ? session : undefined,
+        handoffPending: (id) => f.moves.automaticInputHeld(id),
+      });
+      chat.enqueue(target, { id: 'room', name: 'Synthetic room' }, 'Preserved queued notification', { messageId: 'message' });
+      expect(await chat.flush(target)).toBe(false);
+      expect(writes).toEqual([]);
+      release();
+      expect((await f.settled()).phase).toBe('completed');
+      expect(await f.moves.automaticInputHeld(target)).toBe(false);
+      expect(await chat.flush(target)).toBe(true);
+      expect(writes).toHaveLength(1);
+      expect(f.actor.start).toHaveBeenCalledTimes(1);
+      expect(f.actor.finalize).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+      await f.settled();
+    }
+  });
+
+  it('retains automation on an unreadable move journal and retries the next read', async () => {
+    const f = await fixture();
+    const original = f.port.load;
+    let failed = true;
+    f.port.load = async () => {
+      if (failed) throw Error('Temporarily unreadable move journal');
+      return original();
+    };
+    expect(await f.moves.automaticInputHeld('a-session')).toBe(true);
+    failed = false;
+    expect(await f.moves.automaticInputHeld('a-session')).toBe(false);
+    expect(f.actor.start).not.toHaveBeenCalled();
+  });
+
   it('drops a staged proposal when the destination catalogue changes before publication', async () => {
     const f = await fixture(true);
     const reason = new PlanMoveError('The destination plan changed while checking sign-in');

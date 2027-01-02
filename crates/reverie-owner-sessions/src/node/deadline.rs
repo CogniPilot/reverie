@@ -4,50 +4,37 @@ use napi::{
     threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode},
 };
 use napi_derive::napi;
+use reverie_application::deadline::Deadline as NativeDeadline;
 use std::time::Duration;
-use tokio::{
-    sync::watch,
-    time::{Instant, sleep_until},
-};
+use tokio::sync::watch;
 
-// Background deadlines allow shutdown. An ordinary pending state save keeps
-// the console alive until delivery or explicit cancellation.
+// An ordinary pending state save can keep the console alive until delivery.
 pub(super) type DeadlineListener<const WEAK: bool = true> =
     ThreadsafeFunction<(), (), (), Status, false, WEAK>;
 
 #[derive(Clone)]
-pub(super) struct Deadline {
-    at: Instant,
-    canceled: watch::Receiver<()>,
-}
+pub(super) struct Deadline(NativeDeadline);
 
 impl Deadline {
+    pub(super) fn from_core(deadline: NativeDeadline) -> Self {
+        Self(deadline)
+    }
+
     pub(super) fn start(delay: Duration) -> (watch::Sender<()>, Self) {
-        let (cancel, canceled) = watch::channel(());
-        (
-            cancel,
-            Self {
-                at: Instant::now() + delay,
-                canceled,
-            },
-        )
+        let (cancel, deadline) = NativeDeadline::start(delay);
+        (cancel, Self(deadline))
     }
 
     pub(super) async fn wait(&self) -> bool {
-        self.while_live(sleep_until(self.at)).await.is_some()
+        self.0.wait().await
     }
 
     pub(super) fn active(&self) -> bool {
-        self.canceled.has_changed().is_ok()
+        self.0.active()
     }
 
     pub(super) async fn while_live<F: Future>(&self, work: F) -> Option<F::Output> {
-        let mut canceled = self.canceled.clone();
-        tokio::select! {
-            biased;
-            _ = canceled.changed() => None,
-            output = work => Some(output),
-        }
+        self.0.while_live(work).await
     }
 
     pub(super) fn listen<const WEAK: bool>(self, listener: DeadlineListener<WEAK>) {
@@ -68,6 +55,17 @@ pub struct OfficePaneDeadline {
 }
 
 impl OfficePaneDeadline {
+    pub(super) fn from_sweep(
+        sweep: reverie_application::office_sessions::composer_sweep::ScheduledSweep,
+    ) -> Self {
+        let (id, delay_ms, deadline) = sweep.into_parts();
+        Self {
+            id,
+            delay_ms,
+            deadline: Some(Deadline::from_core(deadline)),
+        }
+    }
+
     pub(super) fn start(id: u32, delay_ms: u64) -> (watch::Sender<()>, Self) {
         let (cancel, deadline) = Deadline::start(Duration::from_millis(delay_ms));
         (

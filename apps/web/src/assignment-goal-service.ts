@@ -151,6 +151,7 @@ export interface AssignmentGoalDeps {
    * being attached, or chat delivery has not put back what it owed from before the restart.
    */
   restoring?(sessionId: string): string | undefined;
+  handoffPending?(sessionId: string): Promise<boolean>;
   /** Append to the office audit trail; may reject, never throws synchronously. */
   audit(entry: AssignmentGoalAuditEntry): Promise<void> | void;
   now?(): number;
@@ -293,6 +294,10 @@ export class AssignmentGoalService {
     if (!session) return;
     this.busy.add(employee.id);
     try {
+      if (this.deps.handoffPending && await this.deps.handoffPending(employee.sessionId)) {
+        this.waits.set(employee.id, 'waits until the plan-move handoff check clears');
+        return;
+      }
       this.reminders.observe(employee.id, session.id, session.contextReset);
       this.listen(employee, session);
       // Nothing is typed before the office has attached the terminal again and put back the chat owed from before.

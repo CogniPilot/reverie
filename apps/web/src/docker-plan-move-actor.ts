@@ -13,6 +13,7 @@ import {
 } from './docker-employee-continuation-data.js';
 import { dockerEmployeeSourceDigest, dockerEmployeeProviderSourceDigest } from './docker-employee-store.js';
 import { DockerEmployeeProviderView } from './docker-employee-engine.js';
+import { classifyDockerExecFailure, describeDockerExecFailure } from './docker-exec-failure.js';
 import { DockerEmployeeInspect } from './docker-employee-engine-data.js';
 import { ephemeralRetainedProjection } from './docker-ephemeral-data.js';
 import { DockerPlanMoveWork } from './docker-plan-move-work.js';
@@ -1262,9 +1263,10 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
           containerId: row.destination.containerId,
         }))
       );
-    } catch {
+    } catch (error) {
       current();
-      throw new PlanMoveError('The target account status is unconfirmed', 409);
+      const detail = describeDockerExecFailure(classifyDockerExecFailure(error), 'status');
+      throw new PlanMoveError(`The target account status is unconfirmed (${detail}). The original move is retained.`, 409);
     }
     current();
     if (!native.officeVerifyPlanAccountStatus(text, provider))

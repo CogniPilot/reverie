@@ -6,6 +6,11 @@ pub use input::{ClientFrame, Input, Keystrokes, parse};
 use crate::js_json;
 
 pub const OUTPUT_INTERVAL_MS: u32 = 8;
+/// Compatibility marker for receipt-aware terminal input transports. It does
+/// not authenticate a caller or establish that an input was delivered.
+pub const INPUT_PROTOCOL_VERSION: &str = "2";
+pub const INPUT_PROTOCOL_HEADER: &str = "x-reverie-input-protocol";
+pub const INPUT_PROTOCOL_QUERY: &str = "inputProtocol";
 const OUTPUT_FLUSH_UNITS: usize = 16_384;
 const SYNC_START: &str = "\x1b[?2026h";
 const SYNC_END: &str = "\x1b[?2026l";
