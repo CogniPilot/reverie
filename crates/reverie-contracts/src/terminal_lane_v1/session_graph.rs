@@ -1,8 +1,10 @@
 //! Original session graphs and revocable runtime selections on the private owner lanes.
 mod creation;
+mod environment;
 mod tab;
 use super::{Number, RequestId};
 pub use creation::{Conversation, Creation, Identity, Placement, Priority, Runtime, Tab, Thread};
+pub use environment::{EnvironmentEntry, EnvironmentRead, EnvironmentReply, EnvironmentRequest};
 use serde::{Deserialize, Serialize};
 pub use tab::{TabRequest, TabSnapshot};
 
@@ -23,6 +25,7 @@ macro_rules! identity {
 }
 identity!(SessionHandle);
 identity!(SelectionId);
+identity!(EnvironmentId);
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(
@@ -66,6 +69,10 @@ pub enum Request {
         handle: SessionHandle,
         request: TabRequest,
     },
+    Environment {
+        handle: SessionHandle,
+        request: EnvironmentRequest,
+    },
 }
 
 #[derive(Debug, Deserialize, PartialEq, Serialize)]
@@ -98,5 +105,6 @@ pub enum Reply {
     Current { value: bool },
     Changed { value: bool },
     Tab { value: TabSnapshot },
+    Environment { value: EnvironmentReply },
     Done,
 }

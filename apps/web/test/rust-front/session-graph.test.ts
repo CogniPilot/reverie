@@ -46,6 +46,50 @@ it('retiring one view cannot make its selection name a replacement graph', () =>
   current.release(); replacement.release();
 });
 
+it('tracks environment changes across account selections and refuses outdated launch recipes', () => {
+  const original = new FrontSessionGraph(setup('account'));
+  const env = original.environment;
+  expect(env.entries()).toBeNull();
+  env.selectAccount([]);
+  expect(env.entries()).toEqual([]);
+  const home = { key: 'XDG_DATA_HOME', value: 'folder\udfff' };
+  env.selectAccount([home]);
+  expect(env.persisted(false)).toBeNull();
+  expect(env.persisted(true)).toEqual([home]);
+  expect(env.mergeLaunch([home, { key: 'transient', value: 'yes' }], true)).toEqual(['transient']);
+  expect(env.get(home.key)).toBe(home.value);
+  const launch = env.captureLaunch('same');
+  expect(env.launchCurrent(launch, 'same')).toBe(true);
+  expect(env.launchCurrent(launch, 'changed')).toBe(false);
+  expect(env.launchCurrent(launch, 'same')).toBe(false);
+  original.release();
+});
+
+it('keeps removal acknowledgements tied to the original claim even after a same-name replacement', () => {
+  const original = new FrontSessionGraph(setup('same')), env = original.environment;
+  const key = '\ud800';
+  env.update([key], []);
+  const sent = env.captureRemovals();
+  sent.keys?.pop();
+  expect(sent.keys).toEqual([key]);
+  env.update([], [{ key, value: '' }]);
+  expect(env.get(key)).toBe('');
+  env.update([key], []);
+  env.acknowledgeRemovals(sent);
+  expect(env.pendingRemovals()).toEqual([key]);
+  const fresh = env.captureRemovals(), launch = env.captureLaunch('recipe');
+  env.acknowledgeRemovals(fresh);
+  expect(env.pendingRemovals()).toBeNull();
+  original.release();
+  const replacement = new FrontSessionGraph(setup('same'));
+  replacement.environment.update([key], []);
+  replacement.environment.acknowledgeRemovals(fresh);
+  expect(replacement.environment.pendingRemovals()).toEqual([key]);
+  expect(replacement.environment.launchCurrent(launch, 'recipe')).toBe(false);
+  expect(() => env.entries()).toThrow();
+  replacement.release();
+});
+
 it('keeps retained tab views on their original graph across replacement and preserves naming eligibility', () => {
   const config = setup('tab-original');
   config.tab = { name: 'w12-case' };

@@ -2,6 +2,7 @@
 import type { NativeSessionCreation } from '../owner-auth/native-module.js';
 import { documentCall, documentCallAsync, documentHandle, textFromUnits, units, type AsyncDocumentWire } from './document-transfer.js';
 import { graphCreation } from './session-graph-creation.js';
+import { FrontSessionEnvironment } from './session-graph-environment.js';
 import { FrontSessionTab } from './session-graph-tab.js';
 import { numberFromWire } from './wire-number.js';
 
@@ -50,6 +51,7 @@ function observed(value: unknown): GraphSnapshot {
 export class FrontSessionGraph {
   private readonly handle: number;
   readonly tab: FrontSessionTab;
+  readonly environment: FrontSessionEnvironment;
   constructor(config: NativeSessionCreation) {
     if (nextHandle === Number.MAX_SAFE_INTEGER) throw new Error('Session graph handles exhausted');
     this.handle = ++nextHandle;
@@ -59,8 +61,14 @@ export class FrontSessionGraph {
       });
     } catch (error) { release(this.handle); throw error; }
     retained.register(this, { handle: this.handle });
-    // This closure keeps the original graph alive for every retained tab view.
+    // Retained views keep the original graph alive.
     this.tab = new FrontSessionTab((request) => call(this.handle, 'tab', { request }));
+    this.environment = new FrontSessionEnvironment((request, validate) =>
+      documentCall('sessionGraph', { kind: 'environment', handle: this.handle, request }, (value) => {
+        const reply = object(value);
+        if (reply.kind !== 'environment') throw new Error('Invalid session environment reply');
+        return validate(object(reply.value));
+      }));
   }
   private done(kind: string, fields: Record<string, unknown> = {}): void {
     if (call(this.handle, kind, fields).kind !== 'done') throw new Error('Invalid session graph acknowledgement');

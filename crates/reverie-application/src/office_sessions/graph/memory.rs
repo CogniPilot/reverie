@@ -3,7 +3,10 @@ use crate::office_sessions::creation::{SessionCreation, SessionParts};
 use reverie_contracts::terminal_lane_v1::{
     Refusal,
     document::{Transfer, TransferReply},
-    session_graph::{Creation, Priority, Reply, Request, SelectionId, SessionHandle, Snapshot},
+    session_graph::{
+        Creation, EnvironmentId, EnvironmentRequest, Priority, Reply, Request, SelectionId,
+        SessionHandle, Snapshot,
+    },
 };
 use reverie_core::{live_sessions::RegisteredUsage, session_terminal::runtime::RuntimeSelection};
 use std::collections::HashMap;
@@ -12,6 +15,7 @@ pub(super) enum Returned {
     None,
     Session(SessionHandle),
     Selection(SessionHandle, SelectionId),
+    Environment(SessionHandle, EnvironmentId),
 }
 
 #[derive(Default)]
@@ -20,6 +24,7 @@ pub(super) struct Memory {
     next_selection: u64,
     sessions: HashMap<SessionHandle, SessionParts>,
     selections: HashMap<SelectionId, (SessionHandle, RuntimeSelection)>,
+    environments: super::environment::Views,
 }
 
 impl Memory {
@@ -34,6 +39,7 @@ impl Memory {
                 Returned::None => {}
                 Returned::Session(handle) => self.release(handle),
                 Returned::Selection(handle, id) => self.release_selection(handle, id),
+                Returned::Environment(handle, id) => self.environments.release(handle, id),
             }
         }
         result.reply
@@ -80,12 +86,28 @@ impl Memory {
             Request::Tab { handle, request } => {
                 super::tab::dispatch(&mut self.subject(handle)?.tab.borrow_mut(), request)
             }
+            Request::Environment { handle, request } => return self.environment(handle, request),
         };
         Ok((reply, Returned::None))
     }
 
     fn subject(&mut self, handle: SessionHandle) -> Result<&mut SessionParts, Refusal> {
         self.sessions.get_mut(&handle).ok_or(Refusal::REPLACED)
+    }
+
+    fn environment(
+        &mut self,
+        handle: SessionHandle,
+        request: EnvironmentRequest,
+    ) -> Result<(Reply, Returned), Refusal> {
+        let subject = self.sessions.get_mut(&handle).ok_or(Refusal::REPLACED)?;
+        let (value, captured) =
+            self.environments
+                .dispatch(handle, &mut subject.environment, request)?;
+        Ok((
+            Reply::Environment { value },
+            captured.map_or(Returned::None, |id| Returned::Environment(handle, id)),
+        ))
     }
 
     fn create(
@@ -119,6 +141,7 @@ impl Memory {
     fn release(&mut self, handle: SessionHandle) {
         self.sessions.remove(&handle);
         self.selections.retain(|_, (owner, _)| *owner != handle);
+        self.environments.release_owner(handle);
     }
 
     fn release_selection(&mut self, handle: SessionHandle, selection: SelectionId) {

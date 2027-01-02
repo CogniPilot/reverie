@@ -43,6 +43,15 @@ it('validates a returned selection before acknowledging its custody', () => {
   expect(wire.accepted.at(-1)).toBe(false);
 });
 
+it('rejects invalid environment captures before accepting their document', () => {
+  const { environment } = new FrontSessionGraph(setup());
+  wire.reply = () => ({ kind: 'environment', value: { kind: 'launch', token: 0 } });
+  expect(() => environment.captureLaunch('recipe')).toThrow('Invalid terminal document counter');
+  wire.reply = () => ({ kind: 'environment', value: { kind: 'removals', token: 2, keys: [[65536]] } });
+  expect(() => environment.captureRemovals()).toThrow('Invalid terminal UTF-16 text');
+  expect(wire.accepted.slice(-2)).toEqual([false, false]);
+});
+
 it('encodes only the closed constructor fields and keeps exact UTF-16 and IEEE observations', () => {
   const config = setup();
   Object.assign(config.identity, { unrelated: 'SYNTHETIC_PRIVATE_EXTRA' });
