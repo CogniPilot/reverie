@@ -66,3 +66,33 @@ it('reads current flags from the owner rather than retaining a local snapshot', 
   expect(read).toHaveBeenCalledTimes(3);
   read.mockRestore();
 });
+
+it('retains an unconfirmed probe so later readers can receive its original verdict', async () => {
+  const result = deferred();
+  const transportFailure = new Error('Synthetic interrupted wait');
+  let fail!: (error: unknown) => void;
+  const interrupted = new Promise<ProbeResult>((_resolve, reject) => { fail = reject; });
+  const probe = vi.fn().mockReturnValueOnce(interrupted).mockReturnValueOnce(result.promise);
+  wire.reply = (kind) => {
+    if (kind === 'shareProbe' || kind === 'joinProbe') return { kind: 'shared', id: 7 };
+    if (kind === 'rejectProbe') return { kind: 'settled', value: true };
+    return { kind: 'done' };
+  };
+  const pane = new FrontPaneActivity(() => 23, { probe, deadline: async () => false });
+  const first = pane.shareProbe(7)!;
+  const joined = pane.joinProbe()!;
+  const failures = Promise.all([first.catch((error: unknown) => error), joined.catch((error: unknown) => error)]);
+  const original = new Error('Synthetic original local cause');
+  fail(transportFailure);
+  expect(await failures).toEqual([transportFailure, transportFailure]);
+  expect(wire.requests).not.toContainEqual({ handle: 23, action: { kind: 'releaseProbeResult', id: 7 } });
+  expect(wire.requests).not.toContainEqual({ handle: 23, action: { kind: 'cancelProbe', id: 7 } });
+  const recovered = pane.joinProbe()!;
+  const rejection = recovered.catch((error: unknown) => error);
+  pane.rejectProbe(7, original);
+  result.send({ kind: 'rejected' });
+  expect(await rejection).toBe(original);
+  expect(probe.mock.calls).toEqual([[23, 7], [23, 7]]);
+  expect(wire.requests.filter((request) => (request as { action: { kind: string } }).action.kind === 'releaseProbeResult'))
+    .toEqual([{ handle: 23, action: { kind: 'releaseProbeResult', id: 7 } }]);
+});

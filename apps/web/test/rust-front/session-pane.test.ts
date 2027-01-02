@@ -1,7 +1,7 @@
 /** Actual front pane state and shared probe delivery, including stale-result retirement. */
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { FrontSessionActivity } from '../../src/rust-front/session-activity.js';
-import type { TerminalLane } from '../../src/rust-front/terminals.js';
+import type { ProbeResult, TerminalLane } from '../../src/rust-front/terminals.js';
 import { WebServer } from '../../src/web/server.js';
 import { createBehindFront } from '../helpers/front.js';
 
@@ -43,6 +43,28 @@ it('delivers the first original local Error to every joined caller', async () =>
   const results = await observed;
   expect(results[0]).toBe(original);
   expect(results[1]).toBe(original);
+});
+
+it('keeps an original probe available after an unconfirmed asynchronous read failure', async () => {
+  const lane = (server as unknown as { terminals: TerminalLane }).terminals;
+  const failure = new Error('Synthetic interrupted probe read');
+  let interrupted = true;
+  const pane = new FrontSessionActivity(1, undefined, undefined, {
+    deadline: (handle, id, delayMs) => lane.awaitSessionPaneDeadline(handle, id, delayMs),
+    probe: (handle, id): Promise<ProbeResult> => {
+      if (interrupted) { interrupted = false; return Promise.reject(failure); }
+      return lane.awaitSessionProbe(handle, id);
+    },
+  }).pane();
+  const probe = pane.beginProbe(100)!;
+  expect(await pane.shareProbe(probe)!.catch((error: unknown) => error)).toBe(failure);
+  expect(pane.probeInFlight).toBe(true);
+  const recovered = pane.joinProbe();
+  expect(recovered).not.toBeNull();
+  expect(pane.completeProbe(probe, false)).toBe(true);
+  pane.resolveProbe(probe, true, false);
+  expect(await recovered).toBe(false);
+  expect(pane.probeInFlight).toBe(false);
 });
 
 it('retiring a discarded probe reply cannot settle its replacement', async () => {

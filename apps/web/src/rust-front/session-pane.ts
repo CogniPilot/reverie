@@ -10,7 +10,7 @@ import { terminalReads } from './terminal-reads.js';
 export interface PaneWaiters { deadline: ObservationWait; probe: (handle: number, probe: number) => Promise<ProbeResult> }
 type ProbeValue = boolean | null | undefined;
 type NativePaneIdleStep = NonNullable<ReturnType<NativePaneActivity['elapsed']>>;
-interface Pending { promise: Promise<ProbeValue>; cause: { set: boolean; value: unknown } }
+interface Pending { promise?: Promise<ProbeValue>; cause: { set: boolean; value: unknown } }
 function object(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid pane observation');
   return value as Record<string, unknown>;
@@ -79,19 +79,27 @@ export class FrontPaneActivity implements NativePaneActivity {
     });
   }
   private waiting(probe: number): Promise<ProbeValue> {
-    let entry = this.pending.get(probe);
-    if (!entry) {
+    const entry: Pending = this.pending.get(probe) ?? { cause: { set: false, value: undefined as unknown } };
+    if (!entry.promise) {
       if (!this.waiters) throw new TerminalLaneFault(503, 'Office pane replies are unavailable');
-      const cause = { set: false, value: undefined as unknown };
+      const { cause } = entry;
+      let confirmed = false;
       const promise: Promise<ProbeValue> = this.waiters.probe(this.handle(), probe).then((result) => {
+        confirmed = true;
         if (result.kind === 'unknown') return undefined;
         if (result.kind === 'observed') return result.working;
         throw cause.set ? cause.value : new Error('Original pane probe was rejected');
       }).finally(() => {
-        if (this.pending.get(probe)?.promise === promise) this.pending.delete(probe);
+        if (entry.promise !== promise) return;
+        if (!confirmed) {
+          // A later reader can await the same original verdict and local rejection cause.
+          entry.promise = undefined;
+          return;
+        }
+        this.pending.delete(probe);
         try { this.done('releaseProbeResult', { id: probe }); } catch { /* Keep an uncertain original result with its owner. */ }
       });
-      entry = { promise, cause };
+      entry.promise = promise;
       this.pending.set(probe, entry);
     }
     // Separate callers receive separate promises carrying the same original verdict and cause.
