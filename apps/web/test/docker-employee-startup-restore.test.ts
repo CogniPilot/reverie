@@ -779,7 +779,18 @@ async function startup(scenario: string) {
   }
   let server!: InstanceType<typeof WebServer>;
   try {
-    const restoreOwner = useTerminalOwner(() => fakeTerminalOwner());
+    const restoreOwner = useTerminalOwner((lane) => {
+      assert(lane, 'The boxed Office must provide its own terminal lane');
+      // The fixture controls the physical mux. The front that owns session
+      // activity must also serve its dialog deadlines and pane observations.
+      return {
+        ...fakeTerminalOwner(),
+        awaitSessionDialog: lane.awaitSessionDialog.bind(lane),
+        awaitSessionPaneDeadline: lane.awaitSessionPaneDeadline.bind(lane),
+        awaitSessionProbe: lane.awaitSessionProbe.bind(lane),
+        sessionPaneDocument: lane.sessionPaneDocument.bind(lane),
+      };
+    });
     try {
       server = new WebServer(0, false, false, '0.0.0.0');
     } finally {
