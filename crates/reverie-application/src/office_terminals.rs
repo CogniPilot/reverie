@@ -514,31 +514,8 @@ impl OfficeTerminals {
             Read::ReleaseConnection {
                 session_id,
                 connection,
-            } => {
-                #[cfg(target_os = "linux")]
-                self.0.attachments.release_desktop(&session_id, connection);
-                let session = session_id.as_str().encode_utf16().collect::<Vec<_>>();
-                let mut connections = self
-                    .0
-                    .connections
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                connections.unregister(&session, connection.get());
-                Ok(Reply::Connections {
-                    count: connections.count(&session),
-                })
-            }
-            Read::CountConnections { session_id } => {
-                let session = session_id.as_str().encode_utf16().collect::<Vec<_>>();
-                let connections = self
-                    .0
-                    .connections
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                Ok(Reply::Connections {
-                    count: connections.count(&session),
-                })
-            }
+            } => Ok(self.release_connection(session_id, connection)),
+            Read::CountConnections { session_id } => Ok(self.count_connections(session_id)),
             Read::Tmux { effect } => match &self.0.mux {
                 Some(mux) => mux
                     .tmux_blocking(effect)
@@ -555,6 +532,40 @@ impl OfficeTerminals {
         Answer {
             generation: self.generation(),
             reply,
+        }
+    }
+
+    fn release_connection(
+        &self,
+        session_id: reverie_contracts::terminal_lane_v1::SessionId,
+        connection: RequestId,
+    ) -> Reply {
+        #[cfg(target_os = "linux")]
+        self.0.attachments.release_desktop(&session_id, connection);
+        let session = session_id.as_str().encode_utf16().collect::<Vec<_>>();
+        let mut connections = self
+            .0
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        connections.unregister(&session, connection.get());
+        Reply::Connections {
+            count: connections.count(&session),
+        }
+    }
+
+    fn count_connections(
+        &self,
+        session_id: reverie_contracts::terminal_lane_v1::SessionId,
+    ) -> Reply {
+        let session = session_id.as_str().encode_utf16().collect::<Vec<_>>();
+        let connections = self
+            .0
+            .connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Reply::Connections {
+            count: connections.count(&session),
         }
     }
 
