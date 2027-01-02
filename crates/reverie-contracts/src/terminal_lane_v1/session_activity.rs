@@ -18,6 +18,9 @@ pub enum Request {
     Read {
         handle: RequestId,
     },
+    PaneState {
+        handle: RequestId,
+    },
     Activity {
         handle: RequestId,
         now: Number,
@@ -54,6 +57,11 @@ pub enum Request {
 )]
 pub enum Reply {
     Created,
+    PaneState {
+        working: bool,
+        probe_working: Option<bool>,
+        probe_in_flight: bool,
+    },
     Snapshot {
         observed_at: Number,
         published_at: Number,

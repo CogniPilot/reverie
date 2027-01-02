@@ -1,7 +1,12 @@
 //! Session observations live in the front, independent of the console's heap.
 mod dialogs;
+mod panes;
+mod probe_replies;
 pub(super) use dialogs::DialogDocuments;
 pub(super) use dialogs::{answer as dialogs_answer, wait as wait_dialog};
+pub(super) use panes::{
+    PaneDocuments, answer as panes_answer, deadline as pane_deadline, probe as pane_probe,
+};
 use reverie_contracts::terminal_lane_v1::{
     Refusal, RequestId,
     session_activity::{Reply, Request},
@@ -14,6 +19,8 @@ struct Activity {
     clock: SessionClock,
     streak: ActivityTracker,
     dialog: crate::office_sessions::dialog_watch::DialogWatch,
+    pane: crate::office_sessions::pane_activity::PaneOwner,
+    probes: probe_replies::ProbeReplies,
 }
 
 #[derive(Default)]
@@ -53,6 +60,7 @@ impl SessionActivities {
                     output_at: clock.output_at().map(Into::into),
                 })
             }
+            Request::PaneState { handle } => self.pane_state(handle),
             Request::Activity {
                 handle,
                 now,
@@ -98,6 +106,14 @@ impl SessionActivities {
     fn subject(&mut self, handle: RequestId) -> Result<&mut Activity, Refusal> {
         self.sessions.get_mut(&handle).ok_or(Refusal::INVALID)
     }
+    fn pane_state(&mut self, handle: RequestId) -> Result<Reply, Refusal> {
+        let pane = &self.subject(handle)?.pane;
+        Ok(Reply::PaneState {
+            working: pane.working(),
+            probe_working: pane.probe_working(),
+            probe_in_flight: pane.probe_in_flight(),
+        })
+    }
 
     fn create(
         &mut self,
@@ -118,6 +134,8 @@ impl SessionActivities {
                 clock: SessionClock::new(now, restored),
                 streak: ActivityTracker::default(),
                 dialog: crate::office_sessions::dialog_watch::DialogWatch::default(),
+                pane: crate::office_sessions::pane_activity::PaneOwner::default(),
+                probes: probe_replies::ProbeReplies::default(),
             },
         );
         Ok(Reply::Created)

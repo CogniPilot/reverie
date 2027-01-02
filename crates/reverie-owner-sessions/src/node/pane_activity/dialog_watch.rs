@@ -31,14 +31,14 @@ impl OfficePaneDialogWatch {
     pub fn schedule_scan(&mut self) -> Option<OfficePaneDeadline> {
         self.dialog
             .schedule_scan()
-            .map(OfficePaneDeadline::from_dialog)
+            .map(OfficePaneDeadline::from_observation)
     }
 
     #[napi]
     pub fn schedule_after_input(&mut self) -> Option<OfficePaneDeadline> {
         self.dialog
             .schedule_after_input()
-            .map(OfficePaneDeadline::from_dialog)
+            .map(OfficePaneDeadline::from_observation)
     }
 
     #[napi]
@@ -46,7 +46,7 @@ impl OfficePaneDialogWatch {
         self.dialog
             .poll(id, working)
             .map(|poll| OfficePaneDialogPoll {
-                next: poll.next.map(OfficePaneDeadline::from_dialog),
+                next: poll.next.map(OfficePaneDeadline::from_observation),
                 capture: poll.capture,
             })
     }

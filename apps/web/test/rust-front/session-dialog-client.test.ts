@@ -40,7 +40,7 @@ it('uses the original owner deadline once and suppresses a canceled notification
 it('rejects an invalid deadline while the document result is still unaccepted', () => {
   const dialog = new FrontPaneDialogs(() => 23);
   wire.reply = { kind: 'scheduled', next: { id: 0, delayMs: 1000 } };
-  expect(() => dialog.scheduleScan()).toThrow('Invalid session dialog identity');
+  expect(() => dialog.scheduleScan()).toThrow('Invalid observation deadline');
 });
 
 it('transports an overflow sentinel without allocating the entire oversized screen again', () => {

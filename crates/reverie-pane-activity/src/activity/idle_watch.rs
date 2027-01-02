@@ -78,6 +78,14 @@ impl IdleCheck {
         self.pending = None;
     }
 
+    pub fn cancel_id(&mut self, id: u32) {
+        if self.pending.is_some_and(|pending| match pending {
+            Pending::Timer(current) | Pending::Capture(current) => current == id,
+        }) {
+            self.pending = None;
+        }
+    }
+
     fn schedule(&mut self, delay_ms: u64) -> Option<IdleWait> {
         self.pending = None;
         let id = self.sequence.checked_add(1)?;

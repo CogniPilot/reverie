@@ -146,6 +146,8 @@ function statsRows(value: unknown): PaneStatsRow[] | undefined {
 }
 
 /** One console's end of the lane. The socket opens at the first request. */
+export type ProbeResult = { kind: 'unknown' } | { kind: 'observed'; working: boolean | null } | { kind: 'rejected' };
+
 export class TerminalLane {
   private socket?: Socket;
   /** The descriptor is finished. Nothing recovers a lane after this. */
@@ -375,18 +377,48 @@ export class TerminalLane {
     return this.request({ waitCompletion: { token } }, timeoutMs);
   }
 
-  async awaitSessionDialog(handle: number, deadline: number, delayMs: number): Promise<boolean> {
+  awaitSessionDialog(handle: number, deadline: number, delayMs: number): Promise<boolean> {
+    return this.awaitOriginalDeadline({ awaitSessionDialog: { handle, deadline } }, delayMs, 'sessionDialogElapsed');
+  }
+
+  awaitSessionPaneDeadline(handle: number, deadline: number, delayMs: number): Promise<boolean> {
+    return this.awaitOriginalDeadline({ awaitSessionPaneDeadline: { handle, deadline } }, delayMs, 'sessionPaneElapsed');
+  }
+
+  private async retryOriginalRead(error: unknown): Promise<void> {
+    if (this.lost || !(error instanceof TerminalLaneFault) || ![429, 503].includes(error.statusCode)) throw error;
+    await new Promise<void>((resolve) => setTimeout(resolve, FRAME_DEADLINE));
+  }
+
+  private async awaitOriginalDeadline(op: unknown, delayMs: number, kind: 'sessionDialogElapsed' | 'sessionPaneElapsed'): Promise<boolean> {
     for (;;) {
       try {
-        const reply = record(await this.request({ awaitSessionDialog: { handle, deadline } }, delayMs), ['sessionDialogElapsed']);
-        const elapsed = record(reply?.sessionDialogElapsed, ['elapsed'])?.elapsed;
+        const reply = record(await this.request(op, delayMs), [kind]);
+        const elapsed = record(reply?.[kind], ['elapsed'])?.elapsed;
         if (typeof elapsed !== 'boolean') throw this.unavailable();
         return elapsed;
       } catch (error) {
-        if (this.lost || !(error instanceof TerminalLaneFault) || ![429, 503].includes(error.statusCode)) throw error;
-        // This only reads the original deadline; congestion or frame recovery never rearms it.
-        await new Promise<void>((resolve) => setTimeout(resolve, FRAME_DEADLINE));
+        // Read the same native deadline after congestion or framing recovery; never rearm it.
+        await this.retryOriginalRead(error);
       }
+    }
+  }
+
+  async awaitSessionProbe(handle: number, probe: number): Promise<ProbeResult> {
+    for (;;) {
+      try {
+        const reply = record(await this.request({ awaitSessionProbe: { handle, probe } }, 0), ['sessionProbe']);
+        const outcome = record(reply?.sessionProbe, ['outcome'])?.outcome;
+        if (record(outcome, ['kind'])?.kind === 'pending') continue;
+        const complete = record(outcome, ['kind', 'result']);
+        if (complete?.kind !== 'complete') throw this.unavailable();
+        const result = complete.result;
+        const marker = record(result, ['kind'])?.kind;
+        if (marker === 'unknown' || marker === 'rejected') return { kind: marker };
+        const observed = record(result, ['kind', 'working']);
+        if (observed?.kind !== 'observed' || !(observed.working === null || typeof observed.working === 'boolean')) throw this.unavailable();
+        return { kind: 'observed', working: observed.working };
+      } catch (error) { await this.retryOriginalRead(error); }
     }
   }
 

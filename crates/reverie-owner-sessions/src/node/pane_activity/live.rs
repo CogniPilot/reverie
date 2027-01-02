@@ -4,8 +4,8 @@ use napi::{
     bindgen_prelude::{Either3, Env, Null, PromiseRaw, Undefined, Unknown},
 };
 use napi_derive::napi;
-use reverie_pane_activity::activity::{IdleCheck, IdleCheckStep, IdleWait, PaneActivity};
-use tokio::sync::{oneshot, watch};
+use reverie_application::office_sessions::pane_activity::{IdleStep, PaneOwner};
+use tokio::sync::oneshot;
 
 #[napi(object, object_from_js = false)]
 pub struct OfficePaneIdleStep {
@@ -16,9 +16,7 @@ pub struct OfficePaneIdleStep {
 #[napi]
 #[derive(Default)]
 pub struct OfficePaneActivity {
-    activity: PaneActivity,
-    check: IdleCheck,
-    timer: Option<watch::Sender<()>>,
+    owner: PaneOwner,
     probe: Option<PendingProbe>,
 }
 
@@ -65,42 +63,42 @@ impl OfficePaneActivity {
 
     #[napi(getter)]
     pub fn working(&self) -> bool {
-        self.activity.working()
+        self.owner.working()
     }
 
     #[napi]
     pub fn note_working(&mut self) -> bool {
-        self.activity.note_working()
+        self.owner.note_working()
     }
 
     #[napi]
     pub fn note_idle(&mut self) {
-        self.activity.note_idle();
+        self.owner.note_idle();
     }
 
     #[napi(getter)]
     pub fn watching(&self) -> Option<String> {
-        self.activity.watching().map(str::to_owned)
+        self.owner.watching().map(str::to_owned)
     }
 
     #[napi]
     pub fn clear_watching(&mut self) {
-        self.activity.clear_watching();
+        self.owner.clear_watching();
     }
 
     #[napi(getter)]
     pub fn probe_working(&self) -> Option<bool> {
-        self.activity.probe_working()
+        self.owner.probe_working()
     }
 
     #[napi]
     pub fn begin_probe(&mut self, now: f64) -> Option<u32> {
-        self.activity.begin_probe(now as u64)
+        self.owner.begin_probe(now as u64)
     }
 
     #[napi(getter)]
     pub fn probe_in_flight(&self) -> bool {
-        self.probe.is_some()
+        self.owner.probe_in_flight()
     }
 
     #[napi]
@@ -109,14 +107,20 @@ impl OfficePaneActivity {
         env: &'env Env,
         id: u32,
     ) -> Result<Option<PromiseRaw<'env, ProbeValue>>> {
-        if !self.activity.probe_current(id) || self.probe.is_some() {
+        if !self.owner.share_probe(id) {
             return Ok(None);
         }
         let mut probe = PendingProbe {
             id,
             listeners: Vec::new(),
         };
-        let promise = await_probe(env, probe.add_listener())?;
+        let promise = match await_probe(env, probe.add_listener()) {
+            Ok(promise) => promise,
+            Err(error) => {
+                self.owner.unshare_probe(id);
+                return Err(error);
+            }
+        };
         self.probe = Some(probe);
         Ok(Some(promise))
     }
@@ -126,8 +130,10 @@ impl OfficePaneActivity {
         &mut self,
         env: &'env Env,
     ) -> Result<Option<PromiseRaw<'env, ProbeValue>>> {
+        let shared = self.owner.join_probe();
         self.probe
             .as_mut()
+            .filter(|probe| Some(probe.id) == shared)
             .map(|probe| await_probe(env, probe.add_listener()))
             .transpose()
     }
@@ -139,7 +145,7 @@ impl OfficePaneActivity {
         working: Option<bool>,
         watching: Option<String>,
     ) -> Option<bool> {
-        self.activity.complete_probe(id, working, watching)
+        self.owner.complete_probe(id, working, watching)
     }
 
     #[napi]
@@ -164,8 +170,9 @@ impl OfficePaneActivity {
 
     #[napi]
     pub fn composer_seen(&mut self) -> Option<OfficePaneDeadline> {
-        let wait = self.check.composer_seen()?;
-        Some(self.schedule(wait))
+        self.owner
+            .composer_seen()
+            .map(OfficePaneDeadline::from_observation)
     }
 
     #[napi]
@@ -175,11 +182,9 @@ impl OfficePaneActivity {
         last_activity_at: f64,
         now: f64,
     ) -> Option<OfficePaneIdleStep> {
-        let step = self
-            .check
-            .elapsed(id, last_activity_at as u64, now as u64)?;
-        self.timer = None;
-        Some(self.reply(step))
+        self.owner
+            .elapsed(id, last_activity_at as u64, now as u64)
+            .map(wire_step)
     }
 
     #[napi]
@@ -192,52 +197,41 @@ impl OfficePaneActivity {
         now: f64,
         starting: bool,
     ) -> Option<OfficePaneIdleStep> {
-        let step = self.check.observed(
-            id,
-            current_observation.then_some(working),
-            last_activity_at as u64,
-            now as u64,
-            starting || self.activity.working(),
-        )?;
-        Some(self.reply(step))
+        self.owner
+            .observed(
+                id,
+                current_observation,
+                working,
+                last_activity_at as u64,
+                now as u64,
+                starting,
+            )
+            .map(wire_step)
     }
 
     #[napi]
     pub fn discard_reads(&mut self) {
-        self.check.cancel();
-        self.activity.discard_probes();
-        self.timer = None;
+        let _ = self.owner.discard_reads();
         if let Some(probe) = self.probe.take() {
             probe.finish(&Ok(Either3::C(())));
         }
     }
 
     fn settle_probe(&mut self, id: u32, reply: ProbeReply) {
-        self.activity.cancel_probe(id);
+        if !self.owner.settle_probe(id) {
+            return;
+        }
         let Some(probe) = self.probe.take_if(|probe| probe.id == id) else {
             return;
         };
         probe.finish(&reply);
     }
+}
 
-    fn schedule(&mut self, wait: IdleWait) -> OfficePaneDeadline {
-        let (cancel, deadline) = OfficePaneDeadline::start(wait.id, wait.delay_ms);
-        self.timer = Some(cancel);
-        deadline
-    }
-
-    fn reply(&mut self, step: IdleCheckStep) -> OfficePaneIdleStep {
-        let (action, wait) = match step {
-            IdleCheckStep::Read => ("read", None),
-            IdleCheckStep::Retry(wait) => ("recheck", Some(wait)),
-            IdleCheckStep::Working(wait) => ("working", Some(wait)),
-            IdleCheckStep::AnnounceIdle => ("announce-idle", None),
-            IdleCheckStep::AlreadyIdle => ("already-idle", None),
-        };
-        OfficePaneIdleStep {
-            action: action.into(),
-            next: wait.map(|wait| self.schedule(wait)),
-        }
+fn wire_step(step: IdleStep) -> OfficePaneIdleStep {
+    OfficePaneIdleStep {
+        action: step.action.as_str().into(),
+        next: step.next.map(OfficePaneDeadline::from_observation),
     }
 }
 
@@ -248,6 +242,7 @@ mod tests {
     use tokio::sync::oneshot::error::TryRecvError;
 
     fn share(activity: &mut OfficePaneActivity, id: u32) {
+        assert!(activity.owner.share_probe(id));
         activity.probe = Some(PendingProbe {
             id,
             listeners: Vec::new(),

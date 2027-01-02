@@ -395,7 +395,8 @@ let
         test/rust-front/terminal-reads.test.ts test/rust-front/terminal-state.test.ts test/rust-front/mux-registry-front.test.ts \
         test/rust-front/tmux-effects.test.ts test/rust-front/run-summaries.test.ts test/rust-front/run-summary-transfer.test.ts \
         test/rust-front/session-activity.test.ts test/rust-front/session-activity-client.test.ts \
-        test/rust-front/session-dialogs.test.ts test/rust-front/session-dialog-client.test.ts test/rust-front/session-dialog-await.test.ts
+        test/rust-front/session-dialogs.test.ts test/rust-front/session-dialog-client.test.ts test/rust-front/session-dialog-await.test.ts \
+        test/rust-front/session-pane.test.ts test/rust-front/session-pane-client.test.ts test/rust-front/session-pane-await.test.ts
       npm test -- test/board-permissions.test.ts \
         test/publication-credentials.test.ts test/publication-routes.test.ts test/credential-status.test.ts \
         test/employee-context.test.ts test/employee-context-routes.test.ts \

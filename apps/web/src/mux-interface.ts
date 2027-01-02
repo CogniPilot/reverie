@@ -1,3 +1,4 @@
+import type { ProbeResult } from './rust-front/terminals.js';
 import type { DockerEmployeeProviderView } from './docker-employee-engine.js';
 import type {DockerEmployeeProviderLaunch} from './docker-employee-provider-launch.js';
 import type { Session } from './session.js';
@@ -373,6 +374,8 @@ export interface TerminalMultiplexer extends EventEmitter {
   ): (() => boolean) | undefined;
   /** Open a client for this exact row through the installed terminal owner. */
   attachClient?(pane: MuxSession, cols: number, rows: number, truecolor: boolean, display?: AttachmentOptions): Promise<FrontAttachment | undefined>;
+  readonly awaitSessionPaneDeadline?: (handle: number, deadline: number, delayMs: number) => Promise<boolean>;
+  readonly awaitSessionProbe?: (handle: number, probe: number) => Promise<ProbeResult>;
   readonly awaitClaudeStartup?: (recording: number, attempt: number) => Promise<boolean>;
   readonly awaitSessionDialog?: (handle: number, deadline: number, delayMs: number) => Promise<boolean>;
 

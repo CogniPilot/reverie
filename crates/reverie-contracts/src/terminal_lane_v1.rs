@@ -39,6 +39,7 @@ mod registration;
 pub mod run_summaries;
 pub mod session_activity;
 pub mod session_dialogs;
+pub mod session_pane;
 mod state;
 mod stats;
 #[cfg(test)]
@@ -192,6 +193,14 @@ pub enum Operation {
         handle: RequestId,
         deadline: u32,
     },
+    AwaitSessionPaneDeadline {
+        handle: RequestId,
+        deadline: u32,
+    },
+    AwaitSessionProbe {
+        handle: RequestId,
+        probe: u32,
+    },
 }
 
 /// What the console asks on the synchronous lane. The console is blocked until the answer
@@ -203,6 +212,9 @@ pub enum Operation {
     deny_unknown_fields
 )]
 pub enum Read {
+    SessionPane {
+        request: document::Transfer,
+    },
     SessionDialogs {
         request: document::Transfer,
     },
@@ -346,6 +358,15 @@ impl<O: DeserializeOwned + Serialize> Request<O> {
     deny_unknown_fields
 )]
 pub enum Reply {
+    SessionPane {
+        outcome: document::TransferReply,
+    },
+    SessionPaneElapsed {
+        elapsed: bool,
+    },
+    SessionProbe {
+        outcome: session_pane::ProbePoll,
+    },
     SessionDialogs {
         outcome: document::TransferReply,
     },

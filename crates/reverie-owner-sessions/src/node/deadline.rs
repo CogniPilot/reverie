@@ -55,8 +55,8 @@ pub struct OfficePaneDeadline {
 }
 
 impl OfficePaneDeadline {
-    pub(super) fn from_dialog(
-        scheduled: reverie_application::office_sessions::dialog_watch::ScheduledDialog,
+    pub(super) fn from_observation(
+        scheduled: reverie_application::deadline::ScheduledPane,
     ) -> Self {
         let (id, delay_ms, deadline) = scheduled.into_parts();
         Self {

@@ -1244,3 +1244,39 @@ describe('omp interactive idle detection', () => {
     expect(session.status).toBe('idle');
   });
 });
+
+for (const mode of ['refused', 'throws'] as const) {
+  it('consumes a late capture rejection after probe sharing ' + mode, async () => {
+    const session = withFakePane('❯ ');
+    const state = session as unknown as {
+      _paneActivity: import('../src/owner-auth/native-module.js').NativePaneActivity;
+      _readPaneStatus(): Promise<string>;
+      _probePaneWorking(): unknown;
+    };
+    const original = state._paneActivity;
+    const originalFailure = new Error('Synthetic sharing failure');
+    let rejectCapture!: (error: Error) => void;
+    const capture = new Promise<string>((_, reject) => { rejectCapture = reject; });
+    const read = vi.spyOn(state, '_readPaneStatus').mockReturnValue(capture);
+    state._paneActivity = new Proxy(original, { get(target, key) {
+      if (key === 'shareProbe') return () => { if (mode === 'throws') throw originalFailure; return null; };
+      if (key === 'cancelProbe' && mode === 'throws') return () => { throw new Error('Synthetic cleanup failure'); };
+      const value = Reflect.get(target, key, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    } });
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      if (mode === 'throws') expect(() => state._probePaneWorking()).toThrow(originalFailure);
+      else expect(state._probePaneWorking()).toBeUndefined();
+      rejectCapture(new Error('Synthetic late capture failure'));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+      state._paneActivity = original;
+      original.discardReads();
+      read.mockRestore();
+    }
+  });
+}

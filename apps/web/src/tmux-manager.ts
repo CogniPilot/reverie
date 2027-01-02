@@ -1774,6 +1774,9 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
   get awaitClaudeStartup() {
     return this.#owner.awaitClaudeStartup;
   }
+  get awaitSessionPaneDeadline() { return this.#owner.awaitSessionPaneDeadline; }
+  get awaitSessionProbe() { return this.#owner.awaitSessionProbe; }
+
   get awaitSessionDialog() {
     return this.#owner.awaitSessionDialog;
   }

@@ -12,7 +12,7 @@ import { LanePublication, type MuxPublication } from './mux-publication.js';
 import { LaneRegistry, type MuxRegistry } from './mux-registry.js';
 import { terminalStateInFront, type OwnerPaneExit, type OwnerRegistration } from './terminal-state.js';
 import type { PaneLiveness } from '../signal-target.js';
-import type { MuxReconciliation, TerminalLane } from './terminals.js';
+import type { MuxReconciliation, TerminalLane, ProbeResult } from './terminals.js';
 import { TmuxEffects, ownerTransport, type EffectTransport } from './tmux-effects.js';
 import { AttachmentTap } from './terminal-attachments.js';
 
@@ -28,6 +28,8 @@ export interface OwnerEvents {
 
 export interface TerminalOwner {
   readonly attachments?: AttachmentTap;
+  readonly awaitSessionPaneDeadline?: (handle: number, deadline: number, delayMs: number) => Promise<boolean>;
+  readonly awaitSessionProbe?: (handle: number, probe: number) => Promise<ProbeResult>;
   readonly awaitClaudeStartup?: (recording: number, attempt: number) => Promise<boolean>;
   readonly awaitSessionDialog?: (handle: number, deadline: number, delayMs: number) => Promise<boolean>;
   readonly registeredLiveness?: (name: string, registration: OwnerRegistration) => Promise<PaneLiveness>;
@@ -56,6 +58,8 @@ export function laneOwner(lane: TerminalLane): TerminalOwner {
   const registry = new LaneRegistry(commands);
   return {
     attachments: new AttachmentTap(lane),
+    awaitSessionPaneDeadline: (handle, deadline, delayMs) => lane.awaitSessionPaneDeadline(handle, deadline, delayMs),
+    awaitSessionProbe: (handle, probe) => lane.awaitSessionProbe(handle, probe),
     awaitClaudeStartup: (recording, attempt) => lane.awaitClaudeStartup(recording, attempt),
     awaitSessionDialog: (handle, deadline, delayMs) => lane.awaitSessionDialog(handle, deadline, delayMs),
     registeredLiveness: (name, registration) => commands.registeredLiveness(name, registration),

@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 
 fn prompt() -> Vec<u16> {
     "Choice\nEnter to confirm · Esc to cancel"

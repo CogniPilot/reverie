@@ -11,6 +11,55 @@ pub struct Deadline {
     canceled: watch::Receiver<()>,
 }
 
+/// A native observation timer's original identity and deadline, without cancellation authority.
+#[derive(Clone)]
+pub struct ScheduledPane {
+    id: u32,
+    delay_ms: u64,
+    deadline: Deadline,
+}
+
+impl ScheduledPane {
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+    pub fn delay_ms(&self) -> u64 {
+        self.delay_ms
+    }
+    pub fn into_parts(self) -> (u32, u64, Deadline) {
+        (self.id, self.delay_ms, self.deadline)
+    }
+}
+
+pub(crate) struct ObservationTimer {
+    scheduled: ScheduledPane,
+    // Dropping the original owner cancels every listener to this timer.
+    _cancel: watch::Sender<()>,
+}
+
+impl ObservationTimer {
+    pub(crate) fn start(id: u32, delay_ms: u64) -> Self {
+        let (cancel, deadline) = Deadline::start(Duration::from_millis(delay_ms));
+        Self {
+            scheduled: ScheduledPane {
+                id,
+                delay_ms,
+                deadline,
+            },
+            _cancel: cancel,
+        }
+    }
+    pub(crate) fn id(&self) -> u32 {
+        self.scheduled.id
+    }
+    pub(crate) fn scheduled(&self) -> ScheduledPane {
+        self.scheduled.clone()
+    }
+    pub(crate) fn deadline(&self) -> Deadline {
+        self.scheduled.deadline.clone()
+    }
+}
+
 impl Deadline {
     pub fn start(delay: Duration) -> (watch::Sender<()>, Self) {
         let (cancel, canceled) = watch::channel(());

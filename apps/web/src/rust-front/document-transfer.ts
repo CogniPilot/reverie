@@ -30,7 +30,7 @@ function release(channel: DocumentChannel, handle: number, accepted: boolean): v
   }
 }
 
-export type DocumentChannel = 'runSummaries' | 'sessionDialogs';
+export type DocumentChannel = 'runSummaries' | 'sessionDialogs' | 'sessionPane';
 
 export function documentCall<T = unknown>(channel: DocumentChannel, request: unknown, validate?: (reply: unknown) => T): T {
   const text = JSON.stringify(request);

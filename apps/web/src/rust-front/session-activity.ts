@@ -1,7 +1,8 @@
 /** Clock and activity observations belong to the front. This client retains only their handle. */
-import { nativeOffice, type NativeSessionClock } from '../owner-auth/native-module.js';
+import { nativeOffice, type NativeSessionClock, type NativePaneActivity } from '../owner-auth/native-module.js';
 import { terminalReads, terminalReadsInFront } from './terminal-reads.js';
 import { numberFromWire, scalar } from './wire-number.js';
+import { FrontPaneActivity, type PaneWaiters } from './session-pane.js';
 import { FrontPaneDialogs, type DialogWatch, type DialogAwaiter } from './session-dialogs.js';
 
 export type ActivityStreak = InstanceType<ReturnType<typeof nativeOffice>['OfficeActivityStreak']>;
@@ -28,8 +29,9 @@ const retained = new FinalizationRegistry<number>(release);
 
 export class FrontSessionActivity implements NativeSessionClock, ActivityStreak {
   private readonly handle: number;
+  private paneView?: FrontPaneActivity;
 
-  constructor(now: number, restored?: number, private readonly waitDialog?: DialogAwaiter) {
+  constructor(now: number, restored?: number, private readonly waitDialog?: DialogAwaiter, private readonly paneWaiters?: PaneWaiters) {
     if (nextHandle === Number.MAX_SAFE_INTEGER) throw new Error('Session activity handles exhausted');
     this.handle = ++nextHandle;
     try {
@@ -73,17 +75,19 @@ export class FrontSessionActivity implements NativeSessionClock, ActivityStreak 
     return this.flag('canMarkWorking', { lastActivityAt: scalar(lastActivityAt), now: scalar(now), working: working ?? null });
   }
   clear(): void { this.done('clearStreak'); }
+  pane(): FrontPaneActivity { return this.paneView ??= new FrontPaneActivity(() => this.handle, this.paneWaiters); }
   dialogs(): DialogWatch { return new FrontPaneDialogs(() => this.handle, this.waitDialog); }
 }
 
-export function sessionActivity(now: number, restored?: number, wait?: DialogAwaiter): { clock: NativeSessionClock; streak: ActivityStreak; dialog: DialogWatch } {
+export function sessionActivity(now: number, restored?: number, wait?: DialogAwaiter, paneWaiters?: PaneWaiters): { clock: NativeSessionClock; streak: ActivityStreak; dialog: DialogWatch; pane: NativePaneActivity } {
   if (terminalReadsInFront()) {
-    const owner = new FrontSessionActivity(now, restored, wait);
-    return { clock: owner, streak: owner, dialog: owner.dialogs() };
+    const owner = new FrontSessionActivity(now, restored, wait, paneWaiters);
+    return { clock: owner, streak: owner, dialog: owner.dialogs(), pane: owner.pane() };
   }
   return {
     clock: new (nativeOffice().OfficeSessionClock)(now, restored),
     streak: new (nativeOffice().OfficeActivityStreak)(),
     dialog: new (nativeOffice().OfficePaneDialogWatch)(),
+    pane: new (nativeOffice().OfficePaneActivity)(),
   };
 }

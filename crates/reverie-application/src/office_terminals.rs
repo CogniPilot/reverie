@@ -98,6 +98,7 @@ struct Owner {
     summaries: Mutex<crate::office_sessions::run_summaries::lane::SummaryLane>,
     activity: Mutex<session_activity::SessionActivities>,
     dialog_documents: Mutex<session_activity::DialogDocuments>,
+    pane_documents: Mutex<session_activity::PaneDocuments>,
     waits: Arc<waits::WaitLane>,
     #[cfg(target_os = "linux")]
     input_waits: Arc<wait_reservations::WaitReservations<AttachedSignalWait>>,
@@ -185,6 +186,7 @@ impl OfficeTerminals {
                 summaries: Mutex::default(),
                 activity: Mutex::default(),
                 dialog_documents: Mutex::default(),
+                pane_documents: Mutex::default(),
                 #[cfg(target_os = "linux")]
                 attachments: attachment::Attachments::new(recordings, waits.clone()),
                 #[cfg(target_os = "linux")]
@@ -425,6 +427,16 @@ impl OfficeTerminals {
                 rows: statistics.read(&panes).await,
             }),
             Operation::WaitCompletion { token } => self.0.waits.complete(token).await,
+            Operation::AwaitSessionPaneDeadline { handle, deadline } => {
+                session_activity::pane_deadline(&self.0.activity, handle, deadline)
+                    .await
+                    .map(|elapsed| Reply::SessionPaneElapsed { elapsed })
+            }
+            Operation::AwaitSessionProbe { handle, probe } => {
+                session_activity::pane_probe(&self.0.activity, handle, probe)
+                    .await
+                    .map(|outcome| Reply::SessionProbe { outcome })
+            }
             Operation::AwaitSessionDialog { handle, deadline } => {
                 session_activity::wait_dialog(&self.0.activity, handle, deadline)
                     .await
@@ -452,6 +464,9 @@ impl OfficeTerminals {
     /// stalled, and while the console is blocked waiting for exactly this answer.
     pub fn read(&self, read: Read) -> Answer {
         let reply = match read {
+            Read::SessionPane { request } => {
+                session_activity::panes_answer(&self.0.pane_documents, &self.0.activity, request)
+            }
             Read::SessionDialogs { request } => session_activity::dialogs_answer(
                 &self.0.dialog_documents,
                 &self.0.activity,
@@ -646,6 +661,8 @@ async fn registry_answer(mux: &mux::Mux, operation: Operation) -> Result<Reply, 
         | Operation::WaitCompletion { .. }
         | Operation::AwaitClaudeStartup { .. }
         | Operation::AwaitSessionDialog { .. }
+        | Operation::AwaitSessionPaneDeadline { .. }
+        | Operation::AwaitSessionProbe { .. }
         | Operation::Attach { .. }
         | Operation::EndAttachment { .. }
         | Operation::AttachmentInput { .. }

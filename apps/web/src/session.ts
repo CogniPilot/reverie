@@ -1,7 +1,7 @@
 import type { CapturedDeletion, DeletionIntent, DeletionTransport, NativeLiveSessions } from './rust-front/live-session-map.js';
 import { sameCopyStep, type CrossAccountCopyDecision } from './cross-account-decision.js';
 import { nativeOffice, type ConversationChange, type HookAdmission, type NativeHookAuthority, type NativeHookDispatch, type NativeManagedPollLease, type NativeCompactionReport, type NativeConsolePty, type NativeInputIdentity, type NativeMuxRestartKind, type NativeMuxStartup, type NativeMuxStartupPane, type NativeMuxStartupRefusal, type NativeMuxWrite, type NativePaneDeadline, type NativePaneOperation, type NativeProviderCheck, type NativeReplayInput, type NativeRuntimeThread, type NativeSessionClock, type NativeSessionIdentity, type NativeSessionContextReset, type NativeSessionConversation, type NativeSessionTab, type NativeSessionTerminal, type NativeTerminalReplay, type NativeTerminalClientKind, type NativeViewerProbe, type NativeWorkspaceStart } from './owner-auth/native-module.js';
-import type { NativeProviderLaunch, NativeSessionStop, NativePromptLine, NativeSessionRuntime, NativeStopMuxEffect, NativeMuxEndReply, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
+import type { NativePaneActivity, NativeProviderLaunch, NativeSessionStop, NativePromptLine, NativeSessionRuntime, NativeStopMuxEffect, NativeMuxEndReply, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
 import type { NativeProviderPreparation, NativeProviderPreparationTurn } from './owner-auth/native-module.js';
 import type { NativeSessionStartKind, NativeSessionStartRefusal, NativeLaunchRetention, NativeStoppedHookPublication, PaneEndResult, PaneInspectionResult, NativeWorkspaceCompletion, NativeWorkspaceCompletionTurn } from './owner-auth/native-module.js';
 import type { CapacityObservation, NativeCapacityRetry, NativeComposerHold } from './owner-auth/native-module.js';
@@ -548,7 +548,7 @@ export class Session extends EventEmitter {
   readonly #conversation: NativeSessionConversation;
   readonly #usage = new (nativeOffice().OfficeSessionUsage)();
   private readonly _sessionOutput = new (nativeOffice().OfficeSessionOutput)(MAX_MESSAGES);
-  private readonly _paneActivity = new (nativeOffice().OfficePaneActivity)();
+  private readonly _paneActivity: NativePaneActivity;
   private readonly _activityStreak: ActivityStreak;
   private readonly _paneDialogWatch: DialogWatch;
   /** Last `prompt_cache` report from the statusline exporter; null until Claude sends one. */
@@ -1453,10 +1453,22 @@ export class Session extends EventEmitter {
       const wait = mux?.awaitSessionDialog;
       if (!wait) throw new TerminalLaneFault(503, 'Office dialog deadlines are unavailable');
       return wait(handle, deadline, delayMs);
+    }, {
+      deadline: (handle, deadline, delayMs) => {
+        const wait = mux?.awaitSessionPaneDeadline;
+        if (!wait) throw new TerminalLaneFault(503, 'Office pane deadlines are unavailable');
+        return wait(handle, deadline, delayMs);
+      },
+      probe: (handle, probe) => {
+        const wait = mux?.awaitSessionProbe;
+        if (!wait) throw new TerminalLaneFault(503, 'Office pane replies are unavailable');
+        return wait(handle, probe);
+      },
     });
     this.#clock = activity.clock;
     this._activityStreak = activity.streak;
     this._paneDialogWatch = activity.dialog;
+    this._paneActivity = activity.pane;
     // Set claudeSessionId — when resuming, the Claude conversation ID is the resumed one.
     // For omp and codex, `claudeSessionId` doubles as the generic "external
     // transcript id" alias key mergeUnifiedSessions() folds a history row into
@@ -4958,7 +4970,7 @@ export class Session extends EventEmitter {
     const probe = this._paneActivity.beginProbe(Date.now());
     if (probe == null) return this._paneActivity.probeWorking ?? null;
     let dialogCapture: number | null | undefined;
-    let frame: ReturnType<Session['_readPaneStatus']>;
+    let frame: ReturnType<Session['_readPaneStatus']> = undefined;
     try {
       dialogCapture = this._paneDialogWatch.beginCapture();
       frame = this._readPaneStatus();
@@ -4969,6 +4981,7 @@ export class Session extends EventEmitter {
       if (!(frame instanceof Promise)) return this._applyPaneWorkProbe(probe, frame, dialogCapture);
       const reply = this._paneActivity.shareProbe(probe);
       if (!reply) {
+        void frame.catch(() => {});
         this._paneActivity.cancelProbe(probe);
         return undefined;
       }
@@ -4978,7 +4991,8 @@ export class Session extends EventEmitter {
       }).catch((error: unknown) => this._paneActivity.rejectProbe(probe, error));
       return reply;
     } catch (error) {
-      this._paneActivity.cancelProbe(probe);
+      if (frame instanceof Promise) void frame.catch(() => {});
+      try { this._paneActivity.cancelProbe(probe); } catch { /* Keep the original failure when cleanup cannot be confirmed. */ }
       throw error;
     }
   }

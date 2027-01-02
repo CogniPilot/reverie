@@ -1,7 +1,7 @@
 /** Dialog evidence and timer authority stay on the existing front session subject. */
 import type { nativeOffice, NativePaneDeadline } from '../owner-auth/native-module.js';
 import { documentCall, units } from './document-transfer.js';
-import { TerminalLaneFault } from './terminal-lane-fault.js';
+import { observationDeadline } from './observation-deadline.js';
 
 export type DialogWatch = InstanceType<ReturnType<typeof nativeOffice>['OfficePaneDialogWatch']>;
 export type DialogAwaiter = (handle: number, deadline: number, delayMs: number) => Promise<boolean>;
@@ -24,20 +24,9 @@ export class FrontPaneDialogs implements DialogWatch {
     return documentCall('sessionDialogs', { handle: this.handle(), action: { kind, ...fields } }, (reply) => validate(object(reply)));
   }
   private deadline(value: unknown): NativePaneDeadline | null {
-    if (value === null) return null;
-    const row = object(value), id = counter(row.id), delayMs = counter(row.delayMs);
-    let listened = false;
-    const handle = this.handle;
-    const wait = this.wait;
-    return { id, delayMs, listen(onElapsed) {
-      if (listened) return;
-      if (!wait) throw new TerminalLaneFault(503, 'Office dialog deadlines are unavailable');
-      listened = true;
-      void wait(handle(), id, delayMs).then((elapsed) => {
-        if (elapsed) onElapsed();
-      }).catch((error: unknown) => { console.warn('[terminal] Dialog deadline could not be confirmed.', error); });
-    } };
+    return observationDeadline(value, this.handle, this.wait);
   }
+
   private changed(kind: string, fields: Record<string, unknown> = {}): boolean {
     return this.call(kind, fields, (reply) => {
       if (reply.kind !== 'changed' || typeof reply.value !== 'boolean') throw new Error('Invalid session dialog change');

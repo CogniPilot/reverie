@@ -1,36 +1,10 @@
 //! Dialog evidence and cancellable deadlines owned by the native session service.
-use crate::deadline::Deadline;
+pub use crate::deadline::ScheduledPane as ScheduledDialog;
+use crate::deadline::{Deadline, ObservationTimer};
 use reverie_core::{
     session_terminal::dialog::{DialogWake, PaneDialogWatch},
     terminal_composer::{MAX_SCREEN_UNITS, decode},
 };
-use std::time::Duration;
-use tokio::sync::watch;
-
-#[derive(Clone)]
-pub struct ScheduledDialog {
-    id: u32,
-    delay_ms: u64,
-    deadline: Deadline,
-}
-
-impl ScheduledDialog {
-    pub fn id(&self) -> u32 {
-        self.id
-    }
-    pub fn delay_ms(&self) -> u64 {
-        self.delay_ms
-    }
-    pub fn into_parts(self) -> (u32, u64, Deadline) {
-        (self.id, self.delay_ms, self.deadline)
-    }
-}
-
-struct Timer {
-    scheduled: ScheduledDialog,
-    // Retaining this sender is the native authority for the original deadline.
-    _cancel: watch::Sender<()>,
-}
 
 pub struct DialogPoll {
     pub next: Option<ScheduledDialog>,
@@ -40,8 +14,8 @@ pub struct DialogPoll {
 #[derive(Default)]
 pub struct DialogWatch {
     dialog: PaneDialogWatch,
-    scan: Option<Timer>,
-    input: Option<Timer>,
+    scan: Option<ObservationTimer>,
+    input: Option<ObservationTimer>,
 }
 
 impl DialogWatch {
@@ -79,8 +53,8 @@ impl DialogWatch {
         [&self.scan, &self.input]
             .into_iter()
             .flatten()
-            .find(|timer| timer.scheduled.id == id)
-            .map(|timer| timer.scheduled.deadline.clone())
+            .find(|timer| timer.id() == id)
+            .map(ObservationTimer::deadline)
     }
 
     pub fn begin_capture(&mut self) -> Option<u32> {
@@ -106,18 +80,10 @@ impl DialogWatch {
     pub fn release_unreceived(&mut self, timer: Option<u32>, capture: Option<u32>) {
         if let Some(id) = timer {
             self.dialog.cancel_timer(id);
-            if self
-                .scan
-                .as_ref()
-                .is_some_and(|timer| timer.scheduled.id == id)
-            {
+            if self.scan.as_ref().is_some_and(|timer| timer.id() == id) {
                 self.scan = None;
             }
-            if self
-                .input
-                .as_ref()
-                .is_some_and(|timer| timer.scheduled.id == id)
-            {
+            if self.input.as_ref().is_some_and(|timer| timer.id() == id) {
                 self.input = None;
             }
         }
@@ -129,16 +95,9 @@ impl DialogWatch {
     fn schedule(&mut self, wake: DialogWake) -> Option<ScheduledDialog> {
         let id = self.dialog.arm(wake)?;
         let delay_ms = wake.delay_ms();
-        let (cancel, deadline) = Deadline::start(Duration::from_millis(delay_ms));
-        let scheduled = ScheduledDialog {
-            id,
-            delay_ms,
-            deadline,
-        };
-        let timer = Some(Timer {
-            scheduled: scheduled.clone(),
-            _cancel: cancel,
-        });
+        let timer = ObservationTimer::start(id, delay_ms);
+        let scheduled = timer.scheduled();
+        let timer = Some(timer);
         match wake {
             DialogWake::Scan => self.scan = timer,
             DialogWake::AfterInput => self.input = timer,
