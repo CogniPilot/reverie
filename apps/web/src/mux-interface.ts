@@ -374,6 +374,7 @@ export interface TerminalMultiplexer extends EventEmitter {
   /** Open a client for this exact row through the installed terminal owner. */
   attachClient?(pane: MuxSession, cols: number, rows: number, truecolor: boolean, display?: AttachmentOptions): Promise<FrontAttachment | undefined>;
   readonly awaitClaudeStartup?: (recording: number, attempt: number) => Promise<boolean>;
+  readonly awaitSessionDialog?: (handle: number, deadline: number, delayMs: number) => Promise<boolean>;
 
   // ========== Input ==========
 

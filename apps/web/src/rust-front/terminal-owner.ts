@@ -29,6 +29,7 @@ export interface OwnerEvents {
 export interface TerminalOwner {
   readonly attachments?: AttachmentTap;
   readonly awaitClaudeStartup?: (recording: number, attempt: number) => Promise<boolean>;
+  readonly awaitSessionDialog?: (handle: number, deadline: number, delayMs: number) => Promise<boolean>;
   readonly registeredLiveness?: (name: string, registration: OwnerRegistration) => Promise<PaneLiveness>;
   readonly effects: EffectTransport;
   readonly registry: MuxRegistry;
@@ -56,6 +57,7 @@ export function laneOwner(lane: TerminalLane): TerminalOwner {
   return {
     attachments: new AttachmentTap(lane),
     awaitClaudeStartup: (recording, attempt) => lane.awaitClaudeStartup(recording, attempt),
+    awaitSessionDialog: (handle, deadline, delayMs) => lane.awaitSessionDialog(handle, deadline, delayMs),
     registeredLiveness: (name, registration) => commands.registeredLiveness(name, registration),
     effects,
     registry,

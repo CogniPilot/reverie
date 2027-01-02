@@ -375,6 +375,21 @@ export class TerminalLane {
     return this.request({ waitCompletion: { token } }, timeoutMs);
   }
 
+  async awaitSessionDialog(handle: number, deadline: number, delayMs: number): Promise<boolean> {
+    for (;;) {
+      try {
+        const reply = record(await this.request({ awaitSessionDialog: { handle, deadline } }, delayMs), ['sessionDialogElapsed']);
+        const elapsed = record(reply?.sessionDialogElapsed, ['elapsed'])?.elapsed;
+        if (typeof elapsed !== 'boolean') throw this.unavailable();
+        return elapsed;
+      } catch (error) {
+        if (this.lost || !(error instanceof TerminalLaneFault) || ![429, 503].includes(error.statusCode)) throw error;
+        // This only reads the original deadline; congestion or frame recovery never rearms it.
+        await new Promise<void>((resolve) => setTimeout(resolve, FRAME_DEADLINE));
+      }
+    }
+  }
+
   async awaitClaudeStartup(recording: number, attempt: number): Promise<boolean> {
     const reply = record(await this.request({ awaitClaudeStartup: { recording, attempt } }, 0), ['claudeStartup']);
     const status = record(reply?.claudeStartup, ['ready']);

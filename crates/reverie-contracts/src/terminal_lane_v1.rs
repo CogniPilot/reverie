@@ -28,6 +28,7 @@ use serde_json::value::RawValue;
 use std::borrow::Cow;
 
 mod attachment;
+pub mod document;
 mod effects;
 mod framing;
 mod mux;
@@ -37,6 +38,7 @@ mod recording;
 mod registration;
 pub mod run_summaries;
 pub mod session_activity;
+pub mod session_dialogs;
 mod state;
 mod stats;
 #[cfg(test)]
@@ -186,6 +188,10 @@ pub enum Operation {
         recording: RequestId,
         attempt: RequestId,
     },
+    AwaitSessionDialog {
+        handle: RequestId,
+        deadline: u32,
+    },
 }
 
 /// What the console asks on the synchronous lane. The console is blocked until the answer
@@ -197,6 +203,9 @@ pub enum Operation {
     deny_unknown_fields
 )]
 pub enum Read {
+    SessionDialogs {
+        request: document::Transfer,
+    },
     SessionActivity {
         request: session_activity::Request,
     },
@@ -337,6 +346,12 @@ impl<O: DeserializeOwned + Serialize> Request<O> {
     deny_unknown_fields
 )]
 pub enum Reply {
+    SessionDialogs {
+        outcome: document::TransferReply,
+    },
+    SessionDialogElapsed {
+        elapsed: bool,
+    },
     SessionActivity {
         outcome: session_activity::Reply,
     },

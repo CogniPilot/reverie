@@ -1774,6 +1774,9 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
   get awaitClaudeStartup() {
     return this.#owner.awaitClaudeStartup;
   }
+  get awaitSessionDialog() {
+    return this.#owner.awaitSessionDialog;
+  }
 
   async attachClient(pane: MuxSession, cols: number, rows: number, truecolor: boolean, display?: import('./rust-front/terminal-attachments.js').AttachmentOptions) {
     const attachments = this.#owner.attachments;

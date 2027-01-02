@@ -1,7 +1,7 @@
 use super::*;
 use reverie_contracts::terminal_lane_v1::run_summaries::{RegistryRequest, RunRequest};
 
-impl SummaryLane {
+impl SummaryRegistry {
     pub(super) fn dispatch(&mut self, request: Request) -> Result<Reply, Refusal> {
         match request {
             Request::Registry(request) => self.registry(request),

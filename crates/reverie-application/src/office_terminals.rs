@@ -33,6 +33,7 @@ use tokio::sync::watch;
 
 #[cfg(target_os = "linux")]
 mod attachment;
+pub(crate) mod documents;
 mod effects;
 pub mod metadata;
 pub mod mux;
@@ -96,6 +97,7 @@ struct Owner {
     connections: std::sync::Mutex<reverie_core::terminal_connections::Registry>,
     summaries: Mutex<crate::office_sessions::run_summaries::lane::SummaryLane>,
     activity: Mutex<session_activity::SessionActivities>,
+    dialog_documents: Mutex<session_activity::DialogDocuments>,
     waits: Arc<waits::WaitLane>,
     #[cfg(target_os = "linux")]
     input_waits: Arc<wait_reservations::WaitReservations<AttachedSignalWait>>,
@@ -182,6 +184,7 @@ impl OfficeTerminals {
                 connections: std::sync::Mutex::default(),
                 summaries: Mutex::default(),
                 activity: Mutex::default(),
+                dialog_documents: Mutex::default(),
                 #[cfg(target_os = "linux")]
                 attachments: attachment::Attachments::new(recordings, waits.clone()),
                 #[cfg(target_os = "linux")]
@@ -422,6 +425,11 @@ impl OfficeTerminals {
                 rows: statistics.read(&panes).await,
             }),
             Operation::WaitCompletion { token } => self.0.waits.complete(token).await,
+            Operation::AwaitSessionDialog { handle, deadline } => {
+                session_activity::wait_dialog(&self.0.activity, handle, deadline)
+                    .await
+                    .map(|elapsed| Reply::SessionDialogElapsed { elapsed })
+            }
             Operation::AwaitClaudeStartup { recording, attempt } => self
                 .0
                 .recordings
@@ -444,6 +452,11 @@ impl OfficeTerminals {
     /// stalled, and while the console is blocked waiting for exactly this answer.
     pub fn read(&self, read: Read) -> Answer {
         let reply = match read {
+            Read::SessionDialogs { request } => session_activity::dialogs_answer(
+                &self.0.dialog_documents,
+                &self.0.activity,
+                request,
+            ),
             Read::SessionActivity { request } => {
                 session_activity::answer(&self.0.activity, request)
             }
@@ -621,6 +634,7 @@ async fn registry_answer(mux: &mux::Mux, operation: Operation) -> Result<Reply, 
         | Operation::StatsRead { .. }
         | Operation::WaitCompletion { .. }
         | Operation::AwaitClaudeStartup { .. }
+        | Operation::AwaitSessionDialog { .. }
         | Operation::Attach { .. }
         | Operation::EndAttachment { .. }
         | Operation::AttachmentInput { .. }

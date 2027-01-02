@@ -1,4 +1,7 @@
 //! Session observations live in the front, independent of the console's heap.
+mod dialogs;
+pub(super) use dialogs::DialogDocuments;
+pub(super) use dialogs::{answer as dialogs_answer, wait as wait_dialog};
 use reverie_contracts::terminal_lane_v1::{
     Refusal, RequestId,
     session_activity::{Reply, Request},
@@ -10,6 +13,7 @@ use std::{collections::HashMap, sync::Mutex};
 struct Activity {
     clock: SessionClock,
     streak: ActivityTracker,
+    dialog: crate::office_sessions::dialog_watch::DialogWatch,
 }
 
 #[derive(Default)]
@@ -113,6 +117,7 @@ impl SessionActivities {
             Activity {
                 clock: SessionClock::new(now, restored),
                 streak: ActivityTracker::default(),
+                dialog: crate::office_sessions::dialog_watch::DialogWatch::default(),
             },
         );
         Ok(Reply::Created)

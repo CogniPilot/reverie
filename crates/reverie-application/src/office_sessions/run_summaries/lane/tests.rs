@@ -1,6 +1,7 @@
 use super::*;
 use reverie_contracts::terminal_lane_v1::run_summaries::{Number, RegistryRequest, RunRequest};
 use serde_json::Value;
+use std::time::{Duration, Instant};
 
 fn number(value: f64) -> Number {
     Number(value.to_le_bytes())
@@ -151,7 +152,7 @@ fn incomplete_or_out_of_order_uploads_cannot_create_a_registry() {
         .is_err()
     );
     assert!(lane.read(Transfer::Commit { handle }).is_err());
-    assert!(lane.owners.is_empty());
+    assert!(lane.registry.owners.is_empty());
     lane.read(Transfer::Release {
         handle,
         accepted: false,
@@ -165,7 +166,7 @@ fn incomplete_or_out_of_order_uploads_cannot_create_a_registry() {
         })
         .is_err()
     );
-    assert!(lane.owners.is_empty());
+    assert!(lane.registry.owners.is_empty());
 }
 
 #[test]
@@ -192,7 +193,7 @@ fn floating_point_bits_and_registry_release_do_not_retarget_a_run() {
     assert!(number(-0.0).value().is_sign_negative());
     assert!(number(f64::NAN).value().is_nan());
     assert!(number(f64::INFINITY).value().is_infinite());
-    assert!(lane.runs.contains_key(&run));
+    assert!(lane.registry.runs.contains_key(&run));
 }
 
 #[test]
@@ -217,13 +218,13 @@ fn an_unreceived_registry_result_does_not_leave_an_unreachable_owner() {
     })
     .unwrap();
     lane.read(Transfer::Commit { handle }).unwrap();
-    assert_eq!(lane.owners.len(), 1);
+    assert_eq!(lane.registry.owners.len(), 1);
     lane.read(Transfer::Release {
         handle,
         accepted: false,
     })
     .unwrap();
-    assert!(lane.owners.is_empty());
+    assert!(lane.registry.owners.is_empty());
     assert!(lane.documents.is_empty());
 }
 
@@ -235,9 +236,10 @@ fn abandoned_uploads_expire_without_releasing_a_retained_run() {
     let TransferReply::Upload { handle } = lane.read(Transfer::Begin { units: 12 }).unwrap() else {
         panic!()
     };
-    lane.expire(Instant::now() + Duration::from_secs(61));
+    lane.documents
+        .expire_for_test(Instant::now() + Duration::from_secs(61));
     lane.read(Transfer::Begin { units: 0 }).unwrap();
     assert!(!lane.documents.contains_key(&handle));
-    assert!(lane.runs.contains_key(&run));
-    assert!(lane.owners.contains_key(&owner));
+    assert!(lane.registry.runs.contains_key(&run));
+    assert!(lane.registry.owners.contains_key(&owner));
 }

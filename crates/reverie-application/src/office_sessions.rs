@@ -12,6 +12,7 @@ pub mod console_terminal;
 pub mod controls;
 pub mod conversation;
 pub mod deletion;
+pub mod dialog_watch;
 pub mod history_index;
 pub mod laptop_reconnect;
 pub mod pane_waits;

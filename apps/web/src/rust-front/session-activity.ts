@@ -2,6 +2,7 @@
 import { nativeOffice, type NativeSessionClock } from '../owner-auth/native-module.js';
 import { terminalReads, terminalReadsInFront } from './terminal-reads.js';
 import { numberFromWire, scalar } from './wire-number.js';
+import { FrontPaneDialogs, type DialogWatch, type DialogAwaiter } from './session-dialogs.js';
 
 export type ActivityStreak = InstanceType<ReturnType<typeof nativeOffice>['OfficeActivityStreak']>;
 let nextHandle = 0;
@@ -28,7 +29,7 @@ const retained = new FinalizationRegistry<number>(release);
 export class FrontSessionActivity implements NativeSessionClock, ActivityStreak {
   private readonly handle: number;
 
-  constructor(now: number, restored?: number) {
+  constructor(now: number, restored?: number, private readonly waitDialog?: DialogAwaiter) {
     if (nextHandle === Number.MAX_SAFE_INTEGER) throw new Error('Session activity handles exhausted');
     this.handle = ++nextHandle;
     try {
@@ -72,15 +73,17 @@ export class FrontSessionActivity implements NativeSessionClock, ActivityStreak 
     return this.flag('canMarkWorking', { lastActivityAt: scalar(lastActivityAt), now: scalar(now), working: working ?? null });
   }
   clear(): void { this.done('clearStreak'); }
+  dialogs(): DialogWatch { return new FrontPaneDialogs(() => this.handle, this.waitDialog); }
 }
 
-export function sessionActivity(now: number, restored?: number): { clock: NativeSessionClock; streak: ActivityStreak } {
+export function sessionActivity(now: number, restored?: number, wait?: DialogAwaiter): { clock: NativeSessionClock; streak: ActivityStreak; dialog: DialogWatch } {
   if (terminalReadsInFront()) {
-    const owner = new FrontSessionActivity(now, restored);
-    return { clock: owner, streak: owner };
+    const owner = new FrontSessionActivity(now, restored, wait);
+    return { clock: owner, streak: owner, dialog: owner.dialogs() };
   }
   return {
     clock: new (nativeOffice().OfficeSessionClock)(now, restored),
     streak: new (nativeOffice().OfficeActivityStreak)(),
+    dialog: new (nativeOffice().OfficePaneDialogWatch)(),
   };
 }

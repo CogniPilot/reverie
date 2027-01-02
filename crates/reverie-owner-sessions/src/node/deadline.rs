@@ -55,6 +55,16 @@ pub struct OfficePaneDeadline {
 }
 
 impl OfficePaneDeadline {
+    pub(super) fn from_dialog(
+        scheduled: reverie_application::office_sessions::dialog_watch::ScheduledDialog,
+    ) -> Self {
+        let (id, delay_ms, deadline) = scheduled.into_parts();
+        Self {
+            id,
+            delay_ms,
+            deadline: Some(Deadline::from_core(deadline)),
+        }
+    }
     pub(super) fn from_sweep(
         sweep: reverie_application::office_sessions::composer_sweep::ScheduledSweep,
     ) -> Self {

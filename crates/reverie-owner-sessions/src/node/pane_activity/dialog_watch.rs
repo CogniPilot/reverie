@@ -1,11 +1,7 @@
-use crate::node::{deadline::OfficePaneDeadline, terminal_composer::decode};
+use crate::node::deadline::OfficePaneDeadline;
 use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
-use reverie_core::{
-    session_terminal::dialog::{DialogWake, PaneDialogWatch},
-    terminal_composer::MAX_SCREEN_UNITS,
-};
-use tokio::sync::watch;
+use reverie_application::office_sessions::dialog_watch::DialogWatch;
 
 #[napi(object, object_from_js = false)]
 pub struct OfficePaneDialogPoll {
@@ -16,9 +12,7 @@ pub struct OfficePaneDialogPoll {
 #[napi]
 #[derive(Default)]
 pub struct OfficePaneDialogWatch {
-    dialog: PaneDialogWatch,
-    scan_timer: Option<watch::Sender<()>>,
-    input_timer: Option<watch::Sender<()>>,
+    dialog: DialogWatch,
 }
 
 #[napi]
@@ -35,33 +29,26 @@ impl OfficePaneDialogWatch {
 
     #[napi]
     pub fn schedule_scan(&mut self) -> Option<OfficePaneDeadline> {
-        self.schedule(DialogWake::Scan)
+        self.dialog
+            .schedule_scan()
+            .map(OfficePaneDeadline::from_dialog)
     }
 
     #[napi]
     pub fn schedule_after_input(&mut self) -> Option<OfficePaneDeadline> {
-        self.schedule(DialogWake::AfterInput)
+        self.dialog
+            .schedule_after_input()
+            .map(OfficePaneDeadline::from_dialog)
     }
 
     #[napi]
     pub fn poll(&mut self, id: u32, working: bool) -> Option<OfficePaneDialogPoll> {
-        let wake = self.dialog.take_timer(id)?;
-        let next = match wake {
-            DialogWake::Scan => {
-                self.scan_timer = None;
-                self.schedule_scan()
-            }
-            DialogWake::AfterInput => {
-                self.input_timer = None;
-                None
-            }
-        };
-        let capture = if wake.should_read(working) {
-            self.dialog.begin_capture()
-        } else {
-            None
-        };
-        Some(OfficePaneDialogPoll { next, capture })
+        self.dialog
+            .poll(id, working)
+            .map(|poll| OfficePaneDialogPoll {
+                next: poll.next.map(OfficePaneDeadline::from_dialog),
+                capture: poll.capture,
+            })
     }
 
     #[napi]
@@ -76,8 +63,8 @@ impl OfficePaneDialogWatch {
         screen: Option<Utf16String>,
         working: bool,
     ) -> bool {
-        let text = screen_text(screen.as_ref());
-        self.dialog.complete_capture(id, text.as_deref(), working)
+        self.dialog
+            .complete_capture(id, screen.as_ref().map(|units| &units[..]), working)
     }
 
     #[napi]
@@ -88,27 +75,10 @@ impl OfficePaneDialogWatch {
     #[napi]
     pub fn discard_capture(&mut self) {
         self.dialog.discard_capture();
-        self.input_timer = None;
     }
 
     #[napi]
     pub fn stop(&mut self) {
         self.dialog.stop();
-        self.scan_timer = None;
-        self.input_timer = None;
     }
-
-    fn schedule(&mut self, wake: DialogWake) -> Option<OfficePaneDeadline> {
-        let id = self.dialog.arm(wake)?;
-        let (cancel, deadline) = OfficePaneDeadline::start(id, wake.delay_ms());
-        match wake {
-            DialogWake::Scan => self.scan_timer = Some(cancel),
-            DialogWake::AfterInput => self.input_timer = Some(cancel),
-        }
-        Some(deadline)
-    }
-}
-
-fn screen_text(screen: Option<&Utf16String>) -> Option<String> {
-    screen.map(|text| decode(text, MAX_SCREEN_UNITS).unwrap_or_default())
 }
