@@ -1,7 +1,7 @@
 import type { CapturedDeletion, DeletionIntent, DeletionTransport, NativeLiveSessions } from './rust-front/live-session-map.js';
 import { sameCopyStep, type CrossAccountCopyDecision } from './cross-account-decision.js';
 import { nativeOffice, type ConversationChange, type HookAdmission, type NativeHookAuthority, type NativeHookDispatch, type NativeManagedPollLease, type NativeCompactionReport, type NativeConsolePty, type NativeInputIdentity, type NativeMuxRestartKind, type NativeMuxStartup, type NativeMuxStartupPane, type NativeMuxStartupRefusal, type NativeMuxWrite, type NativePaneDeadline, type NativePaneOperation, type NativeProviderCheck, type NativeReplayInput, type NativeRuntimeThread, type NativeSessionClock, type NativeSessionIdentity, type NativeSessionContextReset, type NativeSessionConversation, type NativeSessionTab, type NativeSessionTerminal, type NativeTerminalReplay, type NativeTerminalClientKind, type NativeViewerProbe, type NativeWorkspaceStart } from './owner-auth/native-module.js';
-import type { NativePaneActivity, NativeProviderLaunch, NativeSessionStop, NativePromptLine, NativeSessionRuntime, NativeStopMuxEffect, NativeMuxEndReply, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
+import type { NativePaneActivity, NativeProviderLaunch, NativeSessionEnvironment, NativeSessionStop, NativePromptLine, NativeSessionRuntime, NativeStopMuxEffect, NativeMuxEndReply, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
 import type { NativeProviderPreparation, NativeProviderPreparationTurn } from './owner-auth/native-module.js';
 import type { NativeSessionStartKind, NativeSessionStartRefusal, NativeLaunchRetention, NativeStoppedHookPublication, PaneEndResult, PaneInspectionResult, NativeWorkspaceCompletion, NativeWorkspaceCompletionTurn } from './owner-auth/native-module.js';
 import type { CapacityObservation, NativeCapacityRetry, NativeComposerHold } from './owner-auth/native-module.js';
@@ -592,7 +592,7 @@ export class Session extends EventEmitter {
 
   // Ephemeral env overrides (e.g., CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS). Exported by tmux
   // at spawn, preserved across respawns via persisted state. Not written to .claude/settings.local.json.
-  readonly #environment = new (nativeOffice().OfficeSessionEnvironment)();
+  readonly #environment: NativeSessionEnvironment;
   #initialLaunchProtocol?: () => boolean;
   // Preserve the original thrown cause for callers. Only the terminal identifies a hold.
   #providerDispatchUncertainty?: ProviderDispatchUnconfirmedError;
@@ -1414,34 +1414,55 @@ export class Session extends EventEmitter {
       console.error(`[Session] Unhandled error event:`, err);
     });
 
-    this.#identity = new (nativeOffice().OfficeSessionIdentity)({
-      id: config.id || uuidv4(),
-      workingDir: config.workingDir,
-      remote: !!config.remote,
-      dockerHooks: config.docker ? config.docker.hooksEnabled === true : undefined,
-      createdAt: config.createdAt || Date.now(),
-      workerAttachOnly: config.workerAttachOnly === true,
-      historyLimit: config.tmuxHistoryLimit ?? DEFAULT_TMUX_HISTORY_LIMIT,
-      parentSessionId: config.parentSessionId,
-      owner: config.owner,
-    }, this.#usage);
     const mode = config.mode || 'claude';
-    this.#runtime = new (nativeOffice().OfficeSessionRuntime)(
-      mode, getCli(mode)?.capabilities.startMode !== 'shell', config.resumeSessionId, config.niceConfig,
-    );
     const mux = config.mux ?? null;
-    const controls = nativeOffice().officeCreateSessionControls({
-      useMux: config.useMux ?? (mux !== null && mux.isAvailable()),
-      docker: !!config.docker,
-      remote: !!config.remote,
-      workerSocket: process.env.REVERIE_WORKER_SOCKET,
-      resourceLaunch: !!config.workerResourceLaunch,
-      remoteViewer: config.remote?.owned === false,
-      discovered: config.discoveredMuxSession === true,
-      dockerContinuation: !!config.docker?.continuation,
-      restoredHold: config.viewerInputHeld === true,
-      restoredUnconfirmedInput: config.terminalInputHeld === true,
-    }, this.#identity.source(), this.#runtime);
+    // Provider aliases keep resumed transcripts attached to this Office identity,
+    // avoiding duplicate resumable history rows. A restored chain tail outranks
+    // launch aliases; its first-hand claim must be earned again from a hook.
+    const state = nativeOffice().officeCreateSessionState({
+      identity: {
+        id: config.id || uuidv4(),
+        workingDir: config.workingDir,
+        remote: !!config.remote,
+        dockerHooks: config.docker ? config.docker.hooksEnabled === true : undefined,
+        createdAt: config.createdAt || Date.now(),
+        workerAttachOnly: config.workerAttachOnly === true,
+        historyLimit: config.tmuxHistoryLimit ?? DEFAULT_TMUX_HISTORY_LIMIT,
+        parentSessionId: config.parentSessionId,
+        owner: config.owner,
+      },
+      runtime: {
+        mode, acceptsPrompts: getCli(mode)?.capabilities.startMode !== 'shell',
+        resumeId: config.resumeSessionId, priority: config.niceConfig,
+      },
+      placement: {
+        useMux: config.useMux ?? (mux !== null && mux.isAvailable()),
+        docker: !!config.docker,
+        remote: !!config.remote,
+        workerSocket: process.env.REVERIE_WORKER_SOCKET,
+        resourceLaunch: !!config.workerResourceLaunch,
+        remoteViewer: config.remote?.owned === false,
+        discovered: config.discoveredMuxSession === true,
+        dockerContinuation: !!config.docker?.continuation,
+        restoredHold: config.viewerInputHeld === true,
+        restoredUnconfirmedInput: config.terminalInputHeld === true,
+      },
+      tab: { name: config.name || '', source: config.nameSource },
+      conversation: {
+        ompResume: config.ompConfig?.resumeSessionId,
+        codexResume: config.codexConfig?.resumeSessionId,
+        configuredResume: resumeAlias(config as Parameters<typeof resumeAlias>[0]),
+        chain: Array.isArray(config.claudeSessionChain) ? config.claudeSessionChain : [],
+        pending: !config.remote && config.claudeSessionIdPending === true && getCli(mode)?.launch.resumeSelection === 'claude-transcript',
+        threads: runtimeThreadEntries(config.runtimeThreads),
+      },
+    }, this.#usage);
+    this.#identity = state.identity;
+    this.#runtime = state.runtime;
+    this.#environment = state.environment;
+    this.#conversation = state.conversation;
+    this.tab = state.tab;
+    const controls = state.controls;
     this.terminalState = controls.terminal;
     if (mux || config.muxSession) this.#bindMux(mux, config.muxSession ?? null);
     this.#hooks = controls.hooks;
@@ -1449,7 +1470,6 @@ export class Session extends EventEmitter {
     if (config.providerDispatchHeld === true) this._holdUnconfirmedProvider();
     this.#hooks.retainWorkspacePreparation(config.workspaceHookPreparation);
     this.subscriptionProfile = config.subscriptionProfile;
-    this.tab = new (nativeOffice().OfficeSessionTab)(config.name || '', config.nameSource);
     const restoredActivity = typeof config.lastActivityAt === 'number' ? config.lastActivityAt : undefined;
     const activity = sessionActivity(Date.now(), restoredActivity, (handle, deadline, delayMs) => {
       const wait = mux?.awaitSessionDialog;
@@ -1477,43 +1497,8 @@ export class Session extends EventEmitter {
     this._paneDialogWatch = activity.dialog;
     this._paneActivity = activity.pane;
     this._submittedPromptTracker = activity.submitted;
-    // Set claudeSessionId — when resuming, the Claude conversation ID is the resumed one.
-    // For omp and codex, `claudeSessionId` doubles as the generic "external
-    // transcript id" alias key mergeUnifiedSessions() folds a history row into
-    // its owning session by: each mints its OWN thread id, unrelated to this
-    // Reverie id, so without this the conversation's Past-Sessions row (keyed by
-    // that thread id) would never merge with its own live/persisted row (keyed
-    // by this id) — it would just show up a second time. For codex a duplicate
-    // is worse than cosmetic: the stale row still resumes, so clicking it starts
-    // a SECOND `codex resume` on a thread already open in another pane.
-    //
-    // This covers a RESUMED codex session, which knows its thread id up front. A
-    // fresh one learns its id only once codex writes the rollout, so it is folded
-    // from the other side — see the originator stamping in `gatherUnifiedInputs()`.
-    // Every CLI's resume field counts, so a successor resuming through any of them carries its thread for 82's same-thread check.
-    // Restored from state.json on boot recovery. start() resets claudeSessionId
-    // to the launch id even when re-attaching to a mux session whose CLI has
-    // moved on (a `/clear` before the restart), so this anchor is what lets the
-    // response viewer re-derive the live conversation without waiting for the
-    // user to type again.
+    // Restore the last submission independently of the conversation's identity.
     this.terminalState.restoreSubmission(config.lastSubmitAt ?? 0);
-    // Restored chain: its tail is the conversation the CLI was actually on when
-    // the server stopped, which outranks the launch id seeded just above. The
-    // FIRST-HAND flag is deliberately NOT restored — a persisted claim is not a
-    // fact, so the pane re-earns the guess-free path from its next hook.
-    const pendingConversation = !config.remote && config.claudeSessionIdPending === true &&
-      getCli(this.mode)?.launch.resumeSelection === 'claude-transcript';
-    this.#conversation = new (nativeOffice().OfficeSessionConversation)(
-      {
-        sessionId: this.id,
-        explicitResume: config.resumeSessionId,
-        ompResume: config.ompConfig?.resumeSessionId,
-        codexResume: config.codexConfig?.resumeSessionId,
-        configuredResume: resumeAlias(config as Parameters<typeof resumeAlias>[0]),
-      },
-      Array.isArray(config.claudeSessionChain) ? config.claudeSessionChain : [], pendingConversation,
-      runtimeThreadEntries(config.runtimeThreads),
-    );
     // Actual restore/attach metadata, never a serialized hook-readiness claim.
     if (config.muxSession || config.discoveredMuxSession || config.workerAttachOnly
       || (config.remote?.owned === false && config.remote.remoteSessionName))

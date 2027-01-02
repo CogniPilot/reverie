@@ -1,6 +1,7 @@
 //! Node transport for the native live tab settings.
 use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
+use reverie_application::office_sessions::creation::TabCreation;
 use reverie_core::{
     session_auto_name::{SubmittedPromptTracker, derive},
     session_tab::SessionTab,
@@ -11,6 +12,9 @@ use std::{cell::RefCell, rc::Rc};
 pub struct OfficeSessionTab(Rc<RefCell<SessionTab>>);
 
 impl OfficeSessionTab {
+    pub(super) fn from_shared(tab: Rc<RefCell<SessionTab>>) -> Self {
+        Self(tab)
+    }
     pub(super) fn shared(&self) -> Rc<RefCell<SessionTab>> {
         Rc::clone(&self.0)
     }
@@ -42,10 +46,13 @@ impl OfficeSubmittedPromptTracker {
 impl OfficeSessionTab {
     #[napi(constructor)]
     pub fn new(name: Utf16String, source: Option<String>) -> Self {
-        Self(Rc::new(RefCell::new(SessionTab::new(
-            name.to_vec(),
-            source,
-        ))))
+        Self::from_shared(
+            TabCreation {
+                name: name.to_vec(),
+                source,
+            }
+            .create(),
+        )
     }
 
     #[napi(getter)]

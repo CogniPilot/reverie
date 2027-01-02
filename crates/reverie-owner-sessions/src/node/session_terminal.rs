@@ -240,21 +240,9 @@ pub struct OfficeSessionControls {
     pub hooks: OfficeHookAuthority,
 }
 
-/// Bind the source and runtime once. Later callbacks cannot substitute another
-/// assignment or supply a reconstructed mode in place of the original selection.
-#[napi]
-pub fn office_create_session_controls(
-    config: OfficeSessionPlacement,
-    source: &OfficeSessionSource,
-    runtime: &OfficeSessionRuntime,
-) -> OfficeSessionControls {
-    let SessionControls {
-        subject,
-        terminal,
-        hooks: authority,
-        launch,
-    } = SessionControls::bind(
-        SessionConfiguration {
+impl From<OfficeSessionPlacement> for SessionConfiguration {
+    fn from(config: OfficeSessionPlacement) -> Self {
+        Self {
             use_mux: config.use_mux,
             docker: config.docker,
             remote: config.remote,
@@ -265,10 +253,32 @@ pub fn office_create_session_controls(
             docker_continuation: config.docker_continuation,
             restored_hold: config.restored_hold,
             restored_unconfirmed_input: config.restored_unconfirmed_input == Some(true),
-        },
+        }
+    }
+}
+
+/// Bind the source and runtime once. Later callbacks cannot substitute another
+/// assignment or supply a reconstructed mode in place of the original selection.
+#[napi]
+pub fn office_create_session_controls(
+    config: OfficeSessionPlacement,
+    source: &OfficeSessionSource,
+    runtime: &OfficeSessionRuntime,
+) -> OfficeSessionControls {
+    controls_view(SessionControls::bind(
+        config.into(),
         source.shared(),
         runtime.shared(),
-    );
+    ))
+}
+
+pub(super) fn controls_view(controls: SessionControls) -> OfficeSessionControls {
+    let SessionControls {
+        subject,
+        terminal,
+        hooks: authority,
+        launch,
+    } = controls;
     let hooks = OfficeHookAuthority {
         authority,
         placement: launch,

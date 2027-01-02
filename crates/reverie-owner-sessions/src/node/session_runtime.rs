@@ -2,6 +2,7 @@
 use super::deadline::{Deadline, DeadlineListener};
 use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
+use reverie_application::office_sessions::creation::RuntimeCreation;
 use reverie_application::office_sessions::runtime::{RuntimeOwner, VersionRead};
 use reverie_core::session_terminal::runtime::{
     Priority, PriorityUpdate, Runtime, RuntimeSelection,
@@ -60,7 +61,20 @@ impl From<Priority> for OfficeSessionPriority {
     }
 }
 
+impl From<OfficeSessionPriority> for PriorityUpdate {
+    fn from(priority: OfficeSessionPriority) -> Self {
+        Self {
+            enabled: Some(priority.enabled),
+            nice_value: Some(priority.nice_value),
+        }
+    }
+}
+
 impl OfficeSessionRuntime {
+    pub(super) fn from_owner(owner: RuntimeOwner) -> Self {
+        Self { owner }
+    }
+
     pub(super) fn shared(&self) -> Rc<RefCell<Runtime>> {
         self.owner.shared()
     }
@@ -75,16 +89,15 @@ impl OfficeSessionRuntime {
         resume_id: Option<Utf16String>,
         priority: Option<OfficeSessionPriority>,
     ) -> Self {
-        let owner = RuntimeOwner::new(
-            mode.to_vec(),
-            accepts_prompts,
-            resume_id.map(|id| id.to_vec()),
-            priority.map(|priority| PriorityUpdate {
-                enabled: Some(priority.enabled),
-                nice_value: Some(priority.nice_value),
-            }),
-        );
-        Self { owner }
+        Self::from_owner(
+            RuntimeCreation {
+                mode: mode.to_vec(),
+                accepts_prompts,
+                resume_id: resume_id.map(|id| id.to_vec()),
+                priority: priority.map(Into::into),
+            }
+            .create(),
+        )
     }
 
     #[napi(getter)]

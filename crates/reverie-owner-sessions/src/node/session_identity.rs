@@ -2,6 +2,7 @@
 use super::session_usage::OfficeSessionUsage;
 use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
+use reverie_application::office_sessions::creation::IdentityCreation;
 use reverie_core::live_sessions::{SessionIdentity, SessionOrigin};
 use std::rc::Rc;
 
@@ -21,6 +22,30 @@ pub struct OfficeSessionOrigin {
 #[napi]
 pub struct OfficeSessionIdentity(Rc<SessionIdentity>);
 
+impl OfficeSessionIdentity {
+    pub(super) fn from_shared(identity: Rc<SessionIdentity>) -> Self {
+        Self(identity)
+    }
+}
+
+impl From<OfficeSessionOrigin> for IdentityCreation {
+    fn from(config: OfficeSessionOrigin) -> Self {
+        Self {
+            id: config.id.to_vec(),
+            owner: config.owner.map(|owner| owner.to_vec()),
+            origin: SessionOrigin {
+                working_dir: config.working_dir.map(|s| s.to_vec()),
+                remote: config.remote,
+                docker_hooks: config.docker_hooks,
+                worker_attach_only: config.worker_attach_only,
+                history_limit: config.history_limit,
+                created_at: config.created_at,
+                parent_session_id: config.parent_session_id.map(|s| s.to_vec()),
+            },
+        }
+    }
+}
+
 /// The registry can retain this binding without exposing mutable counters or
 /// the authority to assign a different owner through the JS projection.
 #[napi]
@@ -36,21 +61,10 @@ impl OfficeSessionSource {
 impl OfficeSessionIdentity {
     #[napi(constructor)]
     pub fn new(config: OfficeSessionOrigin, usage: Option<&OfficeSessionUsage>) -> Self {
-        let origin = SessionOrigin {
-            working_dir: config.working_dir.map(|s| s.to_vec()),
-            remote: config.remote,
-            docker_hooks: config.docker_hooks,
-            worker_attach_only: config.worker_attach_only,
-            history_limit: config.history_limit,
-            created_at: config.created_at,
-            parent_session_id: config.parent_session_id.map(|s| s.to_vec()),
-        };
-        Self(SessionIdentity::new(
-            config.id.to_vec(),
-            origin,
-            config.owner.map(|s| s.to_vec()),
-            usage.map(OfficeSessionUsage::shared).unwrap_or_default(),
-        ))
+        Self::from_shared(
+            IdentityCreation::from(config)
+                .create(usage.map(OfficeSessionUsage::shared).unwrap_or_default()),
+        )
     }
 
     #[napi]

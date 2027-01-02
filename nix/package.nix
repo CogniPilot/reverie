@@ -585,7 +585,7 @@ let
       npm test -- test/security-regression.test.ts test/sensitive-path.test.ts test/service-auth-config.test.ts \
         test/service-auth-shipped-config.test.ts test/service-decision.test.ts test/service-grant-auth.test.ts \
         test/service-grant-canonical.test.ts test/service-grant-server.test.ts test/service-lifecycle.test.ts \
-        test/services/unified-session-service.test.ts test/session-attachment-history.test.ts test/session-auto-name.test.ts \
+        test/services/unified-session-service.test.ts test/session-attachment-history.test.ts test/session-auto-name.test.ts test/session-creation.test.ts \
         test/session-auto-resume.test.ts test/session-awaiting-workers.test.ts test/session-claude-conversation-chain.test.ts \
         test/session-close-fallback.test.ts test/session-config-model.test.ts test/session-display-model.test.ts \
         test/session-first-run-screens.test.ts \
