@@ -25,6 +25,7 @@ url = "2.5.8"
 icu_collator.workspace = true
 icu_locale_core.workspace = true
 indexmap.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

@@ -2021,6 +2021,7 @@ dependencies = [
  "subtle",
  "toml",
  "url",
+ "uuid",
  "zeroize",
 ]
 
@@ -2189,7 +2190,6 @@ dependencies = [
  "tokio",
  "unicode-normalization",
  "unicode-segmentation",
- "uuid",
 ]
 
 [[package]]

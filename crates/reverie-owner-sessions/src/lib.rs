@@ -185,7 +185,7 @@ fn random<const N: usize>() -> Result<[u8; N], Error> {
 }
 
 fn random_identifier() -> Result<String, Error> {
-    reverie_host::identifiers::random_identifier().map_err(|_| Error::Random)
+    Ok(reverie_contracts::identifiers::uuid_v4(random::<16>()?))
 }
 
 impl Sessions {
