@@ -482,7 +482,8 @@ impl Mux {
         let mut inner = None;
         let mut registry = self.registry();
         let (answer, saved) = match read {
-            Read::SessionPane { .. }
+            Read::SessionGraph { .. }
+            | Read::SessionPane { .. }
             | Read::SessionDialogs { .. }
             | Read::SessionActivity { .. }
             | Read::RunSummaries { .. }
